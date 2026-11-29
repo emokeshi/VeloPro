@@ -102,22 +102,39 @@ struct RideDashboardGridView: View {
         }
     }
 
+    private var shouldShowCadenceRow: Bool {
+        settings.pairedCadenceSensor != nil || liveState.currentCadence != nil
+    }
+
     var body: some View {
         GeometryReader { proxy in
             let isCompactHeight = proxy.size.height < 560
-            let heroFontSize: CGFloat = isCompactHeight ? 96 : 112
-            let metricFontSize: CGFloat = isCompactHeight ? 44 : 54
-            let rowSpacing: CGFloat = isCompactHeight ? 30 : 44
+            let showCadence = shouldShowCadenceRow
+            let heroFontSize: CGFloat = if showCadence {
+                isCompactHeight ? 82 : 98
+            } else {
+                isCompactHeight ? 96 : 112
+            }
+            let metricFontSize: CGFloat = if showCadence {
+                isCompactHeight ? 38 : 48
+            } else {
+                isCompactHeight ? 44 : 54
+            }
+            let rowSpacing: CGFloat = if showCadence {
+                isCompactHeight ? 20 : 32
+            } else {
+                isCompactHeight ? 30 : 44
+            }
 
             VStack(spacing: 0) {
                 topBar
                     .padding(.top, 8)
 
-                Spacer(minLength: isCompactHeight ? 20 : 40)
+                Spacer(minLength: isCompactHeight ? 14 : (showCadence ? 24 : 40))
 
                 heroSpeedBlock(fontSize: heroFontSize)
 
-                Spacer(minLength: isCompactHeight ? 28 : 48)
+                Spacer(minLength: isCompactHeight ? 18 : (showCadence ? 30 : 48))
 
                 VStack(spacing: rowSpacing) {
                     // 第一行：距离 (公里) ｜ 心率 (bpm)
@@ -145,10 +162,18 @@ struct RideDashboardGridView: View {
                             fontSize: metricFontSize
                         )
                     }
+
+                    // 第三行（仅已绑定踏频传感器或存在踏频读数时展示）：实时踏频 ｜ 平均踏频
+                    if showCadence {
+                        HStack(alignment: .top, spacing: 20) {
+                            cadenceMetricColumn(fontSize: metricFontSize)
+                            averageCadenceMetricColumn(fontSize: metricFontSize)
+                        }
+                    }
                 }
                 .padding(.horizontal, 24)
 
-                Spacer(minLength: isCompactHeight ? 20 : 36)
+                Spacer(minLength: isCompactHeight ? 14 : (showCadence ? 24 : 36))
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .background(VeloPalette.canvas)
@@ -302,6 +327,68 @@ struct RideDashboardGridView: View {
             }
 
             Text("心率 (bpm)")
+                .font(.system(size: 13, weight: .regular))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.secondaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func cadenceMetricColumn(fontSize: CGFloat) -> some View {
+        let cadenceValue = liveState.currentCadence
+        let isSpeedModeError = liveState.cadenceConnectionState == .wrongModeSpeedOnly
+        let labelText: String = switch liveState.cadenceConnectionState {
+        case .wrongModeSpeedOnly:
+            "速度模式 · 请切换"
+        case .bluetoothUnavailable:
+            "踏频 · 蓝牙不可用"
+        case .connecting where cadenceValue == nil:
+            "踏频 · 连接中"
+        default:
+            "踏频 (RPM)"
+        }
+        let labelColor: Color = isSpeedModeError
+            ? VeloPalette.statusAmber
+            : VeloPalette.secondaryText
+
+        return VStack(spacing: 5) {
+            VeloMetricValueText(
+                value: RideMetricsFormatter.cadence(cadenceValue),
+                unit: nil,
+                valueFontSize: fontSize,
+                valueWeight: .bold,
+                valueColor: cadenceValue == nil
+                    ? VeloPalette.secondaryText.opacity(0.55)
+                    : VeloPalette.primaryText
+            )
+
+            Text(labelText)
+                .font(.system(size: 13, weight: isSpeedModeError ? .semibold : .regular))
+                .tracking(0.6)
+                .foregroundStyle(labelColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func averageCadenceMetricColumn(fontSize: CGFloat) -> some View {
+        let avgCadence = liveState.averageCadence
+
+        return VStack(spacing: 5) {
+            VeloMetricValueText(
+                value: RideMetricsFormatter.cadence(avgCadence),
+                unit: nil,
+                valueFontSize: fontSize,
+                valueWeight: .bold,
+                valueColor: avgCadence == nil
+                    ? VeloPalette.secondaryText.opacity(0.55)
+                    : VeloPalette.primaryText
+            )
+
+            Text("平均踏频 (RPM)")
                 .font(.system(size: 13, weight: .regular))
                 .tracking(0.6)
                 .foregroundStyle(VeloPalette.secondaryText)

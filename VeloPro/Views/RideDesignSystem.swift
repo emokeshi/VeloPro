@@ -481,6 +481,12 @@ enum RideMetricsFormatter {
         return String(bpm)
     }
 
+    /// 踏频（RPM），缺失时返回 `--`。
+    static func cadence(_ rpm: Int?) -> String {
+        guard let rpm else { return "--" }
+        return String(max(0, rpm))
+    }
+
     /// 可选功率（W），缺失时返回 `--`。
     static func optionalPowerWatts(_ watts: Double?) -> String {
         guard let watts, watts.isFinite else { return "--" }

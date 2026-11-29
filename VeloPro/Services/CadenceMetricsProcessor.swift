@@ -234,6 +234,62 @@ nonisolated struct CadenceMetricsProcessor: Sendable {
         maxCadence = nil
     }
 
+    /// 从断点恢复的轨迹点重算并恢复历史非零踩踏时间加权统计与峰值踏频（锚点置空以安全衔接后续曲柄包）。
+    mutating func restore(from trackPoints: [TrackPoint]) {
+        reset()
+        let stats = Self.accumulateTrackPointStats(trackPoints)
+        weightedCadenceSum = stats.weightedSum
+        activePedalingSeconds = stats.activeSeconds
+        maxCadence = stats.maxCadence
+    }
+
+    /// 从轨迹切片中重算专业非零均踏频（排除 0 RPM 滑行段）与峰值踏频（过滤 > 220 RPM 异常值）。
+    static func summarize(trackPoints: [TrackPoint]) -> (averageCadence: Int?, maxCadence: Int?) {
+        let stats = accumulateTrackPointStats(trackPoints)
+        let avg: Int? = if stats.activeSeconds > 0 {
+            Int((stats.weightedSum / stats.activeSeconds).rounded())
+        } else {
+            nil
+        }
+        return (averageCadence: avg, maxCadence: stats.maxCadence)
+    }
+
+    private static func accumulateTrackPointStats(
+        _ trackPoints: [TrackPoint]
+    ) -> (weightedSum: Double, activeSeconds: TimeInterval, maxCadence: Int?) {
+        var weightedSum: Double = 0
+        var activeSeconds: TimeInterval = 0
+        var maxRPM: Int?
+        var previousTimestamp: Date?
+
+        for point in trackPoints {
+            let dt: TimeInterval
+            if let prev = previousTimestamp {
+                let rawDelta = point.timestamp.timeIntervalSince(prev)
+                dt = (rawDelta > 0 && rawDelta <= 5.0) ? rawDelta : 1.0
+            } else {
+                dt = 1.0
+            }
+            previousTimestamp = point.timestamp
+
+            guard let rpm = point.cadence,
+                  rpm > 0,
+                  Double(rpm) <= Self.maxValidRPM else {
+                continue
+            }
+
+            weightedSum += Double(rpm) * dt
+            activeSeconds += dt
+            if let existing = maxRPM {
+                maxRPM = max(existing, rpm)
+            } else {
+                maxRPM = rpm
+            }
+        }
+
+        return (weightedSum, activeSeconds, maxRPM)
+    }
+
     // MARK: - Private Helpers
 
     private mutating func anchor(to measurement: BLECSCCrankMeasurement, at timestamp: Date) {

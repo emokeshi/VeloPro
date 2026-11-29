@@ -1,0 +1,614 @@
+//
+//  CadenceSessionIntegrationTests.swift
+//  VeloProTests
+//
+//  第 5B 步专项集成测试：
+//  - 未绑定踏频器 0 蓝牙打扰与 CoreBluetoothCadenceService 惰性初始化验证；
+//  - 已绑定踏频器骑行完整闭环（唯一 boundUUID 定向连接 -> 曲柄包 RPM -> TrackPoint.cadence -> 3s 停脚归零 -> 暂停/恢复重锚 -> 骑完物理断连 & RideRecord 落盘）；
+//  - 电量回调与 RideSettings.pairedCadenceSensor 持久化同步；
+//  - 速度模式防呆（.wrongModeSpeedOnly）；
+//  - 放弃骑行 / 断点直存物理断连与非零均踏频重算；
+//  - 防串连 UUID 过滤、RSSI 排序、0x2A19 电量字节解析与 Info.plist 蓝牙后台保活配置校验。
+//
+
+import CoreLocation
+import Foundation
+import SwiftData
+import Testing
+@testable import VeloPro
+
+// MARK: - 轻量测试替身
+
+private actor StubLocationService: LocationTrackingServiceProtocol {
+    private var continuation: AsyncStream<LocationTelemetrySample>.Continuation?
+
+    func requestAuthorization() async -> Bool { true }
+
+    func startTracking() async throws -> AsyncStream<LocationTelemetrySample> {
+        let (stream, continuation) = AsyncStream.makeStream(of: LocationTelemetrySample.self)
+        self.continuation = continuation
+        return stream
+    }
+
+    func stopTracking() async {
+        continuation?.finish()
+        continuation = nil
+    }
+
+    func emit(_ sample: LocationTelemetrySample) {
+        continuation?.yield(sample)
+    }
+}
+
+private actor StubAltimeterService: AltimeterServiceProtocol {
+    nonisolated let isRelativeAltitudeAvailable: Bool = false
+
+    func startUpdates() async throws -> AsyncStream<AltimeterSample> {
+        AsyncStream { $0.finish() }
+    }
+
+    func stopUpdates() async {}
+}
+
+private actor StubWorkoutService: HeartRateWorkoutServiceProtocol {
+    func requestAuthorization() async throws -> Bool { true }
+
+    func startOutdoorCyclingWorkout(startDate: Date) async throws -> AsyncStream<WorkoutMetricsSample> {
+        AsyncStream { _ in }
+    }
+
+    func pauseWorkout() async throws {}
+    func resumeWorkout() async throws {}
+    func finishWorkout(endDate: Date, routeLocations: [CLLocation]) async throws -> UUID? { nil }
+    func discardWorkout() async {}
+}
+
+private actor StubVoiceService: VoiceAnnouncementServiceProtocol {
+    func announce(_ cue: VoiceCue, mode: AudioCueMode) async {}
+}
+
+private actor StubLiveActivityService: RideLiveActivityServiceProtocol {
+    func start(rideID: UUID, startDate: Date, initialState: RideActivityAttributes.ContentState) async {}
+    func update(state: RideActivityAttributes.ContentState, timestamp: Date, force: Bool) async {}
+    func end(finalState: RideActivityAttributes.ContentState?) async {}
+}
+
+private actor InMemoryTrackFileStore: TrackFileStoreProtocol {
+    private(set) var savedTracks: [UUID: [TrackPoint]] = [:]
+
+    nonisolated func relativePath(for rideID: UUID) -> String {
+        "VeloPro/Tracks/\(rideID.uuidString).json"
+    }
+
+    nonisolated func resolveFileURL(relativePath: String) throws -> URL {
+        FileManager.default.temporaryDirectory.appending(path: relativePath)
+    }
+
+    func saveTrackPoints(_ points: [TrackPoint], for rideID: UUID) async throws -> String {
+        savedTracks[rideID] = points
+        return relativePath(for: rideID)
+    }
+
+    func loadTrackPoints(relativePath: String) async throws -> [TrackPoint] {
+        for (id, points) in savedTracks where relativePath.contains(id.uuidString) {
+            return points
+        }
+        return []
+    }
+
+    func deleteTrackFile(relativePath: String) async throws {}
+}
+
+private actor InMemoryCheckpointStore: RideCheckpointStoreProtocol {
+    private var stored: RideCheckpoint?
+
+    func saveCheckpoint(_ checkpoint: RideCheckpoint) async throws {
+        stored = checkpoint
+    }
+
+    func loadCheckpoint() async throws -> RideCheckpoint? {
+        stored
+    }
+
+    func clearCheckpoint() async throws {
+        stored = nil
+    }
+}
+
+private nonisolated final class NoOpSyncService: RideSyncServiceProtocol, Sendable {
+    func checkHealth(settings: RideSettings) async -> RideSyncHealthStatus { .healthy }
+    func uploadRide(_ payload: RideUploadPayload, settings: RideSettings) async throws -> RideSyncReceipt {
+        RideSyncReceipt(serverId: payload.id.uuidString, syncedAt: Date())
+    }
+    @MainActor func upload(ride: RideRecord, trackPoints: [TrackPoint], settings: RideSettings) async -> Bool { true }
+    @MainActor func syncAll(modelContext: ModelContext, settings: RideSettings) async throws -> RideSyncSummary {
+        RideSyncSummary(uploadedCount: 0, downloadedCount: 0, failedCount: 0)
+    }
+    @MainActor func fetchTracksIfNeeded(for ride: RideRecord, settings: RideSettings) async throws -> [TrackPoint] { [] }
+    func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool { true }
+    func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool { true }
+    func clearRemoteUserData(settings: RideSettings) async throws {}
+}
+
+/// 可控标准 BLE CSC 踏频服务替身：完整记录所有扫描/连接/断连/重锚调用及电量回调。
+private actor StubCadenceSensorService: CadenceSensorServiceProtocol {
+    private(set) var startScanningCount = 0
+    private(set) var stopScanningCount = 0
+    private(set) var connectCount = 0
+    private(set) var startSessionMonitoringCount = 0
+    private(set) var disconnectCount = 0
+    private(set) var resetAnchorCount = 0
+    private(set) var monitoredSensors: [CadenceSensorBinding] = []
+
+    private var connectionState: CadenceSensorConnectionState = .disconnected
+    private var telemetryContinuation: AsyncStream<CadenceTelemetrySample>.Continuation?
+    private var batteryHandler: (@Sendable (Int, Date) -> Void)?
+    private var cachedBattery: Int?
+
+    func startScanning() async -> AsyncStream<[DiscoveredCadenceSensor]> {
+        startScanningCount += 1
+        return AsyncStream { $0.finish() }
+    }
+
+    func stopScanning() async {
+        stopScanningCount += 1
+    }
+
+    func connect(to sensor: CadenceSensorBinding) async throws -> AsyncStream<CadenceTelemetrySample> {
+        connectCount += 1
+        monitoredSensors.append(sensor)
+        connectionState = .connected
+        let (stream, continuation) = AsyncStream.makeStream(of: CadenceTelemetrySample.self)
+        telemetryContinuation = continuation
+        return stream
+    }
+
+    func startSessionMonitoring(for sensor: CadenceSensorBinding) async throws -> AsyncStream<CadenceTelemetrySample> {
+        startSessionMonitoringCount += 1
+        monitoredSensors.append(sensor)
+        connectionState = .connected
+        let (stream, continuation) = AsyncStream.makeStream(of: CadenceTelemetrySample.self)
+        telemetryContinuation = continuation
+        return stream
+    }
+
+    func disconnect() async {
+        disconnectCount += 1
+        connectionState = .disconnected
+        telemetryContinuation?.finish()
+        telemetryContinuation = nil
+    }
+
+    func setBatteryLevelHandler(_ handler: (@Sendable (Int, Date) -> Void)?) async {
+        batteryHandler = handler
+    }
+
+    func readBatteryLevel() async -> Int? {
+        cachedBattery
+    }
+
+    func currentConnectionState() async -> CadenceSensorConnectionState {
+        connectionState
+    }
+
+    func resetCadenceAnchor() async {
+        resetAnchorCount += 1
+    }
+
+    // MARK: - 测试驱动方法
+
+    func emitSample(_ sample: CadenceTelemetrySample) {
+        connectionState = sample.connectionState
+        telemetryContinuation?.yield(sample)
+    }
+
+    func emitBattery(_ level: Int, at date: Date) {
+        cachedBattery = level
+        batteryHandler?(level, date)
+    }
+}
+
+private nonisolated final class MutableClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ start: Date) {
+        self.current = start
+    }
+
+    var now: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    func set(_ date: Date) {
+        lock.lock()
+        current = date
+        lock.unlock()
+    }
+}
+
+@Suite("第 5B 步：CoreBluetooth BLE 踏频服务、骑行引擎集成与防串连休眠测试", .serialized)
+struct CadenceSessionIntegrationTests {
+    private let baseDate = Date(timeIntervalSince1970: 1_796_100_000)
+
+    @MainActor
+    private func makeModelContext() throws -> ModelContext {
+        let schema = Schema(versionedSchema: VeloProSchemaV2.self)
+        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: [config])
+        return ModelContext(container)
+    }
+
+    @MainActor
+    private func makeManager(
+        clock: MutableClock,
+        location: StubLocationService,
+        cadence: StubCadenceSensorService,
+        trackStore: InMemoryTrackFileStore
+    ) -> CyclingSessionManager {
+        CyclingSessionManager(
+            liveState: LiveRideState(),
+            locationService: location,
+            altimeterService: StubAltimeterService(),
+            workoutService: StubWorkoutService(),
+            voiceService: StubVoiceService(),
+            cadenceService: cadence,
+            liveActivityService: StubLiveActivityService(),
+            trackStore: trackStore,
+            checkpointStore: InMemoryCheckpointStore(),
+            syncService: NoOpSyncService(),
+            nowProvider: { clock.now },
+            autoStartTickLoop: false
+        )
+    }
+
+    private func makeLocationSample(at date: Date, latOffset: Double = 0) -> LocationTelemetrySample {
+        LocationTelemetrySample(
+            timestamp: date,
+            latitude: 31.5700 + latOffset,
+            longitude: 120.2800,
+            gpsAltitude: 12.0,
+            horizontalAccuracy: 6.0,
+            verticalAccuracy: 8.0,
+            dopplerSpeed: 8.5,
+            speedAccuracy: 0.5
+        )
+    }
+
+    private func waitForMainActorStreamDelivery() async {
+        for _ in 0..<8 {
+            await Task.yield()
+        }
+    }
+
+    // MARK: - 1. 未绑定踏频器：零蓝牙打扰 & 惰性初始化
+
+    @Test("未绑定踏频传感器开始骑行时，绝不调用连接或扫描接口，且生产服务不初始化 CBCentralManager")
+    @MainActor
+    func unpairedRideNeverTouchesBluetoothScanningOrConnection() async throws {
+        let clock = MutableClock(baseDate)
+        let location = StubLocationService()
+        let cadence = StubCadenceSensorService()
+        let trackStore = InMemoryTrackFileStore()
+        let manager = makeManager(clock: clock, location: location, cadence: cadence, trackStore: trackStore)
+
+        var settings = RideSettings.default
+        settings.pairedCadenceSensor = nil
+        settings.enableAutoSync = false
+
+        await manager.startRide(settings: settings)
+        await location.emit(makeLocationSample(at: baseDate.addingTimeInterval(1)))
+        await waitForMainActorStreamDelivery()
+
+        clock.set(baseDate.addingTimeInterval(2))
+        manager.stepTick(at: clock.now)
+
+        #expect(await cadence.startScanningCount == 0)
+        #expect(await cadence.connectCount == 0)
+        #expect(await cadence.startSessionMonitoringCount == 0)
+        #expect(manager.liveState.currentCadence == nil)
+        #expect(manager.liveState.cadenceConnectionState == .disconnected)
+
+        // 同时验证独立生产 CoreBluetoothCadenceService 实例在未扫描未连接前绝不初始化 CBCentralManager
+        let lazyService = CoreBluetoothCadenceService()
+        #expect(await lazyService.hasInitializedCentralManager == false)
+        #expect(await lazyService.currentConnectionState() == .disconnected)
+        #expect(await lazyService.readBatteryLevel() == nil)
+        await lazyService.disconnect()
+        await lazyService.stopScanning()
+        #expect(await lazyService.hasInitializedCentralManager == false)
+
+        await manager.discardRide()
+    }
+
+    // MARK: - 2. 已绑定踏频器完整骑行闭环
+
+    @Test("已绑定踏频器完整骑行闭环：定向连接唯一 UUID、计算 RPM、写 TrackPoint、3s 停脚归零、暂停重锚防 64s 回绕、骑完立即物理断连并落盘")
+    @MainActor
+    func boundCadenceSensorFullRideLifecycleAndSleepSafeDisconnect() async throws {
+        let clock = MutableClock(baseDate)
+        let location = StubLocationService()
+        let cadence = StubCadenceSensorService()
+        let trackStore = InMemoryTrackFileStore()
+        let manager = makeManager(clock: clock, location: location, cadence: cadence, trackStore: trackStore)
+        let modelContext = try makeModelContext()
+
+        let boundUUID = UUID().uuidString
+        let binding = CadenceSensorBinding(
+            peripheralUUID: boundUUID,
+            name: "XOSS ARENA C5368",
+            lastBatteryLevel: 90,
+            lastBatteryUpdatedAt: baseDate.addingTimeInterval(-3600)
+        )
+        var settings = RideSettings.default
+        settings.pairedCadenceSensor = binding
+        settings.enableAutoSync = false
+
+        await manager.startRide(settings: settings)
+
+        // 严格校验仅发起唯一 boundUUID 定向会话监控，且未盲扫
+        #expect(await cadence.startScanningCount == 0)
+        #expect(await cadence.connectCount == 0)
+        #expect(await cadence.startSessionMonitoringCount == 1)
+        #expect(await cadence.monitoredSensors.map(\.peripheralUUID) == [boundUUID])
+        #expect(manager.liveState.cadenceBatteryLevel == 90)
+
+        // 注入定位点确保 TrackPoint 正常写入
+        await location.emit(makeLocationSample(at: baseDate.addingTimeInterval(0.5)))
+        await waitForMainActorStreamDelivery()
+
+        // 曲柄包 1：首包仅建立锚点（t+1s）
+        let t1 = baseDate.addingTimeInterval(1.0)
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: t1,
+                connectionState: .connected,
+                crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: 100, lastCrankEventTime: 10_000)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+        #expect(manager.liveState.cadenceConnectionState == .connected)
+        #expect(manager.liveState.currentCadence == nil)
+
+        // 曲柄包 2：3 圈 / 2048 ticks (2.0s) => 90 RPM（t+3s）
+        let t3 = baseDate.addingTimeInterval(3.0)
+        clock.set(t3)
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: t3,
+                connectionState: .connected,
+                crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: 103, lastCrankEventTime: 12_048)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+        #expect(manager.liveState.currentCadence == 90)
+        #expect(manager.liveState.averageCadence == 90)
+        #expect(manager.liveState.maxCadence == 90)
+
+        // 1Hz stepTick 写入含踏频的 TrackPoint
+        manager.stepTick(at: t3)
+        #expect(manager.liveState.trackPoints.last?.cadence == 90)
+
+        // 停脚滑行 3.2 秒（无新曲柄包）：stepTick 自动归零为 0 RPM，且非零均踏频保持 90 RPM
+        let tCoast = t3.addingTimeInterval(3.2)
+        clock.set(tCoast)
+        manager.stepTick(at: tCoast)
+        #expect(manager.liveState.currentCadence == 0)
+        #expect(manager.liveState.averageCadence == 90)
+        #expect(manager.liveState.maxCadence == 90)
+        #expect(manager.liveState.trackPoints.last?.cadence == 0)
+
+        // 手动暂停 -> 等待 90 秒（跨过 64 秒 UInt16 时间回绕周期）-> 手动恢复
+        clock.set(tCoast.addingTimeInterval(1.0))
+        manager.manualPause()
+        await manager.flushPendingEffects()
+        #expect(await cadence.resetAnchorCount >= 1)
+        #expect(manager.liveState.currentCadence == nil)
+
+        let tResume = tCoast.addingTimeInterval(91.0)
+        clock.set(tResume)
+        manager.manualResume()
+        await manager.flushPendingEffects()
+        #expect(await cadence.resetAnchorCount >= 2)
+
+        // 恢复后首包：即使累计转数跳涨 40 圈、时间差很小，由于已重锚绝不产生上千 RPM 假飙升
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: tResume.addingTimeInterval(1.0),
+                connectionState: .connected,
+                crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: 143, lastCrankEventTime: 12_200)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+        #expect(manager.liveState.currentCadence == nil)
+        #expect(manager.liveState.maxCadence == 90)
+
+        // 恢复后第二包：2 圈 / 1280 ticks (1.25s) => 96 RPM
+        let tAfterResume = tResume.addingTimeInterval(2.25)
+        clock.set(tAfterResume)
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: tAfterResume,
+                connectionState: .connected,
+                crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: 145, lastCrankEventTime: 13_480)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+        #expect(manager.liveState.currentCadence == 96)
+        #expect(manager.liveState.maxCadence == 96)
+        // 加权均值：(90 * 2.0 + 96 * 1.25) / 3.25 = 92.31 -> 92 RPM
+        #expect(manager.liveState.averageCadence == 92)
+
+        // 结束骑行：第一时间物理断连并写入 RideRecord.averageCadence / maxCadence
+        clock.set(tAfterResume.addingTimeInterval(1.0))
+        let record = try await manager.finishRide(modelContext: modelContext)
+        #expect(await cadence.disconnectCount == 1)
+        #expect(manager.liveState.cadenceConnectionState == .disconnected)
+        #expect(record.averageCadence == 92)
+        #expect(record.maxCadence == 96)
+
+        let savedPoints = await trackStore.savedTracks[record.id] ?? []
+        #expect(savedPoints.contains(where: { $0.cadence == 90 }))
+        #expect(savedPoints.contains(where: { $0.cadence == 0 }))
+    }
+
+    // MARK: - 3. 电池电量回调与 RideSettings 持久化同步
+
+    @Test("收到电量回调后准确同步 liveState.cadenceBatteryLevel 与 RideSettings.pairedCadenceSensor 缓存")
+    @MainActor
+    func batteryCallbackSynchronizesLiveStateAndPersistedSettings() async {
+        let clock = MutableClock(baseDate)
+        let location = StubLocationService()
+        let cadence = StubCadenceSensorService()
+        let trackStore = InMemoryTrackFileStore()
+        let manager = makeManager(clock: clock, location: location, cadence: cadence, trackStore: trackStore)
+
+        var persistedSettings: [RideSettings] = []
+        manager.onSettingsCalibrated = { updated in
+            persistedSettings.append(updated)
+        }
+
+        let binding = CadenceSensorBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "XOSS ARENA C5368"
+        )
+        var settings = RideSettings.default
+        settings.pairedCadenceSensor = binding
+        settings.enableAutoSync = false
+
+        await manager.startRide(settings: settings)
+
+        let batteryTime = baseDate.addingTimeInterval(5)
+        await cadence.emitBattery(83, at: batteryTime)
+        await waitForMainActorStreamDelivery()
+
+        #expect(manager.liveState.cadenceBatteryLevel == 83)
+        #expect(manager.currentSettings.pairedCadenceSensor?.lastBatteryLevel == 83)
+        #expect(manager.currentSettings.pairedCadenceSensor?.lastBatteryUpdatedAt == batteryTime)
+        #expect(persistedSettings.last?.pairedCadenceSensor?.lastBatteryLevel == 83)
+        #expect(persistedSettings.last?.pairedCadenceSensor?.lastBatteryUpdatedAt == batteryTime)
+
+        await manager.discardRide()
+        #expect(await cadence.disconnectCount == 1)
+    }
+
+    // MARK: - 4. 速度模式防呆
+
+    @Test("传感器处于速度模式时正确映射 liveState.cadenceConnectionState 为 .wrongModeSpeedOnly")
+    @MainActor
+    func speedOnlyModePropagatesToLiveRideState() async {
+        let clock = MutableClock(baseDate)
+        let location = StubLocationService()
+        let cadence = StubCadenceSensorService()
+        let trackStore = InMemoryTrackFileStore()
+        let manager = makeManager(clock: clock, location: location, cadence: cadence, trackStore: trackStore)
+
+        var settings = RideSettings.default
+        settings.pairedCadenceSensor = CadenceSensorBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "XOSS ARENA C5368"
+        )
+        settings.enableAutoSync = false
+
+        await manager.startRide(settings: settings)
+
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: baseDate.addingTimeInterval(2),
+                connectionState: .wrongModeSpeedOnly
+            )
+        )
+        await waitForMainActorStreamDelivery()
+
+        #expect(manager.liveState.cadenceConnectionState == .wrongModeSpeedOnly)
+        #expect(manager.liveState.currentCadence == nil)
+
+        await manager.discardRide()
+    }
+
+    // MARK: - 5. 断点直接保存：立即物理断连 + 非零踏频统计重算
+
+    @Test("finishFromCheckpoint 立即物理断开蓝牙并从恢复轨迹精确重算非零均踏频与峰值踏频")
+    @MainActor
+    func finishFromCheckpointDisconnectsAndRecomputesNonZeroCadence() async throws {
+        let clock = MutableClock(baseDate)
+        let location = StubLocationService()
+        let cadence = StubCadenceSensorService()
+        let trackStore = InMemoryTrackFileStore()
+        let manager = makeManager(clock: clock, location: location, cadence: cadence, trackStore: trackStore)
+        let modelContext = try makeModelContext()
+
+        let trackPoints: [TrackPoint] = [
+            TrackPoint(timestamp: baseDate.addingTimeInterval(1), latitude: 31.57, longitude: 120.28, altitude: 10, horizontalAccuracy: 5, speed: 8, cadence: 80),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(2), latitude: 31.5701, longitude: 120.28, altitude: 10, horizontalAccuracy: 5, speed: 8, cadence: 100),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(3), latitude: 31.5702, longitude: 120.28, altitude: 10, horizontalAccuracy: 5, speed: 6, cadence: 0),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(4), latitude: 31.5703, longitude: 120.28, altitude: 10, horizontalAccuracy: 5, speed: 9, cadence: nil),
+        ]
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+
+        let checkpoint = RideCheckpoint(
+            rideID: UUID(),
+            startDate: baseDate,
+            savedAt: baseDate.addingTimeInterval(4),
+            state: .riding,
+            trackPoints: trackPoints,
+            movingTime: 4,
+            elapsedTime: 4,
+            totalDistance: 35,
+            totalElevationGain: 0,
+            totalElevationLoss: 0,
+            currentAltitude: 10,
+            maxSpeed: 9,
+            heartRateStats: HeartRateMetricsProcessor().exportCheckpointStats(),
+            powerStats: PowerCalorieEstimator().exportCheckpointStats(),
+            settings: settings
+        )
+
+        let record = try await manager.finishFromCheckpoint(checkpoint, modelContext: modelContext)
+        #expect(await cadence.disconnectCount == 1)
+        // 仅统计非零踩踏点（80 与 100），排除 0 RPM 滑行与 nil：均值 90，峰值 100
+        #expect(record.averageCadence == 90)
+        #expect(record.maxCadence == 100)
+    }
+
+    // MARK: - 6. 防串连纯逻辑、RSSI 排序、0x2A19 电量解析与 Info.plist 校验
+
+    @Test("防串连 UUID 过滤、RSSI 由近到远排序与 0x2A19 电量字节解析精确无误")
+    func discoveryFilterAndBatteryParsingAreAccurate() {
+        let myUUID = UUID()
+        let friendUUID = UUID()
+
+        #expect(CadenceDiscoveryFilter.matchesTargetPeripheral(discoveredUUID: myUUID, boundUUID: myUUID))
+        #expect(!CadenceDiscoveryFilter.matchesTargetPeripheral(discoveredUUID: friendUUID, boundUUID: myUUID))
+
+        let sensors = [
+            DiscoveredCadenceSensor(peripheralUUID: "C", name: "Sensor Far", rssi: -88),
+            DiscoveredCadenceSensor(peripheralUUID: "A", name: "Sensor Unknown", rssi: 127),
+            DiscoveredCadenceSensor(peripheralUUID: "B", name: "XOSS ARENA C5368", rssi: -52),
+            DiscoveredCadenceSensor(peripheralUUID: "D", name: "Sensor Mid", rssi: -70),
+        ]
+        let sorted = CadenceDiscoveryFilter.sortDiscoveredSensors(sensors)
+        #expect(sorted.map(\.name) == ["XOSS ARENA C5368", "Sensor Mid", "Sensor Far", "Sensor Unknown"])
+
+        #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data()) == nil)
+        #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([0])) == 0)
+        #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([85])) == 85)
+        #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([100])) == 100)
+        #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([120])) == 100)
+    }
+
+    @Test("Info.plist 已配置蓝牙权限说明与 bluetooth-central 后台保活模式")
+    func infoPlistContainsBluetoothPermissionAndBackgroundMode() {
+        let usage = Bundle.main.object(forInfoDictionaryKey: "NSBluetoothAlwaysUsageDescription") as? String
+        #expect(usage != nil && !(usage?.isEmpty ?? true))
+
+        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        #expect(modes.contains("location"))
+        #expect(modes.contains("processing"))
+        #expect(modes.contains("bluetooth-central"))
+    }
+}

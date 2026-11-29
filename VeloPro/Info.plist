@@ -13,6 +13,8 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>VeloPro 需要使用蓝牙连接您已绑定的踏频传感器，以在骑行中记录实时踏频与电量。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>用于在锁屏或后台骑行时持续记录轨迹与速度</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
@@ -25,6 +27,7 @@
 	<array>
 		<string>location</string>
 		<string>processing</string>
+		<string>bluetooth-central</string>
 	</array>
 </dict>
 </plist>

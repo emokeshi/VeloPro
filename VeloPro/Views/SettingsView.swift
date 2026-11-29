@@ -68,13 +68,17 @@ struct SettingsView: View {
                     .opacity(0.75)
 
                 ScrollView {
-                    LazyVGrid(columns: gridColumns, spacing: 14) {
-                        screenLockTile
-                        audioCueTile
-                        autoPauseTile
-                        heartRateSensorTile
-                        bodyAndBikeTile
-                        cloudSyncTile
+                    VStack(spacing: 14) {
+                        LazyVGrid(columns: gridColumns, spacing: 14) {
+                            screenLockTile
+                            audioCueTile
+                            autoPauseTile
+                            heartRateSensorTile
+                            bodyAndBikeTile
+                            cloudSyncTile
+                        }
+
+                        cadenceSensorEntryCard
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 22)
@@ -239,7 +243,97 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 5. 身体与车辆
+    // MARK: - 5. 踏频传感器（全宽卡片入口：完整展示绑定设备名与缓存电量）
+
+    private var cadenceSensorEntryCard: some View {
+        let paired = settingsStore.settings.pairedCadenceSensor
+        let batteryLevel: Int? = if sessionManager.liveState.state.isActiveSession {
+            sessionManager.liveState.cadenceBatteryLevel ?? paired?.lastBatteryLevel
+        } else {
+            paired?.lastBatteryLevel
+        }
+
+        return NavigationLink {
+            CadenceSensorSettingsView()
+        } label: {
+            HStack(spacing: 14) {
+                CadenceCrankSymbol(
+                    strokeColor: paired == nil
+                        ? VeloPalette.secondaryText.opacity(0.65)
+                        : VeloPalette.primaryText
+                )
+                .frame(width: 34, height: 34)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("踏频传感器")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(VeloPalette.primaryText)
+                        .lineLimit(1)
+
+                    if let paired {
+                        Text(paired.name)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(VeloPalette.secondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text("未连接")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(VeloPalette.secondaryText)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if let paired {
+                    if let batteryLevel {
+                        VeloMetricValueText(
+                            value: "\(batteryLevel)",
+                            unit: "%",
+                            valueFontSize: 18,
+                            valueWeight: .bold,
+                            unitFontSize: 11,
+                            unitWeight: .medium,
+                            valueColor: batteryLevel <= 15
+                                ? VeloPalette.destructiveRed
+                                : VeloPalette.cyclingOrange,
+                            unitColor: batteryLevel <= 15
+                                ? VeloPalette.destructiveRed.opacity(0.8)
+                                : VeloPalette.cyclingOrange.opacity(0.85),
+                            unitSpacing: 1
+                        )
+                    } else if sessionManager.liveState.state.isActiveSession {
+                        Text(sessionManager.liveState.cadenceConnectionState.displayName)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(
+                                sessionManager.liveState.cadenceConnectionState == .connected
+                                    ? VeloPalette.cyclingOrange
+                                    : VeloPalette.secondaryText
+                            )
+                            .lineLimit(1)
+                    } else {
+                        Text("已绑定")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(VeloPalette.cyclingOrange)
+                            .lineLimit(1)
+                            .accessibilityLabel("已绑定 \(paired.name)")
+                    }
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
+            .veloCardChrome(cornerRadius: 20)
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
+        .buttonStyle(.veloTactilePress(scale: 0.98, opacity: 0.94))
+    }
+
+    // MARK: - 6. 身体与车辆
 
     private var bodyAndBikeTile: some View {
         NavigationLink {
@@ -834,6 +928,44 @@ private nonisolated struct PulseWaveformShape: Shape {
         path.addLine(to: CGPoint(x: w * 0.53, y: h * 0.66))
         path.addLine(to: CGPoint(x: w * 0.63, y: midY))
         path.addLine(to: CGPoint(x: w * 0.96, y: midY))
+        return path
+    }
+}
+
+/// 踏频曲柄齿轮线性图标（与心形脉冲图标保持一致的精密线性笔触）。
+private struct CadenceCrankSymbol: View {
+    let strokeColor: Color
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(strokeColor, lineWidth: 2.2)
+                .frame(width: 24, height: 24)
+
+            Circle()
+                .stroke(strokeColor, lineWidth: 2.0)
+                .frame(width: 7, height: 7)
+
+            CadenceCrankArmShape()
+                .stroke(
+                    strokeColor,
+                    style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
+                )
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private nonisolated struct CadenceCrankArmShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let cx = rect.midX
+        let cy = rect.midY
+        var path = Path()
+        // 曲柄臂斜向下延伸与脚踏横杆
+        path.move(to: CGPoint(x: cx + 2.5, y: cy + 2.5))
+        path.addLine(to: CGPoint(x: cx + 11.5, y: cy + 11.5))
+        path.move(to: CGPoint(x: cx + 8.5, y: cy + 11.5))
+        path.addLine(to: CGPoint(x: cx + 14.5, y: cy + 11.5))
         return path
     }
 }

@@ -119,6 +119,7 @@ struct RideScreenView: View {
                     liveState: liveState,
                     speedDisplayMode: $floatingSpeedDisplayMode,
                     isScreenLocked: isScreenLocked,
+                    hasPairedCadenceSensor: activeSettings.pairedCadenceSensor != nil,
                     onExpandDashboard: {
                         HapticFeedback.light()
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
@@ -565,6 +566,15 @@ struct RideScreenView: View {
 
             // 3. 心率传感器（独立子视图收敛 1Hz 心率观测，绝不暴露具体设备硬件型号）
             HeartRateQuickStatusRowView(liveState: liveState)
+
+            // 4. 踏频传感器（仅用户已绑定踏频传感器时展示，独立子视图收敛 1Hz 观测，未绑定用户 0 干扰）
+            if let pairedCadenceSensor = settingsStore.settings.pairedCadenceSensor {
+                quickPanelSeparator
+                CadenceQuickStatusRowView(
+                    liveState: liveState,
+                    pairedSensor: pairedCadenceSensor
+                )
+            }
         }
         .background(VeloPalette.quickPanelSurface)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -672,12 +682,18 @@ struct RideScreenView: View {
 
 // MARK: - 独立 1Hz 遥测数据子视图（将高频数值观测与外层 RideScreenView / 地图容器彻底隔离）
 
-/// 悬浮白色“骑行”数据方格（待命态与骑行态通用，仅此子视图订阅 1Hz 时间/速度/距离更新）。
+/// 悬浮白色“骑行”数据方格（待命态与骑行态通用，仅此子视图订阅 1Hz 时间/速度/距离/踏频更新）。
 private struct FloatingRideMetricsCardView: View {
     let liveState: LiveRideState
     @Binding var speedDisplayMode: RideSpeedDisplayMode
     let isScreenLocked: Bool
+    let hasPairedCadenceSensor: Bool
     let onExpandDashboard: () -> Void
+
+    private var shouldShowCadenceStrip: Bool {
+        (hasPairedCadenceSensor && liveState.state.isActiveSession)
+            || liveState.currentCadence != nil
+    }
 
     var body: some View {
         let speedText = RideMetricsFormatter.speedKmh(
@@ -758,7 +774,16 @@ private struct FloatingRideMetricsCardView: View {
             }
             .padding(.horizontal, 14)
             .padding(.top, 4)
-            .padding(.bottom, 15)
+            .padding(.bottom, shouldShowCadenceStrip ? 12 : 15)
+
+            if shouldShowCadenceStrip {
+                HairlineDivider(axis: .horizontal)
+                    .padding(.horizontal, 14)
+
+                LiveCadenceCompactStripView(liveState: liveState)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+            }
         }
         .frame(maxWidth: .infinity)
         .veloCardChrome(cornerRadius: 20, isFloatingOverMap: true)
@@ -858,6 +883,116 @@ private struct HeartRateQuickStatusRowView: View {
                 .monospacedDigit()
                 .foregroundStyle(status.textTint)
                 .lineLimit(1)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 54)
+    }
+}
+
+/// 悬浮数据方格底部轻量化实时踏频条（仅在已绑定传感器且骑行中或有读数时渲染，独立收敛踏频观测）。
+private struct LiveCadenceCompactStripView: View {
+    let liveState: LiveRideState
+
+    private var trailingStatus: (text: String, color: Color) {
+        switch liveState.cadenceConnectionState {
+        case .wrongModeSpeedOnly:
+            return ("速度模式 · 请切换", VeloPalette.statusAmber)
+        case .bluetoothUnavailable:
+            return ("蓝牙不可用", VeloPalette.statusAmber)
+        case .connecting where liveState.currentCadence == nil:
+            return ("连接中", VeloPalette.secondaryText)
+        default:
+            if let average = liveState.averageCadence {
+                return ("均频 \(average) RPM", VeloPalette.secondaryText)
+            }
+            return (liveState.cadenceConnectionState.displayName, VeloPalette.secondaryText)
+        }
+    }
+
+    var body: some View {
+        let status = trailingStatus
+
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("踏频")
+                .font(.system(size: 12, weight: .medium))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.secondaryText)
+
+            VeloMetricValueText(
+                value: RideMetricsFormatter.cadence(liveState.currentCadence),
+                unit: "RPM",
+                valueFontSize: 20,
+                valueWeight: .bold,
+                unitFontSize: 11,
+                unitWeight: .medium,
+                valueColor: liveState.currentCadence == nil
+                    ? VeloPalette.secondaryText.opacity(0.6)
+                    : VeloPalette.primaryText,
+                unitSpacing: 2
+            )
+
+            Spacer(minLength: 8)
+
+            Text(status.text)
+                .font(.system(size: 12, weight: .medium))
+                .fontWidth(.condensed)
+                .monospacedDigit()
+                .foregroundStyle(status.color)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// 快捷面板踏频传感器状态行（独立收敛 1Hz 踏频观测，仅用户已绑定传感器时展示）。
+private struct CadenceQuickStatusRowView: View {
+    let liveState: LiveRideState
+    let pairedSensor: CadenceSensorBinding
+
+    private var statusDisplay: (text: String, iconTint: Color, textTint: Color) {
+        switch liveState.cadenceConnectionState {
+        case .wrongModeSpeedOnly:
+            return ("速度模式 · 请切换", VeloPalette.statusAmber, VeloPalette.statusAmber)
+        case .bluetoothUnavailable:
+            return ("蓝牙不可用", VeloPalette.statusAmber, VeloPalette.statusAmber)
+        case .connected:
+            if let rpm = liveState.currentCadence {
+                return ("\(rpm) RPM · 已连接", VeloPalette.cyclingOrange, VeloPalette.statusGreen)
+            }
+            return ("已连接", VeloPalette.cyclingOrange, VeloPalette.statusGreen)
+        case .connecting:
+            return ("连接中", VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
+        case .scanning:
+            return ("搜索中", VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
+        case .disconnected:
+            let battery = liveState.cadenceBatteryLevel ?? pairedSensor.lastBatteryLevel
+            if let battery {
+                return ("\(pairedSensor.name) · \(battery)%", .secondary, .secondary)
+            }
+            return (pairedSensor.name, .secondary, .secondary)
+        }
+    }
+
+    var body: some View {
+        let status = statusDisplay
+
+        HStack(spacing: 12) {
+            Image(systemName: "dial.medium")
+                .font(.system(size: 17, weight: .regular))
+                .foregroundStyle(status.iconTint)
+                .frame(width: 24)
+
+            Text("踏频传感器")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.primary)
+
+            Spacer(minLength: 8)
+
+            Text(status.text)
+                .font(.system(size: 14, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(status.textTint)
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
         .padding(.horizontal, 16)
         .frame(height: 54)

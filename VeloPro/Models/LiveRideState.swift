@@ -364,7 +364,7 @@ nonisolated struct DiscoveredCadenceSensor: Codable, Sendable, Equatable, Identi
     }
 }
 
-/// 踏频传感器实时遥测样本（涵盖当前/均值/峰值踏频、连接态与电量）。
+/// 踏频传感器实时遥测样本（涵盖当前/均值/峰值踏频、原始曲柄读数、连接态与电量）。
 nonisolated struct CadenceTelemetrySample: Sendable, Equatable {
     let timestamp: Date
     let currentCadence: Int?
@@ -372,6 +372,10 @@ nonisolated struct CadenceTelemetrySample: Sendable, Equatable {
     let maxCadence: Int?
     let connectionState: CadenceSensorConnectionState
     let batteryLevel: Int?
+    /// 原始 0x2A5B 曲柄读数（供 `CyclingSessionManager` 内置 `CadenceMetricsProcessor` 统一驱动滑行归零与统计）。
+    let crankMeasurement: BLECSCCrankMeasurement?
+    /// 标识蓝牙是否刚经历断线重连（通知上层安全重锚，规避 64 秒回绕假飙升）。
+    let didReconnect: Bool
 
     init(
         timestamp: Date,
@@ -379,7 +383,9 @@ nonisolated struct CadenceTelemetrySample: Sendable, Equatable {
         averageCadence: Int? = nil,
         maxCadence: Int? = nil,
         connectionState: CadenceSensorConnectionState = .connected,
-        batteryLevel: Int? = nil
+        batteryLevel: Int? = nil,
+        crankMeasurement: BLECSCCrankMeasurement? = nil,
+        didReconnect: Bool = false
     ) {
         self.timestamp = timestamp
         self.currentCadence = currentCadence
@@ -387,6 +393,8 @@ nonisolated struct CadenceTelemetrySample: Sendable, Equatable {
         self.maxCadence = maxCadence
         self.connectionState = connectionState
         self.batteryLevel = batteryLevel
+        self.crankMeasurement = crankMeasurement
+        self.didReconnect = didReconnect
     }
 }
 

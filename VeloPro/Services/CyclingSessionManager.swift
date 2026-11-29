@@ -65,6 +65,7 @@ final class CyclingSessionManager {
     private let locationService: any LocationTrackingServiceProtocol
     private let altimeterService: any AltimeterServiceProtocol
     private let workoutService: any HeartRateWorkoutServiceProtocol
+    private let cadenceService: any CadenceSensorServiceProtocol
     private let voiceService: any VoiceAnnouncementServiceProtocol
     private let liveActivityService: any RideLiveActivityServiceProtocol
     private let trackStore: any TrackFileStoreProtocol
@@ -79,6 +80,7 @@ final class CyclingSessionManager {
     private var altitudeProcessor = AltitudeGradeProcessor(supportsBarometer: false)
     private var heartRateProcessor = HeartRateMetricsProcessor()
     private var heartRateStallWatchdog = HeartRateStallWatchdog()
+    private var cadenceProcessor = CadenceMetricsProcessor()
     private var powerEstimator = PowerCalorieEstimator()
     private var autoPauseController = AutoPauseController()
 
@@ -88,12 +90,16 @@ final class CyclingSessionManager {
     private var needsCheckpointTrackLogReset: Bool = true
     private var latestAcceptedLocationSample: LocationTelemetrySample?
     private var latestFilteredSpeedForAutoPause: Double = 0
+    private var isCadenceMonitoringActive: Bool = false
+    private var hasReceivedRawCrankPacket: Bool = false
 
     private var tickerTask: Task<Void, Never>?
     private var locationTask: Task<Void, Never>?
     private var altimeterTask: Task<Void, Never>?
     private var workoutTask: Task<Void, Never>?
+    private var cadenceTask: Task<Void, Never>?
     private var pendingWorkoutEffectTask: Task<Void, Never>?
+    private var pendingCadenceEffectTask: Task<Void, Never>?
     private var pendingHeartRateWakeupTask: Task<Void, Never>?
     private var pendingVoiceEffectTask: Task<Void, Never>?
     private var pendingLiveActivityTask: Task<Void, Never>?
@@ -108,6 +114,7 @@ final class CyclingSessionManager {
             altimeterService: CoreMotionAltimeterService(),
             workoutService: HealthKitWorkoutService.shared,
             voiceService: VoiceCueService(),
+            cadenceService: CoreBluetoothCadenceService.shared,
             liveActivityService: RideLiveActivityManager(),
             trackStore: RideTrackFileStore.shared,
             checkpointStore: RideCheckpointStore.shared,
@@ -122,6 +129,7 @@ final class CyclingSessionManager {
         altimeterService: any AltimeterServiceProtocol,
         workoutService: any HeartRateWorkoutServiceProtocol,
         voiceService: any VoiceAnnouncementServiceProtocol,
+        cadenceService: any CadenceSensorServiceProtocol = CoreBluetoothCadenceService.shared,
         liveActivityService: any RideLiveActivityServiceProtocol = RideLiveActivityManager(),
         trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
         checkpointStore: any RideCheckpointStoreProtocol = RideCheckpointStore.shared,
@@ -134,6 +142,7 @@ final class CyclingSessionManager {
         self.locationService = locationService
         self.altimeterService = altimeterService
         self.workoutService = workoutService
+        self.cadenceService = cadenceService
         self.voiceService = voiceService
         self.liveActivityService = liveActivityService
         self.trackStore = trackStore
@@ -205,6 +214,7 @@ final class CyclingSessionManager {
         }
 
         startLocationTask(locationStream)
+        await startCadenceMonitoringIfPaired(using: settings)
         enqueueVoiceCue(.rideStarted)
 
         let rideID = liveState.rideID
@@ -238,6 +248,7 @@ final class CyclingSessionManager {
         autoPauseController.reset()
         let hrSnapshot = heartRateProcessor.pause(at: pauseDate)
         applyHeartRateSnapshot(hrSnapshot)
+        resetCadenceAnchorForPauseOrResume()
         powerEstimator.pause()
 
         enqueueWorkoutEffect { [workoutService] in
@@ -266,6 +277,7 @@ final class CyclingSessionManager {
         autoPauseController.reset()
         let hrSnapshot = heartRateProcessor.resume(at: resumeDate)
         applyHeartRateSnapshot(hrSnapshot)
+        resetCadenceAnchorForPauseOrResume()
         powerEstimator.resume()
 
         enqueueWorkoutEffect { [workoutService] in
@@ -296,6 +308,11 @@ final class CyclingSessionManager {
         let startDate = liveState.startDate ?? endDate
 
         stopStreamAndTickerTasks()
+        // 第一时间强制物理断开踏频传感器连接，保障传感器正常进入 10 分钟深度休眠
+        await pendingCadenceEffectTask?.value
+        pendingCadenceEffectTask = nil
+        await stopCadenceMonitoringAndDisconnect()
+
         await pendingCheckpointTask?.value
         pendingCheckpointTask = nil
         await locationService.stopTracking()
@@ -439,6 +456,17 @@ final class CyclingSessionManager {
         let resolvedMaxSpeed = max(liveState.maxSpeed, audited.averageMovingSpeed)
         liveState.maxSpeed = resolvedMaxSpeed
 
+        let finalCadenceSnapshot = cadenceProcessor.snapshot
+        let resolvedAvgCadence = finalCadenceSnapshot.averageCadence ?? liveState.averageCadence
+        let resolvedMaxCadence: Int? = if let maxCad = finalCadenceSnapshot.maxCadence ?? liveState.maxCadence,
+                                          let avgCad = resolvedAvgCadence {
+            max(maxCad, avgCad)
+        } else {
+            finalCadenceSnapshot.maxCadence ?? liveState.maxCadence ?? resolvedAvgCadence
+        }
+        liveState.averageCadence = resolvedAvgCadence
+        liveState.maxCadence = resolvedMaxCadence
+
         let record = RideRecord(
             id: liveState.rideID,
             title: resolvedTitle,
@@ -462,7 +490,9 @@ final class CyclingSessionManager {
             trackPointCount: finalTrackPoints.count,
             healthKitWorkoutUUID: workoutUUID,
             syncStatus: initialSyncStatus,
-            updatedAt: endDate
+            updatedAt: endDate,
+            averageCadence: resolvedAvgCadence,
+            maxCadence: resolvedMaxCadence
         )
 
         modelContext.insert(record)
@@ -516,11 +546,25 @@ final class CyclingSessionManager {
 
     /// 将用户在设置页或快捷面板中修改的偏好实时同步到进行中的骑行会话。
     func syncPreferences(_ settings: RideSettings) {
+        let previousBoundUUID = currentSettings.pairedCadenceSensor?.peripheralUUID
         currentSettings = settings
         guard liveState.state.isActiveSession else { return }
         autoPauseController.updateSettings(settings)
         powerEstimator.updateSettings(settings)
         heartRateProcessor.updateSettings(settings)
+
+        // 若骑行中途主动解绑踏频传感器，立即释放连接
+        if previousBoundUUID != nil, settings.pairedCadenceSensor == nil, isCadenceMonitoringActive {
+            cadenceTask?.cancel()
+            cadenceTask = nil
+            isCadenceMonitoringActive = false
+            liveState.cadenceConnectionState = .disconnected
+            liveState.currentCadence = nil
+            enqueueCadenceEffect { [cadenceService] in
+                await cadenceService.setBatteryLevelHandler(nil)
+                await cadenceService.disconnect()
+            }
+        }
     }
 
     /// 彻底放弃当前骑行并释放所有传感器会话、异步任务与状态，不落盘。
@@ -531,6 +575,9 @@ final class CyclingSessionManager {
         pendingCheckpointTask = nil
 
         cancelAllTasks()
+
+        // 第一时间强制物理断开踏频传感器连接，保障传感器正常休眠
+        await stopCadenceMonitoringAndDisconnect()
 
         await inFlightLiveActivityTask?.value
         await inFlightCheckpointTask?.value
@@ -628,6 +675,8 @@ final class CyclingSessionManager {
         )
         heartRateProcessor.restore(from: checkpoint.heartRateStats, settings: checkpoint.settings)
         applyHeartRateSnapshot(heartRateProcessor.snapshot())
+        cadenceProcessor.restore(from: checkpoint.trackPoints)
+        applyCadenceSnapshot(cadenceProcessor.snapshot)
         powerEstimator.restore(from: checkpoint.powerStats, settings: checkpoint.settings)
         applyPowerSnapshot(powerEstimator.snapshot())
         autoPauseController = AutoPauseController(settings: checkpoint.settings)
@@ -659,6 +708,7 @@ final class CyclingSessionManager {
         }
 
         startLocationTask(locationStream)
+        await startCadenceMonitoringIfPaired(using: checkpoint.settings)
         enqueueVoiceCue(.autoResumed)
 
         let rideID = liveState.rideID
@@ -690,6 +740,9 @@ final class CyclingSessionManager {
 
         isSaving = true
         defer { isSaving = false }
+
+        // 第一时间强制物理断开可能存在的踏频连接，保障传感器正常休眠
+        await stopCadenceMonitoringAndDisconnect()
 
         let audited = auditBeforeSave(
             trackPoints: checkpoint.trackPoints,
@@ -744,6 +797,7 @@ final class CyclingSessionManager {
             movingTime: audited.movingTime
         )
         let initialSyncStatus: RideSyncStatus = isTooShortForCloud ? .localOnly : .pendingUpload
+        let checkpointCadence = CadenceMetricsProcessor.summarize(trackPoints: audited.trackPoints)
 
         let record = RideRecord(
             id: checkpoint.rideID,
@@ -768,7 +822,9 @@ final class CyclingSessionManager {
             trackPointCount: audited.trackPoints.count,
             healthKitWorkoutUUID: savedHealthKitWorkoutUUID,
             syncStatus: initialSyncStatus,
-            updatedAt: nowProvider()
+            updatedAt: nowProvider(),
+            averageCadence: checkpointCadence.averageCadence,
+            maxCadence: checkpointCadence.maxCadence
         )
 
         modelContext.insert(record)
@@ -815,9 +871,10 @@ final class CyclingSessionManager {
         }
     }
 
-    /// 等待当前排队中的 HealthKit 控制副作用、心率唤醒、语音播报、实时活动、断点落盘与后台同步任务完成（便于确定性测试断言）。
+    /// 等待当前排队中的 HealthKit 控制副作用、踏频副作用、心率唤醒、语音播报、实时活动、断点落盘与后台同步任务完成（便于确定性测试断言）。
     func flushPendingEffects() async {
         await pendingWorkoutEffectTask?.value
+        await pendingCadenceEffectTask?.value
         await pendingHeartRateWakeupTask?.value
         await pendingVoiceEffectTask?.value
         await pendingLiveActivityTask?.value
@@ -851,6 +908,121 @@ final class CyclingSessionManager {
                 guard !Task.isCancelled, let self else { break }
                 self.handleWorkoutSample(sample)
             }
+        }
+    }
+
+    private func startCadenceMonitoringIfPaired(using settings: RideSettings) async {
+        // 防串连与零打扰铁律：未绑定踏频传感器时绝不触碰 CoreBluetooth（零初始化、零扫描、零弹窗）
+        guard let boundSensor = settings.pairedCadenceSensor else {
+            isCadenceMonitoringActive = false
+            hasReceivedRawCrankPacket = false
+            return
+        }
+
+        isCadenceMonitoringActive = true
+        hasReceivedRawCrankPacket = false
+        liveState.cadenceBatteryLevel = boundSensor.lastBatteryLevel
+        liveState.cadenceConnectionState = .connecting
+
+        await cadenceService.setBatteryLevelHandler { [weak self] level, updatedAt in
+            Task { @MainActor [weak self] in
+                self?.handleCadenceBatteryUpdate(level: level, updatedAt: updatedAt)
+            }
+        }
+
+        do {
+            let cadenceStream = try await cadenceService.startSessionMonitoring(for: boundSensor)
+            startCadenceTask(cadenceStream)
+        } catch {
+            Self.logger.warning("Failed to start BLE cadence monitoring: \(error.localizedDescription, privacy: .public)")
+            liveState.cadenceConnectionState = .disconnected
+            isCadenceMonitoringActive = false
+            await cadenceService.setBatteryLevelHandler(nil)
+        }
+    }
+
+    private func startCadenceTask(_ stream: AsyncStream<CadenceTelemetrySample>) {
+        cadenceTask?.cancel()
+        cadenceTask = Task { @MainActor [weak self] in
+            for await sample in stream {
+                guard !Task.isCancelled, let self else { break }
+                self.handleCadenceSample(sample)
+            }
+        }
+    }
+
+    private func stopCadenceMonitoringAndDisconnect() async {
+        cadenceTask?.cancel()
+        cadenceTask = nil
+        if isCadenceMonitoringActive {
+            await cadenceService.setBatteryLevelHandler(nil)
+        }
+        await cadenceService.disconnect()
+        isCadenceMonitoringActive = false
+        hasReceivedRawCrankPacket = false
+        liveState.cadenceConnectionState = .disconnected
+        liveState.currentCadence = nil
+    }
+
+    private func resetCadenceAnchorForPauseOrResume() {
+        cadenceProcessor.resetAnchorForResumeOrReconnect()
+        liveState.currentCadence = nil
+        guard isCadenceMonitoringActive else { return }
+        enqueueCadenceEffect { [cadenceService] in
+            await cadenceService.resetCadenceAnchor()
+        }
+    }
+
+    private func handleCadenceSample(_ sample: CadenceTelemetrySample) {
+        guard liveState.state.isActiveSession else { return }
+
+        liveState.cadenceConnectionState = sample.connectionState
+        if let battery = sample.batteryLevel {
+            handleCadenceBatteryUpdate(level: battery, updatedAt: sample.timestamp)
+        }
+
+        if sample.didReconnect {
+            cadenceProcessor.resetAnchorForResumeOrReconnect()
+            liveState.currentCadence = nil
+        }
+
+        switch sample.connectionState {
+        case .wrongModeSpeedOnly:
+            cadenceProcessor.resetAnchorForResumeOrReconnect()
+            liveState.currentCadence = nil
+            return
+        case .bluetoothUnavailable, .disconnected, .connecting, .scanning:
+            return
+        case .connected:
+            break
+        }
+
+        guard liveState.state == .riding else { return }
+
+        if let crankMeasurement = sample.crankMeasurement {
+            hasReceivedRawCrankPacket = true
+            let snapshot = cadenceProcessor.ingest(crankMeasurement, at: sample.timestamp)
+            applyCadenceSnapshot(snapshot)
+        } else if !hasReceivedRawCrankPacket, let current = sample.currentCadence {
+            liveState.currentCadence = current
+            if let avg = sample.averageCadence {
+                liveState.averageCadence = avg
+            }
+            if let peak = sample.maxCadence {
+                liveState.maxCadence = peak
+            }
+        }
+    }
+
+    private func handleCadenceBatteryUpdate(level: Int, updatedAt: Date) {
+        let clamped = min(100, max(0, level))
+        liveState.cadenceBatteryLevel = clamped
+        guard var sensor = currentSettings.pairedCadenceSensor else { return }
+        if sensor.lastBatteryLevel != clamped || sensor.lastBatteryUpdatedAt != updatedAt {
+            sensor.lastBatteryLevel = clamped
+            sensor.lastBatteryUpdatedAt = updatedAt
+            currentSettings.pairedCadenceSensor = sensor
+            onSettingsCalibrated?(currentSettings)
         }
     }
 
@@ -987,6 +1159,12 @@ final class CyclingSessionManager {
         }
 
         if liveState.state == .riding {
+            // 1Hz 踏频滑行超时推进：停脚超过 3 秒归零为 0 RPM，同时保护非零均值与峰值
+            if isCadenceMonitoringActive {
+                let cadenceSnapshot = cadenceProcessor.tick(at: tickDate)
+                applyCadenceSnapshot(cadenceSnapshot)
+            }
+
             // 自动恢复首拍限制时间步，避免暂停期间大时间间隔带入虚假机械功与加速动能脉冲
             let effectivePowerDt = didAutoResumeThisTick ? min(dt, 1.0) : dt
             let powerSnapshot = powerEstimator.updateRiding(
@@ -1008,7 +1186,8 @@ final class CyclingSessionManager {
                     heartRate: liveState.currentHeartRate,
                     estimatedPower: liveState.currentPower,
                     grade: liveState.currentGrade,
-                    distanceFromStart: liveState.totalDistance
+                    distanceFromStart: liveState.totalDistance,
+                    cadence: liveState.currentCadence
                 )
                 liveState.trackPoints.append(point)
             }
@@ -1027,6 +1206,7 @@ final class CyclingSessionManager {
         peakSpeedTracker.clearWindow()
         let hrSnapshot = heartRateProcessor.pause(at: date)
         applyHeartRateSnapshot(hrSnapshot)
+        resetCadenceAnchorForPauseOrResume()
         powerEstimator.pause()
 
         enqueueWorkoutEffect { [workoutService] in
@@ -1051,6 +1231,7 @@ final class CyclingSessionManager {
         peakSpeedTracker.clearWindow()
         let hrSnapshot = heartRateProcessor.resume(at: date)
         applyHeartRateSnapshot(hrSnapshot)
+        resetCadenceAnchorForPauseOrResume()
         powerEstimator.resume()
 
         enqueueWorkoutEffect { [workoutService] in
@@ -1095,8 +1276,25 @@ final class CyclingSessionManager {
         )
         heartRateProcessor = HeartRateMetricsProcessor(settings: settings)
         heartRateStallWatchdog.reset()
+        cadenceProcessor.reset()
+        hasReceivedRawCrankPacket = false
         powerEstimator = PowerCalorieEstimator(settings: settings)
         autoPauseController = AutoPauseController(settings: settings)
+    }
+
+    private func applyCadenceSnapshot(_ snapshot: CadenceMetricsSnapshot) {
+        liveState.currentCadence = snapshot.currentCadence
+        liveState.averageCadence = snapshot.averageCadence
+        liveState.maxCadence = snapshot.maxCadence
+    }
+
+    private func enqueueCadenceEffect(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = pendingCadenceEffectTask
+        pendingCadenceEffectTask = Task {
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await operation()
+        }
     }
 
     private func applyAltitudeSnapshot(_ snapshot: AltitudeGradeSnapshot) {
@@ -1302,7 +1500,8 @@ final class CyclingSessionManager {
                         heartRate: point.heartRate,
                         estimatedPower: point.estimatedPower,
                         grade: point.grade,
-                        distanceFromStart: safePointDistance
+                        distanceFromStart: safePointDistance,
+                        cadence: point.cadence
                     )
                 )
             }
@@ -1336,6 +1535,9 @@ final class CyclingSessionManager {
         workoutTask?.cancel()
         workoutTask = nil
 
+        cadenceTask?.cancel()
+        cadenceTask = nil
+
         pendingHeartRateWakeupTask?.cancel()
         pendingHeartRateWakeupTask = nil
     }
@@ -1345,6 +1547,9 @@ final class CyclingSessionManager {
 
         pendingWorkoutEffectTask?.cancel()
         pendingWorkoutEffectTask = nil
+
+        pendingCadenceEffectTask?.cancel()
+        pendingCadenceEffectTask = nil
 
         pendingVoiceEffectTask?.cancel()
         pendingVoiceEffectTask = nil
