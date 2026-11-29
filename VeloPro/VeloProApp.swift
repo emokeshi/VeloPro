@@ -19,13 +19,15 @@ struct VeloProApp: App {
     }
 
     private let sharedModelContainer: ModelContainer = {
-        let schema = Schema([
-            RideRecord.self,
-        ])
+        let schema = Schema(versionedSchema: VeloProSchemaV2.self)
         let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
 
         do {
-            return try ModelContainer(for: schema, configurations: [modelConfiguration])
+            return try ModelContainer(
+                for: schema,
+                migrationPlan: VeloProMigrationPlan.self,
+                configurations: [modelConfiguration]
+            )
         } catch {
             fatalError("Could not create ModelContainer: \(error)")
         }

@@ -28,6 +28,8 @@ nonisolated struct TrackPoint: Codable, Sendable, Equatable, Hashable, Identifia
     let grade: Double
     /// 距起点累计水平里程（米）。
     let distanceFromStart: Double
+    /// 瞬时踏频（RPM，未连接踏频传感器或旧版轨迹文件缺省时为 nil）。
+    let cadence: Int?
 
     var id: TimeInterval {
         timestamp.timeIntervalSince1970
@@ -47,7 +49,8 @@ nonisolated struct TrackPoint: Codable, Sendable, Equatable, Hashable, Identifia
         heartRate: Int? = nil,
         estimatedPower: Double = 0,
         grade: Double = 0,
-        distanceFromStart: Double = 0
+        distanceFromStart: Double = 0,
+        cadence: Int? = nil
     ) {
         self.timestamp = timestamp
         self.latitude = latitude
@@ -59,5 +62,6 @@ nonisolated struct TrackPoint: Codable, Sendable, Equatable, Hashable, Identifia
         self.estimatedPower = estimatedPower
         self.grade = grade
         self.distanceFromStart = distanceFromStart
+        self.cadence = cadence
     }
 }

@@ -85,6 +85,12 @@ final class LiveRideState {
     var averagePower: Double = 0
     var maxPower: Double = 0
 
+    var currentCadence: Int?
+    var averageCadence: Int?
+    var maxCadence: Int?
+    var cadenceConnectionState: CadenceSensorConnectionState = .disconnected
+    var cadenceBatteryLevel: Int?
+
     var activeCalories: Double = 0
     var gpsHorizontalAccuracy: Double?
     var trackPoints: [TrackPoint] = []
@@ -113,6 +119,11 @@ final class LiveRideState {
         currentPower = 0
         averagePower = 0
         maxPower = 0
+        currentCadence = nil
+        averageCadence = nil
+        maxCadence = nil
+        cadenceConnectionState = .disconnected
+        cadenceBatteryLevel = nil
         activeCalories = 0
         gpsHorizontalAccuracy = nil
         trackPoints = []
@@ -145,6 +156,8 @@ nonisolated struct RideUploadPayload: Codable, Sendable, Equatable {
     let updatedAt: Date
     let trackPoints: [TrackPoint]
     let locationName: String?
+    let averageCadence: Int?
+    let maxCadence: Int?
 
     init(
         id: UUID,
@@ -168,7 +181,9 @@ nonisolated struct RideUploadPayload: Codable, Sendable, Equatable {
         healthKitWorkoutUUID: UUID? = nil,
         updatedAt: Date,
         trackPoints: [TrackPoint],
-        locationName: String? = nil
+        locationName: String? = nil,
+        averageCadence: Int? = nil,
+        maxCadence: Int? = nil
     ) {
         self.id = id
         self.title = title
@@ -192,6 +207,8 @@ nonisolated struct RideUploadPayload: Codable, Sendable, Equatable {
         self.updatedAt = updatedAt
         self.trackPoints = trackPoints
         self.locationName = locationName
+        self.averageCadence = averageCadence
+        self.maxCadence = maxCadence
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -203,6 +220,7 @@ nonisolated struct RideUploadPayload: Codable, Sendable, Equatable {
         case averagePower, maxPower, normalizedPowerWatts
         case activeCalories, heartRateZoneSeconds
         case healthKitWorkoutUUID, updatedAt, trackPoints, locationName
+        case averageCadence, maxCadence
     }
 
     init(from decoder: any Decoder) throws {
@@ -229,6 +247,8 @@ nonisolated struct RideUploadPayload: Codable, Sendable, Equatable {
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
         trackPoints = try container.decodeIfPresent([TrackPoint].self, forKey: .trackPoints) ?? []
         locationName = try container.decodeIfPresent(String.self, forKey: .locationName)
+        averageCadence = try container.decodeIfPresent(Int.self, forKey: .averageCadence)
+        maxCadence = try container.decodeIfPresent(Int.self, forKey: .maxCadence)
     }
 }
 
@@ -306,6 +326,90 @@ nonisolated struct WorkoutMetricsSample: Sendable, Equatable {
     let timestamp: Date
     let heartRate: Int?
     let activeCalories: Double?
+}
+
+/// 标准 BLE CSC 踏频传感器连接与工作模式状态。
+nonisolated enum CadenceSensorConnectionState: String, Codable, Sendable, Equatable {
+    case disconnected
+    case scanning
+    case connecting
+    case connected
+    case wrongModeSpeedOnly
+    case bluetoothUnavailable
+
+    var displayName: String {
+        switch self {
+        case .disconnected: "未连接"
+        case .scanning: "搜索中"
+        case .connecting: "连接中"
+        case .connected: "已连接"
+        case .wrongModeSpeedOnly: "当前为速度模式"
+        case .bluetoothUnavailable: "蓝牙不可用"
+        }
+    }
+}
+
+/// BLE 扫描发现的候选 CSC 踏频传感器。
+nonisolated struct DiscoveredCadenceSensor: Codable, Sendable, Equatable, Identifiable {
+    let peripheralUUID: String
+    let name: String
+    let rssi: Int
+
+    var id: String { peripheralUUID }
+
+    init(peripheralUUID: String, name: String, rssi: Int) {
+        self.peripheralUUID = peripheralUUID
+        self.name = name
+        self.rssi = rssi
+    }
+}
+
+/// 踏频传感器实时遥测样本（涵盖当前/均值/峰值踏频、连接态与电量）。
+nonisolated struct CadenceTelemetrySample: Sendable, Equatable {
+    let timestamp: Date
+    let currentCadence: Int?
+    let averageCadence: Int?
+    let maxCadence: Int?
+    let connectionState: CadenceSensorConnectionState
+    let batteryLevel: Int?
+
+    init(
+        timestamp: Date,
+        currentCadence: Int? = nil,
+        averageCadence: Int? = nil,
+        maxCadence: Int? = nil,
+        connectionState: CadenceSensorConnectionState = .connected,
+        batteryLevel: Int? = nil
+    ) {
+        self.timestamp = timestamp
+        self.currentCadence = currentCadence
+        self.averageCadence = averageCadence
+        self.maxCadence = maxCadence
+        self.connectionState = connectionState
+        self.batteryLevel = batteryLevel
+    }
+}
+
+/// 标准 BLE CSC（0x1816）踏频传感器服务协议（供第 5B 步 CoreBluetooth 实现与单测替身遵循）。
+nonisolated protocol CadenceSensorServiceProtocol: Sendable {
+    /// 开始扫描附近广播 CSC 服务的外设，持续输出候选设备列表流。
+    func startScanning() async -> AsyncStream<[DiscoveredCadenceSensor]>
+    /// 停止蓝牙扫描。
+    func stopScanning() async
+    /// 首次配对或主动连接指定已绑定踏频传感器，建立实时踏频遥测流。
+    func connect(to sensor: CadenceSensorBinding) async throws -> AsyncStream<CadenceTelemetrySample>
+    /// 骑行开始时按已保存外设 UUID 静默回连并按需启动踏频遥测流。
+    func startSessionMonitoring(for sensor: CadenceSensorBinding) async throws -> AsyncStream<CadenceTelemetrySample>
+    /// 骑行结束或主动解绑时强制物理断开 BLE 连接，避免后台待机耗电。
+    func disconnect() async
+    /// 注册电量更新回调（从 Battery Service 0x180F / 0x2A19 读取 0–100 电量时触发）。
+    func setBatteryLevelHandler(_ handler: (@Sendable (Int, Date) -> Void)?) async
+    /// 主动读取一次当前已连接传感器的标准电池电量（未连接或不支持时返回 nil）。
+    func readBatteryLevel() async -> Int?
+    /// 查询当前踏频传感器连接状态。
+    func currentConnectionState() async -> CadenceSensorConnectionState
+    /// 暂停恢复或断线重连后通知踏频引擎安全重置曲柄时间锚点（保留整场非零均值与峰值）。
+    func resetCadenceAnchor() async
 }
 
 /// 高精度定位服务协议（CoreLocation GPS + 北斗多星双频融合）。
@@ -466,6 +570,8 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
     let updatedAt: Date
     let syncedAt: Date
     let locationName: String?
+    let averageCadence: Int?
+    let maxCadence: Int?
 
     init(
         id: UUID,
@@ -491,7 +597,9 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         healthKitWorkoutUUID: UUID? = nil,
         updatedAt: Date,
         syncedAt: Date,
-        locationName: String? = nil
+        locationName: String? = nil,
+        averageCadence: Int? = nil,
+        maxCadence: Int? = nil
     ) {
         self.id = id
         self.serverId = serverId
@@ -517,6 +625,8 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         self.updatedAt = updatedAt
         self.syncedAt = syncedAt
         self.locationName = locationName
+        self.averageCadence = averageCadence
+        self.maxCadence = maxCadence
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -528,6 +638,7 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         case averagePower, maxPower, normalizedPowerWatts
         case activeCalories, heartRateZoneSeconds
         case trackPointCount, healthKitWorkoutUUID, updatedAt, syncedAt, locationName
+        case averageCadence, maxCadence
     }
 
     init(from decoder: any Decoder) throws {
@@ -556,6 +667,8 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
         syncedAt = try container.decode(Date.self, forKey: .syncedAt)
         locationName = try container.decodeIfPresent(String.self, forKey: .locationName)
+        averageCadence = try container.decodeIfPresent(Int.self, forKey: .averageCadence)
+        maxCadence = try container.decodeIfPresent(Int.self, forKey: .maxCadence)
     }
 }
 

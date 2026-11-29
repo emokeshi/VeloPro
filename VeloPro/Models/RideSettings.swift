@@ -269,6 +269,30 @@ private nonisolated struct HeartRateZoneArrayOrDictWrapper: Decodable {
     }
 }
 
+/// 已绑定的标准 BLE CSC 踏频传感器持久化信息（用于 CoreBluetooth 静默回连与电量缓存）。
+nonisolated struct CadenceSensorBinding: Codable, Sendable, Equatable {
+    /// CoreBluetooth 外设标识符（`CBPeripheral.identifier.uuidString`）。
+    var peripheralUUID: String
+    /// 传感器广播名称（如 `XOSS ARENA C5368`）。
+    var name: String
+    /// 最近一次读取的标准电池电量百分比（0–100）。
+    var lastBatteryLevel: Int?
+    /// 最近一次电池电量读取时间。
+    var lastBatteryUpdatedAt: Date?
+
+    init(
+        peripheralUUID: String,
+        name: String,
+        lastBatteryLevel: Int? = nil,
+        lastBatteryUpdatedAt: Date? = nil
+    ) {
+        self.peripheralUUID = peripheralUUID
+        self.name = name
+        self.lastBatteryLevel = lastBatteryLevel.map { min(100, max(0, $0)) }
+        self.lastBatteryUpdatedAt = lastBatteryUpdatedAt
+    }
+}
+
 /// 用户骑行物理参数、心率阈值、自动启停、声音提示与云端同步配置。
 nonisolated struct RideSettings: Codable, Sendable, Equatable {
     /// 骑行者体重（kg，未授权或未填写健康数据时默认 70.0 kg）。
@@ -317,6 +341,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
     var enableAutoSync: Bool
     /// 骑行物理参数默认校准版本（v2 启用真实路况 Crr/CdA 校准并自动迁移 v1 旧默认值）。
     var physicsCalibrationVersion: Int
+    /// 已绑定的 BLE 踏频传感器配置（未绑定或旧版设置 JSON 缺省时为 nil）。
+    var pairedCadenceSensor: CadenceSensorBinding?
 
     static let userDefaultsKey = "com.aaron.VeloPro.rideSettings"
     static let currentPhysicsCalibrationVersion: Int = 2
@@ -345,7 +371,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         serverBaseURL: String = BuiltInServerConfig.baseURL,
         serverAPIKey: String = BuiltInServerConfig.apiKey,
         enableAutoSync: Bool = BuiltInServerConfig.defaultEnableAutoSync,
-        physicsCalibrationVersion: Int = RideSettings.currentPhysicsCalibrationVersion
+        physicsCalibrationVersion: Int = RideSettings.currentPhysicsCalibrationVersion,
+        pairedCadenceSensor: CadenceSensorBinding? = nil
     ) {
         self.riderWeightKg = riderWeightKg
         self.hasCustomRiderWeight = hasCustomRiderWeight
@@ -370,6 +397,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         self.serverAPIKey = serverAPIKey
         self.enableAutoSync = enableAutoSync
         self.physicsCalibrationVersion = physicsCalibrationVersion
+        self.pairedCadenceSensor = pairedCadenceSensor
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -397,6 +425,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         case serverAPIKey
         case enableAutoSync
         case physicsCalibrationVersion
+        case pairedCadenceSensor
     }
 
     init(from decoder: any Decoder) throws {
@@ -503,6 +532,11 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         } else {
             self.enableAutoSync = defaults.enableAutoSync
         }
+
+        self.pairedCadenceSensor = try container.decodeIfPresent(
+            CadenceSensorBinding.self,
+            forKey: .pairedCadenceSensor
+        )
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -530,6 +564,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         try container.encode(serverAPIKey, forKey: .serverAPIKey)
         try container.encode(enableAutoSync, forKey: .enableAutoSync)
         try container.encode(physicsCalibrationVersion, forKey: .physicsCalibrationVersion)
+        try container.encodeIfPresent(pairedCadenceSensor, forKey: .pairedCadenceSensor)
     }
 
     /// 是否已配置有效的云端同步服务器地址。

@@ -295,6 +295,8 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                     existing.activeCalories = remote.activeCalories
                     existing.averageHeartRate = remote.averageHeartRate.flatMap { $0 > 0 ? $0 : nil }
                     existing.maxHeartRate = remote.maxHeartRate.flatMap { $0 > 0 ? $0 : nil }
+                    existing.averageCadence = remote.averageCadence.flatMap { $0 > 0 ? $0 : nil } ?? existing.averageCadence
+                    existing.maxCadence = remote.maxCadence.flatMap { $0 > 0 ? $0 : nil } ?? existing.maxCadence
                     existing.heartRateZoneSeconds = HeartRateZoneCodec.normalize(remote.heartRateZoneSeconds)
                     existing.trackPointCount = max(0, remote.trackPointCount)
                     existing.trackFileRelativePath = canonicalTrackPath
@@ -334,7 +336,9 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                     serverId: remote.serverId,
                     updatedAt: remote.updatedAt,
                     syncedAt: remote.syncedAt,
-                    locationName: remote.locationName
+                    locationName: remote.locationName,
+                    averageCadence: remote.averageCadence.flatMap { $0 > 0 ? $0 : nil },
+                    maxCadence: remote.maxCadence.flatMap { $0 > 0 ? $0 : nil }
                 )
                 modelContext.insert(restored)
                 localByID[remote.id] = restored
