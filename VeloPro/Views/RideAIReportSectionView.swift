@@ -42,8 +42,15 @@ struct RideAIReportSectionView: View {
         _report = State(initialValue: initialCached)
     }
 
+    private var currentContextFingerprint: RideAnalysisContextFingerprint {
+        RideAnalysisContextFingerprint(
+            settings: settingsStore.settings,
+            postWorkoutRecovery: postWorkoutRecovery
+        )
+    }
+
     private var taskReloadKey: String {
-        "\(analysisService.currentUserID())|\(ride.id.uuidString)|\(RideAnalysisReport.canonicalSecondStamp(ride.updatedAt))|\(hasResolvedPostWorkoutRecovery)"
+        "\(analysisService.currentUserID())|\(ride.id.uuidString)|\(RideAnalysisReport.canonicalSecondStamp(ride.updatedAt))|\(hasResolvedPostWorkoutRecovery)|\(currentContextFingerprint.rawValue)"
     }
 
     var body: some View {
@@ -361,20 +368,33 @@ struct RideAIReportSectionView: View {
     private func loadReport(forceRefresh: Bool) async {
         let settings = settingsStore.settings
         let activeUserID = analysisService.currentUserID()
+        let contextFingerprint = RideAnalysisContextFingerprint(
+            settings: settings,
+            postWorkoutRecovery: postWorkoutRecovery
+        )
+        let showAsRefresh: Bool
 
         if forceRefresh {
             guard !isRefreshing else { return }
+            showAsRefresh = true
             isRefreshing = true
             refreshFailedMessage = nil
         } else {
-            // 若当前已有匹配用户、v3 版本与更新时间的报告在内存中，直接保留避免任何闪烁
+            // 若当前已有匹配用户、v3 版本、更新时间与生理上下文指纹的报告在内存中，直接保留避免任何闪烁
             if let current = report,
-               current.isValidCache(forUserID: activeUserID, rideUpdatedAt: ride.updatedAt) {
+               current.isValidCache(
+                   forUserID: activeUserID,
+                   rideUpdatedAt: ride.updatedAt,
+                   expectedContextFingerprint: contextFingerprint
+               ) {
                 return
             }
-            // 秒级命中当前用户本地 v3 缓存
-            if let cached = await analysisService.loadCachedReport(for: ride.id),
-               cached.isValidCache(forUserID: activeUserID, rideUpdatedAt: ride.updatedAt) {
+            // 通过后台 actor 异步水合当前用户本地 v3 缓存（零主线程磁盘 I/O）
+            if let cached = await analysisService.loadCachedReport(
+                for: ride,
+                settings: settings,
+                postWorkoutRecovery: postWorkoutRecovery
+            ) {
                 guard !Task.isCancelled else { return }
                 report = cached
                 errorMessage = nil
@@ -382,25 +402,34 @@ struct RideAIReportSectionView: View {
                 isLoadingInitial = false
                 return
             }
-            // 若路线裁剪、切换了同步 ID 或本地仍为旧版 v2，清理旧展示状态进入占位态
+            // 若路线裁剪或切换了同步 ID，清理旧展示状态进入占位态；若仅恢复心率就绪或心率基线变更，平滑静默刷新
             if let current = report,
                !current.isValidCache(forUserID: activeUserID, rideUpdatedAt: ride.updatedAt) {
                 report = nil
             }
             // 尚未完成 HealthKit 训练后心率恢复查询时，稍候一次再发远端请求以确保恢复数据随首帧透传
             if !hasResolvedPostWorkoutRecovery {
-                isLoadingInitial = true
+                if report == nil {
+                    isLoadingInitial = true
+                }
                 errorMessage = nil
                 refreshFailedMessage = nil
                 return
             }
-            isLoadingInitial = true
+            if report != nil {
+                guard !isRefreshing else { return }
+                showAsRefresh = true
+                isRefreshing = true
+            } else {
+                showAsRefresh = false
+                isLoadingInitial = true
+            }
             errorMessage = nil
             refreshFailedMessage = nil
         }
 
         defer {
-            if forceRefresh {
+            if showAsRefresh {
                 isRefreshing = false
             } else {
                 isLoadingInitial = false

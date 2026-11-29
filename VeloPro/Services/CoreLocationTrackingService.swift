@@ -253,7 +253,7 @@ actor CoreLocationTrackingService: LocationTrackingServiceProtocol {
 
 /// 主线程隔离的 CLLocationManager 代理驱动，保证 RunLoop 活跃及 Delegate 线程安全。
 @MainActor
-private final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
+final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
     private let manager: CLLocationManager
     private var backgroundActivitySession: CLBackgroundActivitySession?
 
@@ -378,12 +378,12 @@ private final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
         continuation?.finish()
     }
 
-    // MARK: - 代理回调隔离桥接
+    // MARK: - 代理回调安全异步派发（杜绝非主线程回调触发 MainActor.assumeIsolated 崩溃）
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
-        MainActor.assumeIsolated {
-            handleAuthorizationChanged(status)
+        Task { @MainActor [weak self] in
+            self?.handleAuthorizationChanged(status)
         }
     }
 
@@ -404,8 +404,8 @@ private final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
             )
         }
 
-        MainActor.assumeIsolated {
-            handleIncomingSamples(rawSamples)
+        Task { @MainActor [weak self] in
+            self?.handleIncomingSamples(rawSamples)
         }
     }
 
@@ -414,8 +414,8 @@ private final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
         didFailWithError error: any Error
     ) {
         let clErrorCode = (error as? CLError)?.code
-        MainActor.assumeIsolated {
-            handleLocationError(clErrorCode)
+        Task { @MainActor [weak self] in
+            self?.handleLocationError(clErrorCode)
         }
     }
 

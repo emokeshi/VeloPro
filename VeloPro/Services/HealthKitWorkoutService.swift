@@ -6,6 +6,7 @@
 import CoreLocation
 import Foundation
 import HealthKit
+import OSLog
 import Synchronization
 
 /// HealthKit 读写授权类型清单。
@@ -740,6 +741,23 @@ nonisolated extension HeartRateWorkoutServiceProtocol {
         let routeLocations = WorkoutRouteBatchConverter.makeLocations(from: trackPoints)
         return try await finishWorkout(endDate: endDate, routeLocations: routeLocations)
     }
+
+    func saveRecoveredWorkout(
+        startDate: Date,
+        endDate: Date,
+        totalDistanceMeters: Double,
+        activeCaloriesKcal: Double,
+        trackPoints: [TrackPoint]
+    ) async throws -> UUID? {
+        let routeLocations = WorkoutRouteBatchConverter.makeLocations(from: trackPoints)
+        return try await saveRecoveredWorkout(
+            startDate: startDate,
+            endDate: endDate,
+            totalDistanceMeters: totalDistanceMeters,
+            activeCaloriesKcal: activeCaloriesKcal,
+            routeLocations: routeLocations
+        )
+    }
 }
 
 // MARK: - HealthKit 体能训练与无感秒连心率服务
@@ -753,6 +771,7 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
     static let shared = HealthKitWorkoutService()
     /// 双通道 `HKAnchoredObjectQuery` 提前回溯窗口（秒），加速首条实时心率到达。
     static let anchoredQueryPreWindowSeconds: TimeInterval = 5.0
+    private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "HealthKitWorkout")
 
     private let availabilityCheck: @Sendable () -> Bool
     private let authorizationStatusOverride: (@Sendable (HKObjectType) -> HKAuthorizationStatus)?
@@ -1292,6 +1311,133 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
             configuration: routeConfiguration
         )
         return try await finishWorkout(endDate: endDate, routeLocations: routeLocations)
+    }
+
+    /// 清理可能残留的僵尸 `HKWorkoutSession`，并将断点直接保存的室外骑行写入 Apple 健康
+    /// （`HKWorkoutBuilder` + 500 点分批 `HKWorkoutRouteBuilder`）。
+    /// 当设备不支持 HealthKit 或未授予体能训练写入权限时优雅返回 `nil`。
+    func saveRecoveredWorkout(
+        startDate: Date,
+        endDate: Date,
+        totalDistanceMeters: Double,
+        activeCaloriesKcal: Double,
+        routeLocations: [CLLocation]
+    ) async throws -> UUID? {
+        startupGeneration &+= 1
+        discardWorkoutInternal()
+        sessionState = .idle
+        heartRateSessionStatus = .idle
+
+        guard isHealthDataAvailable else {
+            return nil
+        }
+
+        // 先清扫系统侧因崩溃遗留的僵尸体能会话，释放传感器占用
+        if authorizationStatusOverride == nil, let store = ensureHealthStore() {
+            await recoverAndCleanupOrphanedWorkoutSession(in: store)
+        }
+
+        guard currentAuthorizationStatus(for: HKWorkoutType.workoutType()) == .sharingAuthorized,
+              let store = ensureHealthStore() else {
+            return nil
+        }
+
+        let safeEndDate = max(startDate, endDate)
+        let configuration = HKWorkoutConfiguration()
+        configuration.activityType = .cycling
+        configuration.locationType = .outdoor
+
+        let builder = HKWorkoutBuilder(healthStore: store, configuration: configuration, device: nil)
+        let savedWorkout: HKWorkout?
+        do {
+            try await builder.beginCollection(at: startDate)
+
+            if safeEndDate > startDate {
+                var samples: [HKSample] = []
+                let distanceType = HKQuantityType(.distanceCycling)
+                if totalDistanceMeters.isFinite,
+                   totalDistanceMeters > 0,
+                   currentAuthorizationStatus(for: distanceType) == .sharingAuthorized {
+                    samples.append(
+                        HKQuantitySample(
+                            type: distanceType,
+                            quantity: HKQuantity(unit: .meter(), doubleValue: totalDistanceMeters),
+                            start: startDate,
+                            end: safeEndDate
+                        )
+                    )
+                }
+
+                let energyType = HKQuantityType(.activeEnergyBurned)
+                if activeCaloriesKcal.isFinite,
+                   activeCaloriesKcal > 0,
+                   currentAuthorizationStatus(for: energyType) == .sharingAuthorized {
+                    samples.append(
+                        HKQuantitySample(
+                            type: energyType,
+                            quantity: HKQuantity(unit: .kilocalorie(), doubleValue: activeCaloriesKcal),
+                            start: startDate,
+                            end: safeEndDate
+                        )
+                    )
+                }
+
+                if !samples.isEmpty {
+                    try await builder.addSamples(samples)
+                }
+            }
+
+            try await builder.endCollection(at: safeEndDate)
+            savedWorkout = try await builder.finishWorkout()
+        } catch {
+            builder.discardWorkout()
+            throw HealthKitWorkoutError.workoutSaveFailed(error.localizedDescription)
+        }
+
+        guard let workout = savedWorkout else {
+            return nil
+        }
+
+        let sanitizedLocations = WorkoutRouteBatchConverter.sanitizeLocations(
+            routeLocations,
+            configuration: routeConfiguration
+        )
+        if !sanitizedLocations.isEmpty,
+           currentAuthorizationStatus(for: HKSeriesType.workoutRoute()) == .sharingAuthorized {
+            do {
+                try await attachRoute(
+                    locations: sanitizedLocations,
+                    to: workout,
+                    in: store
+                )
+            } catch {
+                // Workout 本体已落库，路线附加失败仅记日志不丢失 workout.uuid，避免外部导入重复
+                Self.logger.error("Failed to attach recovered route to HealthKit workout: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        return workout.uuid
+    }
+
+    /// 使用本服务的路线配置直接基于 `[TrackPoint]` 保存断点恢复的锻炼与路线。
+    func saveRecoveredWorkout(
+        startDate: Date,
+        endDate: Date,
+        totalDistanceMeters: Double,
+        activeCaloriesKcal: Double,
+        trackPoints: [TrackPoint]
+    ) async throws -> UUID? {
+        let routeLocations = WorkoutRouteBatchConverter.makeLocations(
+            from: trackPoints,
+            configuration: routeConfiguration
+        )
+        return try await saveRecoveredWorkout(
+            startDate: startDate,
+            endDate: endDate,
+            totalDistanceMeters: totalDistanceMeters,
+            activeCaloriesKcal: activeCaloriesKcal,
+            routeLocations: routeLocations
+        )
     }
 
     /// 放弃本次骑行记录，不写入 Apple 健康数据库，并异步清扫系统遗留会话。

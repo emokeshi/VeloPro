@@ -45,9 +45,8 @@ nonisolated struct RideCropResult: Sendable, Equatable {
 
 /// 纯逻辑骑行路线裁剪与全指标重算处理器。
 nonisolated enum RideCropProcessor: Sendable {
-    private static let stationarySpeedThreshold = LocationFilterConfiguration.default.stationarySpeedThreshold
-    private static let pauseGapThresholdSeconds: TimeInterval = 15.0
-    private static let pauseGapMinSpeedMetersPerSecond: Double = 0.8
+    static let movingSpeedThresholdMetersPerSecond: Double = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
+    static let pauseGapThresholdSeconds: TimeInterval = RideMotionThresholds.offlinePauseGapSeconds
     private static let maxPowerIntegrationGapSeconds: TimeInterval = 60.0
 
     /// 按闭区间 `startIndex...endIndex` 裁剪轨迹并重算全部汇总指标。
@@ -194,19 +193,19 @@ nonisolated enum RideCropProcessor: Sendable {
             let stepDist = max(0, curr.distanceFromStart - prev.distanceFromStart)
             let segmentSpeed = stepDist / dt
 
-            // 剔除长时间停滞/暂停断档
-            if dt > pauseGapThresholdSeconds && segmentSpeed < pauseGapMinSpeedMetersPerSecond {
+            // 剔除长时间停滞/暂停断档（与分段、HealthKit 导入保持统一离线移动阈值口径）
+            if dt > pauseGapThresholdSeconds && segmentSpeed < movingSpeedThresholdMetersPerSecond {
                 continue
             }
 
             let prevSpeed = prev.speed.isFinite ? max(0, prev.speed) : 0
             let currSpeed = curr.speed.isFinite ? max(0, curr.speed) : 0
-            let hasMovementSpeed = currSpeed >= stationarySpeedThreshold
-                || prevSpeed >= stationarySpeedThreshold
-                || segmentSpeed >= stationarySpeedThreshold
-            let hasMeaningfulMovement = stepDist > 0.2
-                || currSpeed >= stationarySpeedThreshold
-                || prevSpeed >= stationarySpeedThreshold
+            let hasMovementSpeed = currSpeed >= movingSpeedThresholdMetersPerSecond
+                || prevSpeed >= movingSpeedThresholdMetersPerSecond
+                || segmentSpeed >= movingSpeedThresholdMetersPerSecond
+            let hasMeaningfulMovement = stepDist > RideMotionThresholds.offlineMinimumMovementDistanceMeters
+                || currSpeed >= movingSpeedThresholdMetersPerSecond
+                || prevSpeed >= movingSpeedThresholdMetersPerSecond
 
             if hasMovementSpeed && hasMeaningfulMovement {
                 moving += dt
@@ -354,7 +353,7 @@ nonisolated enum RideCropProcessor: Sendable {
 
             let power = powers[index].isFinite ? max(0, powers[index]) : 0
             joules += power * dt
-            if power > 0 || (curr.speed.isFinite && curr.speed >= stationarySpeedThreshold) {
+            if power > 0 || (curr.speed.isFinite && curr.speed >= movingSpeedThresholdMetersPerSecond) {
                 activeDuration += dt
             }
         }
@@ -377,7 +376,7 @@ nonisolated enum RideCropProcessor: Sendable {
             guard dt.isFinite, dt > 0, dt <= maxPowerIntegrationGapSeconds else { continue }
 
             let power = powers[index].isFinite ? max(0, powers[index]) : 0
-            let isActive = power > 0 || (curr.speed.isFinite && curr.speed >= stationarySpeedThreshold)
+            let isActive = power > 0 || (curr.speed.isFinite && curr.speed >= movingSpeedThresholdMetersPerSecond)
             guard isActive else { continue }
 
             let seconds = min(60, max(1, Int(dt.rounded())))

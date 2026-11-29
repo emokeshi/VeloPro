@@ -309,4 +309,73 @@ struct RideCropProcessorTests {
         #expect(result.totalElevationGain < 2.0)
         #expect(result.totalElevationLoss < 2.0)
     }
+
+    @Test("RideMotionThresholds 统一对齐分段、裁剪与外部导入离线静止阈值（0.7 m/s / 10s），并与实时防漂移（0.5 m/s）明确区分")
+    func motionThresholdsAlignOfflineModulesAndSeparateLiveDriftThreshold() throws {
+        // 1. 静态阈值常量口径一致校验
+        #expect(RideMotionThresholds.liveStationarySpeedMetersPerSecond == 0.5)
+        #expect(LocationFilterConfiguration.default.stationarySpeedThreshold == RideMotionThresholds.liveStationarySpeedMetersPerSecond)
+        #expect(PowerCalorieEstimator.stationarySpeedThresholdMetersPerSecond == RideMotionThresholds.liveStationarySpeedMetersPerSecond)
+
+        #expect(RideMotionThresholds.offlineMovingSpeedMetersPerSecond == 0.7)
+        #expect(RideMotionThresholds.offlinePauseGapSeconds == 10.0)
+        #expect(RideSplitCalculator.movingSpeedThresholdMetersPerSecond == RideMotionThresholds.offlineMovingSpeedMetersPerSecond)
+        #expect(RideSplitCalculator.pauseGapThresholdSeconds == RideMotionThresholds.offlinePauseGapSeconds)
+        #expect(RideCropProcessor.movingSpeedThresholdMetersPerSecond == RideMotionThresholds.offlineMovingSpeedMetersPerSecond)
+        #expect(RideCropProcessor.pauseGapThresholdSeconds == RideMotionThresholds.offlinePauseGapSeconds)
+        #expect(HealthKitWorkoutImportConverter.movingSpeedThresholdMetersPerSecond == RideMotionThresholds.offlineMovingSpeedMetersPerSecond)
+        #expect(HealthKitWorkoutImportConverter.pauseGapThresholdSeconds == RideMotionThresholds.offlinePauseGapSeconds)
+
+        // 2. 行为一致性：10 秒 0.55 m/s 推车慢行段（位于实时 0.5 与离线 0.7 之间）在裁剪、分段与导入移动时间分析中均被剔除
+        let baseDate = Date(timeIntervalSince1970: 1_760_900_000)
+        var points: [TrackPoint] = []
+        var dist = 0.0
+        // 0...10：10 秒 0.55 m/s 推车段
+        for sec in 0...10 {
+            if sec > 0 { dist += 0.55 }
+            points.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.2300 + dist / 111_320.0,
+                    longitude: 121.4700,
+                    altitude: 10.0,
+                    horizontalAccuracy: 4.0,
+                    speed: 0.55,
+                    distanceFromStart: dist
+                )
+            )
+        }
+        // 11...30：20 秒 8.0 m/s 正常骑行段
+        for sec in 11...30 {
+            dist += 8.0
+            points.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.2300 + dist / 111_320.0,
+                    longitude: 121.4700,
+                    altitude: 10.0,
+                    horizontalAccuracy: 4.0,
+                    speed: 8.0,
+                    distanceFromStart: dist
+                )
+            )
+        }
+
+        let cropped = try RideCropProcessor.crop(
+            trackPoints: points,
+            startIndex: 0,
+            endIndex: points.count - 1,
+            settings: .default
+        )
+        let importedTiming = HealthKitWorkoutImportConverter.analyzeTrackMovingAndStationaryDuration(
+            trackPoints: points
+        )
+        let splits = RideSplitCalculator.calculateSplits(from: points, splitDistanceMeters: 1_000)
+        let splitMovingDuration = splits.reduce(0.0) { $0 + $1.duration }
+
+        // 0...10 的 10 秒推车段全部剔除，有效移动时长均为 20 秒
+        #expect(abs(cropped.movingTime - 20.0) < 0.01)
+        #expect(abs(importedTiming.movingTime - 20.0) < 0.01)
+        #expect(abs(splitMovingDuration - 20.0) < 0.01)
+    }
 }

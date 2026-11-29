@@ -15,16 +15,27 @@ import Synchronization
 
 // MARK: - Apple 健康无感自动导入服务
 
+/// 可测试的外部健康骑行抓取单元（生产路径由真实 `HKHealthStore` 懒加载路线与心率；测试路径可注入任意数量样本）。
+nonisolated struct HealthKitExternalWorkoutBundle: Sendable {
+    let snapshot: HealthKitExternalWorkoutSnapshot
+    let loadLocations: @Sendable () async -> [CLLocation]
+    let loadHeartRateSamples: @Sendable () async -> [(Date, Double)]
+}
+
 /// 负责从 Apple 健康静默拉取外部骑行记录、还原分析数据并写入本地 SwiftData 与轨迹文件。
 @MainActor
 final class HealthKitRideImportService {
     static let shared = HealthKitRideImportService()
+    /// 解除 100 条硬上限：`nil` 对应 `HKObjectQueryNoLimit`，支持拉取全量外部健康骑行记录。
+    nonisolated static let defaultWorkoutFetchLimit: Int? = nil
 
     private let trackStore: any TrackFileStoreProtocol
     private let syncService: any RideSyncServiceProtocol
     private let tombstoneStore: RideSyncTombstoneStore
     private let cooldownInterval: TimeInterval
     private let nowProvider: @Sendable () -> Date
+    private let healthDataAvailabilityCheck: @Sendable () -> Bool
+    private let workoutFetcher: (@Sendable () async throws -> [HealthKitExternalWorkoutBundle])?
 
     private var isImporting = false
     private var lastImportCheckDate: Date?
@@ -34,22 +45,28 @@ final class HealthKitRideImportService {
         syncService: any RideSyncServiceProtocol = RideSyncService.shared,
         tombstoneStore: RideSyncTombstoneStore = .shared,
         cooldownInterval: TimeInterval = 60.0,
-        nowProvider: @escaping @Sendable () -> Date = { Date() }
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        healthDataAvailabilityCheck: @escaping @Sendable () -> Bool = { HKHealthStore.isHealthDataAvailable() },
+        workoutFetcher: (@Sendable () async throws -> [HealthKitExternalWorkoutBundle])? = nil
     ) {
         self.trackStore = trackStore
         self.syncService = syncService
         self.tombstoneStore = tombstoneStore
         self.cooldownInterval = max(0, cooldownInterval)
         self.nowProvider = nowProvider
+        self.healthDataAvailabilityCheck = healthDataAvailabilityCheck
+        self.workoutFetcher = workoutFetcher
     }
 
     /// 静默检查并导入 Apple 健康中的外部骑行记录。
+    /// - Note: Apple HealthKit 隐私策略无法查询读权限状态，且只读查询绝不会弹出系统权限框；
+    ///   因此不再用写权限 `sharingAuthorized` 误拦只读导入，而是直接执行静默查询并优雅处理空结果。
     /// - Parameters:
     ///   - modelContext: 本地 SwiftData 上下文。
     ///   - settings: 当前骑行物理与同步配置。
     ///   - ignoreCooldown: 是否忽略 60 秒冷却间隔（下拉刷新或手动点击云端同步时传入 `true`）。
     ///   - triggerBackgroundSync: 导入完成后若开启自动同步，是否静默触发后台上传。
-    /// - Returns: 本次新导入的骑行记录数量。
+    /// - Returns: 本次新导入或修复的骑行记录数量。
     @discardableResult
     func importNewRidesIfAuthorized(
         modelContext: ModelContext,
@@ -67,13 +84,7 @@ final class HealthKitRideImportService {
             return 0
         }
 
-        guard HKHealthStore.isHealthDataAvailable() else {
-            return 0
-        }
-
-        let store = HKHealthStore()
-        // 绝不在启动或回到前台时弹权限框；仅在已授权时静默执行
-        guard store.authorizationStatus(for: HKWorkoutType.workoutType()) == .sharingAuthorized else {
+        guard healthDataAvailabilityCheck() else {
             return 0
         }
 
@@ -90,17 +101,46 @@ final class HealthKitRideImportService {
             }
         }
 
-        let workouts: [HKWorkout]
+        let workoutBundles: [HealthKitExternalWorkoutBundle]
         do {
-            workouts = try await Self.fetchRecentCyclingWorkouts(from: store, limit: 100)
+            if let workoutFetcher {
+                workoutBundles = try await workoutFetcher()
+            } else {
+                let store = HKHealthStore()
+                let workouts = try await Self.fetchRecentCyclingWorkouts(
+                    from: store,
+                    limit: Self.defaultWorkoutFetchLimit
+                )
+                workoutBundles = workouts.map { workout in
+                    let snapshot = HealthKitExternalWorkoutSnapshot(workout: workout)
+                    return HealthKitExternalWorkoutBundle(
+                        snapshot: snapshot,
+                        loadLocations: {
+                            await Self.fetchRouteLocations(for: workout, from: store)
+                        },
+                        loadHeartRateSamples: {
+                            await Self.fetchHeartRateSamples(
+                                for: workout,
+                                startDate: snapshot.startDate,
+                                endDate: snapshot.endDate,
+                                from: store
+                            )
+                        }
+                    )
+                }
+            }
         } catch {
+            return 0
+        }
+
+        guard !workoutBundles.isEmpty else {
             return 0
         }
 
         var importedPairs: [(RideRecord, [TrackPoint])] = []
 
-        for workout in workouts {
-            let snapshot = HealthKitExternalWorkoutSnapshot(workout: workout)
+        for bundle in workoutBundles {
+            let snapshot = bundle.snapshot
 
             // 绝不重复导入或覆盖本应用自己记录并写入 Apple 健康的原生骑行记录
             if let appBundleID = Bundle.main.bundleIdentifier,
@@ -135,7 +175,7 @@ final class HealthKitRideImportService {
 
                 var prefetchedLocations: [CLLocation]?
                 if !shouldRepair && (existingTrackPoints?.isEmpty ?? true) {
-                    let routeLocations = await Self.fetchRouteLocations(for: workout, from: store)
+                    let routeLocations = await bundle.loadLocations()
                     prefetchedLocations = routeLocations
                     if !routeLocations.isEmpty {
                         shouldRepair = true
@@ -149,12 +189,7 @@ final class HealthKitRideImportService {
                     )
                     let missingHeartRate = (existingRecord.averageHeartRate ?? 0) <= 0 || existingZoneTotal <= 0
                     if missingHeartRate {
-                        let hrSamples = await Self.fetchHeartRateSamples(
-                            for: workout,
-                            startDate: snapshot.startDate,
-                            endDate: snapshot.endDate,
-                            from: store
-                        )
+                        let hrSamples = await bundle.loadHeartRateSamples()
                         prefetchedHeartRates = hrSamples
                         if !hrSamples.isEmpty || (snapshot.averageHeartRate ?? 0) > 0 {
                             shouldRepair = true
@@ -170,19 +205,14 @@ final class HealthKitRideImportService {
                 if let prefetchedLocations {
                     locations = prefetchedLocations
                 } else {
-                    locations = await Self.fetchRouteLocations(for: workout, from: store)
+                    locations = await bundle.loadLocations()
                 }
 
                 let hrSamples: [(Date, Double)]
                 if let prefetchedHeartRates {
                     hrSamples = prefetchedHeartRates
                 } else {
-                    hrSamples = await Self.fetchHeartRateSamples(
-                        for: workout,
-                        startDate: snapshot.startDate,
-                        endDate: snapshot.endDate,
-                        from: store
-                    )
+                    hrSamples = await bundle.loadHeartRateSamples()
                 }
 
                 let payload = HealthKitWorkoutImportConverter.convert(
@@ -244,13 +274,8 @@ final class HealthKitRideImportService {
                 continue
             }
 
-            async let routeLocations = Self.fetchRouteLocations(for: workout, from: store)
-            async let heartRates = Self.fetchHeartRateSamples(
-                for: workout,
-                startDate: snapshot.startDate,
-                endDate: snapshot.endDate,
-                from: store
-            )
+            async let routeLocations = bundle.loadLocations()
+            async let heartRates = bundle.loadHeartRateSamples()
 
             let locations = await routeLocations
             let hrSamples = await heartRates
@@ -458,7 +483,7 @@ final class HealthKitRideImportService {
 
     private nonisolated static func fetchRecentCyclingWorkouts(
         from store: HKHealthStore,
-        limit: Int
+        limit: Int? = nil
     ) async throws -> [HKWorkout] {
         let predicate = HKQuery.predicateForWorkouts(with: .cycling)
         let descriptor = HKSampleQueryDescriptor(

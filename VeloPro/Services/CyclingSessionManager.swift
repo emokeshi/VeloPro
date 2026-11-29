@@ -8,6 +8,7 @@
 import CoreLocation
 import Foundation
 import Observation
+import OSLog
 import SwiftData
 
 /// 骑行总控会话错误类型。
@@ -50,6 +51,7 @@ nonisolated enum RideTitleGenerator: Sendable {
 @Observable
 final class CyclingSessionManager {
     static let checkpointIntervalSeconds: TimeInterval = 15.0
+    private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "CyclingSession")
 
     let liveState: LiveRideState
 
@@ -82,6 +84,8 @@ final class CyclingSessionManager {
 
     private var lastTickDate: Date?
     private var lastCheckpointDate: Date?
+    private var checkpointedTrackPointCount: Int = 0
+    private var needsCheckpointTrackLogReset: Bool = true
     private var latestAcceptedLocationSample: LocationTelemetrySample?
     private var latestFilteredSpeedForAutoPause: Double = 0
 
@@ -463,6 +467,8 @@ final class CyclingSessionManager {
 
         modelContext.insert(record)
         try modelContext.save()
+        checkpointedTrackPointCount = 0
+        needsCheckpointTrackLogReset = true
         try? await checkpointStore.clearCheckpoint()
 
         let settings = currentSettings
@@ -496,6 +502,8 @@ final class CyclingSessionManager {
         liveState.reset()
         lastTickDate = nil
         lastCheckpointDate = nil
+        checkpointedTrackPointCount = 0
+        needsCheckpointTrackLogReset = true
         latestAcceptedLocationSample = nil
         latestFilteredSpeedForAutoPause = 0
         lastErrorMessage = nil
@@ -537,6 +545,8 @@ final class CyclingSessionManager {
         liveState.reset()
         lastTickDate = nil
         lastCheckpointDate = nil
+        checkpointedTrackPointCount = 0
+        needsCheckpointTrackLogReset = true
         latestAcceptedLocationSample = nil
         latestFilteredSpeedForAutoPause = 0
         lastErrorMessage = nil
@@ -624,6 +634,8 @@ final class CyclingSessionManager {
 
         lastTickDate = resumeNow
         lastCheckpointDate = resumeNow
+        checkpointedTrackPointCount = checkpoint.trackPoints.count
+        needsCheckpointTrackLogReset = false
         latestAcceptedLocationSample = nil
         latestFilteredSpeedForAutoPause = 0
 
@@ -689,6 +701,22 @@ final class CyclingSessionManager {
         let rawEndDate = audited.trackPoints.last?.timestamp ?? checkpoint.savedAt
         let endDate = max(checkpoint.startDate, rawEndDate)
 
+        // 先清扫可能残留的僵尸 HKWorkoutSession 并在 HealthKit 可用时写入 HKWorkout + 500 点分批路线；
+        // HealthKit 写入失败仅降级记日志，绝不阻塞本地轨迹与 SwiftData 持久化。
+        var savedHealthKitWorkoutUUID: UUID?
+        do {
+            savedHealthKitWorkoutUUID = try await workoutService.saveRecoveredWorkout(
+                startDate: checkpoint.startDate,
+                endDate: endDate,
+                totalDistanceMeters: audited.totalDistance,
+                activeCaloriesKcal: max(0, checkpoint.powerStats.activeCalories),
+                trackPoints: audited.trackPoints
+            )
+        } catch {
+            Self.logger.error("Failed to save recovered checkpoint workout to HealthKit: \(error.localizedDescription, privacy: .public)")
+            savedHealthKitWorkoutUUID = nil
+        }
+
         let relativePath = try await trackStore.saveTrackPoints(audited.trackPoints, for: checkpoint.rideID)
 
         let trimmedTitle = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -738,13 +766,15 @@ final class CyclingSessionManager {
             heartRateZoneSeconds: checkpoint.heartRateStats.zoneSeconds,
             trackFileRelativePath: relativePath,
             trackPointCount: audited.trackPoints.count,
-            healthKitWorkoutUUID: nil,
+            healthKitWorkoutUUID: savedHealthKitWorkoutUUID,
             syncStatus: initialSyncStatus,
             updatedAt: nowProvider()
         )
 
         modelContext.insert(record)
         try modelContext.save()
+        checkpointedTrackPointCount = 0
+        needsCheckpointTrackLogReset = true
         try? await checkpointStore.clearCheckpoint()
 
         let settings = checkpoint.settings
@@ -1044,6 +1074,8 @@ final class CyclingSessionManager {
         liveState.state = .riding
         lastTickDate = startDate
         lastCheckpointDate = startDate
+        checkpointedTrackPointCount = 0
+        needsCheckpointTrackLogReset = true
         latestAcceptedLocationSample = nil
         latestFilteredSpeedForAutoPause = 0
         resetAllProcessors(
@@ -1174,24 +1206,40 @@ final class CyclingSessionManager {
     }
 
     private func enqueueCheckpointSave(at timestamp: Date) {
-        let checkpoint = makeCheckpoint(at: timestamp)
+        let totalCount = liveState.trackPoints.count
+        let safeStartIndex = min(checkpointedTrackPointCount, totalCount)
+        let deltaPoints: [TrackPoint] = safeStartIndex < totalCount
+            ? Array(liveState.trackPoints[safeStartIndex..<totalCount])
+            : []
+        checkpointedTrackPointCount = totalCount
+        let shouldResetTrackLog = needsCheckpointTrackLogReset
+        needsCheckpointTrackLogReset = false
+
+        let metadata = makeCheckpointMetadata(at: timestamp, trackPointCount: totalCount)
         lastCheckpointDate = timestamp
         let store = checkpointStore
         let previous = pendingCheckpointTask
         pendingCheckpointTask = Task {
             await previous?.value
             guard !Task.isCancelled else { return }
-            try? await store.saveCheckpoint(checkpoint)
+            try? await store.saveCheckpoint(
+                metadata: metadata,
+                appendingTrackPoints: deltaPoints,
+                resetTrackLog: shouldResetTrackLog
+            )
         }
     }
 
-    private func makeCheckpoint(at timestamp: Date) -> RideCheckpoint {
-        RideCheckpoint(
+    private func makeCheckpointMetadata(
+        at timestamp: Date,
+        trackPointCount: Int
+    ) -> RideCheckpointMetadata {
+        RideCheckpointMetadata(
             rideID: liveState.rideID,
             startDate: liveState.startDate ?? timestamp,
             savedAt: timestamp,
             state: liveState.state,
-            trackPoints: liveState.trackPoints,
+            trackPointCount: trackPointCount,
             movingTime: liveState.movingTime,
             elapsedTime: liveState.elapsedTime,
             totalDistance: liveState.totalDistance,

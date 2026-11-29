@@ -850,7 +850,7 @@ struct WorkoutRouteAndHealthKitServiceTests {
     }
 
     @Test("无感秒连预热：默认双通道提前 5 秒回溯窗口、首次启动不阻塞清僵尸、预热接口在不可用/未授权时安全无副作用")
-    func prewarmsSafelyAndUsesFiveSecondPreWindowWithoutBlockingFirstAttempt() async {
+    func prewarmsSafelyAndUsesFiveSecondPreWindowWithoutBlockingFirstAttempt() async throws {
         // 1. 双通道默认回溯窗口为 startDate - 5s，能立即接住开骑前 4 秒内已产生的有效样本并拒绝 -6s 旧样本
         #expect(HealthKitWorkoutService.anchoredQueryPreWindowSeconds == 5.0)
         var dedup = HeartRateDualChannelDeduplicator(sessionStartDate: baseDate)
@@ -906,5 +906,26 @@ struct WorkoutRouteAndHealthKitServiceTests {
         await deniedService.prewarmAndCleanupOrphanedSessions()
         #expect(await deniedService.isWorkoutAuthorized() == false)
         #expect(await deniedService.sessionState == .idle)
+
+        // 4. saveRecoveredWorkout 在不支持或未授权设备上优雅返回 nil，绝不抛错阻塞断点直存
+        let recoveredStart = baseDate
+        let recoveredEnd = baseDate.addingTimeInterval(300)
+        let unavailableRecovered = try await unavailableService.saveRecoveredWorkout(
+            startDate: recoveredStart,
+            endDate: recoveredEnd,
+            totalDistanceMeters: 2_000,
+            activeCaloriesKcal: 65,
+            trackPoints: [makeTrackPoint(offsetSeconds: 0), makeTrackPoint(offsetSeconds: 60)]
+        )
+        #expect(unavailableRecovered == nil)
+
+        let deniedRecovered = try await deniedService.saveRecoveredWorkout(
+            startDate: recoveredStart,
+            endDate: recoveredEnd,
+            totalDistanceMeters: 2_000,
+            activeCaloriesKcal: 65,
+            trackPoints: [makeTrackPoint(offsetSeconds: 0), makeTrackPoint(offsetSeconds: 60)]
+        )
+        #expect(deniedRecovered == nil)
     }
 }

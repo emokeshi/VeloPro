@@ -223,7 +223,8 @@ struct RideAnalysisServiceTests {
         cacheDir: URL,
         syncService: any RideSyncServiceProtocol = AnalysisStubSyncService(),
         trackStore: any TrackFileStoreProtocol = AnalysisStubTrackStore(),
-        identityStore: any RideUserIdentityStoreProtocol = AnalysisStubIdentityStore()
+        identityStore: any RideUserIdentityStoreProtocol = AnalysisStubIdentityStore(),
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) -> RideAnalysisService {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AnalysisMockURLProtocol.self]
@@ -233,7 +234,8 @@ struct RideAnalysisServiceTests {
             cacheStore: RideAnalysisCacheStore(baseDirectoryURL: cacheDir),
             trackStore: trackStore,
             syncService: syncService,
-            identityStore: identityStore
+            identityStore: identityStore,
+            nowProvider: nowProvider
         )
     }
 
@@ -1001,5 +1003,229 @@ struct RideAnalysisServiceTests {
         await #expect(throws: RideAnalysisError.rideNotFound) {
             _ = try await serviceWithFailingSync.fetchAnalysis(for: missingRide, settings: baseSettings, forceRefresh: false)
         }
+    }
+
+    @Test("刚结束不足 210 秒的新骑行自动延后后台预热，满 210 秒后正常预热")
+    @MainActor
+    func prefetchDefersRecentlyFinishedRidesWithinRecoveryWindow() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let now = Date(timeIntervalSince1970: 1_795_900_000)
+        let freshRide = makeSampleRide(
+            startDate: now.addingTimeInterval(-1860),
+            updatedAt: now.addingTimeInterval(-60), // 结束仅 60s (< 210s)
+            syncStatus: .synced
+        )
+        let matureRide = makeSampleRide(
+            startDate: now.addingTimeInterval(-3600),
+            updatedAt: now.addingTimeInterval(-240), // 结束 240s (>= 210s)
+            syncStatus: .synced
+        )
+
+        let updatedAtByID = [
+            freshRide.id.uuidString: freshRide.updatedAt,
+            matureRide.id.uuidString: matureRide.updatedAt,
+        ]
+        AnalysisMockHTTPStore.shared.reset { request in
+            let components = request.url!.pathComponents
+            let idStr = components.count >= 2 ? components[components.count - 2] : ""
+            let rid = UUID(uuidString: idStr) ?? UUID()
+            let data = try makeReportV3JSONData(
+                rideID: rid,
+                rideUpdatedAt: updatedAtByID[rid.uuidString] ?? now,
+                tag: "已满窗预热"
+            )
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, data)
+        }
+
+        let service = makeService(cacheDir: tempDir, nowProvider: { now })
+        await service.prefetchRecentReports(for: [freshRide, matureRide], settings: baseSettings)
+
+        let requests = AnalysisMockHTTPStore.shared.recordedRequests()
+        #expect(requests.count == 1)
+        #expect(requests[0].url?.path.contains(matureRide.id.uuidString) == true)
+        #expect(service.cachedReportIfAvailable(for: matureRide) != nil)
+        #expect(service.cachedReportIfAvailable(for: freshRide) == nil)
+    }
+
+    @Test("3 分钟恢复心率就绪或用户心率基线变更时缓存自动失效重算，无恢复参数的读取不降级完整报告")
+    @MainActor
+    func cacheInvalidatesWhenRecoveryHeartRateArrivesOrHRBaselineChanges() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let rideID = UUID()
+        let updatedAt = Date(timeIntervalSince1970: 1_795_800_000)
+        let ride = makeSampleRide(id: rideID, updatedAt: updatedAt, syncStatus: .synced)
+
+        // 1. 先在恢复心率未就绪时拉取一次（rec=none）
+        let noRecoveryData = try makeReportV3JSONData(
+            rideID: rideID,
+            rideUpdatedAt: updatedAt,
+            tag: "无恢复初版"
+        )
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, noRecoveryData)
+        }
+
+        let service = makeService(cacheDir: tempDir)
+        let first = try await service.fetchAnalysis(
+            for: ride,
+            settings: baseSettings,
+            forceRefresh: false,
+            postWorkoutRecovery: nil
+        )
+        #expect(first.tag == "无恢复初版")
+        #expect(first.contextFingerprint == "mhr=188|rhr=56|rec=none")
+
+        // 2. 3 分钟后恢复心率就绪 -> 缓存失效并携带 recovery_drop_1m 自动重算
+        let recovery = try #require(
+            PostWorkoutHeartRateRecovery.build(
+                endDate: ride.endDate,
+                rawSamples: [
+                    (ride.endDate.addingTimeInterval(5), 140),
+                    (ride.endDate.addingTimeInterval(60), 116),
+                    (ride.endDate.addingTimeInterval(175), 108),
+                ],
+                officialOneMinuteDropBpm: 24
+            )
+        )
+        let withRecoveryData = try makeReportV3JSONData(
+            rideID: rideID,
+            rideUpdatedAt: updatedAt,
+            tag: "含恢复心率完整版"
+        )
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, withRecoveryData)
+        }
+
+        let second = try await service.fetchAnalysis(
+            for: ride,
+            settings: baseSettings,
+            forceRefresh: false,
+            postWorkoutRecovery: recovery
+        )
+        #expect(second.tag == "含恢复心率完整版")
+        #expect(second.contextFingerprint == "mhr=188|rhr=56|rec=d24-s140-e108")
+        #expect(AnalysisMockHTTPStore.shared.recordedRequests().count == 1)
+
+        // 3. 随后不传 recovery 的离线/预热读取不应降级已含恢复心率的完整报告（0 次网络请求）
+        AnalysisMockHTTPStore.shared.reset { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        let preserved = try await service.fetchAnalysis(
+            for: ride,
+            settings: baseSettings,
+            forceRefresh: false,
+            postWorkoutRecovery: nil
+        )
+        #expect(preserved.tag == "含恢复心率完整版")
+        #expect(AnalysisMockHTTPStore.shared.recordedRequests().isEmpty)
+
+        // 4. 用户修改最大/静息心率基线后 -> 缓存失效并触发重算
+        var updatedSettings = baseSettings
+        updatedSettings.maxHeartRate = 196
+        updatedSettings.restingHeartRate = 50
+        let baselineUpdatedData = try makeReportV3JSONData(
+            rideID: rideID,
+            rideUpdatedAt: updatedAt,
+            tag: "新心率基线重算版"
+        )
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, baselineUpdatedData)
+        }
+
+        let third = try await service.fetchAnalysis(
+            for: ride,
+            settings: updatedSettings,
+            forceRefresh: false,
+            postWorkoutRecovery: recovery
+        )
+        #expect(third.tag == "新心率基线重算版")
+        #expect(third.contextFingerprint == "mhr=196|rhr=50|rec=d24-s140-e108")
+        #expect(AnalysisMockHTTPStore.shared.recordedRequests().count == 1)
+    }
+
+    @Test("同步读取接口仅命中 Mutex 内存缓存不触碰主线程磁盘 I/O，异步水合后才命中内存")
+    @MainActor
+    func syncCacheReadNeverTouchesDiskUntilAsyncHydration() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let userID = "u_memonly0001"
+        let rideID = UUID()
+        let updatedAt = Date(timeIntervalSince1970: 1_795_810_000)
+        let ride = makeSampleRide(id: rideID, updatedAt: updatedAt, syncStatus: .synced)
+
+        // 直接将有效报告写入磁盘缓存，但不经过 RideAnalysisService 内存缓存
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempDir)
+        let diskReport = RideAnalysisReport(
+            rideID: rideID,
+            userID: userID,
+            schemaVersion: 3,
+            tag: "磁盘待水合报告",
+            tagTone: .green,
+            summary: "仅存于磁盘缓存的测试报告。",
+            highlights: ["配速与路况：要点一。", "心肺与恢复：要点二。", "近期趋势：要点三。"],
+            advice: "保持稳定踏频。",
+            visual: RideAnalysisVisual(quickStats: []),
+            rideUpdatedAt: updatedAt,
+            generatedAt: updatedAt,
+            model: "glm-4.7-flash",
+            contextFingerprint: RideAnalysisContextFingerprint(settings: baseSettings).rawValue
+        )
+        try await cacheStore.save(diskReport, for: userID)
+
+        // 新建空内存服务实例：同步读取绝不触碰主线程磁盘 I/O，应返回 nil
+        let freshService = makeService(
+            cacheDir: tempDir,
+            identityStore: AnalysisStubIdentityStore(userID: userID)
+        )
+        #expect(freshService.cachedReportIfAvailable(for: ride) == nil)
+        #expect(freshService.memoryCachedReportIfAvailable(for: ride) == nil)
+
+        // 通过后台 actor 异步水合后，报告加载成功并写入内存缓存，后续同步命中 0 延迟
+        let hydrated = await freshService.loadCachedReport(
+            for: ride,
+            settings: baseSettings,
+            postWorkoutRecovery: nil
+        )
+        #expect(hydrated?.tag == "磁盘待水合报告")
+        #expect(freshService.cachedReportIfAvailable(for: ride)?.tag == "磁盘待水合报告")
+        #expect(freshService.memoryCachedReportIfAvailable(for: ride)?.tag == "磁盘待水合报告")
     }
 }

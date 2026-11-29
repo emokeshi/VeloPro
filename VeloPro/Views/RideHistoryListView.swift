@@ -150,7 +150,7 @@ struct RideHistoryListView: View {
             .prefix(RideAnalysisService.maxPrefetchCount)
             .map { "\($0.id.uuidString):\(Int($0.updatedAt.timeIntervalSince1970))" }
             .joined(separator: ",")
-        return "\(analysisService.currentUserID())|\(settingsStore.settings.hasConfiguredServer)|\(topKeys)"
+        return "\(analysisService.currentUserID())|\(settingsStore.settings.hasConfiguredServer)|\(settingsStore.settings.maxHeartRate)|\(settingsStore.settings.restingHeartRate)|\(topKeys)"
     }
 
     var body: some View {

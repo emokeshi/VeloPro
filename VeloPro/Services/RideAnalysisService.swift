@@ -56,8 +56,8 @@ actor RideAnalysisCacheStore {
             .appending(path: "\(rideID.uuidString).json", directoryHint: .notDirectory)
     }
 
-    /// 供详情页首帧 0 延迟读取本地已落盘的 `v2` 有效缓存（严格校验用户归属与 Schema 版本）。
-    nonisolated func loadSync(for rideID: UUID, userID: String) -> RideAnalysisReport? {
+    /// 后台 actor 内安全读取本地已落盘的 `v3` 有效缓存（严格校验用户归属与 Schema 版本，严禁在 `@MainActor` 同步调用）。
+    private func readFromDisk(for rideID: UUID, userID: String) -> RideAnalysisReport? {
         guard let url = try? fileURL(for: rideID, userID: userID),
               FileManager.default.fileExists(atPath: url.path(percentEncoded: false)),
               let data = try? Data(contentsOf: url) else {
@@ -118,7 +118,7 @@ actor RideAnalysisCacheStore {
 
     func load(for rideID: UUID, userID: String) -> RideAnalysisReport? {
         cleanupLegacyFlatFilesIfNeeded()
-        return loadSync(for: rideID, userID: userID)
+        return readFromDisk(for: rideID, userID: userID)
     }
 
     func save(_ report: RideAnalysisReport, for userID: String) throws {
@@ -206,6 +206,9 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
     static let shared = RideAnalysisService()
 
     static let maxPrefetchCount = 5
+    /// 骑行结束后 3.5 分钟（210 秒）缓冲期：覆盖 Apple 健康 3 分钟训练后心率恢复窗口，
+    /// 避免刚结束骑行尚未采集到恢复心率时就被静默预热锁死无恢复心率的缓存。
+    static let postWorkoutRecoveryGracePeriodSeconds: TimeInterval = 210.0
     private static let requestTimeoutSeconds: TimeInterval = 55
     private static let resourceTimeoutSeconds: TimeInterval = 65
 
@@ -214,6 +217,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
     private let trackStore: any TrackFileStoreProtocol
     private let syncService: any RideSyncServiceProtocol
     private let identityStore: any RideUserIdentityStoreProtocol
+    private let nowProvider: @Sendable () -> Date
     private let memoryCache = Mutex<[String: RideAnalysisReport]>([:])
     private let inflightPrefetchKeys = Mutex<Set<String>>([])
 
@@ -224,18 +228,24 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         return URLSession(configuration: configuration)
     }
 
+    static func isEligibleForBackgroundPrefetch(endDate: Date, now: Date) -> Bool {
+        now.timeIntervalSince(endDate) >= postWorkoutRecoveryGracePeriodSeconds
+    }
+
     init(
         session: URLSession = RideAnalysisService.makeDefaultSession(),
         cacheStore: RideAnalysisCacheStore = .shared,
         trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
         syncService: any RideSyncServiceProtocol = RideSyncService.shared,
-        identityStore: any RideUserIdentityStoreProtocol = RideUserIdentityStore.shared
+        identityStore: any RideUserIdentityStoreProtocol = RideUserIdentityStore.shared,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.session = session
         self.cacheStore = cacheStore
         self.trackStore = trackStore
         self.syncService = syncService
         self.identityStore = identityStore
+        self.nowProvider = nowProvider
     }
 
     func currentUserID() -> String {
@@ -279,14 +289,38 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         return nil
     }
 
+    /// 供 SwiftUI 首帧无闪烁同步命中：严格仅读取 `Mutex` 内存缓存，绝不在 `@MainActor` 执行同步磁盘 I/O。
+    /// 磁盘缓存水合统一通过异步 `loadCachedReport(for:)` 在后台 `RideAnalysisCacheStore` `actor` 上完成。
     @MainActor
     func cachedReportIfAvailable(for ride: RideRecord) -> RideAnalysisReport? {
-        if let inMemory = memoryCachedReportIfAvailable(for: ride) {
+        memoryCachedReportIfAvailable(for: ride)
+    }
+
+    @MainActor
+    func loadCachedReport(
+        for ride: RideRecord,
+        settings: RideSettings,
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil
+    ) async -> RideAnalysisReport? {
+        let activeUserID = identityStore.currentUserID()
+        let expectedFingerprint = RideAnalysisContextFingerprint(
+            settings: settings,
+            postWorkoutRecovery: postWorkoutRecovery
+        )
+        if let inMemory = memoryCachedReport(for: ride.id, userID: activeUserID),
+           inMemory.isValidCache(
+               forUserID: activeUserID,
+               rideUpdatedAt: ride.updatedAt,
+               expectedContextFingerprint: expectedFingerprint
+           ) {
             return inMemory
         }
-        let activeUserID = identityStore.currentUserID()
-        if let onDisk = cacheStore.loadSync(for: ride.id, userID: activeUserID),
-           onDisk.isValidCache(forUserID: activeUserID, rideUpdatedAt: ride.updatedAt) {
+        if let onDisk = await cacheStore.load(for: ride.id, userID: activeUserID),
+           onDisk.isValidCache(
+               forUserID: activeUserID,
+               rideUpdatedAt: ride.updatedAt,
+               expectedContextFingerprint: expectedFingerprint
+           ) {
             storeInMemoryCache(onDisk, userID: activeUserID)
             return onDisk
         }
@@ -340,15 +374,27 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil
     ) async throws -> RideAnalysisReport {
         let requestUserID = identityStore.currentUserID()
+        let expectedFingerprint = RideAnalysisContextFingerprint(
+            settings: settings,
+            postWorkoutRecovery: postWorkoutRecovery
+        )
 
-        // 1. 优先命中当前用户本地 v3 缓存（严格校验 userID 归属与 rideUpdatedAt 新鲜度；离线秒开）
+        // 1. 优先命中当前用户本地 v3 缓存（严格校验 userID 归属、rideUpdatedAt 新鲜度与生理上下文指纹；离线秒开）
         if !forceRefresh {
             if let inMemory = memoryCachedReport(for: ride.id, userID: requestUserID),
-               inMemory.isValidCache(forUserID: requestUserID, rideUpdatedAt: ride.updatedAt) {
+               inMemory.isValidCache(
+                   forUserID: requestUserID,
+                   rideUpdatedAt: ride.updatedAt,
+                   expectedContextFingerprint: expectedFingerprint
+               ) {
                 return inMemory
             }
             if let cached = await cacheStore.load(for: ride.id, userID: requestUserID),
-               cached.isValidCache(forUserID: requestUserID, rideUpdatedAt: ride.updatedAt) {
+               cached.isValidCache(
+                   forUserID: requestUserID,
+                   rideUpdatedAt: ride.updatedAt,
+                   expectedContextFingerprint: expectedFingerprint
+               ) {
                 storeInMemoryCache(cached, userID: requestUserID)
                 return cached
             }
@@ -386,7 +432,8 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
                 userID: requestUserID,
                 forceRefresh: forceRefresh,
                 settings: settings,
-                postWorkoutRecovery: postWorkoutRecovery
+                postWorkoutRecovery: postWorkoutRecovery,
+                expectedFingerprint: expectedFingerprint
             )
             await persistIfUserStillActive(report, expectedUserID: requestUserID)
             return report
@@ -404,7 +451,8 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
                     userID: requestUserID,
                     forceRefresh: forceRefresh,
                     settings: settings,
-                    postWorkoutRecovery: postWorkoutRecovery
+                    postWorkoutRecovery: postWorkoutRecovery,
+                    expectedFingerprint: expectedFingerprint
                 )
                 await persistIfUserStillActive(report, expectedUserID: requestUserID)
                 return report
@@ -414,7 +462,8 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         }
     }
 
-    /// 活动页加载或下拉同步完成后，后台低优先级串行为当前用户最近最多 5 条尚无本地 v2 缓存的有效已同步骑行静默落盘。
+    /// 活动页加载或下拉同步完成后，后台低优先级串行为当前用户最近最多 5 条尚无本地 v3 缓存的有效已同步骑行静默落盘。
+    /// 对于结束距今不足 210 秒（3.5 分钟）的新骑行自动延后跳过，避免在 3 分钟恢复心率落位前提前锁死无恢复心率的缓存。
     @MainActor
     func prefetchRecentReports(
         for rides: [RideRecord],
@@ -422,13 +471,16 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
     ) async {
         guard settings.hasConfiguredServer else { return }
         let activeUserID = identityStore.currentUserID()
+        let now = nowProvider()
 
         let candidates = rides
             .filter { ride in
-                ride.syncStatus == .synced && !RideRecord.shouldExcludeFromCloudSync(
-                    totalDistance: ride.totalDistance,
-                    movingTime: ride.movingTime
-                )
+                ride.syncStatus == .synced
+                    && !RideRecord.shouldExcludeFromCloudSync(
+                        totalDistance: ride.totalDistance,
+                        movingTime: ride.movingTime
+                    )
+                    && Self.isEligibleForBackgroundPrefetch(endDate: ride.endDate, now: now)
             }
             .sorted { $0.startDate > $1.startDate }
             .prefix(Self.maxPrefetchCount)
@@ -448,16 +500,28 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         userID: String,
         settings: RideSettings
     ) async {
+        let expectedFingerprint = RideAnalysisContextFingerprint(
+            settings: settings,
+            postWorkoutRecovery: nil
+        )
         for snapshot in snapshots {
             guard !Task.isCancelled else { return }
             guard identityStore.currentUserID() == userID else { return }
 
             if let inMemory = memoryCachedReport(for: snapshot.rideID, userID: userID),
-               inMemory.isValidCache(forUserID: userID, rideUpdatedAt: snapshot.updatedAt) {
+               inMemory.isValidCache(
+                   forUserID: userID,
+                   rideUpdatedAt: snapshot.updatedAt,
+                   expectedContextFingerprint: expectedFingerprint
+               ) {
                 continue
             }
             if let onDisk = await cacheStore.load(for: snapshot.rideID, userID: userID),
-               onDisk.isValidCache(forUserID: userID, rideUpdatedAt: snapshot.updatedAt) {
+               onDisk.isValidCache(
+                   forUserID: userID,
+                   rideUpdatedAt: snapshot.updatedAt,
+                   expectedContextFingerprint: expectedFingerprint
+               ) {
                 storeInMemoryCache(onDisk, userID: userID)
                 continue
             }
@@ -480,7 +544,9 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
                     rideID: snapshot.rideID,
                     userID: userID,
                     forceRefresh: false,
-                    settings: settings
+                    settings: settings,
+                    postWorkoutRecovery: nil,
+                    expectedFingerprint: expectedFingerprint
                 )
                 await persistIfUserStillActive(fetched, expectedUserID: userID)
             } catch {
@@ -533,7 +599,8 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         userID: String,
         forceRefresh: Bool,
         settings: RideSettings,
-        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil,
+        expectedFingerprint: RideAnalysisContextFingerprint? = nil
     ) async throws -> RideAnalysisReport {
         let request = try makeAnalysisRequest(
             rideID: rideID,
@@ -583,7 +650,8 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         if !decoded.userID.isEmpty, decoded.userID != userID {
             throw RideAnalysisError.invalidResponse
         }
-        return decoded.stamped(userID: userID)
+        let resolvedFingerprint = decoded.contextFingerprint ?? expectedFingerprint?.rawValue
+        return decoded.stamped(userID: userID, contextFingerprint: resolvedFingerprint)
     }
 
     private func makeAnalysisRequest(

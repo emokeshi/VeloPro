@@ -35,8 +35,8 @@ nonisolated struct LocationFilterConfiguration: Sendable, Equatable {
         maxValidSpeed: Double = 35.0,
         dopplerSpikeDerivedSpeedLimit: Double = 22.0,
         speedSmoothingTimeConstant: TimeInterval = 2.5,
-        stationarySpeedThreshold: Double = 0.5,
-        stationaryZeroSnapThreshold: Double = 0.25,
+        stationarySpeedThreshold: Double = RideMotionThresholds.liveStationarySpeedMetersPerSecond,
+        stationaryZeroSnapThreshold: Double = RideMotionThresholds.liveStationaryZeroSnapMetersPerSecond,
         stationaryJitterRadius: Double = 5.0,
         relocationConfirmationCount: Int = 3
     ) {

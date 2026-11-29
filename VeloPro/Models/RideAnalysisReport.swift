@@ -116,6 +116,107 @@ nonisolated struct RideAnalysisHighlightItem: Identifiable, Sendable, Equatable,
     }
 }
 
+/// 骑行分析生理上下文指纹（覆盖用户最大/静息心率基线与训练后 3 分钟恢复心率可用态）。
+/// - 保持 `schemaVersion == 3` 协议兼容；
+/// - 当恢复心率就绪/更新或用户修改心率基线时触发缓存精确失效重算；
+/// - 当后台预热或离线读取未携带恢复心率时，绝不将已含恢复心率的完整报告降级覆写。
+nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable {
+    let maxHeartRate: Int
+    let restingHeartRate: Int
+    let recoveryToken: String
+
+    var hasRecovery: Bool {
+        recoveryToken != "none"
+    }
+
+    var rawValue: String {
+        "mhr=\(maxHeartRate)|rhr=\(restingHeartRate)|rec=\(recoveryToken)"
+    }
+
+    init(
+        maxHeartRate: Int,
+        restingHeartRate: Int,
+        recoveryToken: String = "none"
+    ) {
+        self.maxHeartRate = maxHeartRate
+        self.restingHeartRate = restingHeartRate
+        self.recoveryToken = recoveryToken.isEmpty ? "none" : recoveryToken
+    }
+
+    init(
+        settings: RideSettings,
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil
+    ) {
+        let token: String
+        if let recovery = postWorkoutRecovery {
+            let dropPart = recovery.oneMinuteDropBpm.map(String.init) ?? "na"
+            token = "d\(dropPart)-s\(recovery.startHeartRate)-e\(recovery.endHeartRate)"
+        } else {
+            token = "none"
+        }
+        self.init(
+            maxHeartRate: settings.maxHeartRate,
+            restingHeartRate: settings.restingHeartRate,
+            recoveryToken: token
+        )
+    }
+
+    init?(rawValue: String) {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var parsedMaxHR: Int?
+        var parsedRestHR: Int?
+        var parsedRec: String?
+        for segment in trimmed.split(separator: "|") {
+            let parts = segment.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let key = String(parts[0])
+            let value = String(parts[1])
+            switch key {
+            case "mhr":
+                parsedMaxHR = Int(value)
+            case "rhr":
+                parsedRestHR = Int(value)
+            case "rec":
+                parsedRec = value
+            default:
+                continue
+            }
+        }
+        guard let maxHR = parsedMaxHR,
+              let restHR = parsedRestHR,
+              let rec = parsedRec,
+              !rec.isEmpty else {
+            return nil
+        }
+        self.init(maxHeartRate: maxHR, restingHeartRate: restHR, recoveryToken: rec)
+    }
+
+    /// 判断已缓存报告的生理上下文指纹是否满足当前请求的上下文要求。
+    static func matches(
+        cachedFingerprint: String?,
+        expected: RideAnalysisContextFingerprint
+    ) -> Bool {
+        let trimmed = cachedFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            // 向下兼容未记录指纹的旧 v3 缓存：无恢复心率请求允许命中；一旦恢复心率就绪则自动刷新
+            return !expected.hasRecovery
+        }
+        guard let cached = RideAnalysisContextFingerprint(rawValue: trimmed) else {
+            return false
+        }
+        guard cached.maxHeartRate == expected.maxHeartRate,
+              cached.restingHeartRate == expected.restingHeartRate else {
+            return false
+        }
+        if expected.hasRecovery {
+            return cached.recoveryToken == expected.recoveryToken
+        }
+        // 请求未附带恢复心率（如后台预热或离线读取）时，兼容已含恢复心率的更完整报告，防止降级覆盖
+        return true
+    }
+}
+
 /// 后端生成的单次骑行分析报告 v3（用于网络解码与按用户分目录的本地 JSON 永久缓存）。
 nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
     static let currentSchemaVersion = 3
@@ -132,6 +233,7 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
     let rideUpdatedAt: Date
     let generatedAt: Date
     let model: String
+    let contextFingerprint: String?
 
     private enum CodingKeys: String, CodingKey {
         case rideID = "rideId"
@@ -146,6 +248,7 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         case rideUpdatedAt
         case generatedAt
         case model
+        case contextFingerprint
     }
 
     init(
@@ -160,7 +263,8 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         visual: RideAnalysisVisual,
         rideUpdatedAt: Date,
         generatedAt: Date,
-        model: String
+        model: String,
+        contextFingerprint: String? = nil
     ) {
         self.rideID = rideID
         self.userID = userID
@@ -174,6 +278,7 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         self.rideUpdatedAt = rideUpdatedAt
         self.generatedAt = generatedAt
         self.model = model
+        self.contextFingerprint = contextFingerprint
     }
 
     init(from decoder: any Decoder) throws {
@@ -192,11 +297,21 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         self.rideUpdatedAt = try container.decode(Date.self, forKey: .rideUpdatedAt)
         self.generatedAt = try container.decode(Date.self, forKey: .generatedAt)
         self.model = try container.decode(String.self, forKey: .model)
+        let rawFingerprint = try container.decodeIfPresent(String.self, forKey: .contextFingerprint)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.contextFingerprint = (rawFingerprint?.isEmpty == false) ? rawFingerprint : nil
     }
 
-    /// 返回绑定明确 `userID` 归属的新副本。
-    func stamped(userID: String) -> RideAnalysisReport {
-        RideAnalysisReport(
+    /// 返回绑定明确 `userID` 归属及可选生理上下文指纹的新副本。
+    func stamped(userID: String, contextFingerprint: String? = nil) -> RideAnalysisReport {
+        let resolvedFingerprint: String?
+        if let provided = contextFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !provided.isEmpty {
+            resolvedFingerprint = provided
+        } else {
+            resolvedFingerprint = self.contextFingerprint
+        }
+        return RideAnalysisReport(
             rideID: rideID,
             userID: userID,
             schemaVersion: schemaVersion,
@@ -208,7 +323,8 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
             visual: visual,
             rideUpdatedAt: rideUpdatedAt,
             generatedAt: generatedAt,
-            model: model
+            model: model,
+            contextFingerprint: resolvedFingerprint
         )
     }
 
@@ -224,11 +340,22 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         }
     }
 
-    /// 完整校验本地缓存归属、Schema 版本（v3）与骑行更新时间新鲜度。
-    func isValidCache(forUserID expectedUserID: String, rideUpdatedAt targetDate: Date) -> Bool {
+    /// 完整校验本地缓存归属、Schema 版本（v3）、骑行更新时间新鲜度及可选生理上下文指纹。
+    func isValidCache(
+        forUserID expectedUserID: String,
+        rideUpdatedAt targetDate: Date,
+        expectedContextFingerprint: RideAnalysisContextFingerprint? = nil
+    ) -> Bool {
         guard schemaVersion == Self.currentSchemaVersion else { return false }
         guard !userID.isEmpty, userID == expectedUserID else { return false }
-        return matches(rideUpdatedAt: targetDate)
+        guard matches(rideUpdatedAt: targetDate) else { return false }
+        if let expectedContextFingerprint {
+            return RideAnalysisContextFingerprint.matches(
+                cachedFingerprint: contextFingerprint,
+                expected: expectedContextFingerprint
+            )
+        }
+        return true
     }
 
     /// 将 `Date` 规范化为与云端同步契约一致的整秒 UTC ISO-8601 字符串。
@@ -291,6 +418,20 @@ nonisolated protocol RideAnalysisServiceProtocol: Sendable {
     func memoryCachedReportIfAvailable(for ride: RideRecord) -> RideAnalysisReport?
 
     @MainActor
+    func memoryCachedReportIfAvailable(
+        for ride: RideRecord,
+        settings: RideSettings,
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
+    ) -> RideAnalysisReport?
+
+    @MainActor
+    func loadCachedReport(
+        for ride: RideRecord,
+        settings: RideSettings,
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
+    ) async -> RideAnalysisReport?
+
+    @MainActor
     func fetchAnalysis(
         for ride: RideRecord,
         settings: RideSettings,
@@ -309,6 +450,42 @@ nonisolated extension RideAnalysisServiceProtocol {
     @MainActor
     func memoryCachedReportIfAvailable(for ride: RideRecord) -> RideAnalysisReport? {
         nil
+    }
+
+    @MainActor
+    func memoryCachedReportIfAvailable(
+        for ride: RideRecord,
+        settings: RideSettings,
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
+    ) -> RideAnalysisReport? {
+        guard let cached = memoryCachedReportIfAvailable(for: ride) else { return nil }
+        let expected = RideAnalysisContextFingerprint(
+            settings: settings,
+            postWorkoutRecovery: postWorkoutRecovery
+        )
+        return cached.isValidCache(
+            forUserID: currentUserID(),
+            rideUpdatedAt: ride.updatedAt,
+            expectedContextFingerprint: expected
+        ) ? cached : nil
+    }
+
+    @MainActor
+    func loadCachedReport(
+        for ride: RideRecord,
+        settings: RideSettings,
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
+    ) async -> RideAnalysisReport? {
+        guard let cached = await loadCachedReport(for: ride.id) else { return nil }
+        let expected = RideAnalysisContextFingerprint(
+            settings: settings,
+            postWorkoutRecovery: postWorkoutRecovery
+        )
+        return cached.isValidCache(
+            forUserID: currentUserID(),
+            rideUpdatedAt: ride.updatedAt,
+            expectedContextFingerprint: expected
+        ) ? cached : nil
     }
 
     @MainActor

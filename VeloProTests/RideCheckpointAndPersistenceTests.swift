@@ -51,6 +51,22 @@ private actor TestAltimeterService: AltimeterServiceProtocol {
 }
 
 private actor TestWorkoutService: HeartRateWorkoutServiceProtocol {
+    enum StubError: Error {
+        case saveFailed
+    }
+
+    let recoveredWorkoutUUID: UUID?
+    let shouldFailRecoveredSave: Bool
+    private(set) var recoveredSaveCalls: [(startDate: Date, endDate: Date, distance: Double, calories: Double, routeCount: Int)] = []
+
+    init(
+        recoveredWorkoutUUID: UUID? = nil,
+        shouldFailRecoveredSave: Bool = false
+    ) {
+        self.recoveredWorkoutUUID = recoveredWorkoutUUID
+        self.shouldFailRecoveredSave = shouldFailRecoveredSave
+    }
+
     func requestAuthorization() async throws -> Bool { true }
 
     func startOutdoorCyclingWorkout(startDate: Date) async throws -> AsyncStream<WorkoutMetricsSample> {
@@ -62,6 +78,20 @@ private actor TestWorkoutService: HeartRateWorkoutServiceProtocol {
 
     func finishWorkout(endDate: Date, routeLocations: [CLLocation]) async throws -> UUID? {
         nil
+    }
+
+    func saveRecoveredWorkout(
+        startDate: Date,
+        endDate: Date,
+        totalDistanceMeters: Double,
+        activeCaloriesKcal: Double,
+        routeLocations: [CLLocation]
+    ) async throws -> UUID? {
+        recoveredSaveCalls.append((startDate, endDate, totalDistanceMeters, activeCaloriesKcal, routeLocations.count))
+        if shouldFailRecoveredSave {
+            throw StubError.saveFailed
+        }
+        return recoveredWorkoutUUID
     }
 
     func discardWorkout() async {}
@@ -231,6 +261,335 @@ struct RideCheckpointAndPersistenceTests {
         try await store.clearCheckpoint()
         let afterClear = try await store.loadCheckpoint()
         #expect(afterClear == nil)
+        let trackLogURL = try await store.resolveTrackLogURL()
+        #expect(!FileManager.default.fileExists(atPath: checkpointURL.path(percentEncoded: false)))
+        #expect(!FileManager.default.fileExists(atPath: trackLogURL.path(percentEncoded: false)))
+    }
+
+    @Test("RideCheckpointStore 多次增量追加 JSONL 无重复且元数据文件始终保持轻量不内嵌轨迹点")
+    func checkpointStoreIncrementalJSONLAppendsWithoutDuplicates() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let checkpointURL = tempDir.appending(path: "ActiveRideCheckpoint.json", directoryHint: .notDirectory)
+        let store = RideCheckpointStore(fileURL: checkpointURL)
+        let trackLogURL = try await store.resolveTrackLogURL()
+
+        let rideID = UUID()
+        let startDate = Date(timeIntervalSince1970: 1_760_600_000.125)
+
+        func makePoints(range: Range<Int>) -> [TrackPoint] {
+            range.map { idx in
+                TrackPoint(
+                    timestamp: startDate.addingTimeInterval(Double(idx) + 0.25),
+                    latitude: 31.2304 + Double(idx) * 0.00008,
+                    longitude: 121.4737,
+                    altitude: 12.0 + Double(idx) * 0.1,
+                    horizontalAccuracy: 4.5,
+                    speed: 7.5,
+                    heartRate: 145 + (idx % 5),
+                    estimatedPower: 180.0,
+                    grade: 0.5,
+                    distanceFromStart: Double(idx) * 7.5
+                )
+            }
+        }
+
+        func makeMetadata(count: Int, elapsed: TimeInterval) -> RideCheckpointMetadata {
+            RideCheckpointMetadata(
+                rideID: rideID,
+                startDate: startDate,
+                savedAt: startDate.addingTimeInterval(elapsed),
+                state: .riding,
+                trackPointCount: count,
+                movingTime: elapsed,
+                elapsedTime: elapsed,
+                totalDistance: Double(count) * 7.5,
+                totalElevationGain: 5.0,
+                totalElevationLoss: 1.0,
+                currentAltitude: 15.0,
+                maxSpeed: 8.2,
+                heartRateStats: HeartRateCheckpointStats(
+                    lastReceivedHeartRate: 148,
+                    lastHeartRateTimestamp: startDate.addingTimeInterval(elapsed),
+                    maxHeartRate: 152,
+                    zoneSeconds: ["Z1": 0, "Z2": elapsed, "Z3": 0, "Z4": 0, "Z5": 0],
+                    effectiveDuration: elapsed,
+                    weightedHeartRateSum: 148 * elapsed,
+                    fallbackSampleSum: 148,
+                    fallbackSampleCount: 1
+                ),
+                powerStats: PowerCheckpointStats(
+                    maxPower: 220,
+                    totalMechanicalWorkJoules: 180 * elapsed,
+                    activePowerDuration: elapsed,
+                    powerEstimatedCalories: 0.18 * elapsed,
+                    latestHealthKitCalories: nil,
+                    activeCalories: 0.18 * elapsed,
+                    hasActivePowerData: true,
+                    ridingElapsedClock: elapsed,
+                    lastHealthKitUpdateClock: nil,
+                    activeCaloriesAtLastHealthKitUpdate: 0,
+                    powerCaloriesAtLastHealthKitUpdate: 0
+                ),
+                settings: .default
+            )
+        }
+
+        let batch1 = makePoints(range: 0..<15)
+        let batch2 = makePoints(range: 15..<30)
+        let batch3 = makePoints(range: 30..<45)
+
+        try await store.saveCheckpoint(metadata: makeMetadata(count: 15, elapsed: 15), appendingTrackPoints: batch1, resetTrackLog: true)
+        try await store.saveCheckpoint(metadata: makeMetadata(count: 30, elapsed: 30), appendingTrackPoints: batch2, resetTrackLog: false)
+        // 空增量（如暂停切换）不应重复写轨迹点
+        try await store.saveCheckpoint(metadata: makeMetadata(count: 30, elapsed: 32), appendingTrackPoints: [], resetTrackLog: false)
+        try await store.saveCheckpoint(metadata: makeMetadata(count: 45, elapsed: 45), appendingTrackPoints: batch3, resetTrackLog: false)
+
+        // 元数据文件不含全量 trackPoints 且体积保持轻量（< 4 KB）
+        let metadataData = try Data(contentsOf: checkpointURL)
+        #expect(metadataData.count < 4096)
+        let metadataText = try #require(String(data: metadataData, encoding: .utf8))
+        #expect(!metadataText.contains("\"trackPoints\""))
+        #expect(FileManager.default.fileExists(atPath: trackLogURL.path(percentEncoded: false)))
+
+        let loaded = try #require(try await store.loadCheckpoint())
+        #expect(loaded.rideID == rideID)
+        #expect(loaded.trackPoints.count == 45)
+        let expectedAll = batch1 + batch2 + batch3
+        for idx in expectedAll.indices {
+            #expect(abs(loaded.trackPoints[idx].timestamp.timeIntervalSince(expectedAll[idx].timestamp)) < 0.002)
+            #expect(abs(loaded.trackPoints[idx].distanceFromStart - expectedAll[idx].distanceFromStart) < 1e-6)
+        }
+
+        try await store.clearCheckpoint()
+        #expect(!FileManager.default.fileExists(atPath: checkpointURL.path(percentEncoded: false)))
+        #expect(!FileManager.default.fileExists(atPath: trackLogURL.path(percentEncoded: false)))
+    }
+
+    @Test("ActiveRideTrack.jsonl 末尾存在崩溃截断脏行时安全忽略尾行并完整恢复前面全部轨迹点")
+    func checkpointStoreToleratesCorruptedTrailingJSONLLine() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let checkpointURL = tempDir.appending(path: "ActiveRideCheckpoint.json", directoryHint: .notDirectory)
+        let store = RideCheckpointStore(fileURL: checkpointURL)
+        let trackLogURL = try await store.resolveTrackLogURL()
+
+        let rideID = UUID()
+        let startDate = Date(timeIntervalSince1970: 1_760_700_000.5)
+        let validPoints = (0..<5).map { idx in
+            TrackPoint(
+                timestamp: startDate.addingTimeInterval(Double(idx)),
+                latitude: 31.2304 + Double(idx) * 0.0001,
+                longitude: 121.4737,
+                altitude: 18.0,
+                horizontalAccuracy: 4.0,
+                speed: 8.0,
+                distanceFromStart: Double(idx) * 8.0
+            )
+        }
+
+        let checkpoint = RideCheckpoint(
+            rideID: rideID,
+            startDate: startDate,
+            savedAt: startDate.addingTimeInterval(5),
+            state: .riding,
+            trackPoints: validPoints,
+            movingTime: 5,
+            elapsedTime: 5,
+            totalDistance: 32,
+            totalElevationGain: 0,
+            totalElevationLoss: 0,
+            currentAltitude: 18,
+            maxSpeed: 8.0,
+            heartRateStats: HeartRateCheckpointStats(
+                lastReceivedHeartRate: nil,
+                lastHeartRateTimestamp: nil,
+                maxHeartRate: nil,
+                zoneSeconds: HeartRateZone.zeroRawDistribution,
+                effectiveDuration: 0,
+                weightedHeartRateSum: 0,
+                fallbackSampleSum: 0,
+                fallbackSampleCount: 0
+            ),
+            powerStats: PowerCheckpointStats(
+                maxPower: 0,
+                totalMechanicalWorkJoules: 0,
+                activePowerDuration: 0,
+                powerEstimatedCalories: 0,
+                latestHealthKitCalories: nil,
+                activeCalories: 0,
+                hasActivePowerData: false,
+                ridingElapsedClock: 5,
+                lastHealthKitUpdateClock: nil,
+                activeCaloriesAtLastHealthKitUpdate: 0,
+                powerCaloriesAtLastHealthKitUpdate: 0
+            ),
+            settings: .default
+        )
+        try await store.saveCheckpoint(checkpoint)
+
+        // 模拟杀进程/断电导致最后一行写入一半被截断（无换行符 + 半截 JSON）
+        let corruptTail = Data("{\"timestamp\":\"2025-10-17T00:00:06.000Z\",\"latitude\":31.23".utf8)
+        let handle = try FileHandle(forWritingTo: trackLogURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: corruptTail)
+        try handle.close()
+
+        let recovered = try #require(try await store.loadCheckpoint())
+        #expect(recovered.rideID == rideID)
+        #expect(recovered.trackPoints.count == 5)
+        #expect(recovered.trackPoints.last?.distanceFromStart == 32.0)
+
+        // 恢复后续写第 6 个点时应先自动修复脏尾行，确保 6 个点完整可读
+        let sixthPoint = TrackPoint(
+            timestamp: startDate.addingTimeInterval(6),
+            latitude: 31.2310,
+            longitude: 121.4737,
+            altitude: 18.0,
+            horizontalAccuracy: 4.0,
+            speed: 8.0,
+            distanceFromStart: 40.0
+        )
+        let updatedMeta = RideCheckpointMetadata(
+            rideID: rideID,
+            startDate: startDate,
+            savedAt: startDate.addingTimeInterval(6),
+            state: .riding,
+            trackPointCount: 6,
+            movingTime: 6,
+            elapsedTime: 6,
+            totalDistance: 40,
+            totalElevationGain: 0,
+            totalElevationLoss: 0,
+            currentAltitude: 18,
+            maxSpeed: 8.0,
+            heartRateStats: checkpoint.heartRateStats,
+            powerStats: checkpoint.powerStats,
+            settings: .default
+        )
+        try await store.saveCheckpoint(metadata: updatedMeta, appendingTrackPoints: [sixthPoint], resetTrackLog: false)
+
+        let reloaded = try #require(try await store.loadCheckpoint())
+        #expect(reloaded.trackPoints.count == 6)
+        #expect(reloaded.trackPoints.last?.distanceFromStart == 40.0)
+    }
+
+    @Test("向后兼容旧版内嵌全量 trackPoints 的 ActiveRideCheckpoint.json（无 JSONL 文件）")
+    func checkpointStoreLoadsLegacyEmbeddedTrackPointsCheckpoint() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let checkpointURL = tempDir.appending(path: "ActiveRideCheckpoint.json", directoryHint: .notDirectory)
+        let store = RideCheckpointStore(fileURL: checkpointURL)
+        let trackLogURL = try await store.resolveTrackLogURL()
+
+        let rideID = UUID()
+        let startDate = Date(timeIntervalSince1970: 1_760_800_000)
+        let legacyPoints = [
+            TrackPoint(
+                timestamp: startDate,
+                latitude: 31.2304,
+                longitude: 121.4737,
+                altitude: 10,
+                horizontalAccuracy: 5,
+                speed: 6.5,
+                distanceFromStart: 0
+            ),
+            TrackPoint(
+                timestamp: startDate.addingTimeInterval(10),
+                latitude: 31.2310,
+                longitude: 121.4737,
+                altitude: 12,
+                horizontalAccuracy: 5,
+                speed: 6.5,
+                distanceFromStart: 65
+            ),
+        ]
+        let legacyCheckpoint = RideCheckpoint(
+            rideID: rideID,
+            startDate: startDate,
+            savedAt: startDate.addingTimeInterval(10),
+            state: .riding,
+            trackPoints: legacyPoints,
+            movingTime: 10,
+            elapsedTime: 10,
+            totalDistance: 65,
+            totalElevationGain: 2,
+            totalElevationLoss: 0,
+            currentAltitude: 12,
+            maxSpeed: 7.0,
+            heartRateStats: HeartRateCheckpointStats(
+                lastReceivedHeartRate: 142,
+                lastHeartRateTimestamp: startDate.addingTimeInterval(10),
+                maxHeartRate: 146,
+                zoneSeconds: ["Z1": 0, "Z2": 10, "Z3": 0, "Z4": 0, "Z5": 0],
+                effectiveDuration: 10,
+                weightedHeartRateSum: 1420,
+                fallbackSampleSum: 142,
+                fallbackSampleCount: 1
+            ),
+            powerStats: PowerCheckpointStats(
+                maxPower: 190,
+                totalMechanicalWorkJoules: 1700,
+                activePowerDuration: 10,
+                powerEstimatedCalories: 1.7,
+                latestHealthKitCalories: nil,
+                activeCalories: 1.7,
+                hasActivePowerData: true,
+                ridingElapsedClock: 10,
+                lastHealthKitUpdateClock: nil,
+                activeCaloriesAtLastHealthKitUpdate: 0,
+                powerCaloriesAtLastHealthKitUpdate: 0
+            ),
+            settings: .default
+        )
+
+        // 直接以旧版单文件 JSON 格式写入 ActiveRideCheckpoint.json（且不创建 ActiveRideTrack.jsonl）
+        let legacyData = try TrackDateCoding.makeEncoder().encode(legacyCheckpoint)
+        try legacyData.write(to: checkpointURL, options: [.atomic])
+        #expect(!FileManager.default.fileExists(atPath: trackLogURL.path(percentEncoded: false)))
+
+        let loaded = try #require(try await store.loadCheckpoint())
+        #expect(loaded.rideID == rideID)
+        #expect(loaded.trackPoints.count == 2)
+        #expect(loaded.trackPoints[1].distanceFromStart == 65)
+
+        // 恢复后再增量追加第 3 个点，应无缝迁移为 WAL 且保留前 2 个旧点
+        let thirdPoint = TrackPoint(
+            timestamp: startDate.addingTimeInterval(20),
+            latitude: 31.2316,
+            longitude: 121.4737,
+            altitude: 14,
+            horizontalAccuracy: 5,
+            speed: 6.5,
+            distanceFromStart: 130
+        )
+        let updatedMeta = RideCheckpointMetadata(
+            rideID: rideID,
+            startDate: startDate,
+            savedAt: startDate.addingTimeInterval(20),
+            state: .riding,
+            trackPointCount: 3,
+            movingTime: 20,
+            elapsedTime: 20,
+            totalDistance: 130,
+            totalElevationGain: 4,
+            totalElevationLoss: 0,
+            currentAltitude: 14,
+            maxSpeed: 7.0,
+            heartRateStats: legacyCheckpoint.heartRateStats,
+            powerStats: legacyCheckpoint.powerStats,
+            settings: .default
+        )
+        try await store.saveCheckpoint(metadata: updatedMeta, appendingTrackPoints: [thirdPoint], resetTrackLog: false)
+
+        let afterAppend = try #require(try await store.loadCheckpoint())
+        #expect(afterAppend.trackPoints.count == 3)
+        #expect(afterAppend.trackPoints[0].distanceFromStart == 0)
+        #expect(afterAppend.trackPoints[2].distanceFromStart == 130)
+        #expect(FileManager.default.fileExists(atPath: trackLogURL.path(percentEncoded: false)))
     }
 
     // MARK: - 2. CyclingSessionManager 每 15 秒断点落盘、模拟重启恢复与自动清理
@@ -444,6 +803,123 @@ struct RideCheckpointAndPersistenceTests {
 
         let remaining = try await checkpointStore.loadCheckpoint()
         #expect(remaining == nil)
+    }
+
+    @Test("finishFromCheckpoint 写入 HealthKit 并回写 healthKitWorkoutUUID，HealthKit 失败时降级绝不阻塞本地保存")
+    @MainActor
+    func finishFromCheckpointSavesHealthKitWorkoutUUIDAndDegradesGracefullyOnError() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let checkpointURL = tempDir.appending(path: "ActiveRideCheckpoint.json", directoryHint: .notDirectory)
+        let checkpointStore = RideCheckpointStore(fileURL: checkpointURL)
+        let trackStore = RideTrackFileStore(baseDirectoryURL: tempDir)
+        let startDate = Date(timeIntervalSince1970: 1_760_250_000)
+
+        let points: [TrackPoint] = (0..<3).map { idx -> TrackPoint in
+            let offsetSeconds = Double(idx * 30)
+            let lat = 31.2304 + Double(idx) * 0.002
+            let alt = 12.0 + Double(idx)
+            let dist = Double(idx * 210)
+            return TrackPoint(
+                timestamp: startDate.addingTimeInterval(offsetSeconds),
+                latitude: lat,
+                longitude: 121.4737,
+                altitude: alt,
+                horizontalAccuracy: 5.0,
+                speed: 7.0,
+                distanceFromStart: dist
+            )
+        }
+
+        let makeCP: (UUID) -> RideCheckpoint = { rid in
+            RideCheckpoint(
+                rideID: rid,
+                startDate: startDate,
+                savedAt: startDate.addingTimeInterval(60),
+                state: .riding,
+                trackPoints: points,
+                movingTime: 60,
+                elapsedTime: 60,
+                totalDistance: 420,
+                totalElevationGain: 2,
+                totalElevationLoss: 0,
+                currentAltitude: 14,
+                maxSpeed: 7.5,
+                heartRateStats: HeartRateCheckpointStats(
+                    lastReceivedHeartRate: 145,
+                    lastHeartRateTimestamp: startDate.addingTimeInterval(60),
+                    maxHeartRate: 150,
+                    zoneSeconds: ["Z1": 0, "Z2": 60, "Z3": 0, "Z4": 0, "Z5": 0],
+                    effectiveDuration: 60,
+                    weightedHeartRateSum: 8700,
+                    fallbackSampleSum: 145,
+                    fallbackSampleCount: 1
+                ),
+                powerStats: PowerCheckpointStats(
+                    maxPower: 200,
+                    totalMechanicalWorkJoules: 11_000,
+                    activePowerDuration: 60,
+                    powerEstimatedCalories: 11,
+                    latestHealthKitCalories: nil,
+                    activeCalories: 11,
+                    hasActivePowerData: true,
+                    ridingElapsedClock: 60,
+                    lastHealthKitUpdateClock: nil,
+                    activeCaloriesAtLastHealthKitUpdate: 0,
+                    powerCaloriesAtLastHealthKitUpdate: 0
+                ),
+                settings: .default
+            )
+        }
+
+        // 场景 A：HealthKit 可用且写入成功 -> 回写 healthKitWorkoutUUID
+        let expectedHKUUID = UUID()
+        let okWorkoutService = TestWorkoutService(recoveredWorkoutUUID: expectedHKUUID)
+        let managerOK = CyclingSessionManager(
+            locationService: TestLocationService(),
+            altimeterService: TestAltimeterService(),
+            workoutService: okWorkoutService,
+            voiceService: TestVoiceService(),
+            liveActivityService: TestLiveActivityService(),
+            trackStore: trackStore,
+            checkpointStore: checkpointStore,
+            syncService: TestSyncService(),
+            nowProvider: { startDate.addingTimeInterval(90) },
+            autoStartTickLoop: false
+        )
+        let cp1 = makeCP(UUID())
+        try await checkpointStore.saveCheckpoint(cp1)
+        let context1 = try makeInMemoryModelContext()
+        let saved1 = try await managerOK.finishFromCheckpoint(cp1, modelContext: context1, customTitle: "断点健康写入")
+        #expect(saved1.healthKitWorkoutUUID == expectedHKUUID)
+        let callsOK = await okWorkoutService.recoveredSaveCalls
+        #expect(callsOK.count == 1)
+        #expect(callsOK[0].routeCount == 3)
+        #expect(callsOK[0].distance == 420)
+
+        // 场景 B：HealthKit 写入抛错 -> 降级不阻塞本地保存，healthKitWorkoutUUID 为 nil 且断点已清
+        let failingWorkoutService = TestWorkoutService(shouldFailRecoveredSave: true)
+        let managerFail = CyclingSessionManager(
+            locationService: TestLocationService(),
+            altimeterService: TestAltimeterService(),
+            workoutService: failingWorkoutService,
+            voiceService: TestVoiceService(),
+            liveActivityService: TestLiveActivityService(),
+            trackStore: trackStore,
+            checkpointStore: checkpointStore,
+            syncService: TestSyncService(),
+            nowProvider: { startDate.addingTimeInterval(95) },
+            autoStartTickLoop: false
+        )
+        let cp2 = makeCP(UUID())
+        try await checkpointStore.saveCheckpoint(cp2)
+        let context2 = try makeInMemoryModelContext()
+        let saved2 = try await managerFail.finishFromCheckpoint(cp2, modelContext: context2, customTitle: "断点降级直存")
+        #expect(saved2.id == cp2.rideID)
+        #expect(saved2.healthKitWorkoutUUID == nil)
+        #expect(saved2.trackPointCount == 3)
+        #expect(try await checkpointStore.loadCheckpoint() == nil)
     }
 
     // MARK: - 3. IncrementalDisplayRouteBuffer 增量纠偏与长数组抽稀

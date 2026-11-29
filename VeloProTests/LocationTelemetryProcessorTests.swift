@@ -381,4 +381,42 @@ struct LocationTelemetryProcessorTests {
         #expect(manualFirstRes.distanceDelta == 0)
         #expect(manualFirstRes.totalDistance == distanceBeforeManualPause)
     }
+
+    @Test("CoreLocationDriver 代理回调从后台线程触发时安全异步派发至 MainActor，杜绝 assumeIsolated 崩溃")
+    @MainActor
+    func coreLocationDriverHandlesOffMainThreadDelegateCallbacksSafely() async {
+        let driver = CoreLocationDriver()
+        let dummyManager = CLLocationManager()
+        let sampleLocation = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 31.2304, longitude: 121.4737),
+            altitude: 15.0,
+            horizontalAccuracy: 5.0,
+            verticalAccuracy: 6.0,
+            course: 0,
+            speed: 7.5,
+            timestamp: Date()
+        )
+
+        // 从非主线程并发触发三个 CLLocationManagerDelegate 回调，验证绝不发生 MainActor.assumeIsolated trap
+        await Task.detached(priority: .userInitiated) {
+            driver.locationManagerDidChangeAuthorization(dummyManager)
+            driver.locationManager(dummyManager, didUpdateLocations: [sampleLocation])
+            driver.locationManager(dummyManager, didFailWithError: CLError(.locationUnknown))
+        }.value
+
+        // 让出主线程执行异步派发的处理闭包
+        await Task.yield()
+        driver.stopTracking()
+        #expect(CoreLocationTrackingService.isValidRawSample(
+            LocationTelemetrySample(
+                timestamp: sampleLocation.timestamp,
+                latitude: sampleLocation.coordinate.latitude,
+                longitude: sampleLocation.coordinate.longitude,
+                gpsAltitude: sampleLocation.altitude,
+                horizontalAccuracy: sampleLocation.horizontalAccuracy,
+                verticalAccuracy: sampleLocation.verticalAccuracy,
+                dopplerSpeed: sampleLocation.speed
+            )
+        ))
+    }
 }

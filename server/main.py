@@ -65,6 +65,7 @@ BIKE_TYPE_CN_MAP = {
 }
 MAX_BG_PREGEN_QUEUE_PER_USER = 5
 DEFAULT_LLM_MAX_CONCURRENCY = 2
+POST_WORKOUT_RECOVERY_GRACE_SECONDS = 210.0
 
 _backup_lock = threading.Lock()
 _user_lifecycle_lock = threading.Lock()
@@ -241,7 +242,8 @@ def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
                 model TEXT NOT NULL,
                 report_json TEXT NOT NULL,
                 generated_at TEXT NOT NULL,
-                schema_version INTEGER NOT NULL DEFAULT 1
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                context_fingerprint TEXT NOT NULL DEFAULT ''
             );
             """
         )
@@ -251,6 +253,10 @@ def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
         if "schema_version" not in report_columns:
             conn.execute(
                 "ALTER TABLE ride_ai_reports ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1;"
+            )
+        if "context_fingerprint" not in report_columns:
+            conn.execute(
+                "ALTER TABLE ride_ai_reports ADD COLUMN context_fingerprint TEXT NOT NULL DEFAULT '';"
             )
 
         conn.execute(
@@ -591,6 +597,7 @@ class RideAnalysisReportResponse(BaseModel):
     generatedAt: str
     model: str
     cached: bool = False
+    contextFingerprint: str | None = None
 
 
 def row_to_summary(row: sqlite3.Row) -> RideSummaryResponse:
@@ -831,7 +838,12 @@ def upsert_ride(
         and str(cached_report_row["ride_updated_at"]) == updated_at_str
     )
     if not is_short_test_ride and not has_fresh_v2_report and get_llm_api_key():
-        _analysis_scheduler.enqueue_background_threadsafe(user_id, ride_id)
+        delay_seconds = _background_pregen_delay_seconds(end_date_str)
+        _analysis_scheduler.enqueue_background_threadsafe(
+            user_id,
+            ride_id,
+            delay_seconds=delay_seconds,
+        )
 
     return RideUploadResponse(serverId=ride_id, syncedAt=synced_at)
 
@@ -2843,15 +2855,109 @@ class _PriorityLLMSlotGate:
         }
 
 
+def _background_pregen_delay_seconds(
+    end_date_iso: str,
+    now_utc: datetime | None = None,
+) -> float:
+    """刚结束不足 210 秒（3.5 分钟）的骑行延后后台 AI 预热，等待 Apple 健康 3 分钟恢复心率落位。"""
+    ref_now = now_utc or datetime.now(timezone.utc)
+    try:
+        end_dt = datetime.fromisoformat(end_date_iso.replace("Z", "+00:00"))
+        if end_dt.tzinfo is None:
+            end_dt = end_dt.replace(tzinfo=timezone.utc)
+        age_seconds = (ref_now - end_dt).total_seconds()
+        if age_seconds < POST_WORKOUT_RECOVERY_GRACE_SECONDS:
+            return min(
+                POST_WORKOUT_RECOVERY_GRACE_SECONDS,
+                max(0.0, POST_WORKOUT_RECOVERY_GRACE_SECONDS - age_seconds),
+            )
+    except Exception:
+        return 0.0
+    return 0.0
+
+
+def _build_analysis_context_fingerprint(
+    profile: dict[str, Any] | None,
+    post_workout_recovery: dict[str, Any] | None = None,
+) -> str:
+    """构建与 iOS `RideAnalysisContextFingerprint` 完全对齐的生理上下文指纹。"""
+    max_hr = int((profile or {}).get("max_hr") or DEFAULT_MAX_HR)
+    rest_hr = int((profile or {}).get("rest_hr") or DEFAULT_REST_HR)
+    if post_workout_recovery:
+        drop_val = post_workout_recovery.get("drop_1m_bpm")
+        start_val = post_workout_recovery.get("start_hr_bpm")
+        end_val = post_workout_recovery.get("end_hr_bpm")
+        drop_part = str(int(drop_val)) if drop_val is not None else "na"
+        start_part = str(int(start_val)) if start_val is not None else "na"
+        end_part = str(int(end_val)) if end_val is not None else "na"
+        rec_token = f"d{drop_part}-s{start_part}-e{end_part}"
+    else:
+        rec_token = "none"
+    return f"mhr={max_hr}|rhr={rest_hr}|rec={rec_token}"
+
+
+def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str] | None:
+    if not raw:
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    parsed: dict[str, str] = {}
+    for seg in trimmed.split("|"):
+        if "=" not in seg:
+            continue
+        k, v = seg.split("=", 1)
+        parsed[k] = v
+    try:
+        mhr = int(parsed["mhr"])
+        rhr = int(parsed["rhr"])
+        rec = parsed["rec"]
+        if not rec:
+            return None
+        return mhr, rhr, rec
+    except (KeyError, ValueError):
+        return None
+
+
+def _analysis_context_fingerprint_matches(
+    cached_fingerprint: str | None,
+    expected_fingerprint: str | None,
+) -> bool:
+    if not expected_fingerprint:
+        return True
+    expected_parsed = _parse_analysis_context_fingerprint(expected_fingerprint)
+    if expected_parsed is None:
+        return True
+    exp_mhr, exp_rhr, exp_rec = expected_parsed
+    exp_has_recovery = exp_rec != "none"
+
+    cached_trimmed = (cached_fingerprint or "").strip()
+    if not cached_trimmed:
+        # 向下兼容未记录指纹的旧 v3 缓存：无恢复心率请求允许命中；恢复心率就绪时自动刷新
+        return not exp_has_recovery
+
+    cached_parsed = _parse_analysis_context_fingerprint(cached_trimmed)
+    if cached_parsed is None:
+        return False
+    c_mhr, c_rhr, c_rec = cached_parsed
+    if c_mhr != exp_mhr or c_rhr != exp_rhr:
+        return False
+    if exp_has_recovery:
+        return c_rec == exp_rec
+    # 请求未携带恢复心率（如管理后台查看或后台预热）时，不降级已含恢复心率的完整报告
+    return True
+
+
 def _read_cached_v2_analysis(
     conn: sqlite3.Connection,
     user_id: str,
     ride_id: str,
     ride_updated_at: str,
+    expected_context_fingerprint: str | None = None,
 ) -> RideAnalysisReportResponse | None:
     cached_row = conn.execute(
         """
-        SELECT ride_updated_at, model, report_json, generated_at, schema_version
+        SELECT ride_updated_at, model, report_json, generated_at, schema_version, context_fingerprint
         FROM ride_ai_reports
         WHERE ride_id = ?;
         """,
@@ -2862,6 +2968,9 @@ def _read_cached_v2_analysis(
     if int(cached_row["schema_version"] or 1) != REPORT_SCHEMA_VERSION:
         return None
     if str(cached_row["ride_updated_at"]) != ride_updated_at:
+        return None
+    cached_fp = str(cached_row["context_fingerprint"] or "").strip()
+    if not _analysis_context_fingerprint_matches(cached_fp, expected_context_fingerprint):
         return None
     try:
         parsed = _parse_cached_v2_report_json(str(cached_row["report_json"]))
@@ -2879,6 +2988,7 @@ def _read_cached_v2_analysis(
             generatedAt=str(cached_row["generated_at"]),
             model=str(cached_row["model"]),
             cached=True,
+            contextFingerprint=cached_fp or None,
         )
     except Exception:
         logger.warning(
@@ -2904,6 +3014,7 @@ class RideAnalysisScheduler:
         self._bg_queue_by_user: dict[str, deque[str]] = {}
         self._bg_user_ring: deque[str] = deque()
         self._bg_queued_keys: set[tuple[str, str]] = set()
+        self._bg_delayed_handles: dict[tuple[str, str], asyncio.TimerHandle] = {}
         self._inflight: dict[tuple[str, str], asyncio.Task[RideAnalysisReportResponse]] = {}
         self._bg_inflight_keys: set[tuple[str, str]] = set()
 
@@ -2957,6 +3068,9 @@ class RideAnalysisScheduler:
         self._bg_queue_by_user.clear()
         self._bg_user_ring.clear()
         self._bg_queued_keys.clear()
+        for handle in list(self._bg_delayed_handles.values()):
+            handle.cancel()
+        self._bg_delayed_handles.clear()
         for key in list(self._bg_inflight_keys):
             task = self._inflight.get(key)
             if task is not None and not task.done():
@@ -2981,8 +3095,14 @@ class RideAnalysisScheduler:
                 except ValueError:
                     pass
 
+    def _cancel_delayed_handle(self, user_id: str, ride_id: str) -> None:
+        handle = self._bg_delayed_handles.pop((user_id, ride_id), None)
+        if handle is not None:
+            handle.cancel()
+
     def _enqueue_background_on_loop(self, user_id: str, ride_id: str) -> None:
         key = (user_id, ride_id)
+        self._bg_delayed_handles.pop(key, None)
         if key in self._inflight:
             return
         q = self._bg_queue_by_user.get(user_id)
@@ -3006,16 +3126,43 @@ class RideAnalysisScheduler:
         if self._bg_wakeup is not None:
             self._bg_wakeup.set()
 
-    def enqueue_background_threadsafe(self, user_id: str, ride_id: str) -> None:
+    def _schedule_background_on_loop(self, user_id: str, ride_id: str, delay_seconds: float) -> None:
+        key = (user_id, ride_id)
+        self._cancel_delayed_handle(user_id, ride_id)
+        if delay_seconds <= 0.0:
+            self._enqueue_background_on_loop(user_id, ride_id)
+            return
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        self._bg_delayed_handles[key] = loop.call_later(
+            delay_seconds,
+            self._enqueue_background_on_loop,
+            user_id,
+            ride_id,
+        )
+
+    def enqueue_background_threadsafe(
+        self,
+        user_id: str,
+        ride_id: str,
+        delay_seconds: float = 0.0,
+    ) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():
             return
         try:
-            loop.call_soon_threadsafe(self._enqueue_background_on_loop, user_id, ride_id)
+            loop.call_soon_threadsafe(
+                self._schedule_background_on_loop,
+                user_id,
+                ride_id,
+                max(0.0, float(delay_seconds)),
+            )
         except RuntimeError:
             pass
 
     def _cancel_ride_on_loop(self, user_id: str, ride_id: str) -> None:
+        self._cancel_delayed_handle(user_id, ride_id)
         self._remove_from_bg_queue(user_id, ride_id)
         key = (user_id, ride_id)
         if key in self._bg_inflight_keys:
@@ -3033,6 +3180,11 @@ class RideAnalysisScheduler:
             pass
 
     def _cancel_user_on_loop(self, user_id: str) -> None:
+        for key in list(self._bg_delayed_handles.keys()):
+            if key[0] == user_id:
+                handle = self._bg_delayed_handles.pop(key, None)
+                if handle is not None:
+                    handle.cancel()
         q = self._bg_queue_by_user.pop(user_id, None)
         if q:
             for rid in q:
@@ -3131,7 +3283,8 @@ class RideAnalysisScheduler:
         self._ensure_loop_primitives()
         key = (user_id, ride_id)
 
-        # 前台请求到达时，立刻从后台等待队列移除同 (user_id, ride_id)，避免排队等待
+        # 前台请求到达时，立刻取消同 (user_id, ride_id) 的延后预热计时器并从后台等待队列移除，避免排队等待
+        self._cancel_delayed_handle(user_id, ride_id)
         self._remove_from_bg_queue(user_id, ride_id)
 
         paths = ensure_user_storage_ready(user_id)
@@ -3147,10 +3300,17 @@ class RideAnalysisScheduler:
                 )
             ride_updated_at = str(ride_row["updated_at"])
             # 每次请求顺带把该用户的最新心率/车型写入各自独立的 user_profile 表
-            _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
+            profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
+            expected_fingerprint = _build_analysis_context_fingerprint(profile, post_workout_recovery)
 
             if not force:
-                cached = _read_cached_v2_analysis(conn, user_id, ride_id, ride_updated_at)
+                cached = _read_cached_v2_analysis(
+                    conn,
+                    user_id,
+                    ride_id,
+                    ride_updated_at,
+                    expected_context_fingerprint=expected_fingerprint,
+                )
                 if cached is not None:
                     return cached
 
@@ -3160,13 +3320,21 @@ class RideAnalysisScheduler:
                 detail="Ride analysis service is not configured (missing LLM_API_KEY)",
             )
 
-        # in-flight dedupe：严格基于 (user_id, ride_id) 复合键
+        # in-flight dedupe：严格基于 (user_id, ride_id) 复合键及生理上下文指纹匹配
         if not force:
             existing_task = self._inflight.get(key)
             if existing_task is not None and not existing_task.done():
                 try:
                     result = await asyncio.shield(existing_task)
-                    if result.userId == user_id and result.rideId == ride_id and result.rideUpdatedAt == ride_updated_at:
+                    if (
+                        result.userId == user_id
+                        and result.rideId == ride_id
+                        and result.rideUpdatedAt == ride_updated_at
+                        and _analysis_context_fingerprint_matches(
+                            result.contextFingerprint,
+                            expected_fingerprint,
+                        )
+                    ):
                         return result
                 except Exception:
                     pass
@@ -3223,9 +3391,16 @@ class RideAnalysisScheduler:
                     )
                 ride_updated_at = str(ride_row["updated_at"])
                 profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
+                expected_fingerprint = _build_analysis_context_fingerprint(profile, post_workout_recovery)
 
                 if not force:
-                    cached = _read_cached_v2_analysis(conn, user_id, ride_id, ride_updated_at)
+                    cached = _read_cached_v2_analysis(
+                        conn,
+                        user_id,
+                        ride_id,
+                        ride_updated_at,
+                        expected_context_fingerprint=expected_fingerprint,
+                    )
                     if cached is not None:
                         return cached
 
@@ -3263,15 +3438,16 @@ class RideAnalysisScheduler:
                             conn.execute(
                                 """
                                 INSERT INTO ride_ai_reports (
-                                    ride_id, ride_updated_at, model, report_json, generated_at, schema_version
+                                    ride_id, ride_updated_at, model, report_json, generated_at, schema_version, context_fingerprint
                                 )
-                                VALUES (?, ?, ?, ?, ?, ?)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
                                 ON CONFLICT(ride_id) DO UPDATE SET
                                     ride_updated_at = excluded.ride_updated_at,
                                     model = excluded.model,
                                     report_json = excluded.report_json,
                                     generated_at = excluded.generated_at,
-                                    schema_version = excluded.schema_version;
+                                    schema_version = excluded.schema_version,
+                                    context_fingerprint = excluded.context_fingerprint;
                                 """,
                                 (
                                     ride_id,
@@ -3280,6 +3456,7 @@ class RideAnalysisScheduler:
                                     report_json_str,
                                     generated_at,
                                     REPORT_SCHEMA_VERSION,
+                                    expected_fingerprint,
                                 ),
                             )
                             conn.commit()
@@ -3302,6 +3479,7 @@ class RideAnalysisScheduler:
                 generatedAt=generated_at,
                 model=used_model,
                 cached=False,
+                contextFingerprint=expected_fingerprint,
             )
         finally:
             self._slot_gate.release()

@@ -994,6 +994,157 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(res_valid.status_code, 200, res_valid.text)
         self.assertEqual(res_valid.json()["restHr"], 56)
 
+    def test_ai_analysis_cache_invalidates_on_recovery_hr_and_hr_baseline_change(self) -> None:
+        base_t = datetime(2026, 11, 24, 3, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_t, count=50, step_seconds=5, speed_mps=8.0, power_watts=190.0)
+        ride_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="恢复心率缓存失效测试", start_dt=base_t, track_points=pts),
+        )
+
+        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+        original_llm_fn = server_main.generate_ride_analysis_with_llm
+        llm_calls: list[dict[str, Any]] = []
+
+        async def _fake_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            llm_calls.append(features)
+            has_rec = bool(features.get("post_workout_recovery", {}).get("has_recovery_data"))
+            max_hr = features.get("rider_profile", {}).get("max_hr_setting")
+            tag = f"恢复版{max_hr}" if has_rec else f"无恢复版{max_hr}"
+            return (
+                {
+                    "tag": tag,
+                    "summary": "测试总结：全程节奏均匀，移动均速稳定，心率输出平稳。",
+                    "highlights": [
+                        "配速与路况：全程均速稳定。",
+                        "心肺与恢复：心肺负荷处于合理区间。",
+                        "近期趋势：里程符合近期节奏。",
+                    ],
+                    "advice": "下次保持相同配速节奏。",
+                },
+                "glm-4.7-flash",
+            )
+
+        server_main.generate_ride_analysis_with_llm = _fake_llm
+        try:
+            # 1. Initial call without recovery HR -> cache miss, stores mhr=190|rhr=60|rec=none
+            r1 = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={"force": "false", "max_hr": 190, "rest_hr": 60, "bike_type": "road"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+            b1 = r1.json()
+            self.assertFalse(b1["cached"])
+            self.assertEqual(b1["schemaVersion"], server_main.REPORT_SCHEMA_VERSION)
+            self.assertEqual(b1["contextFingerprint"], "mhr=190|rhr=60|rec=none")
+            self.assertEqual(len(llm_calls), 1)
+
+            # 2. Repeat identical request -> cache HIT
+            r2 = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={"force": "false", "max_hr": 190, "rest_hr": 60, "bike_type": "road"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r2.status_code, 200, r2.text)
+            self.assertTrue(r2.json()["cached"])
+            self.assertEqual(len(llm_calls), 1)
+
+            # 3. 3-minute recovery HR arrives -> cache MISS and regenerates with recovery HR
+            r3 = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={
+                    "force": "false",
+                    "max_hr": 190,
+                    "rest_hr": 60,
+                    "bike_type": "road",
+                    "recovery_drop_1m": 24,
+                    "recovery_start_hr": 140,
+                    "recovery_end_hr": 108,
+                },
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r3.status_code, 200, r3.text)
+            b3 = r3.json()
+            self.assertFalse(b3["cached"])
+            self.assertEqual(b3["tag"], "恢复版190")
+            self.assertEqual(b3["contextFingerprint"], "mhr=190|rhr=60|rec=d24-s140-e108")
+            self.assertEqual(len(llm_calls), 2)
+
+            # 4. Subsequent request without recovery params keeps recovery-enriched cache (no downgrade)
+            r4 = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={"force": "false", "max_hr": 190, "rest_hr": 60, "bike_type": "road"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r4.status_code, 200, r4.text)
+            self.assertTrue(r4.json()["cached"])
+            self.assertEqual(r4.json()["tag"], "恢复版190")
+            self.assertEqual(len(llm_calls), 2)
+
+            # 5. User changes HR baseline -> cache MISS and regenerates
+            r5 = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={
+                    "force": "false",
+                    "max_hr": 196,
+                    "rest_hr": 52,
+                    "bike_type": "road",
+                    "recovery_drop_1m": 24,
+                    "recovery_start_hr": 140,
+                    "recovery_end_hr": 108,
+                },
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r5.status_code, 200, r5.text)
+            b5 = r5.json()
+            self.assertFalse(b5["cached"])
+            self.assertEqual(b5["tag"], "恢复版196")
+            self.assertEqual(b5["contextFingerprint"], "mhr=196|rhr=52|rec=d24-s140-e108")
+            self.assertEqual(len(llm_calls), 3)
+        finally:
+            server_main.generate_ride_analysis_with_llm = original_llm_fn
+
+    def test_recent_ride_defers_background_pregen_during_recovery_grace_window(self) -> None:
+        now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+        recent_end_iso = _iso(now_utc - timedelta(seconds=30))
+        mature_end_iso = _iso(now_utc - timedelta(seconds=300))
+
+        recent_delay = server_main._background_pregen_delay_seconds(recent_end_iso, now_utc=now_utc)
+        mature_delay = server_main._background_pregen_delay_seconds(mature_end_iso, now_utc=now_utc)
+        self.assertGreater(recent_delay, 170.0)
+        self.assertLessEqual(recent_delay, server_main.POST_WORKOUT_RECOVERY_GRACE_SECONDS)
+        self.assertEqual(mature_delay, 0.0)
+
+        # Uploading a freshly finished ride (< 210s ago) must NOT immediately invoke LLM
+        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+        original_llm_fn = server_main.generate_ride_analysis_with_llm
+        llm_call_count = 0
+
+        async def _counting_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            nonlocal llm_call_count
+            llm_call_count += 1
+            return (
+                {
+                    "tag": "测试",
+                    "summary": "测试总结。",
+                    "highlights": ["要点一", "要点二", "要点三"],
+                    "advice": "测试建议。",
+                },
+                "glm-4.7-flash",
+            )
+
+        server_main.generate_ride_analysis_with_llm = _counting_llm
+        try:
+            fresh_start = now_utc - timedelta(seconds=215)
+            fresh_pts = _make_track_points(start_dt=fresh_start, count=40, step_seconds=5, speed_mps=8.0)
+            fresh_payload = _make_ride_payload(title="刚结束骑行", start_dt=fresh_start, track_points=fresh_pts)
+            ride_id = self._upload_ride(self.USER_A, fresh_payload)
+            self.assertEqual(llm_call_count, 0)
+            self.assertNotIn((self.USER_A, ride_id), server_main._analysis_scheduler._bg_queued_keys)
+        finally:
+            server_main.generate_ride_analysis_with_llm = original_llm_fn
+
 
 if __name__ == "__main__":
     unittest.main()

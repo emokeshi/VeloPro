@@ -389,7 +389,7 @@ nonisolated struct PowerCalorieEstimator: Sendable {
     /// 从静止起步瞬间的 GPS 追赶首拍衰减系数（配合梯形中值速度保证动能守恒）。
     private static let standingStartAccelerationDamping: Double = 0.6
     /// 静止/极低速红灯等待阈值（m/s，约 1.8 km/h）：低于此速度视为尚未移动或红灯停车防抖期，不计入平均功率分母。
-    static let stationarySpeedThresholdMetersPerSecond: Double = 0.5
+    static let stationarySpeedThresholdMetersPerSecond: Double = RideMotionThresholds.liveStationarySpeedMetersPerSecond
     /// 判定为暂停/后台断档的最大连续加速度差分步长（秒）：超过此间隔不跨档差分加速度，防止恢复首拍产生虚假动能脉冲。
     static let maxContinuousAccelerationGapSeconds: TimeInterval = 10.0
     /// 真机实时估算功率物理合理上限（W）。

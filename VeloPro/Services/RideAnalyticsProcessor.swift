@@ -461,10 +461,10 @@ nonisolated struct RideSplit: Identifiable, Equatable, Sendable {
 /// 使分段移动耗时、分段均速与整体移动均速严格自洽，同时保持总距离与净爬升守恒。
 nonisolated enum RideSplitCalculator: Sendable {
     static let defaultSplitDistanceMeters: Double = 1_000.0
-    /// 相邻采样点间隔超过 10 秒视为暂停/停顿间隙（与 `HealthKitWorkoutImportConverter.pauseGapThresholdSeconds` 保持一致）。
-    static let pauseGapThresholdSeconds: TimeInterval = 10.0
-    /// 区间速度低于 0.7 m/s（约 2.5 km/h）判定为红灯/停车静止段，不计入分段移动时长与均速分母。
-    static let movingSpeedThresholdMetersPerSecond: Double = 0.7
+    /// 相邻采样点间隔超过 10 秒视为暂停/停顿间隙（统一源自 `RideMotionThresholds.offlinePauseGapSeconds`）。
+    static let pauseGapThresholdSeconds: TimeInterval = RideMotionThresholds.offlinePauseGapSeconds
+    /// 区间速度低于 0.7 m/s（约 2.5 km/h）判定为红灯/停车静止段，不计入分段移动时长与均速分母（统一源自 `RideMotionThresholds.offlineMovingSpeedMetersPerSecond`）。
+    static let movingSpeedThresholdMetersPerSecond: Double = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
     private static let distanceEpsilon: Double = 1e-3
 
     static func calculateSplits(

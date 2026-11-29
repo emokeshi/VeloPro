@@ -321,6 +321,15 @@ nonisolated protocol HeartRateWorkoutServiceProtocol: Sendable {
 
     /// 查询指定时段内已写入 Apple 健康的心率样本（用于结算前 0 心率终极补捞）。
     func fetchHeartRateSamples(from startDate: Date, to endDate: Date) async -> [HeartRateRawSample]
+
+    /// 清理可能残留的僵尸体能会话，并将断点恢复直存的骑行写入 Apple 健康（`HKWorkout` + 500 点分批 `HKWorkoutRoute`）。
+    func saveRecoveredWorkout(
+        startDate: Date,
+        endDate: Date,
+        totalDistanceMeters: Double,
+        activeCaloriesKcal: Double,
+        routeLocations: [CLLocation]
+    ) async throws -> UUID?
 }
 
 nonisolated extension HeartRateWorkoutServiceProtocol {
@@ -334,6 +343,16 @@ nonisolated extension HeartRateWorkoutServiceProtocol {
 
     func fetchHeartRateSamples(from startDate: Date, to endDate: Date) async -> [HeartRateRawSample] {
         []
+    }
+
+    func saveRecoveredWorkout(
+        startDate: Date,
+        endDate: Date,
+        totalDistanceMeters: Double,
+        activeCaloriesKcal: Double,
+        routeLocations: [CLLocation]
+    ) async throws -> UUID? {
+        nil
     }
 }
 

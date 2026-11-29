@@ -2,12 +2,71 @@
 //  RideCheckpointStore.swift
 //  VeloPro
 //
-//  Strava 级本地断点快照持久化（每 15 秒及暂停/恢复切换原子落盘，防崩溃/杀进程丢数据）。
+//  Strava 级本地断点快照持久化（轻量元数据原子落盘 + 追加式 JSONL 轨迹 WAL 日志，
+//  每 15 秒及暂停/恢复切换仅增量追加新增轨迹点，彻底消除长途骑行高频兆级全量 JSON 序列化）。
 //
 
 import Foundation
 
-/// 进行中骑行的本地断点快照（用于崩溃/意外终止后热恢复或直接保存）。
+/// 断点轻量元数据与状态机累计器快照（落盘于 `ActiveRideCheckpoint.json`，保持约 1–2 KB 原子写入，不内嵌全量轨迹点）。
+nonisolated struct RideCheckpointMetadata: Codable, Sendable, Equatable {
+    static let currentFormatVersion = 2
+
+    let formatVersion: Int
+    let rideID: UUID
+    let startDate: Date
+    let savedAt: Date
+    let state: RideState
+    let trackPointCount: Int
+    let movingTime: TimeInterval
+    let elapsedTime: TimeInterval
+    let totalDistance: Double
+    let totalElevationGain: Double
+    let totalElevationLoss: Double
+    let currentAltitude: Double
+    let maxSpeed: Double
+    let heartRateStats: HeartRateCheckpointStats
+    let powerStats: PowerCheckpointStats
+    let settings: RideSettings
+
+    init(
+        formatVersion: Int = RideCheckpointMetadata.currentFormatVersion,
+        rideID: UUID,
+        startDate: Date,
+        savedAt: Date,
+        state: RideState,
+        trackPointCount: Int,
+        movingTime: TimeInterval,
+        elapsedTime: TimeInterval,
+        totalDistance: Double,
+        totalElevationGain: Double,
+        totalElevationLoss: Double,
+        currentAltitude: Double,
+        maxSpeed: Double,
+        heartRateStats: HeartRateCheckpointStats,
+        powerStats: PowerCheckpointStats,
+        settings: RideSettings
+    ) {
+        self.formatVersion = formatVersion
+        self.rideID = rideID
+        self.startDate = startDate
+        self.savedAt = savedAt
+        self.state = state
+        self.trackPointCount = max(0, trackPointCount)
+        self.movingTime = movingTime
+        self.elapsedTime = elapsedTime
+        self.totalDistance = totalDistance
+        self.totalElevationGain = totalElevationGain
+        self.totalElevationLoss = totalElevationLoss
+        self.currentAltitude = currentAltitude
+        self.maxSpeed = maxSpeed
+        self.heartRateStats = heartRateStats
+        self.powerStats = powerStats
+        self.settings = settings
+    }
+}
+
+/// 进行中骑行的完整恢复断点快照（由轻量元数据与 `ActiveRideTrack.jsonl` 重建，用于崩溃/意外终止后热恢复或直接保存）。
 nonisolated struct RideCheckpoint: Codable, Sendable, Equatable {
     let rideID: UUID
     let startDate: Date
@@ -25,24 +84,164 @@ nonisolated struct RideCheckpoint: Codable, Sendable, Equatable {
     let powerStats: PowerCheckpointStats
     let settings: RideSettings
 
+    init(
+        rideID: UUID,
+        startDate: Date,
+        savedAt: Date,
+        state: RideState,
+        trackPoints: [TrackPoint],
+        movingTime: TimeInterval,
+        elapsedTime: TimeInterval,
+        totalDistance: Double,
+        totalElevationGain: Double,
+        totalElevationLoss: Double,
+        currentAltitude: Double,
+        maxSpeed: Double,
+        heartRateStats: HeartRateCheckpointStats,
+        powerStats: PowerCheckpointStats,
+        settings: RideSettings
+    ) {
+        self.rideID = rideID
+        self.startDate = startDate
+        self.savedAt = savedAt
+        self.state = state
+        self.trackPoints = trackPoints
+        self.movingTime = movingTime
+        self.elapsedTime = elapsedTime
+        self.totalDistance = totalDistance
+        self.totalElevationGain = totalElevationGain
+        self.totalElevationLoss = totalElevationLoss
+        self.currentAltitude = currentAltitude
+        self.maxSpeed = maxSpeed
+        self.heartRateStats = heartRateStats
+        self.powerStats = powerStats
+        self.settings = settings
+    }
+
+    init(metadata: RideCheckpointMetadata, trackPoints: [TrackPoint]) {
+        self.init(
+            rideID: metadata.rideID,
+            startDate: metadata.startDate,
+            savedAt: metadata.savedAt,
+            state: metadata.state,
+            trackPoints: trackPoints,
+            movingTime: metadata.movingTime,
+            elapsedTime: metadata.elapsedTime,
+            totalDistance: metadata.totalDistance,
+            totalElevationGain: metadata.totalElevationGain,
+            totalElevationLoss: metadata.totalElevationLoss,
+            currentAltitude: metadata.currentAltitude,
+            maxSpeed: metadata.maxSpeed,
+            heartRateStats: metadata.heartRateStats,
+            powerStats: metadata.powerStats,
+            settings: metadata.settings
+        )
+    }
+
+    /// 导出不含全量轨迹点的轻量元数据快照。
+    var metadata: RideCheckpointMetadata {
+        RideCheckpointMetadata(
+            rideID: rideID,
+            startDate: startDate,
+            savedAt: savedAt,
+            state: state,
+            trackPointCount: trackPoints.count,
+            movingTime: movingTime,
+            elapsedTime: elapsedTime,
+            totalDistance: totalDistance,
+            totalElevationGain: totalElevationGain,
+            totalElevationLoss: totalElevationLoss,
+            currentAltitude: currentAltitude,
+            maxSpeed: maxSpeed,
+            heartRateStats: heartRateStats,
+            powerStats: powerStats,
+            settings: settings
+        )
+    }
+
     /// 是否具备有效可恢复骑行数据（有效轨迹点数 > 0 或移动时长 > 5 秒）。
     var isRecoverable: Bool {
         !trackPoints.isEmpty || movingTime > 5.0
     }
 }
 
-/// 断点持久化存储协议（支持依赖注入与测试替身）。
+/// 断点持久化存储协议（支持增量 WAL 追加、依赖注入与测试替身）。
 nonisolated protocol RideCheckpointStoreProtocol: Sendable {
     func saveCheckpoint(_ checkpoint: RideCheckpoint) async throws
+    func saveCheckpoint(
+        metadata: RideCheckpointMetadata,
+        appendingTrackPoints newPoints: [TrackPoint],
+        resetTrackLog: Bool
+    ) async throws
     func loadCheckpoint() async throws -> RideCheckpoint?
     func clearCheckpoint() async throws
 }
 
-/// 并发安全的原子断点管理器，默认持久化于 `Application Support/VeloPro/ActiveRideCheckpoint.json`。
+nonisolated extension RideCheckpointStoreProtocol {
+    func saveCheckpoint(
+        metadata: RideCheckpointMetadata,
+        appendingTrackPoints newPoints: [TrackPoint],
+        resetTrackLog: Bool
+    ) async throws {
+        try await saveCheckpoint(
+            RideCheckpoint(metadata: metadata, trackPoints: newPoints)
+        )
+    }
+}
+
+/// 内部双格式兼容解码载荷：同时兼容新版轻量元数据（无 `trackPoints`）与旧版内嵌 `trackPoints` 断点文件。
+private nonisolated struct StoredRideCheckpointFile: Decodable {
+    let formatVersion: Int?
+    let rideID: UUID
+    let startDate: Date
+    let savedAt: Date
+    let state: RideState
+    let trackPointCount: Int?
+    let trackPoints: [TrackPoint]?
+    let movingTime: TimeInterval
+    let elapsedTime: TimeInterval
+    let totalDistance: Double
+    let totalElevationGain: Double
+    let totalElevationLoss: Double
+    let currentAltitude: Double
+    let maxSpeed: Double
+    let heartRateStats: HeartRateCheckpointStats
+    let powerStats: PowerCheckpointStats
+    let settings: RideSettings
+
+    func toMetadata(resolvedTrackPointCount: Int) -> RideCheckpointMetadata {
+        RideCheckpointMetadata(
+            formatVersion: formatVersion ?? 1,
+            rideID: rideID,
+            startDate: startDate,
+            savedAt: savedAt,
+            state: state,
+            trackPointCount: resolvedTrackPointCount,
+            movingTime: movingTime,
+            elapsedTime: elapsedTime,
+            totalDistance: totalDistance,
+            totalElevationGain: totalElevationGain,
+            totalElevationLoss: totalElevationLoss,
+            currentAltitude: currentAltitude,
+            maxSpeed: maxSpeed,
+            heartRateStats: heartRateStats,
+            powerStats: powerStats,
+            settings: settings
+        )
+    }
+}
+
+/// 并发安全的双文件 WAL 断点管理器：
+/// - `ActiveRideCheckpoint.json`：仅保存轻量元数据与累计器快照（~1–2 KB 原子覆盖写）
+/// - `ActiveRideTrack.jsonl`：每行一条 `TrackPoint` 的追加式 NDJSON/JSONL 日志（小数秒 `TrackDateCoding`）
+/// - 读取时兼容旧版内嵌 `trackPoints` 断点，并对崩溃导致的损坏尾行宽容跳过，确保前面有效轨迹 100% 恢复。
 actor RideCheckpointStore: RideCheckpointStoreProtocol {
     static let shared = RideCheckpointStore()
+    static let trackLogFileName = "ActiveRideTrack.jsonl"
 
     private let customFileURL: URL?
+    /// 当从旧版内嵌断点或含截断尾行的 JSONL 恢复后，记住完整干净轨迹点，以便下次增量追加前先无损重写干净 WAL。
+    private var pendingTrackLogRecovery: (rideID: UUID, points: [TrackPoint])?
 
     init(fileURL: URL? = nil) {
         self.customFileURL = fileURL
@@ -63,9 +262,29 @@ actor RideCheckpointStore: RideCheckpointStoreProtocol {
             .appending(path: "ActiveRideCheckpoint.json", directoryHint: .notDirectory)
     }
 
+    func resolveTrackLogURL() throws -> URL {
+        let metadataURL = try resolveFileURL()
+        return metadataURL
+            .deletingLastPathComponent()
+            .appending(path: Self.trackLogFileName, directoryHint: .notDirectory)
+    }
+
     func saveCheckpoint(_ checkpoint: RideCheckpoint) async throws {
-        let fileURL = try resolveFileURL()
-        let directoryURL = fileURL.deletingLastPathComponent()
+        try await saveCheckpoint(
+            metadata: checkpoint.metadata,
+            appendingTrackPoints: checkpoint.trackPoints,
+            resetTrackLog: true
+        )
+    }
+
+    func saveCheckpoint(
+        metadata: RideCheckpointMetadata,
+        appendingTrackPoints newPoints: [TrackPoint],
+        resetTrackLog: Bool
+    ) async throws {
+        let metadataURL = try resolveFileURL()
+        let trackLogURL = try resolveTrackLogURL()
+        let directoryURL = metadataURL.deletingLastPathComponent()
 
         try FileManager.default.createDirectory(
             at: directoryURL,
@@ -73,27 +292,192 @@ actor RideCheckpointStore: RideCheckpointStoreProtocol {
         )
 
         let encoder = TrackDateCoding.makeEncoder()
-        let data = try encoder.encode(checkpoint)
-        try data.write(to: fileURL, options: [.atomic])
+
+        // 1. 先落盘/追加 WAL 轨迹日志（WAL 先写数据再更新元数据，确保崩溃时不丢失已提交增量）
+        if resetTrackLog {
+            pendingTrackLogRecovery = nil
+            let fullLogData = try Self.encodeJSONLLines(newPoints, encoder: encoder)
+            try fullLogData.write(to: trackLogURL, options: [.atomic])
+        } else if let recovery = pendingTrackLogRecovery, recovery.rideID == metadata.rideID {
+            pendingTrackLogRecovery = nil
+            var combined = recovery.points
+            combined.append(contentsOf: newPoints)
+            let repairedLogData = try Self.encodeJSONLLines(combined, encoder: encoder)
+            try repairedLogData.write(to: trackLogURL, options: [.atomic])
+        } else if !newPoints.isEmpty {
+            let chunkData = try Self.encodeJSONLLines(newPoints, encoder: encoder)
+            try Self.appendDataToFile(chunkData, at: trackLogURL)
+        }
+
+        // 2. 原子更新约 1–2 KB 的轻量元数据快照（不内嵌全量轨迹点）
+        let metadataData = try encoder.encode(metadata)
+        try metadataData.write(to: metadataURL, options: [.atomic])
     }
 
     func loadCheckpoint() async throws -> RideCheckpoint? {
-        let fileURL = try resolveFileURL()
-        let path = fileURL.path(percentEncoded: false)
-        guard FileManager.default.fileExists(atPath: path) else {
+        let metadataURL = try resolveFileURL()
+        let metadataPath = metadataURL.path(percentEncoded: false)
+        guard FileManager.default.fileExists(atPath: metadataPath) else {
             return nil
         }
-        let data = try Data(contentsOf: fileURL)
+
+        let metadataData = try Data(contentsOf: metadataURL)
         let decoder = TrackDateCoding.makeDecoder()
-        return try decoder.decode(RideCheckpoint.self, from: data)
+        let stored = try decoder.decode(StoredRideCheckpointFile.self, from: metadataData)
+
+        let trackLogURL = try resolveTrackLogURL()
+        let trackLogPath = trackLogURL.path(percentEncoded: false)
+
+        let resolvedPoints: [TrackPoint]
+        if FileManager.default.fileExists(atPath: trackLogPath) {
+            let logData = try Data(contentsOf: trackLogURL)
+            let parsed = Self.decodeJSONLLines(from: logData, decoder: decoder)
+            resolvedPoints = parsed.points
+            if parsed.hadCorruptTail || !parsed.endsWithNewline {
+                pendingTrackLogRecovery = (rideID: stored.rideID, points: parsed.points)
+            } else {
+                pendingTrackLogRecovery = nil
+            }
+        } else if let legacyEmbedded = stored.trackPoints, !legacyEmbedded.isEmpty {
+            // 向后兼容旧版内嵌全量 trackPoints 的单文件断点
+            resolvedPoints = legacyEmbedded
+            pendingTrackLogRecovery = (rideID: stored.rideID, points: legacyEmbedded)
+        } else {
+            resolvedPoints = []
+            pendingTrackLogRecovery = nil
+        }
+
+        let metadata = stored.toMetadata(resolvedTrackPointCount: resolvedPoints.count)
+        return RideCheckpoint(metadata: metadata, trackPoints: resolvedPoints)
     }
 
     func clearCheckpoint() async throws {
-        let fileURL = try resolveFileURL()
+        pendingTrackLogRecovery = nil
+
+        let metadataURL = try resolveFileURL()
+        let metadataPath = metadataURL.path(percentEncoded: false)
+        if FileManager.default.fileExists(atPath: metadataPath) {
+            try FileManager.default.removeItem(at: metadataURL)
+        }
+
+        let trackLogURL = try resolveTrackLogURL()
+        let trackLogPath = trackLogURL.path(percentEncoded: false)
+        if FileManager.default.fileExists(atPath: trackLogPath) {
+            try FileManager.default.removeItem(at: trackLogURL)
+        }
+    }
+
+    // MARK: - NDJSON / JSONL 编码、追加与崩溃尾行容错解析
+
+    private static func encodeJSONLLines(
+        _ points: [TrackPoint],
+        encoder: JSONEncoder
+    ) throws -> Data {
+        guard !points.isEmpty else { return Data() }
+        var output = Data()
+        output.reserveCapacity(points.count * 220)
+        let newline = UInt8(ascii: "\n")
+        for point in points {
+            let lineData = try encoder.encode(point)
+            output.append(lineData)
+            output.append(newline)
+        }
+        return output
+    }
+
+    private static func appendDataToFile(_ data: Data, at fileURL: URL) throws {
+        guard !data.isEmpty else { return }
         let path = fileURL.path(percentEncoded: false)
-        guard FileManager.default.fileExists(atPath: path) else {
+        if !FileManager.default.fileExists(atPath: path) {
+            try data.write(to: fileURL, options: [.atomic])
             return
         }
-        try FileManager.default.removeItem(at: fileURL)
+        let handle = try FileHandle(forWritingTo: fileURL)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+    }
+
+    private struct JSONLParseResult {
+        let points: [TrackPoint]
+        let hadCorruptTail: Bool
+        let endsWithNewline: Bool
+    }
+
+    /// 逐行解析 `ActiveRideTrack.jsonl`：
+    /// - 按原始字节 `0x0A` 分行，避免尾部截断的多字节 UTF-8 导致整文件解码失败；
+    /// - 若最后一条非空记录因杀进程或断电被截断损坏，宽容跳过该损坏尾行，完整保留前面全部有效轨迹点。
+    private static func decodeJSONLLines(
+        from data: Data,
+        decoder: JSONDecoder
+    ) -> JSONLParseResult {
+        guard !data.isEmpty else {
+            return JSONLParseResult(points: [], hadCorruptTail: false, endsWithNewline: true)
+        }
+
+        let newlineByte = UInt8(ascii: "\n")
+        let carriageReturnByte = UInt8(ascii: "\r")
+        let endsWithNewline = data.last == newlineByte
+
+        var nonEmptySlices: [Data] = []
+        var lineStart = data.startIndex
+        var cursor = data.startIndex
+
+        while cursor < data.endIndex {
+            if data[cursor] == newlineByte {
+                var lineEnd = cursor
+                if lineEnd > lineStart && data[data.index(before: lineEnd)] == carriageReturnByte {
+                    lineEnd = data.index(before: lineEnd)
+                }
+                if lineEnd > lineStart {
+                    let slice = data[lineStart..<lineEnd]
+                    if slice.contains(where: { $0 != UInt8(ascii: " ") && $0 != UInt8(ascii: "\t") }) {
+                        nonEmptySlices.append(Data(slice))
+                    }
+                }
+                lineStart = data.index(after: cursor)
+            }
+            cursor = data.index(after: cursor)
+        }
+
+        if lineStart < data.endIndex {
+            var lineEnd = data.endIndex
+            if lineEnd > lineStart && data[data.index(before: lineEnd)] == carriageReturnByte {
+                lineEnd = data.index(before: lineEnd)
+            }
+            if lineEnd > lineStart {
+                let slice = data[lineStart..<lineEnd]
+                if slice.contains(where: { $0 != UInt8(ascii: " ") && $0 != UInt8(ascii: "\t") }) {
+                    nonEmptySlices.append(Data(slice))
+                }
+            }
+        }
+
+        var points: [TrackPoint] = []
+        points.reserveCapacity(nonEmptySlices.count)
+        var hadCorruptTail = false
+
+        for (index, lineData) in nonEmptySlices.enumerated() {
+            do {
+                let point = try decoder.decode(TrackPoint.self, from: lineData)
+                points.append(point)
+            } catch {
+                if index == nonEmptySlices.count - 1 {
+                    // 崩溃/断电导致末尾行截断损坏：宽容忽略尾行，保住前面全部轨迹点
+                    hadCorruptTail = true
+                    break
+                }
+                // 极端情况下若中间行损坏，同样跳过脏行继续恢复其余有效轨迹点
+                hadCorruptTail = true
+                continue
+            }
+        }
+
+        return JSONLParseResult(
+            points: points,
+            hadCorruptTail: hadCorruptTail,
+            endsWithNewline: endsWithNewline
+        )
     }
 }

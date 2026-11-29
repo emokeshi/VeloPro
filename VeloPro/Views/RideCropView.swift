@@ -720,7 +720,9 @@ struct RideCropView: View {
 
         let hasRecordedDistance = trackPoints.contains { $0.distanceFromStart.isFinite && $0.distanceFromStart > 0 }
         let baseDist = trackPoints[0].distanceFromStart.isFinite ? max(0, trackPoints[0].distanceFromStart) : 0
-        let stationaryThreshold = LocationFilterConfiguration.default.stationarySpeedThreshold
+        let offlineMovingThreshold = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
+        let offlinePauseGap = RideMotionThresholds.offlinePauseGapSeconds
+        let minStepDist = RideMotionThresholds.offlineMinimumMovementDistanceMeters
 
         for index in 1..<count {
             let prev = trackPoints[index - 1]
@@ -741,15 +743,15 @@ struct RideCropView: View {
             if dt.isFinite, dt > 0 {
                 let stepDist = max(0, distances[index] - distances[index - 1])
                 let segmentSpeed = stepDist / dt
-                if !(dt > 15.0 && segmentSpeed < 0.8) {
+                if !(dt > offlinePauseGap && segmentSpeed < offlineMovingThreshold) {
                     let prevSpeed = prev.speed.isFinite ? max(0, prev.speed) : 0
                     let currSpeed = curr.speed.isFinite ? max(0, curr.speed) : 0
-                    let hasMovementSpeed = currSpeed >= stationaryThreshold
-                        || prevSpeed >= stationaryThreshold
-                        || segmentSpeed >= stationaryThreshold
-                    let hasMeaningfulMovement = stepDist > 0.2
-                        || currSpeed >= stationaryThreshold
-                        || prevSpeed >= stationaryThreshold
+                    let hasMovementSpeed = currSpeed >= offlineMovingThreshold
+                        || prevSpeed >= offlineMovingThreshold
+                        || segmentSpeed >= offlineMovingThreshold
+                    let hasMeaningfulMovement = stepDist > minStepDist
+                        || currSpeed >= offlineMovingThreshold
+                        || prevSpeed >= offlineMovingThreshold
                     if hasMovementSpeed && hasMeaningfulMovement {
                         movingDelta = dt
                     }

@@ -10,6 +10,7 @@
 
 import CoreLocation
 import Foundation
+import SwiftData
 import Testing
 @testable import VeloPro
 
@@ -1421,5 +1422,112 @@ struct HealthKitRideImportTests {
                 trackPoints: payload.trackPoints
             ) == true
         )
+    }
+
+    @Test("HealthKitRideImportService 解除 100 条硬上限与写权限拦截，并保持 60 秒冷却与墓碑保护")
+    @MainActor
+    func importServiceRemoves100CapAndWriteGateWhilePreservingCooldownAndTombstones() async throws {
+        #expect(HealthKitRideImportService.defaultWorkoutFetchLimit == nil)
+
+        let schema = Schema([RideRecord.self])
+        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: [config])
+        let context = ModelContext(container)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "VeloProHKImportCap-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteName = "com.aaron.VeloPro.hkImportCapTest.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tombstoneStore = RideSyncTombstoneStore(userDefaults: defaults)
+        let trackStore = RideTrackFileStore(baseDirectoryURL: tempDir)
+
+        // 构造 125 条外部骑行记录（突破原 100 条硬上限），其中 2 条标记为墓碑删除
+        let baseDate = makeMorningStartDate()
+        var bundles: [HealthKitExternalWorkoutBundle] = []
+        var tombstonedUUIDs: [UUID] = []
+        for idx in 0..<125 {
+            let wid = UUID()
+            if idx == 5 || idx == 110 {
+                tombstonedUUIDs.append(wid)
+                tombstoneStore.addIgnoredHealthKitWorkoutUUID(wid)
+            }
+            let start = baseDate.addingTimeInterval(Double(-idx * 7200))
+            let end = start.addingTimeInterval(1800)
+            let snapshot = HealthKitExternalWorkoutSnapshot(
+                workoutUUID: wid,
+                sourceBundleIdentifier: "com.apple.Fitness",
+                startDate: start,
+                endDate: end,
+                duration: 1800,
+                totalDistanceMeters: 12_000,
+                activeCaloriesKcal: 260
+            )
+            bundles.append(
+                HealthKitExternalWorkoutBundle(
+                    snapshot: snapshot,
+                    loadLocations: { [] },
+                    loadHeartRateSamples: { [] }
+                )
+            )
+        }
+
+        let currentNow = Date(timeIntervalSince1970: 1_795_900_000)
+        let immutableBundles = bundles
+        let service = HealthKitRideImportService(
+            trackStore: trackStore,
+            tombstoneStore: tombstoneStore,
+            cooldownInterval: 60.0,
+            nowProvider: { currentNow },
+            healthDataAvailabilityCheck: { true },
+            workoutFetcher: { immutableBundles }
+        )
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+
+        // 1. 不依赖写权限 sharingAuthorized 即可执行导入，且 125 - 2(墓碑) = 123 条全部落库（突破 100 条上限）
+        let importedCount = await service.importNewRidesIfAuthorized(
+            modelContext: context,
+            settings: settings,
+            ignoreCooldown: false,
+            triggerBackgroundSync: false
+        )
+        #expect(importedCount == 123)
+
+        let stored = try context.fetch(FetchDescriptor<RideRecord>())
+        #expect(stored.count == 123)
+        for tomb in tombstonedUUIDs {
+            #expect(!stored.contains { $0.healthKitWorkoutUUID == tomb })
+        }
+
+        // 2. 60 秒冷却期内二次调用直接短路返回 0
+        let withinCooldown = await service.importNewRidesIfAuthorized(
+            modelContext: context,
+            settings: settings,
+            ignoreCooldown: false,
+            triggerBackgroundSync: false
+        )
+        #expect(withinCooldown == 0)
+
+        // 3. 空结果（模拟未授权读取时 HealthKit 静默返回空集）优雅返回 0 不报错
+        let emptyService = HealthKitRideImportService(
+            trackStore: trackStore,
+            tombstoneStore: tombstoneStore,
+            cooldownInterval: 0.0,
+            nowProvider: { currentNow },
+            healthDataAvailabilityCheck: { true },
+            workoutFetcher: { [] }
+        )
+        let emptyCount = await emptyService.importNewRidesIfAuthorized(
+            modelContext: context,
+            settings: settings,
+            ignoreCooldown: true,
+            triggerBackgroundSync: false
+        )
+        #expect(emptyCount == 0)
     }
 }
