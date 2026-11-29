@@ -1,0 +1,870 @@
+//
+//  RideAnalysisServiceTests.swift
+//  VeloProTests
+//
+//  覆盖骑行分析报告 v2 拉取、按用户分目录本地文件缓存严格隔离、切号不串读、
+//  v1 自动升级与旧版扁平缓存清理、裁剪后 rideUpdatedAt 变更失效、force=true 刷新、
+//  未同步记录自动先上传、后台静默预缓存去重与上限控制，以及各类服务端错误处理。
+//
+
+import Foundation
+import SwiftData
+import Synchronization
+import Testing
+@testable import VeloPro
+
+// MARK: - 独立 URLProtocol 测试桩（Swift 6.4 并发安全）
+
+private nonisolated final class AnalysisMockHTTPStore: @unchecked Sendable {
+    static let shared = AnalysisMockHTTPStore()
+
+    private let lock = NSLock()
+    private var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+    private var requests: [URLRequest] = []
+
+    func reset(handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) {
+        lock.lock()
+        self.handler = handler
+        self.requests.removeAll()
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        self.handler = nil
+        self.requests.removeAll()
+        lock.unlock()
+    }
+
+    func recordAndHandle(_ request: URLRequest) throws -> (HTTPURLResponse, Data) {
+        lock.lock()
+        requests.append(request)
+        let currentHandler = handler
+        lock.unlock()
+
+        guard let currentHandler else {
+            throw URLError(.badServerResponse)
+        }
+        return try currentHandler(request)
+    }
+
+    func recordedRequests() -> [URLRequest] {
+        lock.lock()
+        let snapshot = requests
+        lock.unlock()
+        return snapshot
+    }
+}
+
+private nonisolated final class AnalysisMockURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        do {
+            let (response, data) = try AnalysisMockHTTPStore.shared.recordAndHandle(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+// MARK: - 测试用隔离存储与依赖桩
+
+private actor AnalysisStubTrackStore: TrackFileStoreProtocol {
+    private var pointsByID: [UUID: [TrackPoint]] = [:]
+
+    nonisolated func relativePath(for rideID: UUID) -> String {
+        "VeloPro/Tracks/\(rideID.uuidString).json"
+    }
+
+    nonisolated func resolveFileURL(relativePath: String) throws -> URL {
+        URL(filePath: "/tmp/\(relativePath)")
+    }
+
+    func saveTrackPoints(_ points: [TrackPoint], for rideID: UUID) async throws -> String {
+        pointsByID[rideID] = points
+        return relativePath(for: rideID)
+    }
+
+    func loadTrackPoints(relativePath: String) async throws -> [TrackPoint] {
+        guard let matched = pointsByID.first(where: { self.relativePath(for: $0.key) == relativePath }) else {
+            throw TrackStorageError.fileNotFound(relativePath)
+        }
+        return matched.value
+    }
+
+    func deleteTrackFile(relativePath: String) async throws {
+        if let matched = pointsByID.first(where: { self.relativePath(for: $0.key) == relativePath }) {
+            pointsByID.removeValue(forKey: matched.key)
+        }
+    }
+}
+
+private nonisolated final class AnalysisStubIdentityStore: RideUserIdentityStoreProtocol, Sendable {
+    private let currentID: Mutex<String>
+
+    init(userID: String = "u_analysis0001") {
+        self.currentID = Mutex(userID)
+    }
+
+    var isNewlyProvisionedOnUpgrade: Bool { false }
+
+    func currentUserID() -> String {
+        currentID.withLock { $0 }
+    }
+
+    @discardableResult
+    func importUserID(_ rawUserID: String) -> Bool {
+        guard let valid = RideUserIdentityStore.normalizedValidUserID(from: rawUserID) else {
+            return false
+        }
+        currentID.withLock { $0 = valid }
+        return true
+    }
+
+    func markUpgradeMigrationCompleted() {}
+}
+
+private nonisolated final class AnalysisStubSyncService: RideSyncServiceProtocol, Sendable {
+    private struct State: Sendable {
+        var shouldSucceedUpload: Bool
+        var uploadedRideIDs: [UUID] = []
+    }
+
+    private let state: Mutex<State>
+
+    init(shouldSucceedUpload: Bool = true) {
+        self.state = Mutex(State(shouldSucceedUpload: shouldSucceedUpload))
+    }
+
+    var uploadedRideIDs: [UUID] {
+        state.withLock { $0.uploadedRideIDs }
+    }
+
+    func checkHealth(settings: RideSettings) async -> RideSyncHealthStatus { .healthy }
+
+    func uploadRide(_ payload: RideUploadPayload, settings: RideSettings) async throws -> RideSyncReceipt {
+        RideSyncReceipt(serverId: payload.id.uuidString, syncedAt: Date())
+    }
+
+    @MainActor
+    func upload(ride: RideRecord, trackPoints: [TrackPoint], settings: RideSettings) async -> Bool {
+        let shouldSucceed = state.withLock { current -> Bool in
+            current.uploadedRideIDs.append(ride.id)
+            return current.shouldSucceedUpload
+        }
+        if shouldSucceed {
+            ride.syncStatus = .synced
+            ride.serverId = ride.id.uuidString
+            ride.syncedAt = Date()
+        } else {
+            ride.syncStatus = .failed
+        }
+        return shouldSucceed
+    }
+
+    @MainActor
+    func syncAll(modelContext: ModelContext, settings: RideSettings) async throws -> RideSyncSummary {
+        RideSyncSummary(uploadedCount: 0, downloadedCount: 0, failedCount: 0)
+    }
+
+    @MainActor
+    func fetchTracksIfNeeded(for ride: RideRecord, settings: RideSettings) async throws -> [TrackPoint] {
+        []
+    }
+
+    func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool {
+        true
+    }
+
+    func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool {
+        true
+    }
+}
+
+// MARK: - 测试套件
+
+@Suite("骑行分析报告 v2 多用户隔离与预缓存测试", .serialized)
+struct RideAnalysisServiceTests {
+    private let baseSettings = RideSettings(
+        bikeType: .road,
+        maxHeartRate: 188,
+        restingHeartRate: 56,
+        serverBaseURL: "http://YOUR_SERVER_IP:8765/",
+        serverAPIKey: "test-analysis-key-2026",
+        enableAutoSync: true
+    )
+
+    private func makeTempDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "VeloProAnalysisTests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func makeService(
+        cacheDir: URL,
+        syncService: any RideSyncServiceProtocol = AnalysisStubSyncService(),
+        trackStore: any TrackFileStoreProtocol = AnalysisStubTrackStore(),
+        identityStore: any RideUserIdentityStoreProtocol = AnalysisStubIdentityStore()
+    ) -> RideAnalysisService {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AnalysisMockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        return RideAnalysisService(
+            session: session,
+            cacheStore: RideAnalysisCacheStore(baseDirectoryURL: cacheDir),
+            trackStore: trackStore,
+            syncService: syncService,
+            identityStore: identityStore
+        )
+    }
+
+    @MainActor
+    private func makeSampleRide(
+        id: UUID = UUID(),
+        startDate: Date? = nil,
+        updatedAt: Date = Date(timeIntervalSince1970: 1_795_500_000.42),
+        totalDistance: Double = 23_930,
+        movingTime: TimeInterval = 3_120,
+        syncStatus: RideSyncStatus = .synced
+    ) -> RideRecord {
+        let resolvedStart = startDate ?? updatedAt.addingTimeInterval(-3600)
+        return RideRecord(
+            id: id,
+            title: "下午环湖骑行",
+            startDate: resolvedStart,
+            endDate: updatedAt,
+            totalDistance: totalDistance,
+            movingTime: movingTime,
+            elapsedTime: movingTime + 220,
+            totalElevationGain: 120,
+            totalElevationLoss: 118,
+            averageMovingSpeed: 7.67,
+            maxSpeed: 10.8,
+            averageHeartRate: 148,
+            maxHeartRate: 171,
+            averagePower: 176,
+            maxPower: 312,
+            normalizedPowerWatts: 184,
+            activeCalories: 540,
+            heartRateZoneSeconds: ["Z1": 120, "Z2": 1800, "Z3": 900, "Z4": 300, "Z5": 0],
+            trackFileRelativePath: "VeloPro/Tracks/\(id.uuidString).json",
+            trackPointCount: 2,
+            syncStatus: syncStatus,
+            serverId: syncStatus == .synced ? id.uuidString : nil,
+            updatedAt: updatedAt,
+            syncedAt: syncStatus == .synced ? updatedAt : nil,
+            locationName: "无锡市滨湖区"
+        )
+    }
+
+    private func makeReportV3JSONData(
+        rideID: UUID,
+        userID: String = "u_analysis0001",
+        rideUpdatedAt: Date,
+        schemaVersion: Int = 3,
+        tag: String = "有氧耐力",
+        tagTone: String = "green",
+        summary: String = "这趟 23.93 公里均速 27.6 km/h，全程节奏拉得很顺，比近 30 天均距多跑出四成以上。心率主要落在有氧区间，后半程提速的同时心率几乎没飘，体能留有明显余量。",
+        highlights: [String] = [
+            "配速与路况：前半程 27.2 km/h、后半程提到 28.0 km/h，停顿占比只有 6.6%，平路巡航连贯度相当好，几乎没有被红绿灯打断节奏。",
+            "心肺与恢复：有氧与节奏区间占比超过八成，结束后 1 分钟心率回落 24 次/分，从 139 顺畅降到 108，属于恢复正常区间。",
+            "近期趋势：本次里程较近 30 天均值高出 42%，说明有氧底座正在稳步加厚，但近 7 天骑行负荷仍处在可控范围内。",
+        ],
+        advice: String = "正常补水拉伸即可，明天腿感轻松的话可以安排半小时低心率放松骑，下一次长距离可继续保持这种前稳后顺的分配方式。",
+        model: String = "glm-4.7-flash",
+        cached: Bool = false
+    ) throws -> Data {
+        let updatedISO = RideAnalysisReport.canonicalSecondStamp(rideUpdatedAt)
+        let generatedISO = RideAnalysisReport.canonicalSecondStamp(rideUpdatedAt.addingTimeInterval(30))
+        let payload: [String: Any] = [
+            "rideId": rideID.uuidString,
+            "userId": userID,
+            "schemaVersion": schemaVersion,
+            "tag": tag,
+            "tagTone": tagTone,
+            "summary": summary,
+            "highlights": highlights,
+            "advice": advice,
+            "visual": [
+                "intensity_breakdown": [
+                    "recovery": 8,
+                    "aerobic": 56,
+                    "tempo": 28,
+                    "anaerobic": 8,
+                ],
+                "pace_comparison": [
+                    "first_half_kmh": 27.2,
+                    "second_half_kmh": 28.0,
+                    "label": "后程更快",
+                ],
+                "quick_stats": [
+                    ["label": "负荷", "value": "适中", "tone": "green"],
+                    ["label": "节奏", "value": "后程更快", "tone": "green"],
+                    ["label": "对比", "value": "距离 +42%", "tone": "green"],
+                ],
+            ],
+            "rideUpdatedAt": updatedISO,
+            "generatedAt": generatedISO,
+            "model": model,
+            "cached": cached,
+        ]
+        return try JSONSerialization.data(withJSONObject: payload)
+    }
+
+    @Test("拉取 v3 报告、解析 3 条带小标题洞察并透传 recovery_drop_1m 等恢复参数，二次拉取直接命中按用户分目录缓存")
+    @MainActor
+    func fetchReportAndHitPerUserLocalCache() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let rideID = UUID()
+        let updatedAt = Date(timeIntervalSince1970: 1_795_500_123.789)
+        let ride = makeSampleRide(id: rideID, updatedAt: updatedAt, syncStatus: .synced)
+        let responseData = try makeReportV3JSONData(
+            rideID: rideID,
+            userID: "u_analysis0001",
+            rideUpdatedAt: updatedAt
+        )
+        let recovery = try #require(
+            PostWorkoutHeartRateRecovery.build(
+                endDate: ride.endDate,
+                rawSamples: [
+                    (ride.endDate.addingTimeInterval(5), 139),
+                    (ride.endDate.addingTimeInterval(60), 115),
+                    (ride.endDate.addingTimeInterval(175), 108),
+                ],
+                officialOneMinuteDropBpm: 24
+            )
+        )
+
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, responseData)
+        }
+
+        let service = makeService(cacheDir: tempDir)
+
+        let firstReport = try await service.fetchAnalysis(
+            for: ride,
+            settings: baseSettings,
+            forceRefresh: false,
+            postWorkoutRecovery: recovery
+        )
+        #expect(firstReport.rideID == rideID)
+        #expect(firstReport.userID == "u_analysis0001")
+        #expect(firstReport.schemaVersion == 3)
+        #expect(firstReport.tag == "有氧耐力")
+        #expect(firstReport.tagTone == .green)
+        #expect(firstReport.highlights.count == 3)
+        #expect(firstReport.parsedHighlights.map(\.title) == ["配速与路况", "心肺与恢复", "近期趋势"])
+        #expect(firstReport.parsedHighlights.allSatisfy { !$0.body.isEmpty })
+        #expect(firstReport.visual.intensityBreakdown?.total == 100)
+        #expect(firstReport.visual.quickStats.count == 3)
+
+        let firstRequests = AnalysisMockHTTPStore.shared.recordedRequests()
+        #expect(firstRequests.count == 1)
+        #expect(firstRequests[0].httpMethod == "GET")
+        #expect(firstRequests[0].url?.path.hasSuffix("/api/rides/\(rideID.uuidString)/analysis") == true)
+        let queryItems = URLComponents(url: firstRequests[0].url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let queryMap = Dictionary(uniqueKeysWithValues: queryItems.compactMap { item in
+            item.value.map { (item.name, $0) }
+        })
+        #expect(queryMap["force"] == "false")
+        #expect(queryMap["max_hr"] == "188")
+        #expect(queryMap["rest_hr"] == "56")
+        #expect(queryMap["bike_type"] == "road")
+        #expect(queryMap["recovery_drop_1m"] == "24")
+        #expect(queryMap["recovery_start_hr"] == "139")
+        #expect(queryMap["recovery_end_hr"] == "108")
+        #expect(firstRequests[0].value(forHTTPHeaderField: "X-API-Key") == baseSettings.serverAPIKey)
+        #expect(firstRequests[0].value(forHTTPHeaderField: "X-User-Id") == "u_analysis0001")
+
+        // 验证磁盘路径为 Reports/<user_id>/<ride_id>.json
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempDir)
+        let expectedFileURL = try cacheStore.fileURL(for: rideID, userID: "u_analysis0001")
+        #expect(expectedFileURL.path(percentEncoded: false).contains("VeloPro/Reports/u_analysis0001/\(rideID.uuidString).json"))
+        #expect(FileManager.default.fileExists(atPath: expectedFileURL.path(percentEncoded: false)))
+
+        // 0 延迟同步读取命中
+        let syncHit = service.cachedReportIfAvailable(for: ride)
+        #expect(syncHit == firstReport)
+
+        // 二次离线拉取直接命中本地缓存
+        AnalysisMockHTTPStore.shared.reset { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        let cachedReport = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
+        #expect(cachedReport == firstReport)
+        #expect(AnalysisMockHTTPStore.shared.recordedRequests().isEmpty)
+    }
+
+    @Test("多用户严格隔离：用户 A 与用户 B 同 rideID 分目录互不串读，切号不命中旧用户缓存")
+    @MainActor
+    func multiUserCacheIsolationAndIdentitySwitch() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let sharedRideID = UUID()
+        let updatedAt = Date(timeIntervalSince1970: 1_795_505_000)
+        let ride = makeSampleRide(id: sharedRideID, updatedAt: updatedAt, syncStatus: .synced)
+
+        let userA = "u_useralpha001"
+        let userB = "u_userbravo002"
+        let reportAData = try makeReportV3JSONData(
+            rideID: sharedRideID,
+            userID: userA,
+            rideUpdatedAt: updatedAt,
+            tag: "用户A有氧"
+        )
+        let reportBData = try makeReportV3JSONData(
+            rideID: sharedRideID,
+            userID: userB,
+            rideUpdatedAt: updatedAt,
+            tag: "用户B冲刺",
+            tagTone: "red"
+        )
+
+        let identityStore = AnalysisStubIdentityStore(userID: userA)
+        let service = makeService(cacheDir: tempDir, identityStore: identityStore)
+
+        // 1. 用户 A 拉取并落盘
+        AnalysisMockHTTPStore.shared.reset { request in
+            let headerUser = request.value(forHTTPHeaderField: "X-User-Id")
+            let data = headerUser == userB ? reportBData : reportAData
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, data)
+        }
+
+        let fetchedA = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
+        #expect(fetchedA.userID == userA)
+        #expect(fetchedA.tag == "用户A有氧")
+
+        // 2. 切换为用户 B：绝不能命中用户 A 的内存或磁盘缓存
+        #expect(identityStore.importUserID(userB))
+        #expect(service.cachedReportIfAvailable(for: ride) == nil)
+        #expect(await service.loadCachedReport(for: sharedRideID) == nil)
+
+        let fetchedB = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
+        #expect(fetchedB.userID == userB)
+        #expect(fetchedB.tag == "用户B冲刺")
+        #expect(fetchedB.tagTone == .red)
+
+        // 验证两个用户独立目录均存在且互不干扰
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempDir)
+        let fileA = try cacheStore.fileURL(for: sharedRideID, userID: userA)
+        let fileB = try cacheStore.fileURL(for: sharedRideID, userID: userB)
+        #expect(fileA != fileB)
+        #expect(FileManager.default.fileExists(atPath: fileA.path(percentEncoded: false)))
+        #expect(FileManager.default.fileExists(atPath: fileB.path(percentEncoded: false)))
+
+        // 3. 清理用户 B 的缓存，不应删除用户 A 的缓存
+        await service.clearCachedReports(forUserID: userB)
+        #expect(!FileManager.default.fileExists(atPath: fileB.path(percentEncoded: false)))
+        #expect(FileManager.default.fileExists(atPath: fileA.path(percentEncoded: false)))
+
+        // 4. 切回用户 A 仍可离线读取用户 A 自己的报告
+        #expect(identityStore.importUserID(userA))
+        let reloadedA = await service.loadCachedReport(for: sharedRideID)
+        #expect(reloadedA?.tag == "用户A有氧")
+        #expect(reloadedA?.userID == userA)
+    }
+
+    @Test("旧版 v2 报告自动淘汰升级 v3，且顺手清理旧版扁平路径缓存")
+    @MainActor
+    func autoUpgradesV1CacheAndCleansLegacyFlatFiles() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let rideID = UUID()
+        let userID = "u_legacyuser01"
+        let updatedAt = Date(timeIntervalSince1970: 1_795_508_000)
+        let ride = makeSampleRide(id: rideID, updatedAt: updatedAt, syncStatus: .synced)
+
+        // 构造旧版扁平文件 Reports/<ride_id>.json 与旧版 v2 用户文件
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempDir)
+        let reportsRoot = try cacheStore.reportsRootDirectoryURL()
+        let userDir = try cacheStore.userDirectoryURL(for: userID)
+        try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
+
+        let legacyFlatFile = reportsRoot.appending(path: "\(rideID.uuidString).json")
+        let legacyV2Data = try makeReportV3JSONData(
+            rideID: rideID,
+            userID: userID,
+            rideUpdatedAt: updatedAt,
+            schemaVersion: 2,
+            tag: "旧版v2标签"
+        )
+        try legacyV2Data.write(to: legacyFlatFile)
+
+        let userV2File = try cacheStore.fileURL(for: rideID, userID: userID)
+        try legacyV2Data.write(to: userV2File)
+
+        let v3Data = try makeReportV3JSONData(
+            rideID: rideID,
+            userID: userID,
+            rideUpdatedAt: updatedAt,
+            schemaVersion: 3,
+            tag: "新版轻松巡航",
+            tagTone: "blue"
+        )
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, v3Data)
+        }
+
+        let service = makeService(
+            cacheDir: tempDir,
+            identityStore: AnalysisStubIdentityStore(userID: userID)
+        )
+
+        // 旧版 v2 不应命中缓存，应自动拉取并升级为 v3，同时清理旧扁平文件
+        #expect(service.cachedReportIfAvailable(for: ride) == nil)
+        let upgraded = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
+        #expect(upgraded.schemaVersion == 3)
+        #expect(upgraded.tag == "新版轻松巡航")
+        #expect(AnalysisMockHTTPStore.shared.recordedRequests().count == 1)
+        #expect(!FileManager.default.fileExists(atPath: legacyFlatFile.path(percentEncoded: false)))
+    }
+
+    @Test("prefetchRecentReports 仅预缓存最近 5 条有效已同步骑行，且自动跳过已缓存与重复并发请求")
+    @MainActor
+    func prefetchCapsToFiveAndDeduplicates() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let userID = "u_prefetch0001"
+        let baseDate = Date(timeIntervalSince1970: 1_795_600_000)
+
+        // 构造 7 条有效已同步骑行 + 1 条未同步 + 1 条短测试骑行
+        var validRides: [RideRecord] = []
+        for idx in 0..<7 {
+            let start = baseDate.addingTimeInterval(TimeInterval(-idx * 7200))
+            validRides.append(
+                makeSampleRide(
+                    startDate: start,
+                    updatedAt: start.addingTimeInterval(3600),
+                    syncStatus: .synced
+                )
+            )
+        }
+        let unsyncedRide = makeSampleRide(
+            startDate: baseDate.addingTimeInterval(600),
+            updatedAt: baseDate.addingTimeInterval(1200),
+            syncStatus: .pendingUpload
+        )
+        let shortRide = makeSampleRide(
+            startDate: baseDate.addingTimeInterval(300),
+            updatedAt: baseDate.addingTimeInterval(310),
+            totalDistance: 20,
+            movingTime: 8,
+            syncStatus: .synced
+        )
+        let allRides = [unsyncedRide, shortRide] + validRides
+
+        // 预先把最新第 1 条落盘，验证预加载自动跳过它
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempDir)
+        let preCachedRide = validRides[0]
+        let preCachedReport = RideAnalysisReport(
+            rideID: preCachedRide.id,
+            userID: userID,
+            schemaVersion: 3,
+            tag: "已预缓存",
+            tagTone: .blue,
+            summary: "已经缓存过，不需要再拉一次。",
+            highlights: ["配速与路况：要点一。", "心肺与恢复：要点二。", "近期趋势：要点三。"],
+            advice: "保持轻松节奏即可。",
+            visual: RideAnalysisVisual(
+                intensityBreakdown: RideAnalysisIntensityBreakdown(recovery: 70, aerobic: 30, tempo: 0, anaerobic: 0),
+                paceComparison: nil,
+                quickStats: [
+                    RideAnalysisQuickStat(label: "负荷", value: "轻松", tone: .blue),
+                    RideAnalysisQuickStat(label: "节奏", value: "配速均匀", tone: .blue),
+                    RideAnalysisQuickStat(label: "对比", value: "停顿占比 5%", tone: .blue),
+                ]
+            ),
+            rideUpdatedAt: preCachedRide.updatedAt,
+            generatedAt: preCachedRide.updatedAt,
+            model: "glm-4.7-flash"
+        )
+        try await cacheStore.save(preCachedReport, for: userID)
+
+        let updatedAtByRideID = Dictionary(uniqueKeysWithValues: validRides.map { ($0.id.uuidString, $0.updatedAt) })
+        AnalysisMockHTTPStore.shared.reset { request in
+            let components = request.url!.pathComponents
+            // /api/rides/<uuid>/analysis
+            let rideIDStr = components.count >= 2 ? components[components.count - 2] : ""
+            let rideUUID = UUID(uuidString: rideIDStr) ?? UUID()
+            let updatedAt = updatedAtByRideID[rideUUID.uuidString] ?? baseDate
+            let data = try makeReportV3JSONData(
+                rideID: rideUUID,
+                userID: userID,
+                rideUpdatedAt: updatedAt,
+                tag: "静默预生成"
+            )
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, data)
+        }
+
+        let service = makeService(
+            cacheDir: tempDir,
+            identityStore: AnalysisStubIdentityStore(userID: userID)
+        )
+
+        // 并发发起两次 prefetchRecentReports，验证去重且最多只拉取前 5 条中未缓存的 4 条
+        let firstTask = Task { @MainActor in
+            await service.prefetchRecentReports(for: allRides, settings: baseSettings)
+        }
+        let secondTask = Task { @MainActor in
+            await service.prefetchRecentReports(for: allRides, settings: baseSettings)
+        }
+        await firstTask.value
+        await secondTask.value
+
+        let requests = AnalysisMockHTTPStore.shared.recordedRequests()
+        #expect(requests.count == 4)
+
+        // 前 5 条均应支持 0 延迟秒开，第 6、7 条与短测试、未同步记录不应被预拉取
+        for idx in 0..<5 {
+            #expect(service.cachedReportIfAvailable(for: validRides[idx]) != nil)
+        }
+        #expect(service.cachedReportIfAvailable(for: validRides[5]) == nil)
+        #expect(service.cachedReportIfAvailable(for: validRides[6]) == nil)
+        #expect(service.cachedReportIfAvailable(for: unsyncedRide) == nil)
+        #expect(service.cachedReportIfAvailable(for: shortRide) == nil)
+    }
+
+    @Test("路线裁剪后 rideUpdatedAt 变更时自动失效本地缓存并重新拉取")
+    @MainActor
+    func cacheInvalidatesWhenRideUpdatedAtChanges() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let rideID = UUID()
+        let initialUpdatedAt = Date(timeIntervalSince1970: 1_795_510_000)
+        let croppedUpdatedAt = initialUpdatedAt.addingTimeInterval(120)
+        let ride = makeSampleRide(id: rideID, updatedAt: initialUpdatedAt, syncStatus: .synced)
+
+        let v1Data = try makeReportV3JSONData(
+            rideID: rideID,
+            rideUpdatedAt: initialUpdatedAt,
+            tag: "裁剪前有氧"
+        )
+        let v2Data = try makeReportV3JSONData(
+            rideID: rideID,
+            rideUpdatedAt: croppedUpdatedAt,
+            tag: "裁剪后节奏"
+        )
+
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, v1Data)
+        }
+
+        let service = makeService(cacheDir: tempDir)
+        let reportInitial = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
+        #expect(reportInitial.tag == "裁剪前有氧")
+
+        ride.updatedAt = croppedUpdatedAt
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, v2Data)
+        }
+
+        let reportCropped = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
+        #expect(reportCropped.tag == "裁剪后节奏")
+        #expect(reportCropped.matches(rideUpdatedAt: croppedUpdatedAt))
+        #expect(AnalysisMockHTTPStore.shared.recordedRequests().count == 1)
+    }
+
+    @Test("force=true 绕过本地缓存强制刷新并覆盖写入最新缓存")
+    @MainActor
+    func forceRefreshBypassesCacheAndUpdatesDisk() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let rideID = UUID()
+        let updatedAt = Date(timeIntervalSince1970: 1_795_520_000)
+        let ride = makeSampleRide(id: rideID, updatedAt: updatedAt, syncStatus: .synced)
+
+        let initialData = try makeReportV3JSONData(rideID: rideID, rideUpdatedAt: updatedAt, tag: "初版标签")
+        let refreshedData = try makeReportV3JSONData(rideID: rideID, rideUpdatedAt: updatedAt, tag: "重算新版")
+
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, initialData)
+        }
+
+        let service = makeService(cacheDir: tempDir)
+        let initial = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
+        #expect(initial.tag == "初版标签")
+
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, refreshedData)
+        }
+
+        let refreshed = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: true)
+        #expect(refreshed.tag == "重算新版")
+        let requests = AnalysisMockHTTPStore.shared.recordedRequests()
+        #expect(requests.count == 1)
+        let queryItems = URLComponents(url: requests[0].url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(queryItems.first(where: { $0.name == "force" })?.value == "true")
+
+        let reloadedFromDisk = await service.loadCachedReport(for: rideID)
+        #expect(reloadedFromDisk?.tag == "重算新版")
+    }
+
+    @Test("尚未上传云端的有效记录在拉取分析前自动无感上传")
+    @MainActor
+    func autoUploadsPendingRideBeforeFetchingAnalysis() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let rideID = UUID()
+        let updatedAt = Date(timeIntervalSince1970: 1_795_530_000)
+        let ride = makeSampleRide(id: rideID, updatedAt: updatedAt, syncStatus: .pendingUpload)
+        let stubSync = AnalysisStubSyncService(shouldSucceedUpload: true)
+        let responseData = try makeReportV3JSONData(rideID: rideID, rideUpdatedAt: updatedAt)
+
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, responseData)
+        }
+
+        let service = makeService(cacheDir: tempDir, syncService: stubSync)
+        let report = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
+        #expect(report.rideID == rideID)
+        #expect(stubSync.uploadedRideIDs == [rideID])
+        #expect(ride.syncStatus == .synced)
+    }
+
+    @Test("正确映射 401/404/503/502 服务端错误与网络异常")
+    @MainActor
+    func mapsServerErrorsCleanly() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let cases: [(Int, RideAnalysisError)] = [
+            (401, .unauthorized),
+            (503, .serviceUnavailable),
+            (502, .upstreamFailure),
+            (500, .httpError(statusCode: 500)),
+        ]
+
+        let service = makeService(cacheDir: tempDir)
+        for (statusCode, expectedError) in cases {
+            let ride = makeSampleRide(syncStatus: .synced)
+            AnalysisMockHTTPStore.shared.reset { request in
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: statusCode,
+                    httpVersion: nil,
+                    headerFields: nil
+                )!
+                return (response, Data("{\"detail\":\"error\"}".utf8))
+            }
+
+            await #expect(throws: expectedError) {
+                _ = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
+            }
+        }
+
+        let failingSync = AnalysisStubSyncService(shouldSucceedUpload: false)
+        let serviceWithFailingSync = makeService(cacheDir: tempDir, syncService: failingSync)
+        let missingRide = makeSampleRide(syncStatus: .synced)
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 404,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (response, Data("{\"detail\":\"Ride not found\"}".utf8))
+        }
+        await #expect(throws: RideAnalysisError.rideNotFound) {
+            _ = try await serviceWithFailingSync.fetchAnalysis(for: missingRide, settings: baseSettings, forceRefresh: false)
+        }
+    }
+}

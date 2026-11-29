@@ -1,0 +1,595 @@
+//
+//  LiveRideState.swift
+//  VeloPro
+//
+
+import CoreLocation
+import Foundation
+import Observation
+import SwiftData
+
+/// 实时骑行状态机枚举。
+nonisolated enum RideState: String, Codable, Sendable, Equatable {
+    case idle
+    case riding
+    case autoPaused
+    case manualPaused
+    case finished
+
+    var displayName: String {
+        switch self {
+        case .idle: "待命"
+        case .riding: "骑行中"
+        case .autoPaused: "自动暂停"
+        case .manualPaused: "已暂停"
+        case .finished: "已结束"
+        }
+    }
+
+    /// 是否处于进行中的骑行会话（含自动/手动暂停）。
+    var isActiveSession: Bool {
+        switch self {
+        case .riding, .autoPaused, .manualPaused:
+            true
+        case .idle, .finished:
+            false
+        }
+    }
+}
+
+/// 实时码表界面可观察状态模型（主线程隔离）。
+@Observable
+final class LiveRideState {
+    var state: RideState = .idle
+    var rideID: UUID = UUID()
+    var startDate: Date?
+    var elapsedTime: TimeInterval = 0
+    var movingTime: TimeInterval = 0
+    var totalDistance: Double = 0
+
+    var currentSpeed: Double = 0
+    var averageMovingSpeed: Double = 0
+    var maxSpeed: Double = 0
+
+    var currentAltitude: Double = 0
+    var totalElevationGain: Double = 0
+    var totalElevationLoss: Double = 0
+    var currentGrade: Double = 0
+
+    var currentHeartRate: Int?
+    var averageHeartRate: Int?
+    var maxHeartRate: Int?
+    var heartRateZoneSeconds: [HeartRateZone: TimeInterval] = HeartRateZone.zeroDistribution
+    var heartRateSignalStatus: HeartRateSignalStatus = .noSignal
+    var heartRateSessionStatus: HeartRateSessionStatus = .idle
+
+    var currentPower: Double = 0
+    var averagePower: Double = 0
+    var maxPower: Double = 0
+
+    var activeCalories: Double = 0
+    var gpsHorizontalAccuracy: Double?
+    var trackPoints: [TrackPoint] = []
+
+    /// 重置为初始待命状态，准备下一次骑行。
+    func reset() {
+        state = .idle
+        rideID = UUID()
+        startDate = nil
+        elapsedTime = 0
+        movingTime = 0
+        totalDistance = 0
+        currentSpeed = 0
+        averageMovingSpeed = 0
+        maxSpeed = 0
+        currentAltitude = 0
+        totalElevationGain = 0
+        totalElevationLoss = 0
+        currentGrade = 0
+        currentHeartRate = nil
+        averageHeartRate = nil
+        maxHeartRate = nil
+        heartRateZoneSeconds = HeartRateZone.zeroDistribution
+        heartRateSignalStatus = .noSignal
+        heartRateSessionStatus = .idle
+        currentPower = 0
+        averagePower = 0
+        maxPower = 0
+        activeCalories = 0
+        gpsHorizontalAccuracy = nil
+        trackPoints = []
+    }
+}
+
+// MARK: - 云端同步传输对象（DTO）
+
+/// 用于未来异步上传至个人服务器的完整骑行载荷，以 `id` 作为幂等键。
+nonisolated struct RideUploadPayload: Codable, Sendable, Equatable {
+    let id: UUID
+    let title: String
+    let startDate: Date
+    let endDate: Date
+    let totalDistance: Double
+    let movingTime: TimeInterval
+    let elapsedTime: TimeInterval
+    let totalElevationGain: Double
+    let totalElevationLoss: Double
+    let averageMovingSpeed: Double
+    let maxSpeed: Double
+    let averageHeartRate: Int?
+    let maxHeartRate: Int?
+    let averagePower: Double?
+    let maxPower: Double?
+    let normalizedPowerWatts: Double?
+    let activeCalories: Double
+    let heartRateZoneSeconds: [String: TimeInterval]
+    let healthKitWorkoutUUID: UUID?
+    let updatedAt: Date
+    let trackPoints: [TrackPoint]
+    let locationName: String?
+
+    init(
+        id: UUID,
+        title: String,
+        startDate: Date,
+        endDate: Date,
+        totalDistance: Double,
+        movingTime: TimeInterval,
+        elapsedTime: TimeInterval,
+        totalElevationGain: Double,
+        totalElevationLoss: Double,
+        averageMovingSpeed: Double,
+        maxSpeed: Double,
+        averageHeartRate: Int?,
+        maxHeartRate: Int?,
+        averagePower: Double?,
+        maxPower: Double?,
+        normalizedPowerWatts: Double? = nil,
+        activeCalories: Double,
+        heartRateZoneSeconds: [String: TimeInterval],
+        healthKitWorkoutUUID: UUID? = nil,
+        updatedAt: Date,
+        trackPoints: [TrackPoint],
+        locationName: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.startDate = startDate
+        self.endDate = endDate
+        self.totalDistance = totalDistance
+        self.movingTime = movingTime
+        self.elapsedTime = elapsedTime
+        self.totalElevationGain = totalElevationGain
+        self.totalElevationLoss = totalElevationLoss
+        self.averageMovingSpeed = averageMovingSpeed
+        self.maxSpeed = maxSpeed
+        self.averageHeartRate = averageHeartRate
+        self.maxHeartRate = maxHeartRate
+        self.averagePower = averagePower
+        self.maxPower = maxPower
+        self.normalizedPowerWatts = normalizedPowerWatts
+        self.activeCalories = activeCalories
+        self.heartRateZoneSeconds = HeartRateZoneCodec.normalize(heartRateZoneSeconds)
+        self.healthKitWorkoutUUID = healthKitWorkoutUUID
+        self.updatedAt = updatedAt
+        self.trackPoints = trackPoints
+        self.locationName = locationName
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, startDate, endDate
+        case totalDistance, movingTime, elapsedTime
+        case totalElevationGain, totalElevationLoss
+        case averageMovingSpeed, maxSpeed
+        case averageHeartRate, maxHeartRate
+        case averagePower, maxPower, normalizedPowerWatts
+        case activeCalories, heartRateZoneSeconds
+        case healthKitWorkoutUUID, updatedAt, trackPoints, locationName
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        startDate = try container.decode(Date.self, forKey: .startDate)
+        endDate = try container.decode(Date.self, forKey: .endDate)
+        totalDistance = try container.decode(Double.self, forKey: .totalDistance)
+        movingTime = try container.decode(TimeInterval.self, forKey: .movingTime)
+        elapsedTime = try container.decode(TimeInterval.self, forKey: .elapsedTime)
+        totalElevationGain = try container.decode(Double.self, forKey: .totalElevationGain)
+        totalElevationLoss = try container.decodeIfPresent(Double.self, forKey: .totalElevationLoss) ?? 0
+        averageMovingSpeed = try container.decode(Double.self, forKey: .averageMovingSpeed)
+        maxSpeed = try container.decode(Double.self, forKey: .maxSpeed)
+        averageHeartRate = try container.decodeIfPresent(Int.self, forKey: .averageHeartRate)
+        maxHeartRate = try container.decodeIfPresent(Int.self, forKey: .maxHeartRate)
+        averagePower = try container.decodeIfPresent(Double.self, forKey: .averagePower)
+        maxPower = try container.decodeIfPresent(Double.self, forKey: .maxPower)
+        normalizedPowerWatts = try container.decodeIfPresent(Double.self, forKey: .normalizedPowerWatts)
+        activeCalories = try container.decodeIfPresent(Double.self, forKey: .activeCalories) ?? 0
+        heartRateZoneSeconds = HeartRateZoneCodec.decode(from: container, forKey: .heartRateZoneSeconds)
+        healthKitWorkoutUUID = try container.decodeIfPresent(UUID.self, forKey: .healthKitWorkoutUUID)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        trackPoints = try container.decodeIfPresent([TrackPoint].self, forKey: .trackPoints) ?? []
+        locationName = try container.decodeIfPresent(String.self, forKey: .locationName)
+    }
+}
+
+// MARK: - 传感器与业务服务协议边界
+
+/// 定位引擎采集的单点遥测样本。
+nonisolated struct LocationTelemetrySample: Sendable, Equatable {
+    let timestamp: Date
+    let latitude: Double
+    let longitude: Double
+    let gpsAltitude: Double
+    let horizontalAccuracy: Double
+    let verticalAccuracy: Double
+    let dopplerSpeed: Double
+    let speedAccuracy: Double
+
+    init(
+        timestamp: Date,
+        latitude: Double,
+        longitude: Double,
+        gpsAltitude: Double,
+        horizontalAccuracy: Double,
+        verticalAccuracy: Double = -1,
+        dopplerSpeed: Double,
+        speedAccuracy: Double = -1
+    ) {
+        self.timestamp = timestamp
+        self.latitude = latitude
+        self.longitude = longitude
+        self.gpsAltitude = gpsAltitude
+        self.horizontalAccuracy = horizontalAccuracy
+        self.verticalAccuracy = verticalAccuracy
+        self.dopplerSpeed = dopplerSpeed
+        self.speedAccuracy = speedAccuracy
+    }
+}
+
+/// 气压高度计采集的相对高度样本。
+nonisolated struct AltimeterSample: Sendable, Equatable {
+    let timestamp: Date
+    let relativeAltitude: Double
+    let pressureKPa: Double
+}
+
+/// HealthKit 心率体能会话可观测状态（避免底层会话启动失败或中断被静默吞掉）。
+nonisolated enum HeartRateSessionStatus: Sendable, Equatable {
+    case idle
+    case connecting
+    case active
+    case unavailable(String)
+}
+
+/// HealthKit 原始心率采样点（携带 UUID 与时间戳，供双通道去重与结算前终极补捞使用）。
+nonisolated struct HeartRateRawSample: Sendable, Equatable {
+    let uuid: UUID
+    let timestamp: Date
+    let bpm: Double
+    let sourceBundleIdentifier: String?
+
+    init(
+        uuid: UUID = UUID(),
+        timestamp: Date,
+        bpm: Double,
+        sourceBundleIdentifier: String? = nil
+    ) {
+        self.uuid = uuid
+        self.timestamp = timestamp
+        self.bpm = bpm
+        self.sourceBundleIdentifier = sourceBundleIdentifier
+    }
+}
+
+/// HealthKit 室外骑行会话采集的心率与活跃能量样本。
+nonisolated struct WorkoutMetricsSample: Sendable, Equatable {
+    let timestamp: Date
+    let heartRate: Int?
+    let activeCalories: Double?
+}
+
+/// 高精度定位服务协议（CoreLocation GPS + 北斗多星双频融合）。
+nonisolated protocol LocationTrackingServiceProtocol: Sendable {
+    func requestAuthorization() async -> Bool
+    func startTracking() async throws -> AsyncStream<LocationTelemetrySample>
+    func stopTracking() async
+}
+
+/// 气压计相对海拔服务协议（CMAltimeter）。
+nonisolated protocol AltimeterServiceProtocol: Sendable {
+    var isRelativeAltitudeAvailable: Bool { get }
+    func startUpdates() async throws -> AsyncStream<AltimeterSample>
+    func stopUpdates() async
+}
+
+/// HealthKit 室外骑行体能会话与心率/路线服务协议。
+nonisolated protocol HeartRateWorkoutServiceProtocol: Sendable {
+    func requestAuthorization() async throws -> Bool
+    func startOutdoorCyclingWorkout(startDate: Date) async throws -> AsyncStream<WorkoutMetricsSample>
+    func pauseWorkout() async throws
+    func resumeWorkout() async throws
+    func finishWorkout(endDate: Date, routeLocations: [CLLocation]) async throws -> UUID?
+    func discardWorkout() async
+
+    /// 查询当前心率体能会话连接状态（默认返回 `.idle`，保持现有测试替身向后兼容）。
+    func currentHeartRateSessionStatus() async -> HeartRateSessionStatus
+
+    /// 骑行中长时未收到心率信号时，尝试轻量刷新唤醒数据源与实时心率查询一次。
+    func refreshHeartRateCollectionIfStalled() async -> Bool
+
+    /// 查询指定时段内已写入 Apple 健康的心率样本（用于结算前 0 心率终极补捞）。
+    func fetchHeartRateSamples(from startDate: Date, to endDate: Date) async -> [HeartRateRawSample]
+}
+
+nonisolated extension HeartRateWorkoutServiceProtocol {
+    func currentHeartRateSessionStatus() async -> HeartRateSessionStatus {
+        .idle
+    }
+
+    func refreshHeartRateCollectionIfStalled() async -> Bool {
+        false
+    }
+
+    func fetchHeartRateSamples(from startDate: Date, to endDate: Date) async -> [HeartRateRawSample] {
+        []
+    }
+}
+
+/// 声音提示短指令（严格限制 2~4 字工具型提示）。
+nonisolated enum VoiceCue: Sendable, Equatable {
+    case rideStarted
+    case autoPaused
+    case autoResumed
+    case manualPaused
+    case rideFinished
+
+    var spokenText: String {
+        switch self {
+        case .rideStarted: "骑行开始"
+        case .autoPaused, .manualPaused: "已暂停"
+        case .autoResumed: "继续骑行"
+        case .rideFinished: "骑行结束"
+        }
+    }
+}
+
+/// 声音提示服务协议（支持提示音、自然人声与关闭模式）。
+nonisolated protocol VoiceAnnouncementServiceProtocol: Sendable {
+    func announce(_ cue: VoiceCue, mode: AudioCueMode) async
+}
+
+/// 标准 GPX 1.1 文件导出服务协议。
+nonisolated protocol GPXExportServiceProtocol: Sendable {
+    func generateGPXData(title: String, startDate: Date, trackPoints: [TrackPoint]) throws -> Data
+    func exportGPXFile(for payload: RideUploadPayload) async throws -> URL
+}
+
+/// 个人服务器同步成功回执。
+nonisolated struct RideSyncReceipt: Codable, Sendable, Equatable {
+    let serverId: String
+    let syncedAt: Date
+}
+
+/// 个人服务器连通性与鉴权测试结果。
+nonisolated enum RideSyncHealthStatus: Sendable, Equatable {
+    case healthy
+    case unauthorized
+    case unreachable
+
+    var displayMessage: String {
+        switch self {
+        case .healthy: "连接正常"
+        case .unauthorized: "密钥无效"
+        case .unreachable: "无法连接"
+        }
+    }
+}
+
+/// 云端同步错误类型。
+nonisolated enum RideSyncError: Error, Sendable, Equatable {
+    case invalidServerURL
+    case unauthorized
+    case httpError(statusCode: Int)
+    case invalidResponse
+    case networkError(String)
+}
+
+/// 双向同步汇总结果。
+nonisolated struct RideSyncSummary: Sendable, Equatable {
+    let uploadedCount: Int
+    let downloadedCount: Int
+    let failedCount: Int
+}
+
+/// 服务端返回的骑行汇总记录（不含轨迹切片）。
+nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
+    let id: UUID
+    let serverId: String
+    let title: String
+    let startDate: Date
+    let endDate: Date
+    let totalDistance: Double
+    let movingTime: TimeInterval
+    let elapsedTime: TimeInterval
+    let totalElevationGain: Double
+    let totalElevationLoss: Double
+    let averageMovingSpeed: Double
+    let maxSpeed: Double
+    let averageHeartRate: Int?
+    let maxHeartRate: Int?
+    let averagePower: Double?
+    let maxPower: Double?
+    let normalizedPowerWatts: Double?
+    let activeCalories: Double
+    let heartRateZoneSeconds: [String: TimeInterval]
+    let trackPointCount: Int
+    let healthKitWorkoutUUID: UUID?
+    let updatedAt: Date
+    let syncedAt: Date
+    let locationName: String?
+
+    init(
+        id: UUID,
+        serverId: String,
+        title: String,
+        startDate: Date,
+        endDate: Date,
+        totalDistance: Double,
+        movingTime: TimeInterval,
+        elapsedTime: TimeInterval,
+        totalElevationGain: Double,
+        totalElevationLoss: Double,
+        averageMovingSpeed: Double,
+        maxSpeed: Double,
+        averageHeartRate: Int?,
+        maxHeartRate: Int?,
+        averagePower: Double?,
+        maxPower: Double?,
+        normalizedPowerWatts: Double? = nil,
+        activeCalories: Double,
+        heartRateZoneSeconds: [String: TimeInterval],
+        trackPointCount: Int,
+        healthKitWorkoutUUID: UUID? = nil,
+        updatedAt: Date,
+        syncedAt: Date,
+        locationName: String? = nil
+    ) {
+        self.id = id
+        self.serverId = serverId
+        self.title = title
+        self.startDate = startDate
+        self.endDate = endDate
+        self.totalDistance = totalDistance
+        self.movingTime = movingTime
+        self.elapsedTime = elapsedTime
+        self.totalElevationGain = totalElevationGain
+        self.totalElevationLoss = totalElevationLoss
+        self.averageMovingSpeed = averageMovingSpeed
+        self.maxSpeed = maxSpeed
+        self.averageHeartRate = averageHeartRate
+        self.maxHeartRate = maxHeartRate
+        self.averagePower = averagePower
+        self.maxPower = maxPower
+        self.normalizedPowerWatts = normalizedPowerWatts
+        self.activeCalories = activeCalories
+        self.heartRateZoneSeconds = HeartRateZoneCodec.normalize(heartRateZoneSeconds)
+        self.trackPointCount = trackPointCount
+        self.healthKitWorkoutUUID = healthKitWorkoutUUID
+        self.updatedAt = updatedAt
+        self.syncedAt = syncedAt
+        self.locationName = locationName
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, serverId, title, startDate, endDate
+        case totalDistance, movingTime, elapsedTime
+        case totalElevationGain, totalElevationLoss
+        case averageMovingSpeed, maxSpeed
+        case averageHeartRate, maxHeartRate
+        case averagePower, maxPower, normalizedPowerWatts
+        case activeCalories, heartRateZoneSeconds
+        case trackPointCount, healthKitWorkoutUUID, updatedAt, syncedAt, locationName
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        serverId = try container.decode(String.self, forKey: .serverId)
+        title = try container.decode(String.self, forKey: .title)
+        startDate = try container.decode(Date.self, forKey: .startDate)
+        endDate = try container.decode(Date.self, forKey: .endDate)
+        totalDistance = try container.decode(Double.self, forKey: .totalDistance)
+        movingTime = try container.decode(TimeInterval.self, forKey: .movingTime)
+        elapsedTime = try container.decode(TimeInterval.self, forKey: .elapsedTime)
+        totalElevationGain = try container.decode(Double.self, forKey: .totalElevationGain)
+        totalElevationLoss = try container.decodeIfPresent(Double.self, forKey: .totalElevationLoss) ?? 0
+        averageMovingSpeed = try container.decode(Double.self, forKey: .averageMovingSpeed)
+        maxSpeed = try container.decode(Double.self, forKey: .maxSpeed)
+        averageHeartRate = try container.decodeIfPresent(Int.self, forKey: .averageHeartRate)
+        maxHeartRate = try container.decodeIfPresent(Int.self, forKey: .maxHeartRate)
+        averagePower = try container.decodeIfPresent(Double.self, forKey: .averagePower)
+        maxPower = try container.decodeIfPresent(Double.self, forKey: .maxPower)
+        normalizedPowerWatts = try container.decodeIfPresent(Double.self, forKey: .normalizedPowerWatts)
+        activeCalories = try container.decodeIfPresent(Double.self, forKey: .activeCalories) ?? 0
+        heartRateZoneSeconds = HeartRateZoneCodec.decode(from: container, forKey: .heartRateZoneSeconds)
+        trackPointCount = try container.decodeIfPresent(Int.self, forKey: .trackPointCount) ?? 0
+        healthKitWorkoutUUID = try container.decodeIfPresent(UUID.self, forKey: .healthKitWorkoutUUID)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        syncedAt = try container.decode(Date.self, forKey: .syncedAt)
+        locationName = try container.decodeIfPresent(String.self, forKey: .locationName)
+    }
+}
+
+/// 离线优先个人服务器云端同步服务协议。
+nonisolated protocol RideSyncServiceProtocol: Sendable {
+    func checkHealth(settings: RideSettings) async -> RideSyncHealthStatus
+    func uploadRide(_ payload: RideUploadPayload, settings: RideSettings) async throws -> RideSyncReceipt
+
+    @MainActor
+    func upload(ride: RideRecord, trackPoints: [TrackPoint], settings: RideSettings) async -> Bool
+
+    @MainActor
+    func syncAll(modelContext: ModelContext, settings: RideSettings) async throws -> RideSyncSummary
+
+    @MainActor
+    func syncAll(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        forceFullSync: Bool
+    ) async throws -> RideSyncSummary
+
+    @MainActor
+    func fetchTracksIfNeeded(for ride: RideRecord, settings: RideSettings) async throws -> [TrackPoint]
+
+    func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool
+    func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool
+    func syncUserProfile(settings: RideSettings) async -> Bool
+    func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings) async -> Bool
+    func clearRemoteIgnoredHealthKitWorkoutUUIDs(settings: RideSettings) async -> Bool
+    func clearRemoteUserData(settings: RideSettings) async throws
+    @MainActor
+    func clearRemoteUserData(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        resetLocalSyncStatus: Bool
+    ) async throws
+    func clearIncrementalSyncCursor()
+}
+
+extension RideSyncServiceProtocol {
+    @MainActor
+    func syncAll(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        forceFullSync: Bool
+    ) async throws -> RideSyncSummary {
+        try await syncAll(modelContext: modelContext, settings: settings)
+    }
+
+    nonisolated func syncUserProfile(settings: RideSettings) async -> Bool {
+        true
+    }
+
+    nonisolated func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings) async -> Bool {
+        true
+    }
+
+    nonisolated func clearRemoteIgnoredHealthKitWorkoutUUIDs(settings: RideSettings) async -> Bool {
+        true
+    }
+
+    nonisolated func clearRemoteUserData(settings: RideSettings) async throws {}
+
+    @MainActor
+    func clearRemoteUserData(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        resetLocalSyncStatus: Bool = true
+    ) async throws {
+        try await clearRemoteUserData(settings: settings)
+    }
+
+    nonisolated func clearIncrementalSyncCursor() {}
+}

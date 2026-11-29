@@ -1,0 +1,312 @@
+//
+//  RideCropProcessorTests.swift
+//  VeloProTests
+//
+//  验证骑行路线起终点裁剪与全指标重算纯逻辑引擎：
+//  - 裁掉开头静止段与结尾异常飙升段后，新起点距离归零且所有汇总指标严格自洽
+//  - 边界与异常索引保护（点数不足、startIndex >= endIndex、越界等安全报错不崩溃）
+//
+
+import Foundation
+import Testing
+@testable import VeloPro
+
+@Suite("骑行路线裁剪与全指标重算引擎")
+struct RideCropProcessorTests {
+    @Test("裁掉开头静止段与结尾异常段后，距离归零且全指标严格重算")
+    func cropsLeadingStationaryAndTrailingSpikeWithFullRecalculation() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        var settings = RideSettings.default
+        settings.maxHeartRate = 190
+        settings.restingHeartRate = 60
+
+        var points: [TrackPoint] = []
+
+        // 0...4：开头 5 秒静止段（速度 0，心率 95，功率 0，距离 0）
+        for sec in 0..<5 {
+            points.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.2300,
+                    longitude: 121.4700,
+                    altitude: 10.0,
+                    horizontalAccuracy: 5.0,
+                    speed: 0.0,
+                    heartRate: 95,
+                    estimatedPower: 0.0,
+                    grade: 0.0,
+                    distanceFromStart: 0.0
+                )
+            )
+        }
+
+        // 5...39：有效骑行段（35 秒，每秒 10 m/s = 36 km/h，爬升 10m -> 22m，心率 160，功率 250W）
+        var cumulativeDistance = 0.0
+        for sec in 5..<40 {
+            if sec > 5 {
+                cumulativeDistance += 10.0
+            }
+            let altitude = 10.0 + Double(sec - 5) * (12.0 / 34.0) // 从 10m 爬升到 22m（+12m）
+            let speed = (sec >= 20 && sec <= 23) ? 12.0 : 10.0
+            let power = (sec >= 20 && sec <= 23) ? 320.0 : 250.0
+            points.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.2300 + Double(sec - 4) * 0.0001,
+                    longitude: 121.4700,
+                    altitude: altitude,
+                    horizontalAccuracy: 4.0,
+                    speed: speed,
+                    heartRate: 160,
+                    estimatedPower: power,
+                    grade: 3.5,
+                    distanceFromStart: cumulativeDistance
+                )
+            )
+        }
+
+        // 40...42：结尾异常段（GPS 漂移飙升 33 m/s，心率 188，功率 950W）
+        for sec in 40..<43 {
+            cumulativeDistance += 33.0
+            points.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.2400 + Double(sec - 40) * 0.001,
+                    longitude: 121.4800,
+                    altitude: 50.0,
+                    horizontalAccuracy: 18.0,
+                    speed: 33.0,
+                    heartRate: 188,
+                    estimatedPower: 950.0,
+                    grade: 10.0,
+                    distanceFromStart: cumulativeDistance
+                )
+            )
+        }
+
+        // 裁剪保留索引 5...39（剔除开头静止 0...4 与结尾异常 40...42）
+        let result = try RideCropProcessor.crop(
+            trackPoints: points,
+            startIndex: 5,
+            endIndex: 39,
+            settings: settings,
+            originalActiveCalories: 20.0
+        )
+
+        #expect(result.trackPoints.count == 35)
+        #expect(result.trackPoints.first?.distanceFromStart == 0.0)
+        #expect(result.startDate == baseDate.addingTimeInterval(5))
+        #expect(result.endDate == baseDate.addingTimeInterval(39))
+        #expect(abs(result.elapsedTime - 34.0) < 0.001)
+        #expect(abs(result.totalDistance - 340.0) < 0.001)
+        #expect(abs(result.movingTime - 34.0) < 0.001)
+
+        // 移动均速严格等于 totalDistance / movingTime
+        let expectedAvgSpeed = result.totalDistance / result.movingTime
+        #expect(abs(result.averageMovingSpeed - expectedAvgSpeed) < 1e-9)
+
+        // 3 秒峰值极速应为保留段内 12.0 m/s（而非结尾被裁掉的 33.0 m/s）
+        #expect(abs(result.maxSpeed - 12.0) < 0.01)
+
+        // 滞回爬升：10m -> 22m（+12m），无下降
+        #expect(abs(result.totalElevationGain - 12.0) < 0.1)
+        #expect(result.totalElevationLoss == 0.0)
+
+        // 心率：保留段全程 160 bpm（最大心率非结尾的 188），HRR = (160-60)/(190-60) = 76.9% -> Z3
+        #expect(result.averageHeartRate == 160)
+        #expect(result.maxHeartRate == 160)
+        #expect((result.heartRateZoneSeconds["Z3"] ?? 0) > 30.0)
+        #expect((result.heartRateZoneSeconds["Z5"] ?? 0) == 0.0)
+
+        // 功率与标准化功率：不含结尾 950W 异常点
+        #expect((result.maxPower ?? 0) == 320.0)
+        #expect((result.averagePower ?? 0) > 250.0 && (result.averagePower ?? 0) < 270.0)
+        #expect((result.normalizedPowerWatts ?? 0) > 250.0 && (result.normalizedPowerWatts ?? 0) < 300.0)
+
+        // 活跃千卡按功比例严格小于原 20.0 kcal
+        #expect(result.activeCalories > 0 && result.activeCalories < 20.0)
+    }
+
+    @Test("边界与异常索引保护：点数不足或索引非法时安全报错不崩溃")
+    func protectsAgainstInvalidIndicesAndTooFewPoints() {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let settings = RideSettings.default
+
+        let singlePoint = [
+            TrackPoint(
+                timestamp: baseDate,
+                latitude: 31.23,
+                longitude: 121.47,
+                altitude: 10,
+                horizontalAccuracy: 5,
+                speed: 5
+            )
+        ]
+
+        #expect(throws: RideCropError.insufficientPoints) {
+            try RideCropProcessor.crop(
+                trackPoints: [],
+                startIndex: 0,
+                endIndex: 0,
+                settings: settings
+            )
+        }
+
+        #expect(throws: RideCropError.insufficientPoints) {
+            try RideCropProcessor.crop(
+                trackPoints: singlePoint,
+                startIndex: 0,
+                endIndex: 0,
+                settings: settings
+            )
+        }
+
+        let validPoints = (0..<5).map { idx in
+            TrackPoint(
+                timestamp: baseDate.addingTimeInterval(Double(idx)),
+                latitude: 31.23 + Double(idx) * 0.0001,
+                longitude: 121.47,
+                altitude: 10,
+                horizontalAccuracy: 5,
+                speed: 8.0,
+                distanceFromStart: Double(idx) * 8.0
+            )
+        }
+
+        // startIndex == endIndex
+        #expect(throws: RideCropError.invalidIndexRange) {
+            try RideCropProcessor.crop(
+                trackPoints: validPoints,
+                startIndex: 2,
+                endIndex: 2,
+                settings: settings
+            )
+        }
+
+        // startIndex > endIndex
+        #expect(throws: RideCropError.invalidIndexRange) {
+            try RideCropProcessor.crop(
+                trackPoints: validPoints,
+                startIndex: 3,
+                endIndex: 1,
+                settings: settings
+            )
+        }
+
+        // 负数或越界索引
+        #expect(throws: RideCropError.invalidIndexRange) {
+            try RideCropProcessor.crop(
+                trackPoints: validPoints,
+                startIndex: -1,
+                endIndex: 4,
+                settings: settings
+            )
+        }
+
+        #expect(throws: RideCropError.invalidIndexRange) {
+            try RideCropProcessor.crop(
+                trackPoints: validPoints,
+                startIndex: 0,
+                endIndex: 5,
+                settings: settings
+            )
+        }
+    }
+
+    @Test("刚好保留 2 个点且无心率无功率时正常重算")
+    func cropsMinimumTwoPointsWithoutHeartRateOrPower() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let points = (0..<4).map { idx in
+            TrackPoint(
+                timestamp: baseDate.addingTimeInterval(Double(idx * 2)),
+                latitude: 31.23 + Double(idx) * 0.0002,
+                longitude: 121.47,
+                altitude: 12.0,
+                horizontalAccuracy: 5.0,
+                speed: 6.0,
+                heartRate: nil,
+                estimatedPower: 0,
+                grade: 0,
+                distanceFromStart: Double(idx) * 12.0
+            )
+        }
+
+        let result = try RideCropProcessor.crop(
+            trackPoints: points,
+            startIndex: 1,
+            endIndex: 2,
+            settings: .default
+        )
+
+        #expect(result.trackPoints.count == 2)
+        #expect(result.trackPoints[0].distanceFromStart == 0.0)
+        #expect(abs(result.trackPoints[1].distanceFromStart - 12.0) < 0.001)
+        #expect(abs(result.totalDistance - 12.0) < 0.001)
+        #expect(abs(result.movingTime - 2.0) < 0.001)
+        #expect(abs(result.averageMovingSpeed - 6.0) < 0.001)
+        #expect(result.averageHeartRate == nil)
+        #expect(result.maxHeartRate == nil)
+        #expect(result.averagePower == nil)
+        #expect(result.maxPower == nil)
+        #expect(result.normalizedPowerWatts == nil)
+        #expect(result.activeCalories == 0.0)
+    }
+
+    @Test("稀疏 5 秒轨迹裁剪同时拦截速度/心率/功率/海拔单点极端毛刺，并严格保持全指标数学不变量")
+    func cropFiltersSinglePointSpikesAcrossAllFourMetricsOnSparseTrack() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let settings = RideSettings(maxHeartRate: 190, restingHeartRate: 60)
+
+        // 构造 20 个 5 秒稀疏点（每 5 秒前进 30m = 6.0 m/s，功率 160 W，心率 135 bpm，海拔 20 m）
+        // 在中间分别注入单点速度 23 m/s、功率 620 W、心率 195 bpm、海拔 85 m 孤立毛刺
+        var points: [TrackPoint] = []
+        for idx in 0..<20 {
+            let speed = (idx == 6) ? 23.0 : 6.0
+            let power = (idx == 9) ? 620.0 : 160.0
+            let hr = (idx == 12) ? 195 : 135
+            let alt = (idx == 15) ? 85.0 : 20.0
+            points.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(idx * 5)),
+                    latitude: 31.2300 + Double(idx) * 0.00027,
+                    longitude: 121.4700,
+                    altitude: alt,
+                    horizontalAccuracy: 5.0,
+                    speed: speed,
+                    heartRate: hr,
+                    estimatedPower: power,
+                    grade: 0.0,
+                    distanceFromStart: Double(idx) * 30.0
+                )
+            )
+        }
+
+        let result = try RideCropProcessor.crop(
+            trackPoints: points,
+            startIndex: 1,
+            endIndex: 18,
+            settings: settings
+        )
+
+        // 1. 速度：单点 23 m/s 被 3 点中值 + 3 秒窗口过滤，且 averageMovingSpeed <= maxSpeed
+        #expect(result.maxSpeed < 7.5)
+        #expect(result.averageMovingSpeed <= result.maxSpeed + 1e-6)
+
+        // 2. 功率：单点 620 W 被滤除，且 avgPower <= NP <= maxPower
+        let avgP = try #require(result.averagePower)
+        let np = try #require(result.normalizedPowerWatts)
+        let maxP = try #require(result.maxPower)
+        #expect(maxP < 200.0)
+        #expect(avgP <= np + 1e-6)
+        #expect(np <= maxP + 1e-6)
+
+        // 3. 心率：单点 195 bpm 被过滤，且 avgHR <= maxHR 且 Z5 == 0
+        #expect(result.maxHeartRate == 135)
+        #expect(result.averageHeartRate == 135)
+        #expect((result.heartRateZoneSeconds["Z5"] ?? 0) == 0)
+
+        // 4. 海拔：单点 85 m 毛刺不产生虚假 65 m 爬升
+        #expect(result.totalElevationGain < 2.0)
+        #expect(result.totalElevationLoss < 2.0)
+    }
+}

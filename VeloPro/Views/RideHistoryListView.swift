@@ -1,0 +1,738 @@
+//
+//  RideHistoryListView.swift
+//  VeloPro
+//
+//  “活动”Tab 温润纸白 / 哑光碳黑画报质感动态流：
+//  - 顶部《近 14 天骑行节奏微条》卡片（左侧近 14 天窄体粗黑主里程与全量累计，右侧 14 根骑行橙微条）
+//  - 温润石膏纸白 `#F4F3EE` / 哑光碳黑 `#0B0B0D` 画布承托 20pt 圆角纯白 / 石墨灰精工卡片
+//  - 已同步状态完全留白，仅在待同步或同步失败时于标题右侧显示极低调状态小点；支持下拉双向同步与左滑联动删除
+//
+
+import Foundation
+import SwiftData
+import SwiftUI
+
+private struct RideMonthSection: Identifiable {
+    let id: String
+    let title: String
+    let totalDistanceMeters: Double
+    let rides: [RideRecord]
+}
+
+private struct RideFeedFingerprintItem: Equatable {
+    let id: UUID
+    let startTimestamp: TimeInterval
+    let totalDistance: Double
+}
+
+/// 活动页派生数据记忆化缓存（非 `@Observable`，避免滚动、导航推入或状态切换时反复重算节奏条与月度分组）。
+@MainActor
+private final class RideHistoryDerivedCache {
+    private var lastFingerprint: [RideFeedFingerprintItem] = []
+    private var lastDayStart: Date?
+    private var cachedRhythmSummary: RideRhythmSummary?
+    private var cachedMonthSections: [RideMonthSection] = []
+
+    /// 非观察型已尝试逆地理编码集合，避免每行 `.task` 插入时触发整页 `List` 重绘。
+    var attemptedLocationRideIDs: Set<UUID> = []
+
+    func derivedData(for rides: [RideRecord]) -> (rhythmSummary: RideRhythmSummary, monthSections: [RideMonthSection]) {
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        var fingerprint: [RideFeedFingerprintItem] = []
+        fingerprint.reserveCapacity(rides.count)
+        for ride in rides {
+            fingerprint.append(
+                RideFeedFingerprintItem(
+                    id: ride.id,
+                    startTimestamp: ride.startDate.timeIntervalSinceReferenceDate,
+                    totalDistance: ride.totalDistance
+                )
+            )
+        }
+
+        if let cachedRhythmSummary,
+           lastDayStart == todayStart,
+           lastFingerprint == fingerprint {
+            return (cachedRhythmSummary, cachedMonthSections)
+        }
+
+        let summary = RideRhythmCalculator.summarize(
+            rides: rides,
+            referenceDate: todayStart,
+            calendar: calendar
+        )
+        let sections = buildMonthSections(for: rides, calendar: calendar)
+
+        lastFingerprint = fingerprint
+        lastDayStart = todayStart
+        cachedRhythmSummary = summary
+        cachedMonthSections = sections
+        return (summary, sections)
+    }
+
+    private func buildMonthSections(
+        for rides: [RideRecord],
+        calendar: Calendar
+    ) -> [RideMonthSection] {
+        var order: [String] = []
+        var grouped: [String: (title: String, distance: Double, rides: [RideRecord])] = [:]
+
+        for ride in rides {
+            let comps = calendar.dateComponents([.year, .month], from: ride.startDate)
+            let year = comps.year ?? 2026
+            let month = comps.month ?? 1
+            let key = String(format: "%04d-%02d", year, month)
+
+            if var entry = grouped[key] {
+                entry.distance += max(0, ride.totalDistance)
+                entry.rides.append(ride)
+                grouped[key] = entry
+            } else {
+                order.append(key)
+                grouped[key] = (
+                    title: "\(year)年\(month)月",
+                    distance: max(0, ride.totalDistance),
+                    rides: [ride]
+                )
+            }
+        }
+
+        return order.compactMap { key in
+            guard let entry = grouped[key] else { return nil }
+            return RideMonthSection(
+                id: key,
+                title: entry.title,
+                totalDistanceMeters: entry.distance,
+                rides: entry.rides
+            )
+        }
+    }
+}
+
+struct RideHistoryListView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Environment(RideSettingsStore.self) private var settingsStore
+    @Query(sort: \RideRecord.startDate, order: .reverse) private var rides: [RideRecord]
+
+    @Binding var navigationPath: [UUID]
+    let trackStore: any TrackFileStoreProtocol
+    let syncService: any RideSyncServiceProtocol
+    let locationResolver: any RideLocationResolving
+    let analysisService: any RideAnalysisServiceProtocol
+
+    @State private var syncBannerMessage: String?
+    @State private var isSettingsSheetPresented = false
+    @State private var derivedCache = RideHistoryDerivedCache()
+
+    init(
+        navigationPath: Binding<[UUID]> = .constant([]),
+        trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
+        syncService: any RideSyncServiceProtocol = RideSyncService.shared,
+        locationResolver: any RideLocationResolving = RideLocationResolver.shared,
+        analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared
+    ) {
+        self._navigationPath = navigationPath
+        self.trackStore = trackStore
+        self.syncService = syncService
+        self.locationResolver = locationResolver
+        self.analysisService = analysisService
+    }
+
+    private var prefetchTriggerKey: String {
+        let topKeys = rides.lazy
+            .filter { ride in
+                ride.syncStatus == .synced && !RideRecord.shouldExcludeFromCloudSync(
+                    totalDistance: ride.totalDistance,
+                    movingTime: ride.movingTime
+                )
+            }
+            .prefix(RideAnalysisService.maxPrefetchCount)
+            .map { "\($0.id.uuidString):\(Int($0.updatedAt.timeIntervalSince1970))" }
+            .joined(separator: ",")
+        return "\(analysisService.currentUserID())|\(settingsStore.settings.hasConfiguredServer)|\(topKeys)"
+    }
+
+    var body: some View {
+        Group {
+            if rides.isEmpty {
+                emptyStateScrollableView
+            } else {
+                rideFeedList
+            }
+        }
+        .background(VeloPalette.groupedBackground)
+        .navigationTitle("活动")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    isSettingsSheetPresented = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(VeloPalette.primaryText)
+                }
+                .tint(VeloPalette.primaryText)
+                .accessibilityLabel("打开设置")
+            }
+        }
+        .navigationDestination(for: UUID.self) { rideID in
+            if let ride = rides.first(where: { $0.id == rideID }) {
+                RideDetailView(
+                    ride: ride,
+                    trackStore: trackStore,
+                    syncService: syncService,
+                    locationResolver: locationResolver,
+                    analysisService: analysisService
+                )
+            }
+        }
+        .sheet(isPresented: $isSettingsSheetPresented) {
+            SettingsView(syncService: syncService)
+                .presentationBackground(VeloPalette.canvas)
+        }
+        .task(id: prefetchTriggerKey) {
+            let recentRides = Array(rides.prefix(12))
+            let settings = settingsStore.settings
+            let service = analysisService
+            await Task(priority: .utility) { @MainActor in
+                await service.prefetchRecentReports(for: recentRides, settings: settings)
+            }.value
+        }
+    }
+
+    // MARK: - 温润画布卡片动态流（统一 20pt 左右视觉基准线）
+
+    private var rideFeedList: some View {
+        let derived = derivedCache.derivedData(for: rides)
+        let summary = derived.rhythmSummary
+        let sections = derived.monthSections
+
+        return List {
+            if let syncBannerMessage {
+                syncStatusBanner(message: syncBannerMessage)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(VeloPalette.groupedBackground)
+                    .listRowSeparator(.hidden)
+            }
+
+            RideRhythmHeaderCard(summary: summary)
+                .padding(.horizontal, 20)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(VeloPalette.groupedBackground)
+                .listRowSeparator(.hidden)
+
+            ForEach(Array(sections.enumerated()), id: \.element.id) { sectionIndex, section in
+                monthSectionHeader(section)
+                    .padding(.horizontal, 20)
+                    .padding(.top, sectionIndex == 0 ? 12 : 20)
+                    .padding(.bottom, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(VeloPalette.groupedBackground)
+                    .listRowSeparator(.hidden)
+
+                ForEach(Array(section.rides.enumerated()), id: \.element.id) { rideIndex, ride in
+                    let isLastInSection = rideIndex == section.rides.count - 1
+                    let isLastOverall = sectionIndex == sections.count - 1 && isLastInSection
+
+                    Button {
+                        guard navigationPath.last != ride.id else { return }
+                        navigationPath.append(ride.id)
+                    } label: {
+                        rideFeedCard(ride)
+                            .padding(.horizontal, 20)
+                            .padding(.top, 6)
+                            .padding(.bottom, isLastOverall ? 20 : 6)
+                    }
+                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(VeloPalette.groupedBackground)
+                    .listRowSeparator(.hidden)
+                    .task(id: ride.id) {
+                        await resolveLocationIfNeeded(for: ride)
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            deleteRide(ride)
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(VeloPalette.groupedBackground)
+        .refreshable {
+            await performPullToRefreshSync()
+        }
+    }
+
+    // MARK: - 月度分组眉标
+
+    private func monthSectionHeader(_ section: RideMonthSection) -> some View {
+        let distanceText = RideMetricsFormatter.summaryDistanceKm(section.totalDistanceMeters)
+
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(section.title)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(VeloPalette.primaryText)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            Text("\(distanceText) km · \(section.rides.count) 次")
+                .font(.system(size: 12, weight: .regular))
+                .tracking(0.4)
+                .monospacedDigit()
+                .foregroundStyle(VeloPalette.secondaryText)
+                .lineLimit(1)
+        }
+    }
+
+    // MARK: - 单条活动 20pt 圆角精工卡片
+
+    private func rideFeedCard(_ ride: RideRecord) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // 标题行：20pt Bold 墨黑主标题 + 右侧仅待同步/失败时极低调状态小点
+            HStack(alignment: .center, spacing: 8) {
+                Text(ride.title)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .lineLimit(2)
+
+                Spacer(minLength: 8)
+
+                subtleSyncIndicator(for: ride.syncStatus)
+            }
+
+            // 副标题行：13pt 温润灰精简日期时间、地名与显著爬升（>= 30 m）
+            Text(metaLineText(for: ride))
+                .font(.system(size: 13, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(VeloPalette.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.top, 4)
+
+            // 核心数据三列等宽均分（距离 ｜ 平均速度 ｜ 移动时间）
+            feedMetricsRow(for: ride)
+                .padding(.top, 14)
+
+            // 卡片内齐平圆角路线缩略图（无有效轨迹时自动不占位，随 updatedAt 自动刷新）
+            if ride.trackPointCount >= 2 {
+                RideMiniRoutePreview(
+                    rideID: ride.id,
+                    updatedAt: ride.updatedAt,
+                    trackRelativePath: ride.trackFileRelativePath,
+                    trackPointCount: ride.trackPointCount,
+                    trackStore: trackStore,
+                    horizontalPadding: 0,
+                    cornerRadius: 14,
+                    height: 184
+                )
+                .padding(.top, 14)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .veloCardChrome(cornerRadius: 20)
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private func metaLineText(for ride: RideRecord) -> String {
+        let components = Calendar.current.dateComponents([.month, .day, .hour, .minute], from: ride.startDate)
+        let month = components.month ?? 1
+        let day = components.day ?? 1
+        let hour = components.hour ?? 0
+        let minute = components.minute ?? 0
+        var parts = [String(format: "%d月%d日 %02d:%02d", month, day, hour, minute)]
+
+        if let location = RideMetricsFormatter.cleanedLocationName(ride.locationName) {
+            parts.append(location)
+        }
+
+        if ride.totalElevationGain.isFinite, ride.totalElevationGain >= 30.0 {
+            parts.append("爬升 \(RideMetricsFormatter.elevationMeters(ride.totalElevationGain)) m")
+        }
+
+        return parts.joined(separator: " · ")
+    }
+
+    private func feedMetricsRow(for ride: RideRecord) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            feedMetricColumn(label: "距离") {
+                VeloMetricValueText(
+                    value: RideMetricsFormatter.distanceKm(ride.totalDistance),
+                    unit: "km"
+                )
+            }
+
+            feedMetricColumn(label: "平均速度") {
+                VeloMetricValueText(
+                    value: RideMetricsFormatter.speedKmh(ride.averageMovingSpeed),
+                    unit: "km/h"
+                )
+            }
+
+            feedMetricColumn(label: "移动时间") {
+                VeloMetricValueText(
+                    segments: RideMetricsFormatter.stravaFeedDurationSegments(ride.movingTime)
+                )
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func feedMetricColumn<ValueContent: View>(
+        label: String,
+        @ViewBuilder value: () -> ValueContent
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.system(size: 12, weight: .regular))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.secondaryText)
+                .lineLimit(1)
+
+            value()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 已同步与本地状态完全留白，仅在待同步或同步失败时于标题右侧显示极低调状态小点。
+    @ViewBuilder
+    private func subtleSyncIndicator(for status: RideSyncStatus) -> some View {
+        switch status {
+        case .pendingUpload:
+            Circle()
+                .fill(Color.secondary.opacity(0.45))
+                .frame(width: 6, height: 6)
+                .accessibilityLabel(status.displayName)
+        case .failed:
+            Circle()
+                .fill(VeloPalette.statusAmber)
+                .frame(width: 6, height: 6)
+                .accessibilityLabel(status.displayName)
+        case .synced, .localOnly:
+            EmptyView()
+        }
+    }
+
+    // MARK: - 极简空状态
+
+    private var emptyStateScrollableView: some View {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 12) {
+                    if let syncBannerMessage {
+                        syncStatusBanner(message: syncBannerMessage)
+                            .padding(.horizontal, 20)
+                            .padding(.top, 12)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    Image(systemName: "bicycle")
+                        .font(.system(size: 32, weight: .light))
+                        .foregroundStyle(VeloPalette.secondaryText)
+
+                    Text("暂无骑行活动")
+                        .font(.system(size: 15, weight: .medium))
+                        .tracking(0.6)
+                        .foregroundStyle(VeloPalette.secondaryText)
+
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: proxy.size.height)
+            }
+            .background(VeloPalette.groupedBackground)
+            .refreshable {
+                await performPullToRefreshSync()
+            }
+        }
+    }
+
+    private func syncStatusBanner(message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.icloud")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(VeloPalette.statusAmber)
+
+            Text(message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Spacer()
+
+            Button("关闭") {
+                syncBannerMessage = nil
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(VeloPalette.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // MARK: - 可见活动静默逆地理编码与持久化回写
+
+    private func resolveLocationIfNeeded(for ride: RideRecord) async {
+        let existing = ride.locationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard existing.isEmpty else { return }
+        guard ride.trackPointCount > 0 else { return }
+
+        let rideID = ride.id
+        guard !derivedCache.attemptedLocationRideIDs.contains(rideID) else { return }
+
+        // 快速滑动列表时让出 180ms 窗口，滚出屏幕的单元格自动取消，避免同步触发大轨迹 JSON 解码峰值
+        try? await Task.sleep(for: .milliseconds(180))
+        guard !Task.isCancelled else { return }
+        guard !derivedCache.attemptedLocationRideIDs.contains(rideID) else { return }
+        derivedCache.attemptedLocationRideIDs.insert(rideID)
+
+        let relativePath = ride.trackFileRelativePath
+        let store = trackStore
+        let origin = await Task.detached(priority: .background) { () -> (Double, Double)? in
+            guard let points = try? await store.loadTrackPoints(relativePath: relativePath),
+                  let first = points.first else {
+                return nil
+            }
+            return (first.latitude, first.longitude)
+        }.value
+
+        guard !Task.isCancelled, let (lat, lon) = origin else { return }
+
+        let resolved = await locationResolver.resolveLocationName(
+            latitude: lat,
+            longitude: lon
+        )
+        guard !Task.isCancelled,
+              let cleaned = resolved?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !cleaned.isEmpty else {
+            return
+        }
+
+        if (ride.locationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty {
+            ride.locationName = cleaned
+            try? modelContext.save()
+        }
+    }
+
+    // MARK: - 下拉双向同步与联动删除
+
+    private func performPullToRefreshSync() async {
+        let settings = settingsStore.settings
+        _ = await HealthKitRideImportService.shared.importNewRidesIfAuthorized(
+            modelContext: modelContext,
+            settings: settings,
+            ignoreCooldown: true,
+            triggerBackgroundSync: !settings.hasConfiguredServer,
+            onSettingsCalibrated: { updated in
+                settingsStore.settings = updated
+            }
+        )
+
+        guard settings.hasConfiguredServer else {
+            syncBannerMessage = nil
+            return
+        }
+
+        syncBannerMessage = nil
+        do {
+            let summary = try await syncService.syncAll(
+                modelContext: modelContext,
+                settings: settings
+            )
+            if summary.failedCount > 0 {
+                syncBannerMessage = "部分活动同步失败"
+            }
+            let recentRides = Array(rides.prefix(12))
+            let service = analysisService
+            Task(priority: .utility) { @MainActor in
+                await service.prefetchRecentReports(for: recentRides, settings: settings)
+            }
+        } catch RideSyncError.unauthorized {
+            syncBannerMessage = "同步失败：鉴权异常"
+        } catch {
+            syncBannerMessage = "同步失败：网络未连接"
+        }
+    }
+
+    private func deleteRide(_ ride: RideRecord) {
+        let rideID = ride.id
+        let relativePath = ride.trackFileRelativePath
+        let healthKitWorkoutUUID = ride.healthKitWorkoutUUID
+        let shouldDeleteRemotely = ride.syncStatus != .localOnly
+        let settings = settingsStore.settings
+        let tombstoneStore = RideSyncTombstoneStore.shared
+
+        if let healthKitWorkoutUUID {
+            tombstoneStore.addIgnoredHealthKitWorkoutUUID(healthKitWorkoutUUID)
+        }
+        if shouldDeleteRemotely, settings.hasConfiguredServer {
+            tombstoneStore.addPendingDeleteRideID(rideID)
+        }
+
+        navigationPath.removeAll { $0 == rideID }
+
+        modelContext.delete(ride)
+        try? modelContext.save()
+
+        let store = trackStore
+        let service = syncService
+        let analysis = analysisService
+        Task {
+            try? await store.deleteTrackFile(relativePath: relativePath)
+            await RideRouteSnapshotStore.shared.removeSnapshots(for: rideID)
+            await analysis.deleteCachedReport(for: rideID)
+
+            if shouldDeleteRemotely, settings.hasConfiguredServer {
+                let deleted = await service.deleteRemoteRide(rideID: rideID, settings: settings)
+                if deleted {
+                    tombstoneStore.removePendingDeleteRideID(rideID)
+                }
+            }
+
+            if let healthKitWorkoutUUID, settings.hasConfiguredServer {
+                _ = await service.reportIgnoredHealthKitWorkoutUUID(
+                    healthKitWorkoutUUID,
+                    settings: settings
+                )
+            }
+        }
+    }
+}
+
+// MARK: - 《近 14 天骑行节奏微条》封面主角卡片
+
+/// 置于“活动”页最顶部的极简高级节奏卡片：
+/// - 左侧展示近 14 天窄体粗黑总里程与全部历史累计摘要；
+/// - 右侧按自然日从 13 天前排到今天渲染 14 根骑行橙节奏微条（无骑行日为 4pt 淡灰圆点，有骑行日按峰值缩放 12pt~44pt）。
+struct RideRhythmHeaderCard: View {
+    let summary: RideRhythmSummary
+
+    private let barWidth: CGFloat = 4.5
+    private let barSpacing: CGFloat = 4.5
+    private let minBarHeight: CGFloat = 12.0
+    private let maxBarHeight: CGFloat = 44.0
+
+    private var recentDistanceText: String {
+        RideMetricsFormatter.summaryDistanceKm(summary.recent14DayDistanceMeters)
+    }
+
+    private var allTimeCaption: String {
+        let allTimeText = RideMetricsFormatter.summaryDistanceKm(summary.allTimeDistanceMeters)
+        return "\(summary.allTimeRideCount) 次骑行 · 累计 \(allTimeText) km"
+    }
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 14) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("近 14 天")
+                    .font(.system(size: 12, weight: .medium))
+                    .tracking(0.8)
+                    .foregroundStyle(VeloPalette.secondaryText)
+                    .lineLimit(1)
+
+                VeloMetricValueText(
+                    value: recentDistanceText,
+                    unit: "km",
+                    valueFontSize: 32,
+                    valueWeight: .bold,
+                    unitFontSize: 13,
+                    unitWeight: .medium,
+                    valueColor: VeloPalette.primaryText,
+                    unitColor: VeloPalette.secondaryText,
+                    unitSpacing: 3
+                )
+                .padding(.top, 4)
+
+                Text(allTimeCaption)
+                    .font(.system(size: 12, weight: .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(VeloPalette.secondaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                    .padding(.top, 5)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack(alignment: .bottom, spacing: barSpacing) {
+                    ForEach(summary.days) { bucket in
+                        rhythmColumn(for: bucket)
+                    }
+                }
+                .frame(height: maxBarHeight, alignment: .bottom)
+
+                Text("今")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(
+                        summary.hasRideToday
+                            ? VeloPalette.cyclingOrange.opacity(0.88)
+                            : VeloPalette.secondaryText.opacity(0.68)
+                    )
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .frame(minHeight: 100)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .veloCardChrome(cornerRadius: 20)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("近 14 天累计骑行 \(recentDistanceText) 公里，活跃 \(summary.recent14DayActiveDays) 天；全部 \(allTimeCaption)")
+    }
+
+    @ViewBuilder
+    private func rhythmColumn(for bucket: RideRhythmDayBucket) -> some View {
+        ZStack(alignment: .bottom) {
+            if bucket.hasActivity {
+                Capsule(style: .continuous)
+                    .fill(
+                        VeloPalette.cyclingOrange.opacity(
+                            bucket.isTodayHighlighted ? 1.0 : 0.80
+                        )
+                    )
+                    .frame(
+                        width: barWidth,
+                        height: bucket.barHeight(
+                            minHeight: minBarHeight,
+                            maxHeight: maxBarHeight
+                        )
+                    )
+            } else {
+                Circle()
+                    .fill(VeloPalette.rhythmInactiveDot)
+                    .frame(width: 4, height: 4)
+            }
+        }
+        .frame(width: barWidth, height: maxBarHeight, alignment: .bottom)
+    }
+}
+
+#Preview {
+    NavigationStack {
+        RideHistoryListView()
+    }
+    .environment(CyclingSessionManager())
+    .environment(RideSettingsStore())
+    .modelContainer(for: RideRecord.self, inMemory: true)
+}

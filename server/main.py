@@ -1,0 +1,6495 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import gzip
+import hashlib
+import hmac
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import threading
+import time
+import urllib.parse
+import uuid
+import xml.etree.ElementTree as ET
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Annotated, Any, Iterator
+from xml.sax.saxutils import escape as xml_escape
+
+import httpx
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger("velopro.server")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("VELOPRO_DATA_DIR", str(BASE_DIR / "data")))
+USERS_DIR = DATA_DIR / "users"
+DEFAULT_USER_ID = "default"
+USER_ID_PATTERN = re.compile(r"^u_[a-z0-9]{8,24}$")
+
+BACKUP_INTERVAL_SECONDS = 24 * 60 * 60
+BACKUP_RETENTION_DAYS = 7
+
+DEFAULT_LLM_API_BASE = "https://open.bigmodel.cn/api/paas/v4"
+DEFAULT_LLM_MODEL = "glm-4.7-flash"
+DEFAULT_LLM_FALLBACK_MODEL = "glm-4-flash-250414"
+LLM_REQUEST_TIMEOUT_SECONDS = 45.0
+REPORT_SCHEMA_VERSION = 3
+DEFAULT_MAX_HR = 190
+DEFAULT_REST_HR = 60
+MIN_VALID_REST_HR = 38
+MAX_VALID_REST_HR = 85
+FALLBACK_REST_HR = 65
+VALID_BIKE_TYPES = {"road", "gravel", "mountain", "commuter"}
+BIKE_TYPE_CN_MAP = {
+    "road": "公路车",
+    "gravel": "砾石车",
+    "mountain": "山地车",
+    "commuter": "通勤车",
+}
+MAX_BG_PREGEN_QUEUE_PER_USER = 5
+DEFAULT_LLM_MAX_CONCURRENCY = 2
+
+_backup_lock = threading.Lock()
+_user_lifecycle_lock = threading.Lock()
+_last_backup_at_by_user: dict[str, datetime] = {}
+
+
+@dataclass(frozen=True)
+class UserStoragePaths:
+    user_id: str
+    root_dir: Path
+    db_path: Path
+    tracks_dir: Path
+    backups_dir: Path
+
+
+def get_data_dir() -> Path:
+    return Path(os.environ.get("VELOPRO_DATA_DIR", str(DATA_DIR)))
+
+
+def get_users_dir() -> Path:
+    return get_data_dir() / "users"
+
+
+def validate_user_id(raw_user_id: str | None) -> str:
+    """Validate X-User-Id header against ^u_[a-z0-9]{8,24}$; fallback to 'default' when omitted."""
+    if raw_user_id is None:
+        return DEFAULT_USER_ID
+    cleaned = raw_user_id.strip()
+    if not cleaned:
+        return DEFAULT_USER_ID
+    if not USER_ID_PATTERN.fullmatch(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid X-User-Id format",
+        )
+    return cleaned
+
+
+def get_user_storage_paths(user_id: str) -> UserStoragePaths:
+    if user_id != DEFAULT_USER_ID and not USER_ID_PATTERN.fullmatch(user_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid X-User-Id format",
+        )
+    users_root = get_users_dir().resolve()
+    root_dir = (users_root / user_id).resolve()
+    if root_dir.parent != users_root:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid X-User-Id path",
+        )
+    return UserStoragePaths(
+        user_id=user_id,
+        root_dir=root_dir,
+        db_path=root_dir / "velopro.db",
+        tracks_dir=root_dir / "tracks",
+        backups_dir=root_dir / "backups",
+    )
+
+
+def resolve_user_id(
+    x_user_id: Annotated[str | None, Header(alias="X-User-Id")] = None,
+) -> str:
+    return validate_user_id(x_user_id)
+
+
+def format_iso8601_utc(dt: datetime) -> str:
+    """Format a datetime as UTC ISO-8601 without fractional seconds (Swift .iso8601 compatible)."""
+    if dt.tzinfo is None:
+        utc_dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        utc_dt = dt.astimezone(timezone.utc)
+    return utc_dt.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso8601_utc(raw: str) -> str:
+    """Parse an ISO-8601 timestamp string and normalize to UTC ISO-8601 without fractional seconds."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("Empty timestamp")
+    if cleaned.endswith("Z") or cleaned.endswith("z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(cleaned)
+    return format_iso8601_utc(parsed)
+
+
+def utc_now_iso() -> str:
+    return format_iso8601_utc(datetime.now(timezone.utc))
+
+
+def configure_sqlite_connection(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+
+
+def normalize_ride_id(raw_id: str | uuid.UUID) -> str:
+    try:
+        parsed = raw_id if isinstance(raw_id, uuid.UUID) else uuid.UUID(str(raw_id))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid ride_id UUID format",
+        ) from exc
+    return str(parsed).upper()
+
+
+def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
+    paths = get_user_storage_paths(user_id)
+    paths.root_dir.mkdir(parents=True, exist_ok=True)
+    paths.tracks_dir.mkdir(parents=True, exist_ok=True)
+    paths.backups_dir.mkdir(parents=True, exist_ok=True)
+
+    with sqlite3.connect(paths.db_path) as conn:
+        configure_sqlite_connection(conn)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS rides (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                total_distance REAL NOT NULL,
+                moving_time REAL NOT NULL,
+                elapsed_time REAL NOT NULL,
+                total_elevation_gain REAL NOT NULL,
+                total_elevation_loss REAL NOT NULL,
+                average_moving_speed REAL NOT NULL,
+                max_speed REAL NOT NULL,
+                average_heart_rate INTEGER,
+                max_heart_rate INTEGER,
+                average_power REAL,
+                max_power REAL,
+                active_calories REAL NOT NULL,
+                heart_rate_zone_seconds TEXT NOT NULL,
+                track_point_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                synced_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rides_start_date ON rides (start_date DESC);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rides_updated_at ON rides (updated_at);"
+        )
+
+        # 幂等表迁移：平滑补充新增字段，绝不破坏已有数据库
+        existing_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(rides);").fetchall()
+        }
+        if "normalized_power_watts" not in existing_columns:
+            conn.execute("ALTER TABLE rides ADD COLUMN normalized_power_watts REAL;")
+        if "healthkit_workout_uuid" not in existing_columns:
+            conn.execute("ALTER TABLE rides ADD COLUMN healthkit_workout_uuid TEXT;")
+        if "location_name" not in existing_columns:
+            conn.execute("ALTER TABLE rides ADD COLUMN location_name TEXT;")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ignored_healthkit_uuids (
+                uuid TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ride_ai_reports (
+                ride_id TEXT PRIMARY KEY,
+                ride_updated_at TEXT NOT NULL,
+                model TEXT NOT NULL,
+                report_json TEXT NOT NULL,
+                generated_at TEXT NOT NULL,
+                schema_version INTEGER NOT NULL DEFAULT 1
+            );
+            """
+        )
+        report_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(ride_ai_reports);").fetchall()
+        }
+        if "schema_version" not in report_columns:
+            conn.execute(
+                "ALTER TABLE ride_ai_reports ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1;"
+            )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                max_hr INTEGER,
+                rest_hr INTEGER,
+                bike_type TEXT,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.commit()
+    return paths
+
+
+@contextmanager
+def get_user_db(paths: UserStoragePaths) -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(paths.db_path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    configure_sqlite_connection(conn)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def cleanup_orphan_track_files(paths: UserStoragePaths) -> int:
+    """清理单用户 tracks/ 中无主孤儿 .json.gz 文件。"""
+    if not paths.tracks_dir.exists() or not paths.db_path.exists():
+        return 0
+    with get_user_db(paths) as conn:
+        rows = conn.execute("SELECT id FROM rides;").fetchall()
+    valid_ids = {row["id"] for row in rows}
+
+    removed_count = 0
+    suffix = ".json.gz"
+    for file_path in paths.tracks_dir.glob(f"*{suffix}"):
+        ride_id_stem = file_path.name[: -len(suffix)]
+        if ride_id_stem not in valid_ids:
+            file_path.unlink(missing_ok=True)
+            removed_count += 1
+
+    if removed_count > 0:
+        logger.info(
+            "Cleaned up %d orphan track file(s) for user %s",
+            removed_count,
+            paths.user_id,
+        )
+    return removed_count
+
+
+def _cleanup_old_backups(backups_dir: Path, now_utc: datetime) -> None:
+    if not backups_dir.exists():
+        return
+    cutoff_date = (now_utc - timedelta(days=BACKUP_RETENTION_DAYS)).date()
+    for backup_file in backups_dir.glob("velopro_*.db"):
+        stem = backup_file.stem
+        date_part = stem.removeprefix("velopro_")
+        try:
+            file_date = datetime.strptime(date_part, "%Y%m%d").date()
+        except ValueError:
+            file_date = datetime.fromtimestamp(backup_file.stat().st_mtime, tz=timezone.utc).date()
+        if file_date < cutoff_date:
+            backup_file.unlink(missing_ok=True)
+            logger.info("Removed expired backup file: %s", backup_file)
+
+
+def run_rolling_backup_if_needed(paths: UserStoragePaths, force: bool = False) -> Path | None:
+    """使用 sqlite3.Connection.backup() 对单用户库执行在线热备份，并清理超过 7 天的旧备份。"""
+    if not paths.db_path.exists():
+        return None
+
+    with _backup_lock:
+        now_utc = datetime.now(timezone.utc)
+        last_backup_at = _last_backup_at_by_user.get(paths.user_id)
+        if (
+            not force
+            and last_backup_at is not None
+            and (now_utc - last_backup_at).total_seconds() < BACKUP_INTERVAL_SECONDS
+        ):
+            return None
+
+        paths.backups_dir.mkdir(parents=True, exist_ok=True)
+        date_str = now_utc.strftime("%Y%m%d")
+        target_path = paths.backups_dir / f"velopro_{date_str}.db"
+        tmp_path = paths.backups_dir / f".velopro_{date_str}.{uuid.uuid4().hex}.tmp"
+
+        try:
+            with sqlite3.connect(paths.db_path, check_same_thread=False) as src_conn:
+                src_conn.execute("PRAGMA busy_timeout=5000;")
+                with sqlite3.connect(tmp_path, check_same_thread=False) as dst_conn:
+                    src_conn.backup(dst_conn)
+            os.replace(tmp_path, target_path)
+            _last_backup_at_by_user[paths.user_id] = now_utc
+            _cleanup_old_backups(paths.backups_dir, now_utc)
+            logger.info(
+                "Completed online SQLite hot backup for user %s: %s",
+                paths.user_id,
+                target_path.name,
+            )
+            return target_path
+        except Exception:
+            logger.exception("Failed to run online SQLite hot backup for user %s", paths.user_id)
+            return None
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+
+def verify_api_key(
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> None:
+    expected_key = os.environ.get("VELOPRO_API_KEY", "").strip()
+    if not expected_key or not x_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing API key",
+        )
+    if not hmac.compare_digest(x_api_key.strip(), expected_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing API key",
+        )
+
+
+def list_existing_user_ids() -> list[str]:
+    users_root = get_users_dir()
+    if not users_root.exists():
+        return []
+    user_ids: list[str] = []
+    for entry in sorted(users_root.iterdir(), key=lambda item: item.name):
+        if not entry.is_dir():
+            continue
+        if entry.name == DEFAULT_USER_ID or USER_ID_PATTERN.fullmatch(entry.name):
+            user_ids.append(entry.name)
+    return user_ids
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    get_data_dir().mkdir(parents=True, exist_ok=True)
+    get_users_dir().mkdir(parents=True, exist_ok=True)
+    ensure_admin_meta_db()
+
+    # 保留根目录原有 data/velopro.db 与 data/tracks/ 作为安全存档，仅维护 users/<user_id>/ 隔离库
+    for user_id in list_existing_user_ids():
+        try:
+            paths = ensure_user_storage_ready(user_id)
+            cleanup_orphan_track_files(paths)
+            run_rolling_backup_if_needed(paths, force=True)
+        except Exception:
+            logger.exception("Failed startup maintenance for user %s", user_id)
+
+    api_key = os.environ.get("VELOPRO_API_KEY", "").strip()
+    if not api_key:
+        logger.warning(
+            "VELOPRO_API_KEY is NOT set! All /api/* endpoints will reject requests with 401 until VELOPRO_API_KEY is configured."
+        )
+    else:
+        logger.info("VeloPro multi-user sync server initialized. Users directory: %s", get_users_dir())
+
+    await _analysis_scheduler.start(asyncio.get_running_loop())
+    try:
+        yield
+    finally:
+        await _analysis_scheduler.stop()
+
+
+app = FastAPI(
+    title="VeloPro Sync Server",
+    version="3.0.0",
+    lifespan=lifespan,
+)
+
+
+# MARK: - Pydantic Schemas (Aligned with iOS RideUploadPayload & TrackPoint)
+
+
+class TrackPointModel(BaseModel):
+    timestamp: datetime
+    latitude: float
+    longitude: float
+    altitude: float
+    horizontalAccuracy: float
+    speed: float
+    heartRate: int | None = None
+    estimatedPower: float = 0.0
+    grade: float = 0.0
+    distanceFromStart: float = 0.0
+
+
+def normalize_hr_zone_seconds(raw: Any) -> dict[str, float]:
+    """Normalize heart rate zone durations into canonical Z1..Z5 dict."""
+    canonical = {f"Z{i}": 0.0 for i in range(1, 6)}
+    key_map = {
+        "Z1": "Z1", "1": "Z1",
+        "Z2": "Z2", "2": "Z2",
+        "Z3": "Z3", "3": "Z3",
+        "Z4": "Z4", "4": "Z4",
+        "Z5": "Z5", "5": "Z5",
+    }
+
+    def add_entry(k: Any, v: Any) -> None:
+        mapped = key_map.get(str(k).strip().upper())
+        if mapped is None:
+            return
+        try:
+            num = float(v)
+        except (TypeError, ValueError):
+            return
+        if num == num and num > 0:  # not NaN and positive
+            canonical[mapped] += num
+
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            add_entry(k, v)
+    elif isinstance(raw, list):
+        for idx in range(0, len(raw) - 1, 2):
+            add_entry(raw[idx], raw[idx + 1])
+
+    return canonical
+
+
+class RideUploadPayloadModel(BaseModel):
+    id: uuid.UUID
+    title: str
+    startDate: datetime
+    endDate: datetime
+    totalDistance: float
+    movingTime: float
+    elapsedTime: float
+    totalElevationGain: float
+    totalElevationLoss: float = 0.0
+    averageMovingSpeed: float
+    maxSpeed: float
+    averageHeartRate: int | None = None
+    maxHeartRate: int | None = None
+    averagePower: float | None = None
+    maxPower: float | None = None
+    normalizedPowerWatts: float | None = None
+    activeCalories: float = 0.0
+    heartRateZoneSeconds: dict[str, float] | list[Any] | None = Field(default_factory=dict)
+    healthKitWorkoutUUID: uuid.UUID | None = None
+    updatedAt: datetime
+    trackPoints: list[TrackPointModel] = Field(default_factory=list)
+    locationName: str | None = None
+
+
+class RideUploadResponse(BaseModel):
+    serverId: str
+    syncedAt: str
+
+
+class RideSummaryResponse(BaseModel):
+    id: str
+    serverId: str
+    title: str
+    startDate: str
+    endDate: str
+    totalDistance: float
+    movingTime: float
+    elapsedTime: float
+    totalElevationGain: float
+    totalElevationLoss: float
+    averageMovingSpeed: float
+    maxSpeed: float
+    averageHeartRate: int | None = None
+    maxHeartRate: int | None = None
+    averagePower: float | None = None
+    maxPower: float | None = None
+    normalizedPowerWatts: float | None = None
+    activeCalories: float
+    heartRateZoneSeconds: dict[str, float]
+    trackPointCount: int
+    healthKitWorkoutUUID: str | None = None
+    updatedAt: str
+    syncedAt: str
+    locationName: str | None = None
+
+
+class RideTitleUpdateRequest(BaseModel):
+    title: str
+    updatedAt: datetime | None = None
+
+
+class IgnoredHealthKitRequest(BaseModel):
+    uuids: list[str] = Field(default_factory=list)
+    uuid: str | None = None
+
+
+class IgnoredHealthKitListResponse(BaseModel):
+    uuids: list[str]
+
+
+class IntensityBreakdownModel(BaseModel):
+    recovery: int
+    aerobic: int
+    tempo: int
+    anaerobic: int
+
+
+class PaceComparisonModel(BaseModel):
+    first_half_kmh: float
+    second_half_kmh: float
+    label: str
+
+
+class QuickStatModel(BaseModel):
+    label: str
+    value: str
+    tone: str
+
+
+class RideAnalysisVisualModel(BaseModel):
+    intensity_breakdown: IntensityBreakdownModel | None = None
+    pace_comparison: PaceComparisonModel | None = None
+    quick_stats: list[QuickStatModel]
+
+
+class RideAnalysisReportResponse(BaseModel):
+    rideId: str
+    userId: str
+    schemaVersion: int = REPORT_SCHEMA_VERSION
+    tag: str
+    tagTone: str
+    summary: str
+    highlights: list[str]
+    advice: str
+    visual: RideAnalysisVisualModel
+    rideUpdatedAt: str
+    generatedAt: str
+    model: str
+    cached: bool = False
+
+
+def row_to_summary(row: sqlite3.Row) -> RideSummaryResponse:
+    zone_raw = row["heart_rate_zone_seconds"]
+    try:
+        parsed_zone = json.loads(zone_raw) if zone_raw else {}
+    except json.JSONDecodeError:
+        parsed_zone = {}
+    zone_dict = normalize_hr_zone_seconds(parsed_zone)
+
+    ride_id = row["id"]
+    location_name = row["location_name"] if "location_name" in row.keys() else None
+    return RideSummaryResponse(
+        id=ride_id,
+        serverId=ride_id,
+        title=row["title"],
+        startDate=row["start_date"],
+        endDate=row["end_date"],
+        totalDistance=row["total_distance"],
+        movingTime=row["moving_time"],
+        elapsedTime=row["elapsed_time"],
+        totalElevationGain=row["total_elevation_gain"],
+        totalElevationLoss=row["total_elevation_loss"],
+        averageMovingSpeed=row["average_moving_speed"],
+        maxSpeed=row["max_speed"],
+        averageHeartRate=row["average_heart_rate"],
+        maxHeartRate=row["max_heart_rate"],
+        averagePower=row["average_power"],
+        maxPower=row["max_power"],
+        normalizedPowerWatts=row["normalized_power_watts"],
+        activeCalories=row["active_calories"],
+        heartRateZoneSeconds=zone_dict,
+        trackPointCount=row["track_point_count"],
+        healthKitWorkoutUUID=row["healthkit_workout_uuid"],
+        updatedAt=row["updated_at"],
+        syncedAt=row["synced_at"],
+        locationName=location_name,
+    )
+
+
+def track_file_path(paths: UserStoragePaths, ride_id: str) -> Path:
+    return paths.tracks_dir / f"{ride_id}.json.gz"
+
+
+def write_tracks_gzip_atomic(
+    paths: UserStoragePaths,
+    ride_id: str,
+    points: list[TrackPointModel],
+) -> None:
+    paths.tracks_dir.mkdir(parents=True, exist_ok=True)
+    serialized_points: list[dict[str, Any]] = []
+    for pt in points:
+        serialized_points.append(
+            {
+                "timestamp": format_iso8601_utc(pt.timestamp),
+                "latitude": round(pt.latitude, 6),
+                "longitude": round(pt.longitude, 6),
+                "altitude": round(pt.altitude, 1),
+                "horizontalAccuracy": round(pt.horizontalAccuracy, 1),
+                "speed": round(pt.speed, 2),
+                "heartRate": pt.heartRate,
+                "estimatedPower": round(pt.estimatedPower, 2),
+                "grade": round(pt.grade, 2),
+                "distanceFromStart": round(pt.distanceFromStart, 1),
+            }
+        )
+
+    raw_bytes = json.dumps(serialized_points, separators=(",", ":")).encode("utf-8")
+    compressed = gzip.compress(raw_bytes, compresslevel=6)
+
+    target = track_file_path(paths, ride_id)
+    tmp_path = paths.tracks_dir / f".{ride_id}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_bytes(compressed)
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+# MARK: - API Routes
+
+
+@app.get("/api/health", dependencies=[Depends(verify_api_key)])
+def health_check(
+    x_user_id: Annotated[str | None, Header(alias="X-User-Id")] = None,
+) -> dict[str, str]:
+    if x_user_id is not None and x_user_id.strip():
+        user_id = validate_user_id(x_user_id)
+        ensure_user_storage_ready(user_id)
+    return {"status": "ok"}
+
+
+@app.post(
+    "/api/rides",
+    response_model=RideUploadResponse,
+    dependencies=[Depends(verify_api_key)],
+)
+def upsert_ride(
+    payload: RideUploadPayloadModel,
+    user_id: Annotated[str, Depends(resolve_user_id)],
+) -> RideUploadResponse:
+    paths = ensure_user_storage_ready(user_id)
+    ride_id = normalize_ride_id(payload.id)
+    synced_at = utc_now_iso()
+    start_date_str = format_iso8601_utc(payload.startDate)
+    end_date_str = format_iso8601_utc(payload.endDate)
+    updated_at_str = format_iso8601_utc(payload.updatedAt)
+    zones_json = json.dumps(normalize_hr_zone_seconds(payload.heartRateZoneSeconds), ensure_ascii=False)
+    track_count = len(payload.trackPoints)
+    hk_uuid_str = (
+        normalize_ride_id(payload.healthKitWorkoutUUID)
+        if payload.healthKitWorkoutUUID is not None
+        else None
+    )
+
+    write_tracks_gzip_atomic(paths, ride_id, payload.trackPoints)
+
+    with get_user_db(paths) as conn:
+        conn.execute(
+            """
+            INSERT INTO rides (
+                id, title, start_date, end_date,
+                total_distance, moving_time, elapsed_time,
+                total_elevation_gain, total_elevation_loss,
+                average_moving_speed, max_speed,
+                average_heart_rate, max_heart_rate,
+                average_power, max_power, normalized_power_watts,
+                active_calories, heart_rate_zone_seconds,
+                track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                start_date = excluded.start_date,
+                end_date = excluded.end_date,
+                total_distance = excluded.total_distance,
+                moving_time = excluded.moving_time,
+                elapsed_time = excluded.elapsed_time,
+                total_elevation_gain = excluded.total_elevation_gain,
+                total_elevation_loss = excluded.total_elevation_loss,
+                average_moving_speed = excluded.average_moving_speed,
+                max_speed = excluded.max_speed,
+                average_heart_rate = excluded.average_heart_rate,
+                max_heart_rate = excluded.max_heart_rate,
+                average_power = excluded.average_power,
+                max_power = excluded.max_power,
+                normalized_power_watts = excluded.normalized_power_watts,
+                active_calories = excluded.active_calories,
+                heart_rate_zone_seconds = excluded.heart_rate_zone_seconds,
+                track_point_count = excluded.track_point_count,
+                healthkit_workout_uuid = COALESCE(excluded.healthkit_workout_uuid, rides.healthkit_workout_uuid),
+                location_name = COALESCE(excluded.location_name, rides.location_name),
+                updated_at = excluded.updated_at,
+                synced_at = excluded.synced_at;
+            """,
+            (
+                ride_id,
+                payload.title,
+                start_date_str,
+                end_date_str,
+                payload.totalDistance,
+                payload.movingTime,
+                payload.elapsedTime,
+                payload.totalElevationGain,
+                payload.totalElevationLoss,
+                payload.averageMovingSpeed,
+                payload.maxSpeed,
+                payload.averageHeartRate,
+                payload.maxHeartRate,
+                payload.averagePower,
+                payload.maxPower,
+                payload.normalizedPowerWatts,
+                payload.activeCalories,
+                zones_json,
+                track_count,
+                hk_uuid_str,
+                payload.locationName,
+                updated_at_str,
+                synced_at,
+            ),
+        )
+        conn.commit()
+        cached_report_row = conn.execute(
+            """
+            SELECT ride_updated_at, schema_version
+            FROM ride_ai_reports
+            WHERE ride_id = ?;
+            """,
+            (ride_id,),
+        ).fetchone()
+
+    run_rolling_backup_if_needed(paths)
+
+    is_short_test_ride = payload.totalDistance < 50.0 and payload.movingTime < 15.0
+    has_fresh_v2_report = (
+        cached_report_row is not None
+        and int(cached_report_row["schema_version"] or 1) == REPORT_SCHEMA_VERSION
+        and str(cached_report_row["ride_updated_at"]) == updated_at_str
+    )
+    if not is_short_test_ride and not has_fresh_v2_report and get_llm_api_key():
+        _analysis_scheduler.enqueue_background_threadsafe(user_id, ride_id)
+
+    return RideUploadResponse(serverId=ride_id, syncedAt=synced_at)
+
+
+@app.get(
+    "/api/rides",
+    response_model=list[RideSummaryResponse],
+    dependencies=[Depends(verify_api_key)],
+)
+def list_rides(
+    user_id: Annotated[str, Depends(resolve_user_id)],
+    since: Annotated[str | None, Query(description="ISO-8601 UTC timestamp for incremental sync")] = None,
+) -> list[RideSummaryResponse]:
+    paths = ensure_user_storage_ready(user_id)
+    since_iso: str | None = None
+    if since is not None and since.strip():
+        try:
+            since_iso = parse_iso8601_utc(since)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid since ISO-8601 timestamp",
+            ) from exc
+
+    with get_user_db(paths) as conn:
+        if since_iso is not None:
+            rows = conn.execute(
+                "SELECT * FROM rides WHERE updated_at >= ? ORDER BY start_date DESC;",
+                (since_iso,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM rides ORDER BY start_date DESC;"
+            ).fetchall()
+    return [row_to_summary(row) for row in rows]
+
+
+@app.get(
+    "/api/rides/{ride_id}/tracks",
+    dependencies=[Depends(verify_api_key)],
+)
+def get_ride_tracks(
+    ride_id: str,
+    user_id: Annotated[str, Depends(resolve_user_id)],
+) -> Response:
+    paths = ensure_user_storage_ready(user_id)
+    normalized_id = normalize_ride_id(ride_id)
+    target = track_file_path(paths, normalized_id)
+
+    if not target.exists():
+        with get_user_db(paths) as conn:
+            row = conn.execute(
+                "SELECT track_point_count FROM rides WHERE id = ?;",
+                (normalized_id,),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Ride not found",
+            )
+        if row["track_point_count"] == 0:
+            return Response(content=b"[]", media_type="application/json")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Track file not found",
+        )
+
+    raw_json = gzip.decompress(target.read_bytes())
+    return Response(content=raw_json, media_type="application/json")
+
+
+@app.patch(
+    "/api/rides/{ride_id}",
+    response_model=RideSummaryResponse,
+    dependencies=[Depends(verify_api_key)],
+)
+def update_ride_title(
+    ride_id: str,
+    body: RideTitleUpdateRequest,
+    user_id: Annotated[str, Depends(resolve_user_id)],
+) -> RideSummaryResponse:
+    paths = ensure_user_storage_ready(user_id)
+    normalized_id = normalize_ride_id(ride_id)
+    cleaned_title = body.title.strip()
+    if not cleaned_title:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Title cannot be empty",
+        )
+
+    updated_at_str = (
+        format_iso8601_utc(body.updatedAt) if body.updatedAt else utc_now_iso()
+    )
+    synced_at_str = utc_now_iso()
+
+    with get_user_db(paths) as conn:
+        cursor = conn.execute(
+            """
+            UPDATE rides
+            SET title = ?, updated_at = ?, synced_at = ?
+            WHERE id = ?;
+            """,
+            (cleaned_title, updated_at_str, synced_at_str, normalized_id),
+        )
+        conn.commit()
+        if cursor.rowcount == 0:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Ride not found",
+            )
+        row = conn.execute(
+            "SELECT * FROM rides WHERE id = ?;",
+            (normalized_id,),
+        ).fetchone()
+
+    run_rolling_backup_if_needed(paths)
+    return row_to_summary(row)
+
+
+@app.delete(
+    "/api/rides/{ride_id}",
+    dependencies=[Depends(verify_api_key)],
+)
+def delete_ride(
+    ride_id: str,
+    user_id: Annotated[str, Depends(resolve_user_id)],
+) -> dict[str, Any]:
+    paths = ensure_user_storage_ready(user_id)
+    normalized_id = normalize_ride_id(ride_id)
+    target = track_file_path(paths, normalized_id)
+    _analysis_scheduler.cancel_ride_threadsafe(user_id, normalized_id)
+
+    with get_user_db(paths) as conn:
+        existing_row = conn.execute(
+            "SELECT healthkit_workout_uuid FROM rides WHERE id = ?;",
+            (normalized_id,),
+        ).fetchone()
+        cursor = conn.execute("DELETE FROM rides WHERE id = ?;", (normalized_id,))
+        deleted_db = cursor.rowcount > 0
+        conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (normalized_id,))
+        if existing_row and existing_row["healthkit_workout_uuid"]:
+            hk_uuid = normalize_ride_id(existing_row["healthkit_workout_uuid"])
+            conn.execute(
+                "INSERT OR IGNORE INTO ignored_healthkit_uuids (uuid, created_at) VALUES (?, ?);",
+                (hk_uuid, utc_now_iso()),
+            )
+        conn.commit()
+
+    deleted_file = False
+    if target.exists():
+        target.unlink(missing_ok=True)
+        deleted_file = True
+
+    if not deleted_db and not deleted_file:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ride not found",
+        )
+
+    run_rolling_backup_if_needed(paths)
+    return {"status": "deleted", "id": normalized_id}
+
+
+@app.get(
+    "/api/ignored-healthkit",
+    response_model=IgnoredHealthKitListResponse,
+    dependencies=[Depends(verify_api_key)],
+)
+def list_ignored_healthkit_uuids(
+    user_id: Annotated[str, Depends(resolve_user_id)],
+) -> IgnoredHealthKitListResponse:
+    paths = ensure_user_storage_ready(user_id)
+    with get_user_db(paths) as conn:
+        rows = conn.execute(
+            "SELECT uuid FROM ignored_healthkit_uuids ORDER BY uuid ASC;"
+        ).fetchall()
+    return IgnoredHealthKitListResponse(uuids=[row["uuid"] for row in rows])
+
+
+@app.post(
+    "/api/ignored-healthkit",
+    response_model=IgnoredHealthKitListResponse,
+    dependencies=[Depends(verify_api_key)],
+)
+def add_ignored_healthkit_uuids(
+    body: IgnoredHealthKitRequest,
+    user_id: Annotated[str, Depends(resolve_user_id)],
+) -> IgnoredHealthKitListResponse:
+    paths = ensure_user_storage_ready(user_id)
+    candidates = list(body.uuids)
+    if body.uuid:
+        candidates.append(body.uuid)
+
+    normalized_uuids = [normalize_ride_id(item) for item in candidates if item and item.strip()]
+    now_iso = utc_now_iso()
+
+    with get_user_db(paths) as conn:
+        for hk_uuid in normalized_uuids:
+            conn.execute(
+                "INSERT OR IGNORE INTO ignored_healthkit_uuids (uuid, created_at) VALUES (?, ?);",
+                (hk_uuid, now_iso),
+            )
+        conn.commit()
+        rows = conn.execute(
+            "SELECT uuid FROM ignored_healthkit_uuids ORDER BY uuid ASC;"
+        ).fetchall()
+
+    run_rolling_backup_if_needed(paths)
+    return IgnoredHealthKitListResponse(uuids=[row["uuid"] for row in rows])
+
+
+@app.delete(
+    "/api/ignored-healthkit",
+    dependencies=[Depends(verify_api_key)],
+)
+def clear_ignored_healthkit_uuids(
+    user_id: Annotated[str, Depends(resolve_user_id)],
+) -> dict[str, str]:
+    paths = ensure_user_storage_ready(user_id)
+    with get_user_db(paths) as conn:
+        conn.execute("DELETE FROM ignored_healthkit_uuids;")
+        conn.commit()
+    run_rolling_backup_if_needed(paths)
+    return {"status": "cleared"}
+
+
+class UserProfileSyncRequest(BaseModel):
+    maxHr: int | None = None
+    restHr: int | None = None
+    bikeType: str | None = None
+
+
+@app.put(
+    "/api/user/profile",
+    dependencies=[Depends(verify_api_key)],
+)
+def sync_user_profile(
+    body: UserProfileSyncRequest,
+    user_id: Annotated[str, Depends(resolve_user_id)],
+) -> dict[str, Any]:
+    """同步客户端自适应校准后的心率基准与车型参数（内置静息心率 38..85 生理护栏）。"""
+    paths = ensure_user_storage_ready(user_id)
+    with get_user_db(paths) as conn:
+        profile = _upsert_user_profile(
+            conn,
+            max_hr=body.maxHr,
+            rest_hr=body.restHr,
+            bike_type=body.bikeType,
+        )
+    run_rolling_backup_if_needed(paths)
+    return {
+        "status": "ok",
+        "maxHr": profile["max_hr"],
+        "restHr": profile["rest_hr"],
+        "bikeType": profile["bike_type"],
+    }
+
+
+@app.delete(
+    "/api/user/data",
+    dependencies=[Depends(verify_api_key)],
+)
+def clear_user_data(
+    user_id: Annotated[str, Depends(resolve_user_id)],
+) -> dict[str, str]:
+    """彻底清空当前用户在独立目录下的 SQLite 数据库、轨迹切片与备份，不影响其他任何用户。"""
+    _analysis_scheduler.cancel_user_threadsafe(user_id)
+    paths = get_user_storage_paths(user_id)
+    with _user_lifecycle_lock:
+        with _backup_lock:
+            _last_backup_at_by_user.pop(user_id, None)
+            if paths.root_dir.exists():
+                shutil.rmtree(paths.root_dir)
+    logger.info("Cleared all remote storage for user %s", user_id)
+    return {"status": "cleared", "userId": user_id}
+
+
+# MARK: - Sports-Science Telemetry Pre-Calculator & Zhipu LLM Analysis Engine
+
+
+CYCLING_COACH_SYSTEM_PROMPT = """你是一位懂运动科学、讲话自然克制的资深骑友兼实用派教练。
+你要根据传入的单次骑行数据 JSON，用骑行者爱看、有信息量且不啰嗦的自然人话写出黄金篇幅的中文骑行分析。
+
+必须严格遵守以下硬性规则：
+1. 严禁干巴巴复述数字，也严禁晦涩学术黑话与生硬机器句式：
+   - 不要机械念流水账，要讲清楚数据背后的骑行体感、体能余量、路况影响与近期变化；
+   - 绝对禁止出现“VI”“功率变异性指数”“EF”“效率因子”“有氧脱钩”“脱钩率”“神经系统”“碳水化合物与电解质”“糖原”“乳酸阈”“最大摄氧”“基线激增”等词；
+   - 严禁输出“最近两天有休息。”“最近三天没骑。”“本次距离较长。”这类孤立干瘪的电报式短句，句与句之间必须衔接自然流畅，像真实骑友口语化复盘（例如将间隔自然融入语境：“歇了两天出门，今天踩起来明显更松弛”）；
+   - 请改用自然骑行表达（如“起步加减速频繁”“红绿灯启停较多”“后半程心率很稳、没怎么掉速”“后程越骑越顺”“体能留有明显余量”）。
+2. 严禁鸡汤夸赞与低幼口吻：
+   - 绝对禁止出现“太棒了”“真厉害”“加油”“精彩骑行”“超越自我”“可圈可点”“非常出色”“令人印象深刻”“继续保持”“点赞”“贴心”“赋能”等空话。
+3. 数值准确性、单位与去重规范：
+   - 速度统一写为 `16.0 km/h`（严格使用 `km/h`，严禁出现冗长的“公里每小时”“公里/小时”或“公里/时”）；
+   - 距离统一写为 `23.9 公里`（保留 1~2 位小数）；心率与回落值一律带单位 `次/分`（如 `平均 121 次/分`、`从 139 次/分回落至 108 次/分`、`1 分钟回落 24 次/分`），绝不可裸写数字漏单位；
+   - 严格区分 `recovery`（轻松恢复区）与 `aerobic`（有氧耐力区），不可把以恢复区为主的骑行笼统说成“全程都在有氧区”；
+   - 所有比例与涨幅必须严格忠实于输入 JSON（如 `+187%` 直接写 `高出 187%`，严禁随口换算成“多了一倍”），严禁漏写百分号，严禁出现英文下划线字段名；
+   - `summary` 与 3 条 `highlights` 各自聚焦不同侧面，避免整句重复相同措辞。
+4. 严禁编造缺失指标：
+   - 若 `has_heart_rate` 为 false，绝不提心率或有氧/无氧区间；
+   - 若 `post_workout_recovery.has_recovery_data` 为 false，绝不提训练后心率回落；若为 true，必须在 `心肺与恢复` 中结合 1 分钟心率回落值（`drop_1m_bpm`）、恢复状态（`recovery_status`）及起终点心率（`start_hr_bpm`、`end_hr_bpm`）客观评价恢复情况；
+   - 若 `has_sufficient_baseline` 为 false，绝不编造近 30 天对比。
+5. 建议必须贴合真实强度：
+   - 若本次为轻松或低强度骑行（如 `load_level` 为“轻松”，或均心率低于 130 且均速低于 18 km/h），严禁建议“完全休息 1 到 2 天”或强调严肃恢复，应给出轻松务实的落地建议（如选红绿灯更少的路段拉高巡航连续性、尝试把踏频踩轻稳住均速、或明天想骑随时可以出门）；
+   - 若为中等有氧或偏高/高强度骑行，再对应给出补水拉伸、轻松排酸或休息安排。
+6. 零 Emoji、零颜文字、零 Markdown 符号（禁 **、*、#、-、>、反引号）。
+7. 严格遵守黄金篇幅与结构（务必写足字数，不要过短）：
+   - `tag`：必须严格为 **4 到 6 个连续汉字** 的简明短标题（如：平路轻松巡航、有氧耐力骑行、节奏拉练、无氧冲刺、轻松恢复骑、爬坡拉练），严禁使用顿号 `、`、逗号、斜杠、空格或任何标点符号拼接多个短语，确保绝不截断，且与实际强度一致。
+   - `summary`（默认展示）：2 到 3 句完整连贯、口语自然的总评，严格控制在 **95 到 125 个汉字**；自然融汇本次里程、均速、心率体感、近 30 天基线对比及前后半程变化，直接给出核心判断，杜绝电报式生硬断句。
+   - `highlights`（展开展示）：固定 3 条带清晰小标题的干货短评，格式严格为 `小标题：正文`，每条严格控制在 **48 到 65 个汉字**：
+     1) `配速与路况：...`（结合具体最快/最慢公里分段极值、停顿占比与前后半程配速变化写洞察）；
+     2) `心肺与恢复：...`（结合恢复/有氧/无氧占比、均心率体感，以及训练后 1 分钟心率回落与起终点心率（有则评、无绝不编）写洞察）；
+     3) `近期趋势：...`（结合近 30 天均距/均速变化百分比、近 7 天骑行频次与累计里程写洞察；无基线时改写 `体能与输出`）。
+   - `advice`：1 到 2 句具体可落地的实用建议，严格控制在 **48 到 68 个汉字**，紧贴本次真实强度与路况特点，给出下一次骑行节奏、路线或恢复建议。
+8. 必须且仅输出一个合法 JSON 对象，禁止代码块包裹，禁止任何前后说明文字。
+
+输出 JSON 格式：
+{
+  "tag": "4到6字标签",
+  "summary": "2到3句完整有洞察的总评，严格95到125字。",
+  "highlights": [
+    "配速与路况：第1条干货短评，严格48到65字。",
+    "心肺与恢复：第2条干货短评，严格48到65字。",
+    "近期趋势：第3条干货短评，严格48到65字。"
+  ],
+  "advice": "1到2句具体可落地的实用建议，严格48到68字。"
+}"""
+
+_EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F300-\U0001F6FF"
+    "\U0001F700-\U0001F77F"
+    "\U0001F780-\U0001F7FF"
+    "\U0001F800-\U0001F8FF"
+    "\U0001F900-\U0001F9FF"
+    "\U0001FA00-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0000FE0F"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def get_llm_api_base() -> str:
+    return (os.environ.get("LLM_API_BASE", "").strip() or DEFAULT_LLM_API_BASE).rstrip("/")
+
+
+def get_llm_api_key() -> str:
+    return os.environ.get("LLM_API_KEY", "").strip()
+
+
+def get_llm_model() -> str:
+    return os.environ.get("LLM_MODEL", "").strip() or DEFAULT_LLM_MODEL
+
+
+def get_llm_fallback_model() -> str:
+    return os.environ.get("LLM_FALLBACK_MODEL", "").strip() or DEFAULT_LLM_FALLBACK_MODEL
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _parse_utc_datetime(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z") or cleaned.endswith("z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    radius = 6_371_000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    return 2.0 * radius * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _format_duration_cn(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours = total // 3600
+    minutes = (total % 3600) // 60
+    secs = total % 60
+    if hours > 0:
+        if secs > 0:
+            return f"{hours}小时{minutes}分{secs}秒"
+        return f"{hours}小时{minutes}分"
+    if minutes > 0:
+        if secs > 0:
+            return f"{minutes}分{secs}秒"
+        return f"{minutes}分钟"
+    return f"{secs}秒"
+
+
+def _infer_local_timezone(points: list[dict[str, Any]]) -> timezone:
+    for pt in points:
+        lat = _safe_float(pt.get("latitude"))
+        lon = _safe_float(pt.get("longitude"))
+        if lat is not None and lon is not None and abs(lat) <= 90.0 and abs(lon) <= 180.0:
+            if 73.0 <= lon <= 136.0 and 15.0 <= lat <= 55.0:
+                return timezone(timedelta(hours=8))
+            offset_hours = max(-12, min(14, int(round(lon / 15.0))))
+            return timezone(timedelta(hours=offset_hours))
+    return timezone(timedelta(hours=8))
+
+
+def _time_of_day_cn(hour: int) -> str:
+    if 5 <= hour < 9:
+        return "清晨"
+    if 9 <= hour < 12:
+        return "上午"
+    if 12 <= hour < 14:
+        return "中午"
+    if 14 <= hour < 18:
+        return "下午"
+    if 18 <= hour < 21:
+        return "傍晚"
+    return "夜间"
+
+
+def _sanitize_track_points(raw_points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    last_altitude = 0.0
+    has_invalid_distance = False
+
+    for idx, pt in enumerate(raw_points):
+        if not isinstance(pt, dict):
+            continue
+        ts = _parse_utc_datetime(pt.get("timestamp"))
+        lat = _safe_float(pt.get("latitude"))
+        lon = _safe_float(pt.get("longitude"))
+        if ts is None or lat is None or lon is None:
+            continue
+        if abs(lat) > 90.0 or abs(lon) > 180.0:
+            continue
+
+        alt = _safe_float(pt.get("altitude"))
+        if alt is not None:
+            last_altitude = alt
+        else:
+            alt = last_altitude
+
+        speed = _safe_float(pt.get("speed"))
+        safe_speed = max(0.0, min(35.0, speed)) if speed is not None else 0.0
+
+        power = _safe_float(pt.get("estimatedPower"))
+        safe_power = max(0.0, power) if power is not None else 0.0
+
+        raw_hr = _safe_float(pt.get("heartRate"))
+        safe_hr: int | None = None
+        if raw_hr is not None and 30.0 <= raw_hr <= 240.0:
+            safe_hr = int(round(raw_hr))
+
+        dist = _safe_float(pt.get("distanceFromStart"))
+        if dist is not None and dist >= 0.0:
+            safe_dist = dist
+        else:
+            safe_dist = 0.0
+            has_invalid_distance = True
+
+        grade = _safe_float(pt.get("grade"))
+        safe_grade = grade if grade is not None else 0.0
+
+        cleaned.append(
+            {
+                "orig_idx": idx,
+                "ts": ts,
+                "lat": lat,
+                "lon": lon,
+                "altitude": alt,
+                "speed": safe_speed,
+                "heartRate": safe_hr,
+                "power": safe_power,
+                "grade": safe_grade,
+                "distance": safe_dist,
+            }
+        )
+
+    if len(cleaned) < 2:
+        return cleaned
+
+    cleaned.sort(key=lambda item: (item["ts"], item["orig_idx"]))
+
+    is_non_monotonic = False
+    coord_cum_dists = [0.0] * len(cleaned)
+    total_coord_dist = 0.0
+    for i in range(1, len(cleaned)):
+        if cleaned[i]["distance"] + 1e-3 < cleaned[i - 1]["distance"]:
+            is_non_monotonic = True
+        step = _haversine_meters(
+            cleaned[i - 1]["lat"],
+            cleaned[i - 1]["lon"],
+            cleaned[i]["lat"],
+            cleaned[i]["lon"],
+        )
+        if math.isfinite(step) and step > 0:
+            total_coord_dist += step
+        coord_cum_dists[i] = total_coord_dist
+
+    recorded_span = cleaned[-1]["distance"] - cleaned[0]["distance"]
+    is_collapsed = recorded_span <= 1.0 and total_coord_dist > 10.0
+
+    if has_invalid_distance or is_non_monotonic or is_collapsed:
+        for i in range(len(cleaned)):
+            cleaned[i]["distance"] = coord_cum_dists[i]
+
+    final_span = cleaned[-1]["distance"] - cleaned[0]["distance"]
+    if final_span > 10.0 and all(pt["speed"] <= 0.05 for pt in cleaned):
+        for i in range(1, len(cleaned)):
+            dt = (cleaned[i]["ts"] - cleaned[i - 1]["ts"]).total_seconds()
+            ds = max(0.0, cleaned[i]["distance"] - cleaned[i - 1]["distance"])
+            if dt > 0:
+                cleaned[i]["speed"] = min(35.0, max(0.0, ds / dt))
+        if cleaned[0]["speed"] <= 0.05 and cleaned[1]["speed"] > 0.05:
+            cleaned[0]["speed"] = cleaned[1]["speed"]
+
+    return cleaned
+
+
+def _compute_normalized_power(power_samples: list[float]) -> float | None:
+    valid = [max(0.0, p) for p in power_samples if math.isfinite(p)]
+    if not valid or max(valid) <= 0.0:
+        return None
+    window_size = 30
+    if len(valid) < window_size:
+        return sum(valid) / len(valid)
+
+    window_sum = 0.0
+    fourth_sum = 0.0
+    window_count = 0
+    for idx, val in enumerate(valid):
+        window_sum += val
+        if idx >= window_size:
+            window_sum -= valid[idx - window_size]
+        if idx >= window_size - 1:
+            rolling_avg = window_sum / window_size
+            fourth_sum += rolling_avg ** 4
+            window_count += 1
+
+    if window_count <= 0:
+        return None
+    np_val = (fourth_sum / window_count) ** 0.25
+    return np_val if math.isfinite(np_val) and np_val > 0 else None
+
+
+def _compute_3s_peak_speed_kmh(
+    points: list[dict[str, Any]],
+    fallback_max_speed_mps: float,
+) -> float | None:
+    best_mps = 0.0
+    n = len(points)
+    if n >= 2:
+        left = 0
+        for right in range(1, n):
+            dt_step = (points[right]["ts"] - points[right - 1]["ts"]).total_seconds()
+            if dt_step <= 0 or dt_step > 5.0:
+                left = right
+                continue
+
+            while left < right and (points[right]["ts"] - points[left]["ts"]).total_seconds() > 3.5:
+                left += 1
+
+            span = (points[right]["ts"] - points[left]["ts"]).total_seconds()
+            if span >= 2.0:
+                weighted_speed = 0.0
+                weighted_time = 0.0
+                for k in range(left + 1, right + 1):
+                    seg_dt = (points[k]["ts"] - points[k - 1]["ts"]).total_seconds()
+                    if seg_dt <= 0:
+                        continue
+                    mid_speed = (points[k - 1]["speed"] + points[k]["speed"]) * 0.5
+                    weighted_speed += mid_speed * seg_dt
+                    weighted_time += seg_dt
+                if weighted_time >= 2.0:
+                    avg_mps = weighted_speed / weighted_time
+                    if avg_mps <= 35.0 and avg_mps > best_mps:
+                        best_mps = avg_mps
+
+    if best_mps > 0.0:
+        return round(best_mps * 3.6, 2)
+    if fallback_max_speed_mps > 0.0:
+        return round(min(35.0, fallback_max_speed_mps) * 3.6, 2)
+    return None
+
+
+def _extract_moving_intervals(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    intervals: list[dict[str, Any]] = []
+    stationary_threshold = 0.8
+
+    for i in range(1, len(points)):
+        prev = points[i - 1]
+        curr = points[i]
+        dt = (curr["ts"] - prev["ts"]).total_seconds()
+        if dt <= 0:
+            continue
+
+        ds = max(0.0, curr["distance"] - prev["distance"])
+        seg_speed = ds / dt
+
+        if dt > 15.0 and seg_speed < stationary_threshold:
+            continue
+
+        has_movement_speed = (
+            curr["speed"] >= stationary_threshold
+            or prev["speed"] >= stationary_threshold
+            or seg_speed >= stationary_threshold
+        )
+        has_meaningful_movement = (
+            ds > 0.2
+            or curr["speed"] >= stationary_threshold
+            or prev["speed"] >= stationary_threshold
+        )
+        if not (has_movement_speed and has_meaningful_movement):
+            continue
+
+        hr_a = prev["heartRate"]
+        hr_b = curr["heartRate"]
+        if hr_a is not None and hr_b is not None:
+            interval_hr: float | None = (hr_a + hr_b) * 0.5
+        elif hr_a is not None:
+            interval_hr = float(hr_a)
+        elif hr_b is not None:
+            interval_hr = float(hr_b)
+        else:
+            interval_hr = None
+
+        avg_power = (prev["power"] + curr["power"]) * 0.5
+        intervals.append(
+            {
+                "ds": ds,
+                "dt": dt,
+                "start_alt": prev["altitude"],
+                "end_alt": curr["altitude"],
+                "hr": interval_hr,
+                "power": avg_power,
+                "has_power": (prev["power"] > 0.0 or curr["power"] > 0.0),
+            }
+        )
+
+    return intervals
+
+
+def _summarize_half_bucket(bucket: list[dict[str, Any]]) -> dict[str, Any]:
+    dist_m = sum(item["ds"] for item in bucket)
+    time_s = sum(item["dt"] for item in bucket)
+    avg_speed_kmh = round((dist_m / time_s) * 3.6, 2) if time_s > 0 else 0.0
+
+    hr_weighted = 0.0
+    hr_time = 0.0
+    power_weighted = 0.0
+    power_time = 0.0
+    has_any_power = False
+    power_samples_1hz: list[float] = []
+
+    for item in bucket:
+        dt = item["dt"]
+        if item["hr"] is not None:
+            hr_weighted += item["hr"] * dt
+            hr_time += dt
+        if item["has_power"]:
+            has_any_power = True
+        power_weighted += item["power"] * dt
+        power_time += dt
+        repeat_count = max(1, min(10, int(round(dt))))
+        power_samples_1hz.extend([item["power"]] * repeat_count)
+
+    avg_hr_bpm: float | None = None
+    if hr_time >= max(30.0, time_s * 0.30):
+        avg_hr_bpm = round(hr_weighted / hr_time, 1)
+
+    avg_power_w: float | None = None
+    np_w: float | None = None
+    if has_any_power and power_time > 0 and power_weighted > 0:
+        avg_power_w = round(power_weighted / power_time, 1)
+        computed_np = _compute_normalized_power(power_samples_1hz)
+        np_w = round(computed_np, 1) if computed_np is not None else avg_power_w
+
+    return {
+        "distance_km": round(dist_m / 1000.0, 2),
+        "moving_time_sec": round(time_s, 1),
+        "avg_speed_kmh": avg_speed_kmh,
+        "avg_hr_bpm": avg_hr_bpm,
+        "avg_power_w": avg_power_w,
+        "normalized_power_w": np_w,
+    }
+
+
+def _compute_half_splits_and_decoupling(
+    intervals: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    total_dist = sum(iv["ds"] for iv in intervals)
+    total_time = sum(iv["dt"] for iv in intervals)
+    if total_dist < 1000.0 or total_time < 120.0:
+        return None
+
+    half_target = total_dist * 0.5
+    first_bucket: list[dict[str, Any]] = []
+    second_bucket: list[dict[str, Any]] = []
+    cum_dist = 0.0
+
+    for iv in intervals:
+        ds = iv["ds"]
+        if cum_dist >= half_target:
+            second_bucket.append(iv)
+        elif cum_dist + ds <= half_target or ds <= 1e-6:
+            first_bucket.append(iv)
+        else:
+            needed = half_target - cum_dist
+            frac = max(0.0, min(1.0, needed / ds))
+            mid_alt = iv["start_alt"] + (iv["end_alt"] - iv["start_alt"]) * frac
+            first_bucket.append(
+                {
+                    **iv,
+                    "ds": needed,
+                    "dt": iv["dt"] * frac,
+                    "end_alt": mid_alt,
+                }
+            )
+            second_bucket.append(
+                {
+                    **iv,
+                    "ds": ds - needed,
+                    "dt": iv["dt"] * (1.0 - frac),
+                    "start_alt": mid_alt,
+                }
+            )
+        cum_dist += ds
+
+    if not first_bucket or not second_bucket:
+        return None
+
+    first = _summarize_half_bucket(first_bucket)
+    second = _summarize_half_bucket(second_bucket)
+
+    speed_diff_pct: float | None = None
+    pacing_pattern: str | None = None
+    if first["avg_speed_kmh"] > 0:
+        speed_diff_pct = round(
+            (second["avg_speed_kmh"] - first["avg_speed_kmh"]) / first["avg_speed_kmh"] * 100.0,
+            1,
+        )
+        if speed_diff_pct > 2.0:
+            pacing_pattern = "负配速（后半程提速）"
+        elif speed_diff_pct < -2.0:
+            pacing_pattern = "后半程掉速"
+        else:
+            pacing_pattern = "前后半程配速均匀"
+
+    hr_diff_bpm: float | None = None
+    if first["avg_hr_bpm"] is not None and second["avg_hr_bpm"] is not None:
+        hr_diff_bpm = round(second["avg_hr_bpm"] - first["avg_hr_bpm"], 1)
+
+    power_diff_pct: float | None = None
+    if (
+        first["avg_power_w"] is not None
+        and second["avg_power_w"] is not None
+        and first["avg_power_w"] > 0
+    ):
+        power_diff_pct = round(
+            (second["avg_power_w"] - first["avg_power_w"]) / first["avg_power_w"] * 100.0,
+            1,
+        )
+
+    ef_basis: str | None = None
+    first_ef: float | None = None
+    second_ef: float | None = None
+    decoupling_pct: float | None = None
+    decoupling_assessment: str | None = None
+
+    first_p = first["normalized_power_w"] or first["avg_power_w"]
+    second_p = second["normalized_power_w"] or second["avg_power_w"]
+
+    if (
+        first["avg_hr_bpm"]
+        and second["avg_hr_bpm"]
+        and first_p
+        and second_p
+    ):
+        ef_basis = "power_per_hr"
+        raw_ef1 = first_p / first["avg_hr_bpm"]
+        raw_ef2 = second_p / second["avg_hr_bpm"]
+        first_ef = round(raw_ef1, 3)
+        second_ef = round(raw_ef2, 3)
+        if raw_ef1 > 0:
+            decoupling_pct = round((raw_ef1 - raw_ef2) / raw_ef1 * 100.0, 1)
+    elif (
+        first["avg_hr_bpm"]
+        and second["avg_hr_bpm"]
+        and first["avg_speed_kmh"] > 0
+        and second["avg_speed_kmh"] > 0
+    ):
+        ef_basis = "speed_per_hr"
+        raw_ef1 = first["avg_speed_kmh"] / first["avg_hr_bpm"]
+        raw_ef2 = second["avg_speed_kmh"] / second["avg_hr_bpm"]
+        first_ef = round(raw_ef1, 3)
+        second_ef = round(raw_ef2, 3)
+        if raw_ef1 > 0:
+            decoupling_pct = round((raw_ef1 - raw_ef2) / raw_ef1 * 100.0, 1)
+
+    is_short_for_decoupling = total_time < 1800.0
+    if decoupling_pct is not None:
+        if is_short_for_decoupling:
+            decoupling_assessment = "本次有效骑行不足30分钟，有氧脱钩率仅供参考"
+        elif decoupling_pct < 0.0:
+            decoupling_assessment = "有氧脱钩率为负值，后半程在心率基本未漂移的前提下提升了输出，心肺储备充裕"
+        elif decoupling_pct < 5.0:
+            decoupling_assessment = "有氧脱钩率低于5%，心率漂移极低，当前强度下有氧耐力基础稳固"
+        elif decoupling_pct <= 10.0:
+            decoupling_assessment = "有氧脱钩率处于5%至10%，后半程出现轻中度心率漂移"
+        else:
+            decoupling_assessment = "有氧脱钩率超过10%，后半程心率漂移显著，提示耐力耗竭或补水热负荷压力"
+
+    return {
+        "first_half": first,
+        "second_half": second,
+        "speed_diff_pct": speed_diff_pct,
+        "pacing_pattern": pacing_pattern,
+        "hr_diff_bpm": hr_diff_bpm,
+        "power_diff_pct": power_diff_pct,
+        "ef_basis": ef_basis,
+        "first_half_ef": first_ef,
+        "second_half_ef": second_ef,
+        "decoupling_pct": decoupling_pct,
+        "decoupling_assessment": decoupling_assessment,
+        "is_short_for_decoupling": is_short_for_decoupling,
+    }
+
+
+def _compute_km_split_highlights(
+    intervals: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not intervals:
+        return None
+
+    split_len = 1000.0
+    splits: list[dict[str, Any]] = []
+
+    km_index = 1
+    acc_dist = 0.0
+    acc_time = 0.0
+    acc_start_alt: float | None = None
+    acc_end_alt: float | None = None
+    acc_hr_weighted = 0.0
+    acc_hr_time = 0.0
+
+    def flush_split() -> None:
+        nonlocal km_index, acc_dist, acc_time, acc_start_alt, acc_end_alt, acc_hr_weighted, acc_hr_time
+        if acc_dist >= 1.0 and acc_time > 0.0:
+            net_elev = (acc_end_alt - acc_start_alt) if (acc_start_alt is not None and acc_end_alt is not None) else 0.0
+            avg_hr = round(acc_hr_weighted / acc_hr_time, 1) if acc_hr_time >= acc_time * 0.3 else None
+            splits.append(
+                {
+                    "km": km_index,
+                    "distance_m": round(acc_dist, 1),
+                    "avg_speed_kmh": round((acc_dist / acc_time) * 3.6, 2),
+                    "net_elevation_m": round(net_elev, 1),
+                    "avg_hr_bpm": avg_hr,
+                }
+            )
+            km_index += 1
+        acc_dist = 0.0
+        acc_time = 0.0
+        acc_start_alt = None
+        acc_end_alt = None
+        acc_hr_weighted = 0.0
+        acc_hr_time = 0.0
+
+    for iv in intervals:
+        rem_ds = iv["ds"]
+        rem_dt = iv["dt"]
+        cur_start_alt = iv["start_alt"]
+        end_alt = iv["end_alt"]
+        hr = iv["hr"]
+
+        while rem_ds > 1e-6 and acc_dist + rem_ds >= split_len:
+            needed = split_len - acc_dist
+            frac = max(0.0, min(1.0, needed / rem_ds))
+            sub_dt = rem_dt * frac
+            mid_alt = cur_start_alt + (end_alt - cur_start_alt) * frac
+
+            if acc_start_alt is None:
+                acc_start_alt = cur_start_alt
+            acc_end_alt = mid_alt
+            acc_dist += needed
+            acc_time += sub_dt
+            if hr is not None:
+                acc_hr_weighted += hr * sub_dt
+                acc_hr_time += sub_dt
+
+            flush_split()
+
+            rem_ds -= needed
+            rem_dt -= sub_dt
+            cur_start_alt = mid_alt
+
+        if rem_ds > 1e-6 or rem_dt > 1e-6:
+            if acc_start_alt is None:
+                acc_start_alt = cur_start_alt
+            acc_end_alt = end_alt
+            acc_dist += rem_ds
+            acc_time += rem_dt
+            if hr is not None:
+                acc_hr_weighted += hr * rem_dt
+                acc_hr_time += rem_dt
+
+    flush_split()
+
+    full_splits = [s for s in splits if s["distance_m"] >= 950.0]
+    qualifying = full_splits if len(full_splits) >= 2 else [s for s in splits if s["distance_m"] >= 500.0]
+    if len(qualifying) < 2:
+        return None
+
+    fastest = max(qualifying, key=lambda s: s["avg_speed_kmh"])
+    slowest = min(qualifying, key=lambda s: s["avg_speed_kmh"])
+    steepest = max(qualifying, key=lambda s: s["net_elevation_m"])
+    max_climb = (
+        {
+            "km": steepest["km"],
+            "net_elevation_m": steepest["net_elevation_m"],
+            "avg_speed_kmh": steepest["avg_speed_kmh"],
+        }
+        if steepest["net_elevation_m"] >= 2.0
+        else None
+    )
+
+    return {
+        "total_full_km_splits": len(full_splits),
+        "fastest_km": {
+            "km": fastest["km"],
+            "avg_speed_kmh": fastest["avg_speed_kmh"],
+            "net_elevation_m": fastest["net_elevation_m"],
+        },
+        "slowest_km": {
+            "km": slowest["km"],
+            "avg_speed_kmh": slowest["avg_speed_kmh"],
+            "net_elevation_m": slowest["net_elevation_m"],
+        },
+        "max_climb_km": max_climb,
+    }
+
+
+def _compute_historical_baseline(
+    conn: sqlite3.Connection,
+    ride_row: sqlite3.Row,
+    this_distance_km: float,
+    this_speed_kmh: float,
+    this_avg_hr: int | None,
+    this_np_w: float | None,
+) -> dict[str, Any]:
+    current_start_dt = _parse_utc_datetime(ride_row["start_date"])
+    if current_start_dt is None:
+        return {
+            "has_sufficient_baseline": False,
+            "ride_count_30d": 0,
+            "total_distance_30d_km": 0.0,
+            "ride_count_7d": 0,
+            "total_distance_7d_km": 0.0,
+            "baseline_note": "缺少有效骑行时间，无法建立个人历史基线",
+        }
+
+    current_start_iso = format_iso8601_utc(current_start_dt)
+    window_30d_iso = format_iso8601_utc(current_start_dt - timedelta(days=30))
+    window_7d_iso = format_iso8601_utc(current_start_dt - timedelta(days=7))
+
+    rows = conn.execute(
+        """
+        SELECT id, start_date, total_distance, moving_time, average_moving_speed,
+               average_heart_rate, average_power, normalized_power_watts, total_elevation_gain
+        FROM rides
+        WHERE id != ?
+          AND start_date < ?
+          AND start_date >= ?
+          AND NOT (total_distance < 50.0 AND moving_time < 15.0)
+        ORDER BY start_date DESC;
+        """,
+        (ride_row["id"], current_start_iso, window_30d_iso),
+    ).fetchall()
+
+    rows_7d = [r for r in rows if str(r["start_date"]) >= window_7d_iso]
+    ride_count_30d = len(rows)
+    total_distance_30d_km = round(sum(max(0.0, float(r["total_distance"])) for r in rows) / 1000.0, 2)
+    ride_count_7d = len(rows_7d)
+    total_distance_7d_km = round(sum(max(0.0, float(r["total_distance"])) for r in rows_7d) / 1000.0, 2)
+    total_moving_7d_hours = round(sum(max(0.0, float(r["moving_time"])) for r in rows_7d) / 3600.0, 2)
+
+    days_since_last_ride: float | None = None
+    if rows:
+        last_dt = _parse_utc_datetime(rows[0]["start_date"])
+        if last_dt is not None:
+            days_since_last_ride = round(max(0.0, (current_start_dt - last_dt).total_seconds() / 86400.0), 1)
+
+    has_sufficient_baseline = ride_count_30d >= 2
+    if not has_sufficient_baseline:
+        return {
+            "has_sufficient_baseline": False,
+            "ride_count_30d": ride_count_30d,
+            "total_distance_30d_km": total_distance_30d_km,
+            "avg_distance_30d_km": None,
+            "avg_speed_30d_kmh": None,
+            "avg_hr_30d_bpm": None,
+            "avg_np_30d_w": None,
+            "vs_30d_distance_pct": None,
+            "vs_30d_speed_pct": None,
+            "vs_30d_hr_pct": None,
+            "vs_30d_np_pct": None,
+            "ride_count_7d": ride_count_7d,
+            "total_distance_7d_km": total_distance_7d_km,
+            "total_moving_time_7d_hours": total_moving_7d_hours,
+            "rest_days_since_last_ride": days_since_last_ride,
+            "baseline_note": "本次之前30天内有效骑行不足2次，无足够个人基线可供对比",
+        }
+
+    avg_distance_30d_km = round(total_distance_30d_km / ride_count_30d, 2)
+
+    speeds_kmh = [
+        float(r["average_moving_speed"]) * 3.6
+        for r in rows
+        if r["average_moving_speed"] is not None and float(r["average_moving_speed"]) > 0
+    ]
+    avg_speed_30d_kmh = round(sum(speeds_kmh) / len(speeds_kmh), 2) if speeds_kmh else None
+
+    hrs = [
+        int(r["average_heart_rate"])
+        for r in rows
+        if r["average_heart_rate"] is not None and int(r["average_heart_rate"]) > 0
+    ]
+    avg_hr_30d_bpm = round(sum(hrs) / len(hrs), 1) if len(hrs) >= 2 else None
+
+    nps = [
+        float(r["normalized_power_watts"])
+        for r in rows
+        if r["normalized_power_watts"] is not None and float(r["normalized_power_watts"]) > 0
+    ]
+    avg_np_30d_w = round(sum(nps) / len(nps), 1) if len(nps) >= 2 else None
+
+    vs_30d_distance_pct = (
+        round((this_distance_km - avg_distance_30d_km) / avg_distance_30d_km * 100.0, 1)
+        if avg_distance_30d_km > 0
+        else None
+    )
+    vs_30d_speed_pct = (
+        round((this_speed_kmh - avg_speed_30d_kmh) / avg_speed_30d_kmh * 100.0, 1)
+        if avg_speed_30d_kmh and avg_speed_30d_kmh > 0 and this_speed_kmh > 0
+        else None
+    )
+    vs_30d_hr_pct = (
+        round((this_avg_hr - avg_hr_30d_bpm) / avg_hr_30d_bpm * 100.0, 1)
+        if avg_hr_30d_bpm and avg_hr_30d_bpm > 0 and this_avg_hr and this_avg_hr > 0
+        else None
+    )
+    vs_30d_np_pct = (
+        round((this_np_w - avg_np_30d_w) / avg_np_30d_w * 100.0, 1)
+        if avg_np_30d_w and avg_np_30d_w > 0 and this_np_w and this_np_w > 0
+        else None
+    )
+
+    return {
+        "has_sufficient_baseline": True,
+        "ride_count_30d": ride_count_30d,
+        "total_distance_30d_km": total_distance_30d_km,
+        "avg_distance_30d_km": avg_distance_30d_km,
+        "avg_speed_30d_kmh": avg_speed_30d_kmh,
+        "avg_hr_30d_bpm": avg_hr_30d_bpm,
+        "avg_np_30d_w": avg_np_30d_w,
+        "vs_30d_distance_pct": vs_30d_distance_pct,
+        "vs_30d_speed_pct": vs_30d_speed_pct,
+        "vs_30d_hr_pct": vs_30d_hr_pct,
+        "vs_30d_np_pct": vs_30d_np_pct,
+        "ride_count_7d": ride_count_7d,
+        "total_distance_7d_km": total_distance_7d_km,
+        "total_moving_time_7d_hours": total_moving_7d_hours,
+        "rest_days_since_last_ride": days_since_last_ride,
+        "baseline_note": None,
+    }
+
+
+def _sanitize_profile_inputs(
+    max_hr: int | None = None,
+    rest_hr: int | None = None,
+    bike_type: str | None = None,
+) -> tuple[int | None, int | None, str | None]:
+    clean_max_hr: int | None = None
+    if max_hr is not None and 100 <= max_hr <= 230:
+        clean_max_hr = int(max_hr)
+
+    clean_rest_hr: int | None = None
+    if rest_hr is not None:
+        if MIN_VALID_REST_HR <= rest_hr <= MAX_VALID_REST_HR:
+            clean_rest_hr = int(rest_hr)
+        else:
+            # 生理静息心率护栏：越界脏数据（如 103 bpm）自动修正为安全基准 65 bpm
+            clean_rest_hr = FALLBACK_REST_HR
+
+    if clean_max_hr is not None and clean_rest_hr is not None and clean_rest_hr >= clean_max_hr - 10:
+        clean_rest_hr = min(FALLBACK_REST_HR, clean_max_hr - 20)
+
+    clean_bike_type: str | None = None
+    if isinstance(bike_type, str):
+        candidate = bike_type.strip().lower()
+        if candidate in VALID_BIKE_TYPES:
+            clean_bike_type = candidate
+
+    return clean_max_hr, clean_rest_hr, clean_bike_type
+
+
+def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT max_hr, rest_hr, bike_type FROM user_profile WHERE id = 1;"
+    ).fetchone()
+    stored_max = int(row["max_hr"]) if row is not None and row["max_hr"] is not None else None
+    stored_rest = int(row["rest_hr"]) if row is not None and row["rest_hr"] is not None else None
+    stored_bike = str(row["bike_type"]) if row is not None and row["bike_type"] else None
+
+    clean_max, clean_rest, clean_bike = _sanitize_profile_inputs(stored_max, stored_rest, stored_bike)
+    effective_max = clean_max if clean_max is not None else DEFAULT_MAX_HR
+    effective_rest = clean_rest if clean_rest is not None else DEFAULT_REST_HR
+    if effective_rest >= effective_max - 10:
+        effective_rest = min(FALLBACK_REST_HR, effective_max - 20)
+
+    return {
+        "max_hr": effective_max,
+        "rest_hr": effective_rest,
+        "bike_type": clean_bike,
+        "has_custom_hr": (clean_max is not None or clean_rest is not None),
+    }
+
+
+def _upsert_user_profile(
+    conn: sqlite3.Connection,
+    max_hr: int | None = None,
+    rest_hr: int | None = None,
+    bike_type: str | None = None,
+) -> dict[str, Any]:
+    clean_max, clean_rest, clean_bike = _sanitize_profile_inputs(max_hr, rest_hr, bike_type)
+    existing = conn.execute(
+        "SELECT max_hr, rest_hr, bike_type FROM user_profile WHERE id = 1;"
+    ).fetchone()
+
+    existing_max = int(existing["max_hr"]) if existing is not None and existing["max_hr"] is not None else None
+    existing_rest_raw = int(existing["rest_hr"]) if existing is not None and existing["rest_hr"] is not None else None
+    _, existing_rest_clean, _ = _sanitize_profile_inputs(None, existing_rest_raw, None)
+    existing_bike = str(existing["bike_type"]) if existing is not None and existing["bike_type"] else None
+
+    merged_max = clean_max if clean_max is not None else existing_max
+    merged_rest = clean_rest if clean_rest is not None else existing_rest_clean
+    merged_bike = clean_bike if clean_bike is not None else existing_bike
+
+    if merged_max is not None and merged_rest is not None and merged_rest >= merged_max - 10:
+        merged_rest = min(FALLBACK_REST_HR, merged_max - 20)
+
+    if clean_max is not None or clean_rest is not None or clean_bike is not None or (
+        existing_rest_raw is not None and existing_rest_raw != existing_rest_clean
+    ):
+        conn.execute(
+            """
+            INSERT INTO user_profile (id, max_hr, rest_hr, bike_type, updated_at)
+            VALUES (1, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                max_hr = excluded.max_hr,
+                rest_hr = excluded.rest_hr,
+                bike_type = excluded.bike_type,
+                updated_at = excluded.updated_at;
+            """,
+            (merged_max, merged_rest, merged_bike, utc_now_iso()),
+        )
+        conn.commit()
+
+    return _load_user_profile(conn)
+
+
+def _karvonen_zone(hr_bpm: float, max_hr: int, rest_hr: int) -> str:
+    safe_max = max(100, max_hr)
+    safe_rest = min(max(30, rest_hr), safe_max - 1)
+    hrr = float(max(1, safe_max - safe_rest))
+    if hr_bpm < safe_rest + 0.60 * hrr:
+        return "Z1"
+    if hr_bpm < safe_rest + 0.70 * hrr:
+        return "Z2"
+    if hr_bpm < safe_rest + 0.80 * hrr:
+        return "Z3"
+    if hr_bpm < safe_rest + 0.90 * hrr:
+        return "Z4"
+    return "Z5"
+
+
+def _recompute_hr_zones_from_track(
+    sanitized_points: list[dict[str, Any]],
+    max_hr: int,
+    rest_hr: int,
+) -> dict[str, float]:
+    zones = {f"Z{i}": 0.0 for i in range(1, 6)}
+    hr_samples = [
+        (pt["ts"], pt["heartRate"])
+        for pt in sanitized_points
+        if pt["heartRate"] is not None
+    ]
+    if not hr_samples:
+        return zones
+
+    accumulated = 0.0
+    for idx in range(1, len(hr_samples)):
+        prev_ts, prev_hr = hr_samples[idx - 1]
+        curr_ts, _ = hr_samples[idx]
+        dt = (curr_ts - prev_ts).total_seconds()
+        if dt <= 0.0 or dt > 120.0:
+            continue
+        zone = _karvonen_zone(float(prev_hr), max_hr, rest_hr)
+        zones[zone] += dt
+        accumulated += dt
+
+    if accumulated <= 0.0:
+        for _, hr_val in hr_samples:
+            zone = _karvonen_zone(float(hr_val), max_hr, rest_hr)
+            zones[zone] += 1.0
+
+    return zones
+
+
+def _resolve_effective_hr_zones(
+    persisted_zones: dict[str, float],
+    sanitized_points: list[dict[str, Any]],
+    max_hr: int,
+    rest_hr: int,
+    has_custom_hr: bool,
+) -> dict[str, float]:
+    hr_vals = [pt["heartRate"] for pt in sanitized_points if pt["heartRate"] is not None]
+    peak_track_hr = max(hr_vals) if hr_vals else 0
+    persisted_total = sum(persisted_zones.values())
+    persisted_higher = (
+        persisted_zones["Z2"]
+        + persisted_zones["Z3"]
+        + persisted_zones["Z4"]
+        + persisted_zones["Z5"]
+    )
+
+    if hr_vals:
+        missing_persisted = persisted_total <= 0.0
+        collapsed_in_z1 = persisted_higher <= 1e-3 and peak_track_hr >= 135
+        if missing_persisted or collapsed_in_z1 or has_custom_hr:
+            recomputed = _recompute_hr_zones_from_track(sanitized_points, max_hr, rest_hr)
+            if sum(recomputed.values()) > 0.0:
+                return recomputed
+
+    return persisted_zones
+
+
+def _compute_intensity_breakdown(zones_sec: dict[str, float]) -> dict[str, int] | None:
+    total = sum(max(0.0, v) for v in zones_sec.values())
+    if total <= 0.0:
+        return None
+
+    raw_buckets = [
+        ("recovery", max(0.0, zones_sec.get("Z1", 0.0))),
+        ("aerobic", max(0.0, zones_sec.get("Z2", 0.0))),
+        ("tempo", max(0.0, zones_sec.get("Z3", 0.0))),
+        ("anaerobic", max(0.0, zones_sec.get("Z4", 0.0)) + max(0.0, zones_sec.get("Z5", 0.0))),
+    ]
+    exact = [(name, (sec / total) * 100.0) for name, sec in raw_buckets]
+    floors = {name: int(math.floor(val)) for name, val in exact}
+    remainder = 100 - sum(floors.values())
+    if remainder > 0:
+        ranked = sorted(exact, key=lambda item: (item[1] - floors[item[0]]), reverse=True)
+        for name, _ in ranked[:remainder]:
+            floors[name] += 1
+    elif remainder < 0:
+        ranked = sorted(exact, key=lambda item: (item[1] - floors[item[0]]))
+        for name, _ in ranked[: abs(remainder)]:
+            if floors[name] > 0:
+                floors[name] -= 1
+
+    return {
+        "recovery": floors["recovery"],
+        "aerobic": floors["aerobic"],
+        "tempo": floors["tempo"],
+        "anaerobic": floors["anaerobic"],
+    }
+
+
+def _compute_visual_payload(
+    *,
+    distance_km: float,
+    moving_time_s: float,
+    avg_moving_speed_kmh: float,
+    elev_gain_m: float,
+    pause_ratio_pct: float,
+    avg_hr_bpm: int | None,
+    intensity_breakdown: dict[str, int] | None,
+    half_splits: dict[str, Any] | None,
+    history_baseline: dict[str, Any],
+    max_hr: int,
+    rest_hr: int,
+) -> tuple[dict[str, Any], str, str]:
+    """确定性计算彩色可视化数据（intensity_breakdown / pace_comparison / quick_stats）与负荷等级、语义色。"""
+    moving_time_min = moving_time_s / 60.0
+
+    # 1. 负荷评估（4 档：轻松 blue / 适中 green / 偏高 orange / 高强度 red）
+    if avg_hr_bpm is not None or intensity_breakdown is not None:
+        hrr_span = float(max(1, max_hr - rest_hr))
+        avg_hrr = ((avg_hr_bpm - rest_hr) / hrr_span) if avg_hr_bpm is not None else 0.0
+        aerobic_pct = intensity_breakdown["aerobic"] if intensity_breakdown else 0
+        tempo_pct = intensity_breakdown["tempo"] if intensity_breakdown else 0
+        anaerobic_pct = intensity_breakdown["anaerobic"] if intensity_breakdown else 0
+        mid_high_pct = tempo_pct + anaerobic_pct
+
+        if (
+            anaerobic_pct >= 20
+            or avg_hrr >= 0.78
+            or (mid_high_pct >= 55 and moving_time_min >= 40.0)
+        ):
+            load_label, load_tone = "高强度", "red"
+        elif (
+            anaerobic_pct >= 8
+            or mid_high_pct >= 30
+            or avg_hrr >= 0.68
+            or (moving_time_min >= 120.0 and avg_hrr >= 0.55)
+            or elev_gain_m >= 850.0
+        ):
+            load_label, load_tone = "偏高", "orange"
+        elif (
+            mid_high_pct >= 10
+            or (aerobic_pct + mid_high_pct) >= 35
+            or avg_hrr >= 0.54
+            or (moving_time_min >= 60.0 and avg_moving_speed_kmh >= 20.0)
+        ):
+            load_label, load_tone = "适中", "green"
+        else:
+            load_label, load_tone = "轻松", "blue"
+    else:
+        if (
+            elev_gain_m >= 1000.0
+            or distance_km >= 80.0
+            or (avg_moving_speed_kmh >= 30.0 and moving_time_min >= 45.0)
+        ):
+            load_label, load_tone = "高强度", "red"
+        elif (
+            elev_gain_m >= 500.0
+            or distance_km >= 45.0
+            or (avg_moving_speed_kmh >= 26.0 and moving_time_min >= 40.0)
+        ):
+            load_label, load_tone = "偏高", "orange"
+        elif (
+            distance_km >= 18.0
+            or moving_time_min >= 45.0
+            or avg_moving_speed_kmh >= 20.0
+        ):
+            load_label, load_tone = "适中", "green"
+        else:
+            load_label, load_tone = "轻松", "blue"
+
+    # 2. 前后半程配速对比（无心率时作为主视觉，有心率时也供参考）
+    pace_comparison: dict[str, Any] | None = None
+    pace_label_from_splits: str | None = None
+    if half_splits is not None:
+        first_kmh = round(float(half_splits["first_half"]["avg_speed_kmh"]), 1)
+        second_kmh = round(float(half_splits["second_half"]["avg_speed_kmh"]), 1)
+        diff_pct = half_splits.get("speed_diff_pct")
+        if diff_pct is not None and diff_pct > 2.0:
+            pace_label_from_splits = "后程更快"
+        elif diff_pct is not None and diff_pct < -2.0:
+            pace_label_from_splits = "后程放缓"
+        else:
+            pace_label_from_splits = "配速均匀"
+        pace_comparison = {
+            "first_half_kmh": first_kmh,
+            "second_half_kmh": second_kmh,
+            "label": pace_label_from_splits,
+        }
+
+    # 3. 节奏标签（后程更快 / 配速均匀 / 后程放缓 / 启停较多）
+    if pause_ratio_pct >= 25.0:
+        rhythm_label, rhythm_tone = "启停较多", "orange"
+    elif pace_label_from_splits == "后程更快":
+        rhythm_label, rhythm_tone = "后程更快", "green"
+    elif pace_label_from_splits == "后程放缓":
+        rhythm_label, rhythm_tone = "后程放缓", "orange"
+    elif pace_label_from_splits == "配速均匀":
+        rhythm_label, rhythm_tone = "配速均匀", "blue"
+    elif pause_ratio_pct >= 15.0:
+        rhythm_label, rhythm_tone = "启停较多", "orange"
+    else:
+        rhythm_label, rhythm_tone = "配速均匀", "blue"
+
+    # 4. 对比标签（有近 30 天基线取最显著变化，无基线显示停顿占比）
+    compare_value = f"停顿占比 {int(round(pause_ratio_pct))}%"
+    compare_tone = "orange" if pause_ratio_pct >= 25.0 else "blue"
+
+    if history_baseline.get("has_sufficient_baseline"):
+        candidates: list[tuple[str, float]] = []
+        for metric_name, key in (
+            ("距离", "vs_30d_distance_pct"),
+            ("均速", "vs_30d_speed_pct"),
+            ("心率", "vs_30d_hr_pct"),
+        ):
+            val = history_baseline.get(key)
+            if val is not None and math.isfinite(float(val)):
+                candidates.append((metric_name, float(val)))
+        if candidates:
+            top_name, top_pct = max(candidates, key=lambda item: abs(item[1]))
+            rounded_pct = int(round(top_pct))
+            sign = "+" if rounded_pct > 0 else ""
+            compare_value = f"{top_name} {sign}{rounded_pct}%"
+            if top_name == "心率":
+                compare_tone = "orange" if rounded_pct >= 5 else ("blue" if rounded_pct <= -5 else "green")
+            else:
+                compare_tone = "green" if rounded_pct >= 0 else "blue"
+
+    visual = {
+        "intensity_breakdown": intensity_breakdown,
+        "pace_comparison": pace_comparison,
+        "quick_stats": [
+            {"label": "负荷", "value": load_label, "tone": load_tone},
+            {"label": "节奏", "value": rhythm_label, "tone": rhythm_tone},
+            {"label": "对比", "value": compare_value, "tone": compare_tone},
+        ],
+    }
+    return visual, load_label, load_tone
+
+
+def _sanitize_post_workout_recovery(
+    recovery_drop_1m: int | None = None,
+    recovery_start_hr: int | None = None,
+    recovery_end_hr: int | None = None,
+) -> dict[str, Any] | None:
+    clean_drop: int | None = None
+    if recovery_drop_1m is not None and 0 <= recovery_drop_1m <= 180:
+        clean_drop = int(recovery_drop_1m)
+
+    clean_start: int | None = None
+    if recovery_start_hr is not None and 30 <= recovery_start_hr <= 240:
+        clean_start = int(recovery_start_hr)
+
+    clean_end: int | None = None
+    if recovery_end_hr is not None and 30 <= recovery_end_hr <= 240:
+        clean_end = int(recovery_end_hr)
+
+    if clean_drop is None and clean_start is None and clean_end is None:
+        return None
+
+    recovery_status: str | None = None
+    if clean_drop is not None:
+        if clean_drop < 12:
+            recovery_status = "恢复偏慢"
+        elif clean_drop <= 24:
+            recovery_status = "恢复正常"
+        else:
+            recovery_status = "恢复较快"
+
+    return {
+        "has_recovery_data": True,
+        "drop_1m_bpm": clean_drop,
+        "start_hr_bpm": clean_start,
+        "end_hr_bpm": clean_end,
+        "recovery_status": recovery_status,
+    }
+
+
+def compute_ride_analysis_features(
+    conn: sqlite3.Connection,
+    ride_row: sqlite3.Row,
+    raw_track_points: list[dict[str, Any]],
+    user_profile: dict[str, Any] | None = None,
+    post_workout_recovery: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """纯确定性骑行遥测特征与可视化计算器：返回 (llm_features, visual_payload, tag_tone)。"""
+    profile = user_profile or {
+        "max_hr": DEFAULT_MAX_HR,
+        "rest_hr": DEFAULT_REST_HR,
+        "bike_type": None,
+        "has_custom_hr": False,
+    }
+    profile_max_hr = int(profile.get("max_hr") or DEFAULT_MAX_HR)
+    profile_rest_hr = int(profile.get("rest_hr") or DEFAULT_REST_HR)
+    profile_bike_type = profile.get("bike_type")
+    has_custom_hr = bool(profile.get("has_custom_hr", False))
+
+    sanitized_points = _sanitize_track_points(raw_track_points)
+    moving_intervals = _extract_moving_intervals(sanitized_points)
+
+    start_dt_utc = _parse_utc_datetime(ride_row["start_date"])
+    local_tz = _infer_local_timezone(raw_track_points)
+    if start_dt_utc is not None:
+        local_dt = start_dt_utc.astimezone(local_tz)
+        date_local = local_dt.strftime("%Y-%m-%d %H:%M")
+        time_of_day = _time_of_day_cn(local_dt.hour)
+    else:
+        date_local = None
+        time_of_day = None
+
+    location_name = (
+        ride_row["location_name"].strip()
+        if "location_name" in ride_row.keys() and isinstance(ride_row["location_name"], str) and ride_row["location_name"].strip()
+        else None
+    )
+
+    total_distance_m = max(0.0, float(ride_row["total_distance"] or 0.0))
+    distance_km = round(total_distance_m / 1000.0, 2)
+    moving_time_s = max(0.0, float(ride_row["moving_time"] or 0.0))
+    elapsed_time_s = max(moving_time_s, float(ride_row["elapsed_time"] or 0.0))
+    pause_time_s = max(0.0, elapsed_time_s - moving_time_s)
+    pause_ratio_pct = round((pause_time_s / elapsed_time_s) * 100.0, 1) if elapsed_time_s > 0 else 0.0
+
+    raw_avg_speed_mps = float(ride_row["average_moving_speed"] or 0.0)
+    if raw_avg_speed_mps <= 0 and moving_time_s > 0:
+        raw_avg_speed_mps = total_distance_m / moving_time_s
+    avg_moving_speed_kmh = round(max(0.0, raw_avg_speed_mps) * 3.6, 2)
+
+    fallback_max_speed_mps = float(ride_row["max_speed"] or 0.0)
+    max_speed_3s_kmh = _compute_3s_peak_speed_kmh(sanitized_points, fallback_max_speed_mps)
+
+    elev_gain_m = round(max(0.0, float(ride_row["total_elevation_gain"] or 0.0)), 1)
+    elev_loss_m = round(max(0.0, float(ride_row["total_elevation_loss"] or 0.0)), 1)
+    elev_gain_per_km: float | None = None
+    terrain_type: str | None = None
+    if distance_km >= 0.2:
+        elev_gain_per_km = round(elev_gain_m / distance_km, 1)
+        if elev_gain_per_km < 8.0:
+            terrain_type = "纯平路"
+        elif elev_gain_per_km < 18.0:
+            terrain_type = "微起伏"
+        else:
+            terrain_type = "爬坡路线"
+
+    raw_calories = float(ride_row["active_calories"] or 0.0)
+    active_calories_kcal = int(round(raw_calories)) if raw_calories > 0 else None
+
+    # 心肺结构与旧记录 Z1 坍缩自动纠偏
+    avg_hr_bpm: int | None = (
+        int(ride_row["average_heart_rate"])
+        if ride_row["average_heart_rate"] is not None and int(ride_row["average_heart_rate"]) > 0
+        else None
+    )
+    max_hr_bpm: int | None = (
+        int(ride_row["max_heart_rate"])
+        if ride_row["max_heart_rate"] is not None and int(ride_row["max_heart_rate"]) > 0
+        else None
+    )
+
+    if avg_hr_bpm is None and moving_intervals:
+        hr_sum = sum(iv["hr"] * iv["dt"] for iv in moving_intervals if iv["hr"] is not None)
+        hr_dur = sum(iv["dt"] for iv in moving_intervals if iv["hr"] is not None)
+        if hr_dur > 0:
+            avg_hr_bpm = int(round(hr_sum / hr_dur))
+    if max_hr_bpm is None and sanitized_points:
+        hr_vals = [pt["heartRate"] for pt in sanitized_points if pt["heartRate"] is not None]
+        if hr_vals:
+            max_hr_bpm = max(hr_vals)
+
+    zone_raw = ride_row["heart_rate_zone_seconds"]
+    try:
+        parsed_zones = json.loads(zone_raw) if zone_raw else {}
+    except json.JSONDecodeError:
+        parsed_zones = {}
+    persisted_zones = normalize_hr_zone_seconds(parsed_zones)
+    effective_zones = _resolve_effective_hr_zones(
+        persisted_zones=persisted_zones,
+        sanitized_points=sanitized_points,
+        max_hr=profile_max_hr,
+        rest_hr=profile_rest_hr,
+        has_custom_hr=has_custom_hr,
+    )
+    intensity_breakdown = _compute_intensity_breakdown(effective_zones)
+    has_heart_rate = (avg_hr_bpm is not None) or (max_hr_bpm is not None) or (intensity_breakdown is not None)
+
+    # 功率与输出平稳度（转化为自然语言线索）
+    avg_power_w = _safe_float(ride_row["average_power"])
+    if avg_power_w is not None and avg_power_w <= 0:
+        avg_power_w = None
+    if avg_power_w is None and moving_intervals:
+        p_sum = sum(iv["power"] * iv["dt"] for iv in moving_intervals if iv["has_power"])
+        p_dur = sum(iv["dt"] for iv in moving_intervals if iv["has_power"])
+        if p_dur > 0 and p_sum > 0:
+            avg_power_w = p_sum / p_dur
+    avg_power_w = round(avg_power_w, 1) if avg_power_w is not None else None
+
+    np_w = _safe_float(ride_row["normalized_power_watts"])
+    if np_w is not None and np_w <= 0:
+        np_w = None
+    if np_w is None and sanitized_points:
+        computed_np = _compute_normalized_power([pt["power"] for pt in sanitized_points])
+        if computed_np is not None:
+            np_w = computed_np
+    np_w = round(np_w, 1) if np_w is not None else None
+
+    pace_stability_note: str | None = None
+    if np_w is not None and avg_power_w is not None and avg_power_w > 0:
+        ratio = np_w / avg_power_w
+        if ratio <= 1.05:
+            pace_stability_note = "发力非常均匀连贯"
+        elif ratio <= 1.12:
+            pace_stability_note = "发力整体平稳，带有轻度节奏起伏"
+        else:
+            pace_stability_note = "起步加减速或启停起伏较明显"
+
+    # 前后半程配速与心率漂移（去学术化表达）
+    half_splits = _compute_half_splits_and_decoupling(moving_intervals)
+    half_splits_summary: dict[str, Any] | None = None
+    if half_splits is not None:
+        hr_drift_note: str | None = None
+        decoupling_pct = half_splits.get("decoupling_pct")
+        if has_heart_rate and decoupling_pct is not None and not half_splits.get("is_short_for_decoupling"):
+            if decoupling_pct < 0.0:
+                hr_drift_note = "后半程速度略提但心率几乎没飘，体能留有余量"
+            elif decoupling_pct < 5.0:
+                hr_drift_note = "后半程心率很稳，基本没掉速"
+            elif decoupling_pct <= 10.0:
+                hr_drift_note = "后半程心率比前半程略微走高"
+            else:
+                hr_drift_note = "后半程心率爬升较明显，略感吃力"
+        half_splits_summary = {
+            "first_half_speed_kmh": half_splits["first_half"]["avg_speed_kmh"],
+            "second_half_speed_kmh": half_splits["second_half"]["avg_speed_kmh"],
+            "speed_diff_pct": half_splits["speed_diff_pct"],
+            "first_half_hr_bpm": half_splits["first_half"]["avg_hr_bpm"],
+            "second_half_hr_bpm": half_splits["second_half"]["avg_hr_bpm"],
+            "hr_diff_bpm": half_splits["hr_diff_bpm"],
+            "hr_drift_note": hr_drift_note,
+        }
+
+    # 分段极值亮点（每 1 km）
+    km_highlights = _compute_km_split_highlights(moving_intervals)
+
+    # 个人近 30 天与 7 天历史纵向基线（严格限定于当前用户独立 DB）
+    history_baseline = _compute_historical_baseline(
+        conn=conn,
+        ride_row=ride_row,
+        this_distance_km=distance_km,
+        this_speed_kmh=avg_moving_speed_kmh,
+        this_avg_hr=avg_hr_bpm,
+        this_np_w=np_w,
+    )
+
+    visual_payload, load_label, tag_tone = _compute_visual_payload(
+        distance_km=distance_km,
+        moving_time_s=moving_time_s,
+        avg_moving_speed_kmh=avg_moving_speed_kmh,
+        elev_gain_m=elev_gain_m,
+        pause_ratio_pct=pause_ratio_pct,
+        avg_hr_bpm=avg_hr_bpm,
+        intensity_breakdown=intensity_breakdown,
+        half_splits=half_splits,
+        history_baseline=history_baseline,
+        max_hr=profile_max_hr,
+        rest_hr=profile_rest_hr,
+    )
+
+    bike_type_cn = BIKE_TYPE_CN_MAP.get(profile_bike_type) if profile_bike_type else None
+    llm_features: dict[str, Any] = {
+        "rider_profile": {
+            "bike_type_cn": bike_type_cn,
+            "max_hr_setting": profile_max_hr,
+            "rest_hr_setting": profile_rest_hr,
+        },
+        "load_level": load_label,
+        "ride": {
+            "title": ride_row["title"],
+            "date_local": date_local,
+            "time_of_day": time_of_day,
+            "location": location_name,
+            "distance_km": distance_km,
+            "moving_time_display": _format_duration_cn(moving_time_s),
+            "elapsed_time_display": _format_duration_cn(elapsed_time_s),
+            "pause_ratio_pct": pause_ratio_pct,
+            "avg_moving_speed_kmh": avg_moving_speed_kmh,
+            "max_speed_3s_kmh": max_speed_3s_kmh,
+            "elevation_gain_m": elev_gain_m,
+            "elevation_loss_m": elev_loss_m,
+            "terrain_type": terrain_type,
+            "active_calories_kcal": active_calories_kcal,
+            "avg_power_w": avg_power_w,
+            "pace_stability_note": pace_stability_note,
+        },
+        "heart_rate": {
+            "has_heart_rate": has_heart_rate,
+            "avg_hr_bpm": avg_hr_bpm,
+            "max_hr_bpm": max_hr_bpm,
+            "intensity_breakdown_pct": intensity_breakdown,
+        },
+        "post_workout_recovery": post_workout_recovery
+        or {
+            "has_recovery_data": False,
+            "drop_1m_bpm": None,
+            "start_hr_bpm": None,
+            "end_hr_bpm": None,
+            "recovery_status": None,
+        },
+        "half_splits": half_splits_summary,
+        "km_highlights": km_highlights,
+        "history_baseline": {
+            "has_sufficient_baseline": history_baseline["has_sufficient_baseline"],
+            "ride_count_30d": history_baseline["ride_count_30d"],
+            "avg_distance_30d_km": history_baseline.get("avg_distance_30d_km"),
+            "avg_speed_30d_kmh": history_baseline.get("avg_speed_30d_kmh"),
+            "vs_30d_distance_pct": history_baseline.get("vs_30d_distance_pct"),
+            "vs_30d_speed_pct": history_baseline.get("vs_30d_speed_pct"),
+            "vs_30d_hr_pct": history_baseline.get("vs_30d_hr_pct"),
+            "ride_count_7d": history_baseline["ride_count_7d"],
+            "total_distance_7d_km": history_baseline["total_distance_7d_km"],
+            "rest_days_since_last_ride": history_baseline.get("rest_days_since_last_ride"),
+        },
+    }
+    return llm_features, visual_payload, tag_tone
+
+
+def _sanitize_plain_chinese_text(text: Any) -> str:
+    if not isinstance(text, str):
+        return ""
+    cleaned = _EMOJI_PATTERN.sub("", text)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+    cleaned = re.sub(r"(?m)^\s*[#>\-\*•]+\s+", "", cleaned)
+    cleaned = re.sub(r"\s*(?:公里每小时|公里/小时|公里/时|公里时速)", " km/h", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _sanitize_report_tag(raw_tag: Any) -> str:
+    cleaned = _sanitize_plain_chinese_text(raw_tag)
+    if not cleaned:
+        return ""
+    # 剔除模型偶尔输出的顿号/逗号/斜杠多词拼接，仅保留首个干净短语并去除标点与空格
+    first_clause = re.split(r"[、，,/|；;]+", cleaned)[0]
+    compact = re.sub(r"[\s·\-—:：。！!？?\"'“”‘’()（）\[\]【】]+", "", first_clause)
+    if not compact:
+        compact = re.sub(r"[\s、，,/|；;·\-—:：。！!？?\"'“”‘’()（）\[\]【】]+", "", cleaned)
+    return compact[:6]
+
+
+def _parse_and_validate_llm_report_v2(raw_content: str) -> dict[str, Any]:
+    cleaned = raw_content.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    if not cleaned.startswith("{"):
+        start_idx = cleaned.find("{")
+        end_idx = cleaned.rfind("}")
+        if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+            cleaned = cleaned[start_idx : end_idx + 1]
+
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM output root must be a JSON object")
+
+    tag = _sanitize_report_tag(parsed.get("tag"))
+    summary = _sanitize_plain_chinese_text(parsed.get("summary"))
+    advice = _sanitize_plain_chinese_text(parsed.get("advice"))
+    raw_highlights = parsed.get("highlights")
+
+    if not tag or not summary or not advice:
+        raise ValueError("LLM output missing required string fields (tag/summary/advice)")
+    if not isinstance(raw_highlights, list):
+        raise ValueError("LLM output missing highlights list")
+
+    highlights: list[str] = []
+    for item in raw_highlights:
+        if isinstance(item, dict):
+            sub_title = _sanitize_plain_chinese_text(item.get("title") or item.get("heading"))
+            sub_body = _sanitize_plain_chinese_text(
+                item.get("detail") or item.get("content") or item.get("body") or item.get("text")
+            )
+            text = f"{sub_title}：{sub_body}" if (sub_title and sub_body) else (sub_body or sub_title)
+        else:
+            text = _sanitize_plain_chinese_text(item)
+        if text:
+            highlights.append(text)
+    if len(highlights) < 3:
+        raise ValueError("LLM output highlights list requires 3 valid items for v3")
+
+    return {
+        "tag": tag,
+        "summary": summary,
+        "highlights": highlights[:3],
+        "advice": advice,
+    }
+
+
+def _parse_cached_v2_report_json(raw_json: str) -> dict[str, Any]:
+    parsed = json.loads(raw_json)
+    if not isinstance(parsed, dict):
+        raise ValueError("Cached report JSON root must be a dict")
+    validated_text = _parse_and_validate_llm_report_v2(raw_json)
+    visual = parsed.get("visual")
+    tag_tone = parsed.get("tagTone")
+    if not isinstance(visual, dict) or not isinstance(visual.get("quick_stats"), list):
+        raise ValueError("Cached v2 report missing visual payload")
+    if not isinstance(tag_tone, str) or tag_tone not in {"blue", "green", "orange", "red", "neutral"}:
+        tag_tone = "blue"
+    return {
+        **validated_text,
+        "tagTone": tag_tone,
+        "visual": visual,
+    }
+
+
+def _model_supports_thinking_toggle(model_name: str) -> bool:
+    lowered = model_name.lower()
+    return any(token in lowered for token in ("4.5", "4.6", "4.7", "glm-5", "z1"))
+
+
+async def _invoke_llm_once(
+    client: httpx.AsyncClient,
+    api_base: str,
+    api_key: str,
+    model_name: str,
+    features_json_str: str,
+    include_thinking_disabled: bool,
+) -> dict[str, Any]:
+    """完全无状态单轮请求（仅 [system, user]，严禁跨用户或跨骑行复用对话历史）。"""
+    endpoint = f"{api_base}/chat/completions"
+    user_prompt = (
+        "请根据下面这次骑行数据 JSON，按黄金篇幅与 3 条带小标题洞察返回中文分析（仅输出 JSON）：\n"
+        f"{features_json_str}"
+    )
+
+    body: dict[str, Any] = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": CYCLING_COACH_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.35,
+        "max_tokens": 800,
+    }
+    if include_thinking_disabled:
+        body["thinking"] = {"type": "disabled"}
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    response = await client.post(endpoint, headers=headers, json=body)
+    if response.status_code == 400 and include_thinking_disabled and "thinking" in response.text.lower():
+        body.pop("thinking", None)
+        response = await client.post(endpoint, headers=headers, json=body)
+
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Upstream LLM HTTP {response.status_code} ({model_name}): {response.text[:300]}"
+        )
+
+    payload = response.json()
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValueError(f"Upstream LLM returned empty choices ({model_name})")
+
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError(f"Upstream LLM returned empty message content ({model_name})")
+
+    return _parse_and_validate_llm_report_v2(content)
+
+
+async def generate_ride_analysis_with_llm(
+    features: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    api_key = get_llm_api_key()
+    if not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Ride analysis service is not configured (missing LLM_API_KEY)",
+        )
+
+    api_base = get_llm_api_base()
+    primary_model = get_llm_model()
+    fallback_model = get_llm_fallback_model()
+    features_json_str = json.dumps(features, ensure_ascii=False, separators=(",", ":"))
+
+    candidate_models = [primary_model]
+    if fallback_model and fallback_model != primary_model:
+        candidate_models.append(fallback_model)
+
+    last_error: Exception | None = None
+    has_fallback = len(candidate_models) > 1
+    primary_timeout = 24.0 if has_fallback else LLM_REQUEST_TIMEOUT_SECONDS
+    fallback_timeout = 20.0
+
+    for idx, model_name in enumerate(candidate_models):
+        include_thinking = idx == 0 or _model_supports_thinking_toggle(model_name)
+        model_timeout = primary_timeout if idx == 0 else fallback_timeout
+        max_attempts = 2 if idx == 0 else 1
+        async with httpx.AsyncClient(timeout=model_timeout) as client:
+            for attempt in range(max_attempts):
+                try:
+                    report = await _invoke_llm_once(
+                        client=client,
+                        api_base=api_base,
+                        api_key=api_key,
+                        model_name=model_name,
+                        features_json_str=features_json_str,
+                        include_thinking_disabled=include_thinking,
+                    )
+                    return report, model_name
+                except Exception as exc:
+                    last_error = exc
+                    err_text = f"{type(exc).__name__}: {exc}"
+                    is_rate_limited = "HTTP 429" in err_text or "1305" in err_text
+                    logger.warning(
+                        "LLM analysis generation failed on model %s (attempt %d/%d): %s",
+                        model_name,
+                        attempt + 1,
+                        max_attempts,
+                        err_text,
+                    )
+                    if is_rate_limited and attempt + 1 < max_attempts:
+                        await asyncio.sleep(1.2)
+                        continue
+                    break
+
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=f"Upstream LLM analysis failed: {type(last_error).__name__ if last_error else 'UnknownError'}",
+    )
+
+
+def _load_ride_track_points_for_analysis(
+    paths: UserStoragePaths,
+    ride_id: str,
+) -> list[dict[str, Any]]:
+    target = track_file_path(paths, ride_id)
+    if not target.exists():
+        return []
+    try:
+        raw_bytes = gzip.decompress(target.read_bytes())
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        logger.warning("Failed to read track gzip for analysis: user=%s ride=%s", paths.user_id, ride_id)
+        return []
+
+
+def _get_llm_max_concurrency() -> int:
+    raw = os.environ.get("LLM_MAX_CONCURRENCY", "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return min(8, int(raw))
+    return DEFAULT_LLM_MAX_CONCURRENCY
+
+
+class _PriorityLLMSlotGate:
+    """共享并发槽位但前台实时请求享有绝对优先权的异步闸门。"""
+
+    def __init__(self, max_slots: int) -> None:
+        self._max_slots = max(1, max_slots)
+        self._active = 0
+        self._fg_waiters: deque[asyncio.Future[None]] = deque()
+        self._bg_waiters: deque[asyncio.Future[None]] = deque()
+
+    async def acquire(self, is_foreground: bool) -> None:
+        if is_foreground:
+            if self._active < self._max_slots:
+                self._active += 1
+                return
+            waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._fg_waiters.append(waiter)
+        else:
+            if self._active < self._max_slots and not self._fg_waiters:
+                self._active += 1
+                return
+            waiter = asyncio.get_running_loop().create_future()
+            self._bg_waiters.append(waiter)
+
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            if waiter.done() and not waiter.cancelled():
+                self.release()
+            raise
+
+    def release(self) -> None:
+        while self._fg_waiters:
+            waiter = self._fg_waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                return
+        while self._bg_waiters:
+            waiter = self._bg_waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                return
+        self._active = max(0, self._active - 1)
+
+    def get_status(self) -> dict[str, int]:
+        return {
+            "maxConcurrency": self._max_slots,
+            "activeSlots": self._active,
+            "foregroundWaiters": sum(1 for w in self._fg_waiters if not w.done()),
+            "backgroundWaiters": sum(1 for w in self._bg_waiters if not w.done()),
+        }
+
+
+def _read_cached_v2_analysis(
+    conn: sqlite3.Connection,
+    user_id: str,
+    ride_id: str,
+    ride_updated_at: str,
+) -> RideAnalysisReportResponse | None:
+    cached_row = conn.execute(
+        """
+        SELECT ride_updated_at, model, report_json, generated_at, schema_version
+        FROM ride_ai_reports
+        WHERE ride_id = ?;
+        """,
+        (ride_id,),
+    ).fetchone()
+    if cached_row is None:
+        return None
+    if int(cached_row["schema_version"] or 1) != REPORT_SCHEMA_VERSION:
+        return None
+    if str(cached_row["ride_updated_at"]) != ride_updated_at:
+        return None
+    try:
+        parsed = _parse_cached_v2_report_json(str(cached_row["report_json"]))
+        return RideAnalysisReportResponse(
+            rideId=ride_id,
+            userId=user_id,
+            schemaVersion=REPORT_SCHEMA_VERSION,
+            tag=parsed["tag"],
+            tagTone=parsed["tagTone"],
+            summary=parsed["summary"],
+            highlights=parsed["highlights"],
+            advice=parsed["advice"],
+            visual=RideAnalysisVisualModel(**parsed["visual"]),
+            rideUpdatedAt=ride_updated_at,
+            generatedAt=str(cached_row["generated_at"]),
+            model=str(cached_row["model"]),
+            cached=True,
+        )
+    except Exception:
+        logger.warning(
+            "Invalid cached v2 report JSON for user=%s ride=%s; regenerating",
+            user_id,
+            ride_id,
+        )
+        return None
+
+
+class RideAnalysisScheduler:
+    """多用户严格隔离的骑行分析调度器：
+    - 全部队列、去重集合、并发锁强制使用 (user_id, ride_id) 复合键
+    - 前台详情页请求绝对优先于后台预生成队列
+    - 单用户后台队列最多保留最近 5 条有效骑行，跨用户轮询公平调度
+    """
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._slot_gate: _PriorityLLMSlotGate | None = None
+        self._bg_wakeup: asyncio.Event | None = None
+        self._bg_worker_task: asyncio.Task[None] | None = None
+        self._bg_queue_by_user: dict[str, deque[str]] = {}
+        self._bg_user_ring: deque[str] = deque()
+        self._bg_queued_keys: set[tuple[str, str]] = set()
+        self._inflight: dict[tuple[str, str], asyncio.Task[RideAnalysisReportResponse]] = {}
+        self._bg_inflight_keys: set[tuple[str, str]] = set()
+
+    def get_status_snapshot(self) -> dict[str, Any]:
+        gate_status = (
+            self._slot_gate.get_status()
+            if self._slot_gate is not None
+            else {
+                "maxConcurrency": _get_llm_max_concurrency(),
+                "activeSlots": 0,
+                "foregroundWaiters": 0,
+                "backgroundWaiters": 0,
+            }
+        )
+        queued_by_user = {
+            uid: len(q) for uid, q in self._bg_queue_by_user.items() if len(q) > 0
+        }
+        return {
+            **gate_status,
+            "inflightCount": len(self._inflight),
+            "backgroundInflightCount": len(self._bg_inflight_keys),
+            "queuedBackgroundCount": len(self._bg_queued_keys),
+            "queuedByUser": queued_by_user,
+            "llmConfigured": bool(get_llm_api_key()),
+            "primaryModel": get_llm_model(),
+            "fallbackModel": get_llm_fallback_model(),
+        }
+
+    def _ensure_loop_primitives(self) -> None:
+        running = asyncio.get_running_loop()
+        if self._loop is not running or self._slot_gate is None or self._bg_wakeup is None:
+            self._loop = running
+            self._slot_gate = _PriorityLLMSlotGate(_get_llm_max_concurrency())
+            self._bg_wakeup = asyncio.Event()
+
+    async def start(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._slot_gate = _PriorityLLMSlotGate(_get_llm_max_concurrency())
+        self._bg_wakeup = asyncio.Event()
+        if self._bg_worker_task is None or self._bg_worker_task.done():
+            self._bg_worker_task = loop.create_task(self._background_worker_loop())
+
+    async def stop(self) -> None:
+        if self._bg_worker_task is not None and not self._bg_worker_task.done():
+            self._bg_worker_task.cancel()
+            try:
+                await self._bg_worker_task
+            except asyncio.CancelledError:
+                pass
+        self._bg_worker_task = None
+        self._bg_queue_by_user.clear()
+        self._bg_user_ring.clear()
+        self._bg_queued_keys.clear()
+        for key in list(self._bg_inflight_keys):
+            task = self._inflight.get(key)
+            if task is not None and not task.done():
+                task.cancel()
+        self._bg_inflight_keys.clear()
+
+    def _remove_from_bg_queue(self, user_id: str, ride_id: str) -> None:
+        key = (user_id, ride_id)
+        if key not in self._bg_queued_keys:
+            return
+        self._bg_queued_keys.discard(key)
+        q = self._bg_queue_by_user.get(user_id)
+        if q is not None:
+            try:
+                q.remove(ride_id)
+            except ValueError:
+                pass
+            if not q:
+                self._bg_queue_by_user.pop(user_id, None)
+                try:
+                    self._bg_user_ring.remove(user_id)
+                except ValueError:
+                    pass
+
+    def _enqueue_background_on_loop(self, user_id: str, ride_id: str) -> None:
+        key = (user_id, ride_id)
+        if key in self._inflight:
+            return
+        q = self._bg_queue_by_user.get(user_id)
+        if q is None:
+            q = deque()
+            self._bg_queue_by_user[user_id] = q
+            self._bg_user_ring.append(user_id)
+        if key in self._bg_queued_keys:
+            try:
+                q.remove(ride_id)
+            except ValueError:
+                pass
+            q.append(ride_id)
+        else:
+            while len(q) >= MAX_BG_PREGEN_QUEUE_PER_USER:
+                evicted = q.popleft()
+                self._bg_queued_keys.discard((user_id, evicted))
+            q.append(ride_id)
+            self._bg_queued_keys.add(key)
+
+        if self._bg_wakeup is not None:
+            self._bg_wakeup.set()
+
+    def enqueue_background_threadsafe(self, user_id: str, ride_id: str) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._enqueue_background_on_loop, user_id, ride_id)
+        except RuntimeError:
+            pass
+
+    def _cancel_ride_on_loop(self, user_id: str, ride_id: str) -> None:
+        self._remove_from_bg_queue(user_id, ride_id)
+        key = (user_id, ride_id)
+        if key in self._bg_inflight_keys:
+            task = self._inflight.get(key)
+            if task is not None and not task.done():
+                task.cancel()
+
+    def cancel_ride_threadsafe(self, user_id: str, ride_id: str) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._cancel_ride_on_loop, user_id, ride_id)
+        except RuntimeError:
+            pass
+
+    def _cancel_user_on_loop(self, user_id: str) -> None:
+        q = self._bg_queue_by_user.pop(user_id, None)
+        if q:
+            for rid in q:
+                self._bg_queued_keys.discard((user_id, rid))
+        try:
+            self._bg_user_ring.remove(user_id)
+        except ValueError:
+            pass
+        for key in list(self._bg_inflight_keys):
+            if key[0] == user_id:
+                task = self._inflight.get(key)
+                if task is not None and not task.done():
+                    task.cancel()
+
+    def cancel_user_threadsafe(self, user_id: str) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._cancel_user_on_loop, user_id)
+        except RuntimeError:
+            pass
+
+    def _pop_next_background_item(self) -> tuple[str, str] | None:
+        while self._bg_user_ring:
+            user_id = self._bg_user_ring.popleft()
+            q = self._bg_queue_by_user.get(user_id)
+            if not q:
+                self._bg_queue_by_user.pop(user_id, None)
+                continue
+            # 取该用户最新入队的骑行，然后把该用户放回轮询队尾保证多用户公平
+            ride_id = q.pop()
+            self._bg_queued_keys.discard((user_id, ride_id))
+            if q:
+                self._bg_user_ring.append(user_id)
+            else:
+                self._bg_queue_by_user.pop(user_id, None)
+            return user_id, ride_id
+        return None
+
+    async def _background_worker_loop(self) -> None:
+        assert self._bg_wakeup is not None
+        while True:
+            item = self._pop_next_background_item()
+            if item is None:
+                self._bg_wakeup.clear()
+                await self._bg_wakeup.wait()
+                continue
+
+            user_id, ride_id = item
+            key = (user_id, ride_id)
+            if key in self._inflight:
+                continue
+
+            task = asyncio.create_task(
+                self._generate_analysis_core(
+                    user_id=user_id,
+                    ride_id=ride_id,
+                    is_foreground=False,
+                    force=False,
+                    max_hr=None,
+                    rest_hr=None,
+                    bike_type=None,
+                    post_workout_recovery=None,
+                )
+            )
+            self._inflight[key] = task
+            self._bg_inflight_keys.add(key)
+            try:
+                await task
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.info(
+                    "Background pre-generation skipped/failed for user=%s ride=%s: %s",
+                    user_id,
+                    ride_id,
+                    exc,
+                )
+            finally:
+                if self._inflight.get(key) is task:
+                    self._inflight.pop(key, None)
+                self._bg_inflight_keys.discard(key)
+
+    async def request_foreground(
+        self,
+        *,
+        user_id: str,
+        ride_id: str,
+        force: bool,
+        max_hr: int | None,
+        rest_hr: int | None,
+        bike_type: str | None,
+        post_workout_recovery: dict[str, Any] | None = None,
+    ) -> RideAnalysisReportResponse:
+        self._ensure_loop_primitives()
+        key = (user_id, ride_id)
+
+        # 前台请求到达时，立刻从后台等待队列移除同 (user_id, ride_id)，避免排队等待
+        self._remove_from_bg_queue(user_id, ride_id)
+
+        paths = ensure_user_storage_ready(user_id)
+        with get_user_db(paths) as conn:
+            ride_row = conn.execute(
+                "SELECT * FROM rides WHERE id = ?;",
+                (ride_id,),
+            ).fetchone()
+            if ride_row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Ride not found",
+                )
+            ride_updated_at = str(ride_row["updated_at"])
+            # 每次请求顺带把该用户的最新心率/车型写入各自独立的 user_profile 表
+            _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
+
+            if not force:
+                cached = _read_cached_v2_analysis(conn, user_id, ride_id, ride_updated_at)
+                if cached is not None:
+                    return cached
+
+        if not get_llm_api_key():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Ride analysis service is not configured (missing LLM_API_KEY)",
+            )
+
+        # in-flight dedupe：严格基于 (user_id, ride_id) 复合键
+        if not force:
+            existing_task = self._inflight.get(key)
+            if existing_task is not None and not existing_task.done():
+                try:
+                    result = await asyncio.shield(existing_task)
+                    if result.userId == user_id and result.rideId == ride_id and result.rideUpdatedAt == ride_updated_at:
+                        return result
+                except Exception:
+                    pass
+
+        task = asyncio.create_task(
+            self._generate_analysis_core(
+                user_id=user_id,
+                ride_id=ride_id,
+                is_foreground=True,
+                force=force,
+                max_hr=max_hr,
+                rest_hr=rest_hr,
+                bike_type=bike_type,
+                post_workout_recovery=post_workout_recovery,
+            )
+        )
+        if not force:
+            self._inflight[key] = task
+        try:
+            return await task
+        finally:
+            if self._inflight.get(key) is task:
+                self._inflight.pop(key, None)
+
+    async def _generate_analysis_core(
+        self,
+        *,
+        user_id: str,
+        ride_id: str,
+        is_foreground: bool,
+        force: bool,
+        max_hr: int | None,
+        rest_hr: int | None,
+        bike_type: str | None,
+        post_workout_recovery: dict[str, Any] | None = None,
+    ) -> RideAnalysisReportResponse:
+        assert self._slot_gate is not None
+        await self._slot_gate.acquire(is_foreground=is_foreground)
+        try:
+            paths = get_user_storage_paths(user_id)
+            if not is_foreground and not paths.db_path.exists():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User storage removed")
+
+            paths = ensure_user_storage_ready(user_id)
+            with get_user_db(paths) as conn:
+                ride_row = conn.execute(
+                    "SELECT * FROM rides WHERE id = ?;",
+                    (ride_id,),
+                ).fetchone()
+                if ride_row is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Ride not found",
+                    )
+                ride_updated_at = str(ride_row["updated_at"])
+                profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
+
+                if not force:
+                    cached = _read_cached_v2_analysis(conn, user_id, ride_id, ride_updated_at)
+                    if cached is not None:
+                        return cached
+
+                raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
+                llm_features, visual_payload, tag_tone = compute_ride_analysis_features(
+                    conn=conn,
+                    ride_row=ride_row,
+                    raw_track_points=raw_track_points,
+                    user_profile=profile,
+                    post_workout_recovery=post_workout_recovery,
+                )
+
+            llm_report, used_model = await generate_ride_analysis_with_llm(llm_features)
+            generated_at = utc_now_iso()
+            stored_payload = {
+                "tag": llm_report["tag"],
+                "tagTone": tag_tone,
+                "summary": llm_report["summary"],
+                "highlights": llm_report["highlights"],
+                "advice": llm_report["advice"],
+                "visual": visual_payload,
+            }
+            report_json_str = json.dumps(stored_payload, ensure_ascii=False)
+
+            # 写入缓存前检查用户目录与该骑行是否仍存在，防止已清空用户数据被后台任务回写
+            persisted = False
+            with _user_lifecycle_lock:
+                if paths.db_path.exists():
+                    with get_user_db(paths) as conn:
+                        still_exists = conn.execute(
+                            "SELECT updated_at FROM rides WHERE id = ?;",
+                            (ride_id,),
+                        ).fetchone()
+                        if still_exists is not None:
+                            conn.execute(
+                                """
+                                INSERT INTO ride_ai_reports (
+                                    ride_id, ride_updated_at, model, report_json, generated_at, schema_version
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(ride_id) DO UPDATE SET
+                                    ride_updated_at = excluded.ride_updated_at,
+                                    model = excluded.model,
+                                    report_json = excluded.report_json,
+                                    generated_at = excluded.generated_at,
+                                    schema_version = excluded.schema_version;
+                                """,
+                                (
+                                    ride_id,
+                                    ride_updated_at,
+                                    used_model,
+                                    report_json_str,
+                                    generated_at,
+                                    REPORT_SCHEMA_VERSION,
+                                ),
+                            )
+                            conn.commit()
+                            persisted = True
+
+            if persisted:
+                run_rolling_backup_if_needed(paths)
+
+            return RideAnalysisReportResponse(
+                rideId=ride_id,
+                userId=user_id,
+                schemaVersion=REPORT_SCHEMA_VERSION,
+                tag=llm_report["tag"],
+                tagTone=tag_tone,
+                summary=llm_report["summary"],
+                highlights=llm_report["highlights"],
+                advice=llm_report["advice"],
+                visual=RideAnalysisVisualModel(**visual_payload),
+                rideUpdatedAt=ride_updated_at,
+                generatedAt=generated_at,
+                model=used_model,
+                cached=False,
+            )
+        finally:
+            self._slot_gate.release()
+
+
+_analysis_scheduler = RideAnalysisScheduler()
+
+
+@app.get(
+    "/api/rides/{ride_id}/analysis",
+    response_model=RideAnalysisReportResponse,
+    dependencies=[Depends(verify_api_key)],
+)
+async def get_ride_analysis(
+    ride_id: str,
+    user_id: Annotated[str, Depends(resolve_user_id)],
+    force: Annotated[bool, Query(description="Set true to bypass cache and regenerate")] = False,
+    max_hr: Annotated[int | None, Query(description="User max heart rate (bpm)")] = None,
+    rest_hr: Annotated[int | None, Query(description="User resting heart rate (bpm)")] = None,
+    bike_type: Annotated[str | None, Query(description="User bike type (road/gravel/mountain/commuter)")] = None,
+    recovery_drop_1m: Annotated[int | None, Query(description="Post-workout 1-minute heart rate drop (bpm)")] = None,
+    recovery_start_hr: Annotated[int | None, Query(description="Post-workout starting heart rate (bpm)")] = None,
+    recovery_end_hr: Annotated[int | None, Query(description="Post-workout 3-minute ending heart rate (bpm)")] = None,
+) -> RideAnalysisReportResponse:
+    normalized_id = normalize_ride_id(ride_id)
+    recovery_payload = _sanitize_post_workout_recovery(
+        recovery_drop_1m=recovery_drop_1m,
+        recovery_start_hr=recovery_start_hr,
+        recovery_end_hr=recovery_end_hr,
+    )
+    return await _analysis_scheduler.request_foreground(
+        user_id=user_id,
+        ride_id=normalized_id,
+        force=force,
+        max_hr=max_hr,
+        rest_hr=rest_hr,
+        bike_type=bike_type,
+        post_workout_recovery=recovery_payload,
+    )
+
+
+# MARK: - Admin Auth, Isolated Metadata, Audit Log & Telemetry Recompute Engine
+
+ADMIN_SESSION_COOKIE_NAME = "velopro_admin_session"
+ADMIN_SESSION_TTL_SECONDS = 7 * 24 * 3600
+ADMIN_LOGIN_WINDOW_SECONDS = 15 * 60
+ADMIN_LOGIN_MAX_FAILURES = 10
+ADMIN_DEFAULT_TAG_COLOR = "#FC4C02"
+ADMIN_AUDIT_MAX_LINES = 2000
+ADMIN_AUDIT_KEEP_LINES = 1000
+ADMIN_AUDIT_MAX_BYTES = 512 * 1024
+MAX_GPX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+BACKUP_FILENAME_PATTERN = re.compile(r"^velopro_\d{8}\.db$")
+TAG_COLOR_PATTERN = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+BIKE_PHYSICS_PRESETS: dict[str, tuple[float, float]] = {
+    "road": (0.0060, 0.42),
+    "gravel": (0.0085, 0.46),
+    "mountain": (0.0125, 0.56),
+    "commuter": (0.0090, 0.52),
+}
+DEFAULT_RIDER_TOTAL_MASS_KG = 78.0
+DEFAULT_DRIVETRAIN_EFFICIENCY = 0.95
+
+_admin_login_lock = threading.Lock()
+_admin_login_failures: dict[str, deque[float]] = {}
+_admin_audit_lock = threading.Lock()
+_admin_meta_lock = threading.Lock()
+
+
+def get_admin_password() -> str:
+    pw = os.environ.get("ADMIN_PASSWORD", "").strip()
+    if pw:
+        return pw
+    return os.environ.get("VELOPRO_API_KEY", "").strip()
+
+
+def get_admin_session_secret() -> bytes:
+    raw_secret = os.environ.get("ADMIN_SESSION_SECRET", "").strip()
+    if raw_secret:
+        return raw_secret.encode("utf-8")
+    seed = os.environ.get("VELOPRO_API_KEY", "").strip() or get_admin_password()
+    if not seed:
+        return b""
+    return hashlib.sha256(f"velopro-admin-session-v1:{seed}".encode("utf-8")).digest()
+
+
+def _get_admin_login_fail_delay() -> float:
+    raw = os.environ.get("ADMIN_LOGIN_FAIL_DELAY", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and 0.0 <= val <= 5.0:
+                return val
+        except ValueError:
+            pass
+    return 0.4
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    padding = "=" * (-len(encoded) % 4)
+    return base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
+
+
+def create_admin_session_token(ttl_seconds: int = ADMIN_SESSION_TTL_SECONDS) -> tuple[str, str]:
+    secret = get_admin_session_secret()
+    if not secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin authentication is not configured",
+        )
+    now_ts = int(time.time())
+    exp_ts = now_ts + max(60, ttl_seconds)
+    payload = {
+        "sub": "admin",
+        "iat": now_ts,
+        "exp": exp_ts,
+        "nonce": secrets.token_hex(12),
+    }
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
+    token = f"{payload_b64}.{_b64url_encode(sig)}"
+    expires_at_iso = format_iso8601_utc(datetime.fromtimestamp(exp_ts, tz=timezone.utc))
+    return token, expires_at_iso
+
+
+def verify_admin_session_token(token: str | None) -> dict[str, Any] | None:
+    if not token or not isinstance(token, str):
+        return None
+    cleaned = token.strip()
+    if "." not in cleaned or len(cleaned) > 1024:
+        return None
+    secret = get_admin_session_secret()
+    if not secret:
+        return None
+
+    parts = cleaned.split(".")
+    if len(parts) != 2:
+        return None
+    payload_b64, sig_b64 = parts
+    expected_sig = _b64url_encode(
+        hmac.new(secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
+    )
+    if not hmac.compare_digest(sig_b64, expected_sig):
+        return None
+    try:
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("sub") != "admin":
+        return None
+    exp = payload.get("exp")
+    if not isinstance(exp, int) or exp <= int(time.time()):
+        return None
+    return payload
+
+
+def _resolve_admin_auth_context(
+    cookie_token: str | None,
+    x_admin_token: str | None,
+    x_api_key: str | None,
+) -> tuple[bool, str | None, str | None]:
+    """Return (authenticated, auth_method, expires_at_iso)."""
+    if cookie_token:
+        payload = verify_admin_session_token(cookie_token)
+        if payload is not None:
+            exp_iso = format_iso8601_utc(datetime.fromtimestamp(payload["exp"], tz=timezone.utc))
+            return True, "cookie", exp_iso
+
+    if x_admin_token:
+        payload = verify_admin_session_token(x_admin_token)
+        if payload is not None:
+            exp_iso = format_iso8601_utc(datetime.fromtimestamp(payload["exp"], tz=timezone.utc))
+            return True, "token", exp_iso
+
+    expected_api_key = os.environ.get("VELOPRO_API_KEY", "").strip()
+    if expected_api_key and x_api_key and hmac.compare_digest(x_api_key.strip(), expected_api_key):
+        return True, "api_key", None
+
+    return False, None, None
+
+
+def verify_admin_auth(
+    admin_session: Annotated[str | None, Cookie(alias=ADMIN_SESSION_COOKIE_NAME)] = None,
+    x_admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> str:
+    authenticated, method, _ = _resolve_admin_auth_context(admin_session, x_admin_token, x_api_key)
+    if not authenticated or method is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin authentication required",
+        )
+    return method
+
+
+def _get_client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return str(request.client.host)
+    return "unknown"
+
+
+def _check_admin_login_rate_limit(client_ip: str) -> None:
+    now = time.monotonic()
+    with _admin_login_lock:
+        bucket = _admin_login_failures.get(client_ip)
+        if bucket is None:
+            return
+        while bucket and (now - bucket[0]) > ADMIN_LOGIN_WINDOW_SECONDS:
+            bucket.popleft()
+        if not bucket:
+            _admin_login_failures.pop(client_ip, None)
+            return
+        if len(bucket) >= ADMIN_LOGIN_MAX_FAILURES:
+            retry_after = max(1, int(math.ceil(ADMIN_LOGIN_WINDOW_SECONDS - (now - bucket[0]))))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed login attempts. Please try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+
+def _record_admin_login_failure(client_ip: str) -> None:
+    now = time.monotonic()
+    with _admin_login_lock:
+        bucket = _admin_login_failures.get(client_ip)
+        if bucket is None:
+            bucket = deque()
+            _admin_login_failures[client_ip] = bucket
+        while bucket and (now - bucket[0]) > ADMIN_LOGIN_WINDOW_SECONDS:
+            bucket.popleft()
+        bucket.append(now)
+
+
+def _clear_admin_login_failures(client_ip: str) -> None:
+    with _admin_login_lock:
+        _admin_login_failures.pop(client_ip, None)
+
+
+# MARK: - Isolated Admin Metadata DB & Audit Log
+
+
+def get_admin_meta_db_path() -> Path:
+    return get_data_dir() / "admin_meta.db"
+
+
+def get_admin_audit_log_path() -> Path:
+    return get_data_dir() / "admin_audit.log"
+
+
+def ensure_admin_meta_db() -> Path:
+    data_dir = get_data_dir()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = get_admin_meta_db_path()
+    with _admin_meta_lock:
+        with sqlite3.connect(db_path, check_same_thread=False) as conn:
+            configure_sqlite_connection(conn)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_meta (
+                    user_id TEXT PRIMARY KEY,
+                    alias TEXT NOT NULL DEFAULT '',
+                    tag_color TEXT NOT NULL DEFAULT '#FC4C02',
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.commit()
+    return db_path
+
+
+def get_all_user_meta() -> dict[str, dict[str, str]]:
+    db_path = ensure_admin_meta_db()
+    with sqlite3.connect(db_path, check_same_thread=False) as conn:
+        conn.row_factory = sqlite3.Row
+        configure_sqlite_connection(conn)
+        rows = conn.execute("SELECT user_id, alias, tag_color, updated_at FROM user_meta;").fetchall()
+    return {
+        str(row["user_id"]): {
+            "alias": str(row["alias"] or ""),
+            "tagColor": str(row["tag_color"] or ADMIN_DEFAULT_TAG_COLOR),
+            "updatedAt": str(row["updated_at"] or ""),
+        }
+        for row in rows
+    }
+
+
+def get_user_meta(user_id: str) -> dict[str, str]:
+    db_path = ensure_admin_meta_db()
+    with sqlite3.connect(db_path, check_same_thread=False) as conn:
+        conn.row_factory = sqlite3.Row
+        configure_sqlite_connection(conn)
+        row = conn.execute(
+            "SELECT alias, tag_color, updated_at FROM user_meta WHERE user_id = ?;",
+            (user_id,),
+        ).fetchone()
+    if row is None:
+        return {"alias": "", "tagColor": ADMIN_DEFAULT_TAG_COLOR, "updatedAt": ""}
+    return {
+        "alias": str(row["alias"] or ""),
+        "tagColor": str(row["tag_color"] or ADMIN_DEFAULT_TAG_COLOR),
+        "updatedAt": str(row["updated_at"] or ""),
+    }
+
+
+def upsert_user_meta(
+    user_id: str,
+    *,
+    alias: str | None = None,
+    tag_color: str | None = None,
+) -> dict[str, str]:
+    db_path = ensure_admin_meta_db()
+    existing = get_user_meta(user_id)
+    new_alias = existing["alias"] if alias is None else alias.strip()[:64]
+    new_color = existing["tagColor"] if tag_color is None else tag_color.strip()
+    if not TAG_COLOR_PATTERN.fullmatch(new_color):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid tagColor format (expected #RRGGBB)",
+        )
+    now_iso = utc_now_iso()
+    with _admin_meta_lock:
+        with sqlite3.connect(db_path, check_same_thread=False) as conn:
+            configure_sqlite_connection(conn)
+            conn.execute(
+                """
+                INSERT INTO user_meta (user_id, alias, tag_color, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    alias = excluded.alias,
+                    tag_color = excluded.tag_color,
+                    updated_at = excluded.updated_at;
+                """,
+                (user_id, new_alias, new_color, now_iso),
+            )
+            conn.commit()
+    return {"alias": new_alias, "tagColor": new_color, "updatedAt": now_iso}
+
+
+def delete_user_meta(user_id: str) -> None:
+    db_path = ensure_admin_meta_db()
+    with _admin_meta_lock:
+        with sqlite3.connect(db_path, check_same_thread=False) as conn:
+            configure_sqlite_connection(conn)
+            conn.execute("DELETE FROM user_meta WHERE user_id = ?;", (user_id,))
+            conn.commit()
+
+
+def append_admin_audit_log(
+    action: str,
+    *,
+    target_user_id: str | None = None,
+    target_ride_id: str | None = None,
+    detail: str | None = None,
+) -> None:
+    log_path = get_admin_audit_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "timestamp": utc_now_iso(),
+        "action": action,
+        "targetUserId": target_user_id,
+        "targetRideId": target_ride_id,
+        "detail": (detail or "")[:240],
+    }
+    line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with _admin_audit_lock:
+        try:
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+            if log_path.stat().st_size > ADMIN_AUDIT_MAX_BYTES:
+                _truncate_admin_audit_log_locked(log_path)
+            else:
+                with log_path.open("r", encoding="utf-8") as fh:
+                    lines = fh.readlines()
+                if len(lines) > ADMIN_AUDIT_MAX_LINES:
+                    _write_audit_lines_atomic_locked(log_path, lines[-ADMIN_AUDIT_KEEP_LINES:])
+        except Exception:
+            logger.exception("Failed writing admin audit log")
+
+
+def _truncate_admin_audit_log_locked(log_path: Path) -> None:
+    with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+        lines = fh.readlines()
+    _write_audit_lines_atomic_locked(log_path, lines[-ADMIN_AUDIT_KEEP_LINES:])
+
+
+def _write_audit_lines_atomic_locked(log_path: Path, lines: list[str]) -> None:
+    tmp_path = log_path.parent / f".admin_audit.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text("".join(lines), encoding="utf-8")
+        os.replace(tmp_path, log_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def read_recent_audit_logs(limit: int = 50) -> list[dict[str, Any]]:
+    log_path = get_admin_audit_log_path()
+    if not log_path.exists():
+        return []
+    safe_limit = max(1, min(200, limit))
+    with _admin_audit_lock:
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
+            return []
+    results: list[dict[str, Any]] = []
+    for raw_line in reversed(lines[-safe_limit:]):
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            parsed = json.loads(raw_line)
+            if isinstance(parsed, dict):
+                results.append(parsed)
+        except json.JSONDecodeError:
+            continue
+    return results
+
+
+# MARK: - Admin Validation, Path Safety & Telemetry Recompute Helpers
+
+
+def validate_admin_user_id(user_id: str) -> str:
+    cleaned = user_id.strip() if isinstance(user_id, str) else ""
+    if not cleaned or (cleaned != DEFAULT_USER_ID and not USER_ID_PATTERN.fullmatch(cleaned)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid user_id format",
+        )
+    # Trigger path containment verification
+    get_user_storage_paths(cleaned)
+    return cleaned
+
+
+def ensure_existing_user_paths(user_id: str) -> UserStoragePaths:
+    valid_id = validate_admin_user_id(user_id)
+    paths = get_user_storage_paths(valid_id)
+    if not paths.root_dir.exists() or not paths.db_path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+    return ensure_user_storage_ready(valid_id)
+
+
+def _bump_updated_at_iso(existing_updated_at: str | None) -> str:
+    now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    if existing_updated_at:
+        prev_dt = _parse_utc_datetime(existing_updated_at)
+        if prev_dt is not None and now_dt <= prev_dt:
+            now_dt = prev_dt + timedelta(seconds=1)
+    return format_iso8601_utc(now_dt)
+
+
+def _compute_directory_size_bytes(directory: Path) -> int:
+    if not directory.exists():
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(directory):
+        for fname in files:
+            fpath = Path(root) / fname
+            try:
+                if fpath.is_file() and not fpath.is_symlink():
+                    total += fpath.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _compute_weekly_km_12w(
+    conn: sqlite3.Connection,
+    now_utc: datetime | None = None,
+) -> list[float]:
+    """Compute last 12 Monday-aligned calendar weeks (UTC+8) distance in km, oldest -> newest."""
+    tz_cn = timezone(timedelta(hours=8))
+    ref_local = (now_utc or datetime.now(timezone.utc)).astimezone(tz_cn)
+    today_midnight = ref_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    current_monday = today_midnight - timedelta(days=today_midnight.weekday())
+    first_monday = current_monday - timedelta(weeks=11)
+    cutoff_utc_iso = format_iso8601_utc(first_monday.astimezone(timezone.utc))
+
+    rows = conn.execute(
+        "SELECT start_date, total_distance FROM rides WHERE start_date >= ?;",
+        (cutoff_utc_iso,),
+    ).fetchall()
+
+    buckets = [0.0] * 12
+    for row in rows:
+        dt_utc = _parse_utc_datetime(row["start_date"])
+        if dt_utc is None:
+            continue
+        dt_local = dt_utc.astimezone(tz_cn)
+        week_idx = int((dt_local - first_monday).total_seconds() // (7 * 86400))
+        if 0 <= week_idx < 12:
+            buckets[week_idx] += max(0.0, float(row["total_distance"] or 0.0)) / 1000.0
+    return [round(val, 2) for val in buckets]
+
+
+def _despike_altitudes(
+    altitudes: list[float],
+    distances: list[float],
+    timestamps: list[datetime],
+    gap_threshold_seconds: float = 30.0,
+) -> list[float]:
+    if len(altitudes) < 3 or len(altitudes) != len(distances) or len(altitudes) != len(timestamps):
+        return list(altitudes)
+
+    safe_gap = max(5.0, gap_threshold_seconds)
+    result = list(altitudes)
+
+    for idx in range(1, len(altitudes) - 1):
+        prev_alt = result[idx - 1]
+        curr_alt = altitudes[idx]
+        next_alt = altitudes[idx + 1]
+        if not (math.isfinite(prev_alt) and math.isfinite(curr_alt) and math.isfinite(next_alt)):
+            continue
+        diff_left = curr_alt - prev_alt
+        diff_right = curr_alt - next_alt
+        if diff_left * diff_right <= 0.0:
+            continue
+        excursion = min(abs(diff_left), abs(diff_right))
+        ds_left = max(0.0, distances[idx] - distances[idx - 1])
+        ds_right = max(0.0, distances[idx + 1] - distances[idx])
+        max_ds = max(ds_left, ds_right)
+        dt_left = max(0.0, (timestamps[idx] - timestamps[idx - 1]).total_seconds())
+        dt_right = max(0.0, (timestamps[idx + 1] - timestamps[idx]).total_seconds())
+
+        impossible_grade = excursion > max(8.0, max_ds * 0.35)
+        impossible_vspeed = (
+            dt_left <= safe_gap
+            and dt_right <= safe_gap
+            and excursion > max(12.0, max(dt_left, dt_right) * 3.5)
+        )
+        if impossible_grade or impossible_vspeed:
+            total_ds = ds_left + ds_right
+            total_dt = dt_left + dt_right
+            if total_ds > 1e-3:
+                frac = ds_left / total_ds
+            elif total_dt > 1e-3:
+                frac = dt_left / total_dt
+            else:
+                frac = 0.5
+            result[idx] = prev_alt + (next_alt - prev_alt) * frac
+
+    if math.isfinite(result[0]) and math.isfinite(result[1]) and math.isfinite(result[2]):
+        ds01 = max(0.0, distances[1] - distances[0])
+        ds12 = max(0.0, distances[2] - distances[1])
+        if abs(result[0] - result[1]) > max(12.0, ds01 * 0.40) and abs(result[1] - result[2]) <= max(5.0, ds12 * 0.25):
+            result[0] = result[1]
+
+    last = len(result) - 1
+    if math.isfinite(result[last]) and math.isfinite(result[last - 1]) and math.isfinite(result[last - 2]):
+        ds_last = max(0.0, distances[last] - distances[last - 1])
+        ds_prev = max(0.0, distances[last - 1] - distances[last - 2])
+        if abs(result[last] - result[last - 1]) > max(12.0, ds_last * 0.40) and abs(result[last - 1] - result[last - 2]) <= max(5.0, ds_prev * 0.25):
+            result[last] = result[last - 1]
+
+    return result
+
+
+def _compute_elevation_gain_loss_hysteresis(
+    altitudes: list[float],
+    hysteresis_meters: float = 1.8,
+) -> tuple[float, float]:
+    """Port of iOS ElevationHysteresisTracker (1.8m anti-gust deadband)."""
+    threshold = max(0.5, hysteresis_meters)
+    total_gain = 0.0
+    total_loss = 0.0
+    state: str | None = None
+    ref_val = 0.0
+
+    for elev in altitudes:
+        if not math.isfinite(elev):
+            continue
+        if state is None:
+            state = "undetermined"
+            ref_val = elev
+            continue
+        if state == "undetermined":
+            if elev - ref_val >= threshold:
+                total_gain += elev - ref_val
+                state = "ascending"
+                ref_val = elev
+            elif ref_val - elev >= threshold:
+                total_loss += ref_val - elev
+                state = "descending"
+                ref_val = elev
+        elif state == "ascending":
+            if elev > ref_val:
+                total_gain += elev - ref_val
+                ref_val = elev
+            elif ref_val - elev >= threshold:
+                total_loss += ref_val - elev
+                state = "descending"
+                ref_val = elev
+        elif state == "descending":
+            if elev < ref_val:
+                total_loss += ref_val - elev
+                ref_val = elev
+            elif elev - ref_val >= threshold:
+                total_gain += elev - ref_val
+                state = "ascending"
+                ref_val = elev
+    return total_gain, total_loss
+
+
+def _median_of_three(a: float, b: float, c: float) -> float:
+    return max(min(a, b), min(max(a, b), c))
+
+
+def _despike_series(
+    values: list[float],
+    timestamps: list[datetime],
+    *,
+    max_reasonable: float,
+    gap_threshold_seconds: float,
+    segment_breaks: set[int] | None = None,
+) -> list[float]:
+    if not values:
+        return []
+    breaks = segment_breaks or set()
+    safe_gap = max(1.0, gap_threshold_seconds)
+    sanitized = [
+        min(max_reasonable, max(0.0, v)) if math.isfinite(v) else 0.0
+        for v in values
+    ]
+    if len(sanitized) < 3 or len(sanitized) != len(timestamps):
+        return sanitized
+
+    result = list(sanitized)
+    for idx in range(1, len(sanitized) - 1):
+        if idx in breaks or (idx + 1) in breaks:
+            continue
+        left_dt = (timestamps[idx] - timestamps[idx - 1]).total_seconds()
+        right_dt = (timestamps[idx + 1] - timestamps[idx]).total_seconds()
+        if 0.0 < left_dt <= safe_gap and 0.0 < right_dt <= safe_gap:
+            result[idx] = _median_of_three(sanitized[idx - 1], sanitized[idx], sanitized[idx + 1])
+    return result
+
+
+def _compute_3s_sustained_peak(
+    values: list[float],
+    timestamps: list[datetime],
+    *,
+    gap_threshold_seconds: float = 15.0,
+    window_duration: float = 3.0,
+    segment_breaks: set[int] | None = None,
+) -> float:
+    """Port of iOS PeakPowerTracker / PeakSpeedTracker 3-second sliding window sustained peak."""
+    if not values or len(values) != len(timestamps):
+        return 0.0
+    breaks = segment_breaks or set()
+    safe_gap = max(window_duration, gap_threshold_seconds)
+    min_span = max(0.0, window_duration - 1.0)
+
+    peak = 0.0
+    max_single = 0.0
+    window: deque[tuple[float, float]] = deque()
+    origin_ts: datetime | None = None
+    prev_idx: int | None = None
+
+    def record_sample(val: float, elapsed: float) -> None:
+        nonlocal peak
+        if window:
+            if elapsed < window[-1][0]:
+                return
+            if abs(elapsed - window[-1][0]) <= 1e-9:
+                window[-1] = (elapsed, val)
+            else:
+                window.append((elapsed, val))
+        else:
+            window.append((elapsed, val))
+        while window and (elapsed - window[0][0]) >= window_duration - 1e-9:
+            window.popleft()
+        if len(window) >= 2 and (elapsed - window[0][0]) >= min_span - 1e-9:
+            avg_val = sum(item[1] for item in window) / len(window)
+            if avg_val > peak:
+                peak = avg_val
+
+    for idx, val in enumerate(values):
+        if not math.isfinite(val) or val < 0.0:
+            continue
+        ts = timestamps[idx]
+        if val > max_single:
+            max_single = val
+        if origin_ts is None:
+            origin_ts = ts
+        elapsed = (ts - origin_ts).total_seconds()
+
+        if idx in breaks:
+            window.clear()
+        elif prev_idx is not None:
+            dt = (ts - timestamps[prev_idx]).total_seconds()
+            if dt < 0.0:
+                continue
+            if dt > safe_gap:
+                window.clear()
+            elif dt > 1.5:
+                steps = max(1, int(round(dt)))
+                prev_val = values[prev_idx]
+                prev_elapsed = (timestamps[prev_idx] - origin_ts).total_seconds()
+                if steps > 1:
+                    for step in range(1, steps):
+                        frac = step / steps
+                        record_sample(
+                            max(0.0, prev_val + (val - prev_val) * frac),
+                            prev_elapsed + dt * frac,
+                        )
+
+        record_sample(val, elapsed)
+        prev_idx = idx
+
+    return peak if peak > 0.0 else max_single
+
+
+def _enforce_power_invariants(
+    average_power: float | None,
+    normalized_power: float | None,
+    max_power: float | None,
+) -> tuple[float | None, float | None, float | None]:
+    if average_power is None or not math.isfinite(average_power) or average_power < 0.0:
+        safe_max = max(0.0, max_power) if (max_power is not None and math.isfinite(max_power)) else None
+        if normalized_power is not None and math.isfinite(normalized_power) and normalized_power >= 0.0:
+            safe_np = min(normalized_power, safe_max) if safe_max is not None else normalized_power
+        else:
+            safe_np = None
+        return None, safe_np, safe_max
+
+    safe_avg = max(0.0, average_power)
+    raw_max = max(0.0, max_power) if (max_power is not None and math.isfinite(max_power)) else safe_avg
+    safe_max = max(raw_max, safe_avg)
+    if normalized_power is not None and math.isfinite(normalized_power) and normalized_power >= 0.0:
+        safe_np = min(max(normalized_power, safe_avg), safe_max)
+    else:
+        safe_np = None
+    return safe_avg, safe_np, safe_max
+
+
+def _martin_instantaneous_power(
+    speed_mps: float,
+    grade_pct: float,
+    altitude_m: float,
+    *,
+    crr: float = 0.0060,
+    cda: float = 0.42,
+    mass_kg: float = DEFAULT_RIDER_TOTAL_MASS_KG,
+    eta: float = DEFAULT_DRIVETRAIN_EFFICIENCY,
+    accel_mps2: float = 0.0,
+    kinetic_ref_speed: float | None = None,
+) -> float:
+    if not math.isfinite(speed_mps) or speed_mps <= 0.0:
+        return 0.0
+    g = 9.80665
+    safe_grade = max(-30.0, min(30.0, grade_pct)) if math.isfinite(grade_pct) else 0.0
+    theta = math.atan(safe_grade / 100.0)
+    gravity_p = mass_kg * g * speed_mps * math.sin(theta)
+    rolling_p = crr * mass_kg * g * speed_mps * math.cos(theta)
+    clamped_alt = max(-500.0, min(12_000.0, altitude_m if math.isfinite(altitude_m) else 0.0))
+    rho = 1.225 * math.exp(-clamped_alt / 8500.0)
+    aero_p = 0.5 * rho * cda * (speed_mps ** 3)
+    clamped_acc = max(-2.0, min(1.5, accel_mps2 if math.isfinite(accel_mps2) else 0.0))
+    kin_speed = kinetic_ref_speed if (kinetic_ref_speed is not None and kinetic_ref_speed >= 0.0) else speed_mps
+    kinetic_p = (mass_kg + 0.15) * clamped_acc * kin_speed
+    pedal_p = (gravity_p + rolling_p + aero_p + kinetic_p) / eta
+    return max(0.0, min(1500.0, pedal_p)) if math.isfinite(pedal_p) else 0.0
+
+
+def _estimate_track_powers_martin1998(
+    points: list[dict[str, Any]],
+    *,
+    bike_type: str | None = None,
+    segment_breaks: set[int] | None = None,
+) -> list[float]:
+    """Estimate realistic cycling powers per track point using VeloPro Martin (1998) calibrated physics."""
+    crr, cda = BIKE_PHYSICS_PRESETS.get((bike_type or "road").lower(), BIKE_PHYSICS_PRESETS["road"])
+    breaks = segment_breaks or set()
+    powers: list[float] = []
+    smoothed_power: float | None = None
+    smoothed_accel = 0.0
+    prev_speed: float | None = None
+
+    for idx, pt in enumerate(points):
+        speed = max(0.0, float(pt.get("speed") or 0.0))
+        if idx in breaks:
+            smoothed_power = None
+            smoothed_accel = 0.0
+            prev_speed = None
+
+        dt = 0.0
+        if idx > 0 and idx not in breaks:
+            dt = (pt["ts"] - points[idx - 1]["ts"]).total_seconds()
+            if dt <= 0.0 or dt > 15.0:
+                smoothed_power = None
+                smoothed_accel = 0.0
+                prev_speed = None
+                dt = 0.0
+
+        if speed < 0.5:
+            smoothed_power = None
+            smoothed_accel = 0.0
+            prev_speed = speed
+            powers.append(0.0)
+            continue
+
+        if prev_speed is not None and dt > 0.0:
+            raw_acc = (speed - prev_speed) / dt
+            if abs(raw_acc) < 0.04:
+                raw_acc = 0.0
+            elif prev_speed < 0.5 and (speed - prev_speed) > 1.0:
+                raw_acc *= 0.6
+            clamped_acc = max(-2.0, min(1.5, raw_acc))
+            alpha_a = 1.0 - math.exp(-dt / 1.0)
+            smoothed_accel += alpha_a * (clamped_acc - smoothed_accel)
+        else:
+            smoothed_accel = 0.0
+
+        mid_speed = 0.5 * (prev_speed + speed) if prev_speed is not None else speed
+        raw_p = _martin_instantaneous_power(
+            speed_mps=speed,
+            grade_pct=float(pt.get("grade") or 0.0),
+            altitude_m=float(pt.get("altitude") or 0.0),
+            crr=crr,
+            cda=cda,
+            accel_mps2=smoothed_accel,
+            kinetic_ref_speed=mid_speed,
+        )
+        if smoothed_power is None or dt <= 0.0:
+            smoothed_power = raw_p
+        else:
+            alpha_p = 1.0 - math.exp(-dt / 3.0)
+            smoothed_power += alpha_p * (raw_p - smoothed_power)
+            if raw_p == 0.0 and smoothed_power < 0.05:
+                smoothed_power = 0.0
+        smoothed_power = max(0.0, smoothed_power)
+        prev_speed = speed
+        powers.append(round(smoothed_power, 2))
+    return powers
+
+
+def _compute_mechanical_work(
+    points: list[dict[str, Any]],
+    powers: list[float],
+    *,
+    segment_breaks: set[int] | None = None,
+    max_gap_seconds: float = 60.0,
+) -> tuple[float, float]:
+    if len(points) != len(powers) or len(points) < 2:
+        return 0.0, 0.0
+    breaks = segment_breaks or set()
+    joules = 0.0
+    active_duration = 0.0
+    for idx in range(1, len(points)):
+        if idx in breaks:
+            continue
+        dt = (points[idx]["ts"] - points[idx - 1]["ts"]).total_seconds()
+        if dt <= 0.0 or dt > max_gap_seconds:
+            continue
+        p = max(0.0, powers[idx]) if math.isfinite(powers[idx]) else 0.0
+        joules += p * dt
+        if p > 0.0 or float(points[idx].get("speed") or 0.0) >= 0.8:
+            active_duration += dt
+    return joules, active_duration
+
+
+def _expand_moving_powers_per_second(
+    points: list[dict[str, Any]],
+    powers: list[float],
+    *,
+    segment_breaks: set[int] | None = None,
+    max_gap_seconds: float = 60.0,
+) -> list[float]:
+    if len(points) != len(powers) or len(points) < 2:
+        return []
+    breaks = segment_breaks or set()
+    expanded: list[float] = []
+    for idx in range(1, len(points)):
+        if idx in breaks:
+            continue
+        dt = (points[idx]["ts"] - points[idx - 1]["ts"]).total_seconds()
+        if dt <= 0.0 or dt > max_gap_seconds:
+            continue
+        p = max(0.0, powers[idx]) if math.isfinite(powers[idx]) else 0.0
+        if not (p > 0.0 or float(points[idx].get("speed") or 0.0) >= 0.8):
+            continue
+        secs = min(60, max(1, int(round(dt))))
+        expanded.extend([p] * secs)
+    return expanded
+
+
+def _dict_points_to_track_models(points: list[dict[str, Any]]) -> list[TrackPointModel]:
+    models: list[TrackPointModel] = []
+    for pt in points:
+        ts = pt["ts"] if isinstance(pt.get("ts"), datetime) else _parse_utc_datetime(pt.get("timestamp"))
+        if ts is None:
+            continue
+        models.append(
+            TrackPointModel(
+                timestamp=ts,
+                latitude=float(pt.get("lat", pt.get("latitude", 0.0))),
+                longitude=float(pt.get("lon", pt.get("longitude", 0.0))),
+                altitude=float(pt.get("altitude", 0.0)),
+                horizontalAccuracy=float(pt.get("horizontalAccuracy", 5.0)),
+                speed=float(pt.get("speed", 0.0)),
+                heartRate=pt.get("heartRate"),
+                estimatedPower=float(pt.get("power", pt.get("estimatedPower", 0.0))),
+                grade=float(pt.get("grade", 0.0)),
+                distanceFromStart=float(pt.get("distance", pt.get("distanceFromStart", 0.0))),
+            )
+        )
+    return models
+
+
+def _normalize_raw_track_for_recompute(raw_points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert raw stored JSON track points into normalized internal dicts preserving horizontalAccuracy."""
+    normalized: list[dict[str, Any]] = []
+    last_alt = 0.0
+    for idx, pt in enumerate(raw_points):
+        if not isinstance(pt, dict):
+            continue
+        ts = _parse_utc_datetime(pt.get("timestamp"))
+        lat = _safe_float(pt.get("latitude"))
+        lon = _safe_float(pt.get("longitude"))
+        if ts is None or lat is None or lon is None or abs(lat) > 90.0 or abs(lon) > 180.0:
+            continue
+        alt = _safe_float(pt.get("altitude"))
+        if alt is not None:
+            last_alt = alt
+        else:
+            alt = last_alt
+        acc = _safe_float(pt.get("horizontalAccuracy"))
+        safe_acc = max(0.0, acc) if acc is not None else 5.0
+        spd = _safe_float(pt.get("speed"))
+        safe_spd = max(0.0, min(35.0, spd)) if spd is not None else 0.0
+        raw_hr = _safe_float(pt.get("heartRate"))
+        safe_hr = int(round(raw_hr)) if (raw_hr is not None and 30.0 <= raw_hr <= 240.0) else None
+        pwr = _safe_float(pt.get("estimatedPower"))
+        safe_pwr = max(0.0, min(2000.0, pwr)) if pwr is not None else 0.0
+        grade = _safe_float(pt.get("grade"))
+        safe_grade = max(-30.0, min(30.0, grade)) if grade is not None else 0.0
+        dist = _safe_float(pt.get("distanceFromStart"))
+        safe_dist = max(0.0, dist) if dist is not None else 0.0
+        normalized.append(
+            {
+                "orig_idx": idx,
+                "ts": ts,
+                "lat": lat,
+                "lon": lon,
+                "altitude": alt,
+                "horizontalAccuracy": safe_acc,
+                "speed": safe_spd,
+                "heartRate": safe_hr,
+                "power": safe_pwr,
+                "grade": safe_grade,
+                "distance": safe_dist,
+            }
+        )
+    return normalized
+
+
+def _rebase_segment_distances(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Mirror RideCropProcessor.rebaseDistances: start at 0m and enforce monotonic non-decreasing distance."""
+    if not points:
+        return []
+    has_recorded = any(pt["distance"] > 0.0 for pt in points)
+    rebased: list[dict[str, Any]] = []
+    if has_recorded:
+        base_dist = max(0.0, points[0]["distance"])
+        prev_dist = 0.0
+        for pt in points:
+            new_dist = max(prev_dist, max(0.0, pt["distance"] - base_dist))
+            prev_dist = new_dist
+            rebased.append({**pt, "distance": new_dist})
+    else:
+        acc = 0.0
+        for idx, pt in enumerate(points):
+            if idx > 0:
+                step = _haversine_meters(
+                    points[idx - 1]["lat"],
+                    points[idx - 1]["lon"],
+                    pt["lat"],
+                    pt["lon"],
+                )
+                if math.isfinite(step) and step > 0.0:
+                    acc += step
+            rebased.append({**pt, "distance": acc})
+    return rebased
+
+
+def _recompute_ride_metrics(
+    points: list[dict[str, Any]],
+    *,
+    max_hr: int = DEFAULT_MAX_HR,
+    rest_hr: int = DEFAULT_REST_HR,
+    bike_type: str | None = None,
+    segment_breaks: set[int] | None = None,
+    original_active_calories: float | None = None,
+    original_points_for_crop: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Recompute complete ride summary metrics from chronological track points (aligned with iOS RideCropProcessor)."""
+    if len(points) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least 2 valid track points are required",
+        )
+    breaks = segment_breaks or set()
+    timestamps = [pt["ts"] for pt in points]
+    start_dt = timestamps[0]
+    end_dt = max(start_dt, timestamps[-1])
+    elapsed_time = max(0.0, (end_dt - start_dt).total_seconds())
+    total_distance = max(0.0, float(points[-1]["distance"]))
+
+    # 1. Moving time (excluding stationary intervals, >15s pauses, and merged segment breaks)
+    stationary_threshold = 0.8
+    pause_gap_threshold = 15.0
+    moving_time = 0.0
+    for idx in range(1, len(points)):
+        if idx in breaks:
+            continue
+        prev = points[idx - 1]
+        curr = points[idx]
+        dt = (curr["ts"] - prev["ts"]).total_seconds()
+        if dt <= 0.0:
+            continue
+        ds = max(0.0, curr["distance"] - prev["distance"])
+        seg_speed = ds / dt
+        if dt > pause_gap_threshold and seg_speed < stationary_threshold:
+            continue
+        has_move_speed = (
+            curr["speed"] >= stationary_threshold
+            or prev["speed"] >= stationary_threshold
+            or seg_speed >= stationary_threshold
+        )
+        has_meaningful_move = (
+            ds > 0.2
+            or curr["speed"] >= stationary_threshold
+            or prev["speed"] >= stationary_threshold
+        )
+        if has_move_speed and has_meaningful_move:
+            moving_time += dt
+
+    average_moving_speed = (total_distance / moving_time) if moving_time > 0.0 else 0.0
+
+    # 2. 3s sustained peak speed (despiked)
+    despiked_speeds = _despike_series(
+        [pt["speed"] for pt in points],
+        timestamps,
+        max_reasonable=35.0,
+        gap_threshold_seconds=pause_gap_threshold,
+        segment_breaks=breaks,
+    )
+    peak_3s_speed = _compute_3s_sustained_peak(
+        despiked_speeds,
+        timestamps,
+        gap_threshold_seconds=pause_gap_threshold,
+        window_duration=3.0,
+        segment_breaks=breaks,
+    )
+    max_speed = max(peak_3s_speed, average_moving_speed)
+
+    # 3. Elevation gain & loss (despiked + 1.8m hysteresis per continuous segment)
+    segment_starts = sorted({0, *(b for b in breaks if 0 < b < len(points))})
+    segment_bounds = [
+        (segment_starts[i], segment_starts[i + 1] if i + 1 < len(segment_starts) else len(points))
+        for i in range(len(segment_starts))
+    ]
+    total_elev_gain = 0.0
+    total_elev_loss = 0.0
+    for seg_start, seg_end in segment_bounds:
+        seg_slice = points[seg_start:seg_end]
+        if len(seg_slice) < 2:
+            continue
+        despiked_alts = _despike_altitudes(
+            [p["altitude"] for p in seg_slice],
+            [p["distance"] for p in seg_slice],
+            [p["ts"] for p in seg_slice],
+        )
+        gain, loss = _compute_elevation_gain_loss_hysteresis(despiked_alts, hysteresis_meters=1.8)
+        total_elev_gain += gain
+        total_elev_loss += loss
+
+    # 4. Heart rate (time-weighted average, max, Karvonen HRR Z1~Z5)
+    zones = {f"Z{i}": 0.0 for i in range(1, 6)}
+    hr_weighted_sum = 0.0
+    hr_weighted_time = 0.0
+    valid_hrs: list[int] = []
+
+    for seg_start, seg_end in segment_bounds:
+        seg_hr_samples = [
+            (points[i]["ts"], points[i]["heartRate"])
+            for i in range(seg_start, seg_end)
+            if points[i]["heartRate"] is not None
+        ]
+        for _, hr_val in seg_hr_samples:
+            valid_hrs.append(int(hr_val))
+        for j in range(1, len(seg_hr_samples)):
+            prev_ts, prev_hr = seg_hr_samples[j - 1]
+            curr_ts, _ = seg_hr_samples[j]
+            dt = (curr_ts - prev_ts).total_seconds()
+            if dt <= 0.0 or dt > 120.0:
+                continue
+            hr_weighted_sum += float(prev_hr) * dt
+            hr_weighted_time += dt
+            zones[_karvonen_zone(float(prev_hr), max_hr, rest_hr)] += dt
+
+    if valid_hrs:
+        max_heart_rate: int | None = max(valid_hrs)
+        if hr_weighted_time > 0.0:
+            average_heart_rate: int | None = int(round(hr_weighted_sum / hr_weighted_time))
+        else:
+            average_heart_rate = int(round(sum(valid_hrs) / len(valid_hrs)))
+            for hr_val in valid_hrs:
+                zones[_karvonen_zone(float(hr_val), max_hr, rest_hr)] += 1.0
+    else:
+        average_heart_rate = None
+        max_heart_rate = None
+
+    # 5. Power & Calories (despiked + mechanical work + 3s sustained peak + Coggan 30s NP + invariants)
+    raw_powers = [pt["power"] for pt in points]
+    despiked_powers = _despike_series(
+        raw_powers,
+        timestamps,
+        max_reasonable=1500.0,
+        gap_threshold_seconds=60.0,
+        segment_breaks=breaks,
+    )
+    work_joules, active_power_duration = _compute_mechanical_work(
+        points,
+        despiked_powers,
+        segment_breaks=breaks,
+    )
+    has_power_data = any(p > 0.0 for p in despiked_powers)
+
+    if has_power_data:
+        if active_power_duration > 0.0:
+            raw_avg_power = work_joules / active_power_duration
+        else:
+            raw_avg_power = sum(despiked_powers) / len(despiked_powers)
+        sustained_peak_power = _compute_3s_sustained_peak(
+            despiked_powers,
+            timestamps,
+            gap_threshold_seconds=60.0,
+            window_duration=3.0,
+            segment_breaks=breaks,
+        )
+        per_second_powers = _expand_moving_powers_per_second(
+            points,
+            despiked_powers,
+            segment_breaks=breaks,
+        )
+        raw_np = (
+            _compute_normalized_power(per_second_powers)
+            if per_second_powers
+            else _compute_normalized_power(despiked_powers)
+        )
+        average_power, normalized_power, max_power = _enforce_power_invariants(
+            raw_avg_power,
+            raw_np if raw_np is not None else raw_avg_power,
+            sustained_peak_power,
+        )
+    else:
+        average_power = None
+        normalized_power = None
+        max_power = None
+
+    # Calories calculation
+    if original_active_calories is not None and math.isfinite(original_active_calories) and original_active_calories > 0.0 and original_points_for_crop:
+        orig_ts = [pt["ts"] for pt in original_points_for_crop]
+        orig_despiked = _despike_series(
+            [pt["power"] for pt in original_points_for_crop],
+            orig_ts,
+            max_reasonable=1500.0,
+            gap_threshold_seconds=60.0,
+        )
+        orig_joules, _ = _compute_mechanical_work(original_points_for_crop, orig_despiked)
+        if orig_joules > 0.0:
+            ratio = min(1.0, max(0.0, work_joules / orig_joules))
+            active_calories = original_active_calories * ratio
+        else:
+            orig_elapsed = max(0.0, (orig_ts[-1] - orig_ts[0]).total_seconds())
+            if orig_elapsed > 0.0:
+                ratio = min(1.0, max(0.0, elapsed_time / orig_elapsed))
+                active_calories = original_active_calories * ratio
+            else:
+                active_calories = max(0.0, work_joules / 1000.0)
+    elif work_joules > 0.0:
+        active_calories = work_joules / 1000.0
+    else:
+        # Physics fallback when track has no power samples at all
+        est_powers = _estimate_track_powers_martin1998(
+            points,
+            bike_type=bike_type,
+            segment_breaks=breaks,
+        )
+        est_joules, _ = _compute_mechanical_work(points, est_powers, segment_breaks=breaks)
+        if est_joules > 0.0:
+            active_calories = est_joules / 1000.0
+        else:
+            active_calories = max(0.0, (total_distance / 1000.0) * 28.0)
+
+    return {
+        "start_date": format_iso8601_utc(start_dt),
+        "end_date": format_iso8601_utc(end_dt),
+        "total_distance": round(total_distance, 2),
+        "moving_time": round(moving_time, 2),
+        "elapsed_time": round(elapsed_time, 2),
+        "total_elevation_gain": round(total_elev_gain, 2),
+        "total_elevation_loss": round(total_elev_loss, 2),
+        "average_moving_speed": round(average_moving_speed, 4),
+        "max_speed": round(max_speed, 4),
+        "average_heart_rate": average_heart_rate,
+        "max_heart_rate": max_heart_rate,
+        "average_power": round(average_power, 2) if average_power is not None else None,
+        "max_power": round(max_power, 2) if max_power is not None else None,
+        "normalized_power_watts": round(normalized_power, 2) if normalized_power is not None else None,
+        "active_calories": round(max(0.0, active_calories), 2),
+        "heart_rate_zone_seconds": {k: round(v, 2) for k, v in zones.items()},
+    }
+
+
+def _downsample_track_points_for_preview(
+    raw_points: list[dict[str, Any]],
+    max_points: int = 600,
+) -> list[dict[str, Any]]:
+    total = len(raw_points)
+    if total == 0:
+        return []
+    safe_max = max(2, min(5000, max_points))
+    if total <= safe_max:
+        indices = list(range(total))
+    else:
+        indices = [0]
+        step = (total - 1) / float(safe_max - 1)
+        last_added = 0
+        for i in range(1, safe_max - 1):
+            idx = int(round(i * step))
+            if idx > last_added and idx < total - 1:
+                indices.append(idx)
+                last_added = idx
+        indices.append(total - 1)
+
+    preview: list[dict[str, Any]] = []
+    for idx in indices:
+        pt = raw_points[idx]
+        if not isinstance(pt, dict):
+            continue
+        preview.append(
+            {
+                "index": idx,
+                "timestamp": pt.get("timestamp"),
+                "latitude": pt.get("latitude"),
+                "longitude": pt.get("longitude"),
+                "altitude": pt.get("altitude", 0.0),
+                "speed": pt.get("speed", 0.0),
+                "heartRate": pt.get("heartRate"),
+                "estimatedPower": pt.get("estimatedPower", 0.0),
+                "grade": pt.get("grade", 0.0),
+                "distanceFromStart": pt.get("distanceFromStart", 0.0),
+            }
+        )
+    return preview
+
+
+def _make_safe_gpx_filename(title: str, start_date_iso: str) -> str:
+    dt = _parse_utc_datetime(start_date_iso) or datetime.now(timezone.utc)
+    date_part = dt.astimezone(timezone(timedelta(hours=8))).strftime("%Y%m%d")
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", title.strip())
+    cleaned = cleaned.replace("..", "_").strip(" ._")
+    cleaned = re.sub(r"_{2,}", "_", cleaned)
+    if len(cleaned) > 50:
+        cleaned = cleaned[:50].strip(" ._")
+    if not cleaned:
+        cleaned = "ride"
+    return f"VeloPro_{date_part}_{cleaned}.gpx"
+
+
+def _build_gpx_1_1_xml(
+    title: str,
+    start_date_iso: str,
+    raw_points: list[dict[str, Any]],
+) -> bytes:
+    """Generate standard GPX 1.1 XML matching iOS GPXExporter.swift (<gpxtpx:hr> & <power>)."""
+    valid_points: list[dict[str, Any]] = []
+    for pt in raw_points:
+        if not isinstance(pt, dict):
+            continue
+        lat = _safe_float(pt.get("latitude"))
+        lon = _safe_float(pt.get("longitude"))
+        ts = _parse_utc_datetime(pt.get("timestamp"))
+        if lat is None or lon is None or ts is None or abs(lat) > 90.0 or abs(lon) > 180.0:
+            continue
+        valid_points.append({**pt, "_lat": lat, "_lon": lon, "_ts": ts})
+
+    if not valid_points:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ride has no valid track points for GPX export",
+        )
+
+    resolved_title = title.strip() or "骑行"
+    escaped_title = xml_escape(resolved_title, {'"': "&quot;", "'": "&apos;"})
+    meta_dt = _parse_utc_datetime(start_date_iso) or valid_points[0]["_ts"]
+    metadata_time = format_iso8601_utc(meta_dt)
+
+    gpx_ns = "http://www.topografix.com/GPX/1/1"
+    xsi_ns = "http://www.w3.org/2001/XMLSchema-instance"
+    gpxtpx_ns = "http://www.garmin.com/xmlschemas/TrackPointExtension/v1"
+
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>\n',
+        f'<gpx version="1.1" creator="VeloPro" '
+        f'xmlns="{gpx_ns}" '
+        f'xmlns:xsi="{xsi_ns}" '
+        f'xmlns:gpxtpx="{gpxtpx_ns}" '
+        f'xsi:schemaLocation="{gpx_ns} http://www.topografix.com/GPX/1/1/gpx.xsd '
+        f'{gpxtpx_ns} https://www8.garmin.com/xmlschemas/TrackPointExtensionv1.xsd">\n',
+        "  <metadata>\n",
+        f"    <name>{escaped_title}</name>\n",
+        f"    <time>{metadata_time}</time>\n",
+        "  </metadata>\n",
+        "  <trk>\n",
+        f"    <name>{escaped_title}</name>\n",
+        "    <type>cycling</type>\n",
+        "    <trkseg>\n",
+    ]
+
+    for pt in valid_points:
+        lat_str = f'{pt["_lat"]:.7f}'
+        lon_str = f'{pt["_lon"]:.7f}'
+        alt = _safe_float(pt.get("altitude"))
+        ele_str = f"{alt if alt is not None else 0.0:.1f}"
+        time_str = format_iso8601_utc(pt["_ts"])
+        raw_hr = _safe_float(pt.get("heartRate"))
+        hr_int = int(round(raw_hr)) if (raw_hr is not None and 30.0 <= raw_hr <= 240.0) else None
+        raw_pwr = _safe_float(pt.get("estimatedPower"))
+        power_watts = int(round(max(0.0, raw_pwr))) if raw_pwr is not None else 0
+
+        parts.append(f'      <trkpt lat="{lat_str}" lon="{lon_str}">\n')
+        parts.append(f"        <ele>{ele_str}</ele>\n")
+        parts.append(f"        <time>{time_str}</time>\n")
+        parts.append("        <extensions>\n")
+        if hr_int is not None and hr_int > 0:
+            parts.append("          <gpxtpx:TrackPointExtension>\n")
+            parts.append(f"            <gpxtpx:hr>{hr_int}</gpxtpx:hr>\n")
+            parts.append("          </gpxtpx:TrackPointExtension>\n")
+        parts.append(f"          <power>{power_watts}</power>\n")
+        parts.append("        </extensions>\n")
+        parts.append("      </trkpt>\n")
+
+    parts.extend([
+        "    </trkseg>\n",
+        "  </trk>\n",
+        "</gpx>\n",
+    ])
+    return "".join(parts).encode("utf-8")
+
+
+def _xml_local_name(tag: str) -> str:
+    if "}" in tag:
+        return tag.rsplit("}", 1)[-1].lower()
+    if ":" in tag:
+        return tag.rsplit(":", 1)[-1].lower()
+    return tag.lower()
+
+
+def _parse_gpx_xml_to_points(
+    xml_bytes: bytes,
+    *,
+    bike_type: str | None = None,
+) -> tuple[str | None, list[dict[str, Any]], set[int]]:
+    """Parse GPX 1.1 XML via stdlib ElementTree into normalized track points + segment_breaks."""
+    if not xml_bytes or not xml_bytes.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty GPX content")
+    if len(xml_bytes) > MAX_GPX_UPLOAD_BYTES:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="GPX file too large")
+
+    # Guard against XML entity expansion / XXE attacks
+    head_probe = xml_bytes[:4096].upper()
+    if b"<!ENTITY" in head_probe or b"<!DOCTYPE" in head_probe:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="GPX XML containing DOCTYPE or ENTITY declarations is not allowed",
+        )
+
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid GPX XML: {exc}",
+        ) from exc
+
+    if _xml_local_name(root.tag) != "gpx":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Root XML element must be <gpx>",
+        )
+
+    detected_title: str | None = None
+    for child in root:
+        cname = _xml_local_name(child.tag)
+        if cname == "metadata" and detected_title is None:
+            for mchild in child:
+                if _xml_local_name(mchild.tag) == "name" and mchild.text and mchild.text.strip():
+                    detected_title = mchild.text.strip()
+                    break
+        elif cname == "trk":
+            for tchild in child:
+                if _xml_local_name(tchild.tag) == "name" and tchild.text and tchild.text.strip():
+                    detected_title = tchild.text.strip()
+                    break
+
+    raw_segments: list[list[dict[str, Any]]] = []
+    has_explicit_power = False
+
+    def extract_trkpt(elem: ET.Element, last_alt: float) -> tuple[dict[str, Any] | None, float]:
+        nonlocal has_explicit_power
+        lat = _safe_float(elem.attrib.get("lat"))
+        lon = _safe_float(elem.attrib.get("lon"))
+        if lat is None or lon is None or abs(lat) > 90.0 or abs(lon) > 180.0:
+            return None, last_alt
+
+        ele_val: float | None = None
+        ts_val: datetime | None = None
+        hr_val: int | None = None
+        pwr_val: float | None = None
+
+        for child in elem:
+            tag = _xml_local_name(child.tag)
+            if tag == "ele":
+                ele_val = _safe_float(child.text)
+            elif tag == "time":
+                ts_val = _parse_utc_datetime(child.text)
+            elif tag == "extensions":
+                for ext in child.iter():
+                    ext_tag = _xml_local_name(ext.tag)
+                    if ext_tag in {"hr", "heartrate"} and ext.text:
+                        num = _safe_float(ext.text.strip())
+                        if num is not None and 30.0 <= num <= 240.0:
+                            hr_val = int(round(num))
+                    elif ext_tag in {"power", "watts", "powerinwatts"} and ext.text:
+                        num = _safe_float(ext.text.strip())
+                        if num is not None and 0.0 <= num <= 2500.0:
+                            pwr_val = num
+                            if num > 0.0:
+                                has_explicit_power = True
+
+        if ts_val is None:
+            return None, last_alt
+        if ele_val is not None:
+            last_alt = ele_val
+        else:
+            ele_val = last_alt
+
+        return (
+            {
+                "ts": ts_val,
+                "lat": lat,
+                "lon": lon,
+                "altitude": ele_val,
+                "horizontalAccuracy": 5.0,
+                "speed": 0.0,
+                "heartRate": hr_val,
+                "power": pwr_val if pwr_val is not None else 0.0,
+                "grade": 0.0,
+                "distance": 0.0,
+            },
+            last_alt,
+        )
+
+    last_alt = 0.0
+    for trkseg in root.iter():
+        if _xml_local_name(trkseg.tag) != "trkseg":
+            continue
+        seg_pts: list[dict[str, Any]] = []
+        for idx, pt_elem in enumerate(trkseg):
+            if _xml_local_name(pt_elem.tag) != "trkpt":
+                continue
+            parsed_pt, last_alt = extract_trkpt(pt_elem, last_alt)
+            if parsed_pt is not None:
+                parsed_pt["orig_idx"] = idx
+                seg_pts.append(parsed_pt)
+        if seg_pts:
+            seg_pts.sort(key=lambda item: (item["ts"], item["orig_idx"]))
+            raw_segments.append(seg_pts)
+
+    if not raw_segments:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="GPX contains no valid track points with timestamps",
+        )
+
+    raw_segments.sort(key=lambda seg: seg[0]["ts"])
+
+    merged_points: list[dict[str, Any]] = []
+    segment_breaks: set[int] = set()
+    cum_dist = 0.0
+
+    for seg_idx, seg_pts in enumerate(raw_segments):
+        if seg_idx > 0 and merged_points:
+            last_ts = merged_points[-1]["ts"]
+            seg_pts = [p for p in seg_pts if p["ts"] >= last_ts]
+            if not seg_pts:
+                continue
+            segment_breaks.add(len(merged_points))
+
+        for pt_idx, pt in enumerate(seg_pts):
+            if pt_idx > 0:
+                prev_pt = seg_pts[pt_idx - 1]
+                step = _haversine_meters(prev_pt["lat"], prev_pt["lon"], pt["lat"], pt["lon"])
+                dt = (pt["ts"] - prev_pt["ts"]).total_seconds()
+                if math.isfinite(step) and step > 0.0:
+                    # Reject extreme single-step GPS teleports (> 45 m/s)
+                    if dt > 0.0 and (step / dt) <= 45.0:
+                        cum_dist += step
+                    elif dt <= 0.0 and step <= 50.0:
+                        cum_dist += step
+                if dt > 0.0:
+                    raw_spd = step / dt if math.isfinite(step) else 0.0
+                    pt["speed"] = min(35.0, max(0.0, raw_spd))
+                else:
+                    pt["speed"] = prev_pt["speed"]
+            pt["distance"] = cum_dist
+            merged_points.append(pt)
+
+    if len(merged_points) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="GPX must contain at least 2 valid track points",
+        )
+
+    # Backfill first point speed in each segment
+    seg_starts = sorted({0, *segment_breaks})
+    for s_idx in seg_starts:
+        if s_idx + 1 < len(merged_points) and (s_idx + 1) not in segment_breaks:
+            if merged_points[s_idx]["speed"] <= 0.05 and merged_points[s_idx + 1]["speed"] > 0.05:
+                merged_points[s_idx]["speed"] = merged_points[s_idx + 1]["speed"]
+
+    # Compute 30m sliding-window grade per segment
+    for i in range(len(seg_starts)):
+        s_start = seg_starts[i]
+        s_end = seg_starts[i + 1] if i + 1 < len(seg_starts) else len(merged_points)
+        left = s_start
+        for right in range(s_start, s_end):
+            while left < right and (merged_points[right]["distance"] - merged_points[left]["distance"]) > 30.0:
+                left += 1
+            ds = merged_points[right]["distance"] - merged_points[left]["distance"]
+            if ds >= 15.0 and merged_points[right]["speed"] >= 0.8:
+                de = merged_points[right]["altitude"] - merged_points[left]["altitude"]
+                merged_points[right]["grade"] = round(max(-30.0, min(30.0, (de / ds) * 100.0)), 2)
+            else:
+                merged_points[right]["grade"] = 0.0
+
+    # If GPX had no explicit <power>, estimate realistic power via Martin (1998)
+    if not has_explicit_power:
+        est_powers = _estimate_track_powers_martin1998(
+            merged_points,
+            bike_type=bike_type,
+            segment_breaks=segment_breaks,
+        )
+        for pt, pwr in zip(merged_points, est_powers):
+            pt["power"] = pwr
+
+    return detected_title, merged_points, segment_breaks
+
+
+# MARK: - Admin Pydantic Models
+
+
+class AdminLoginRequest(BaseModel):
+    password: str
+
+
+class AdminLoginResponse(BaseModel):
+    authenticated: bool
+    token: str
+    expiresAt: str
+
+
+class AdminSessionResponse(BaseModel):
+    authenticated: bool
+    expiresAt: str | None = None
+    authMethod: str | None = None
+
+
+class AdminUserProfileModel(BaseModel):
+    maxHr: int
+    restHr: int
+    bikeType: str | None = None
+    hasCustomHr: bool = False
+
+
+class AdminUserDetail(BaseModel):
+    userId: str
+    alias: str = ""
+    tagColor: str = ADMIN_DEFAULT_TAG_COLOR
+    rideCount: int = 0
+    totalDistanceKm: float = 0.0
+    totalElevationGainM: float = 0.0
+    weeklyKm: list[float] = Field(default_factory=lambda: [0.0] * 12)
+    lastRideAt: str | None = None
+    diskUsageMb: float = 0.0
+    diskUsageBytes: int = 0
+    userProfile: AdminUserProfileModel
+    ignoredHealthKitCount: int = 0
+    aiReportCount: int = 0
+
+
+class AdminUsersListResponse(BaseModel):
+    users: list[AdminUserDetail]
+
+
+class AdminUserPatchRequest(BaseModel):
+    alias: str | None = None
+    tagColor: str | None = None
+    maxHr: int | None = None
+    restHr: int | None = None
+    bikeType: str | None = None
+
+
+class AdminRideSummaryItem(RideSummaryResponse):
+    hasAiReport: bool = False
+
+
+class AdminRideListResponse(BaseModel):
+    userId: str
+    total: int
+    rides: list[AdminRideSummaryItem]
+
+
+class AdminRideDetailResponse(BaseModel):
+    ride: RideSummaryResponse
+    totalTrackPointCount: int
+    previewTrackPoints: list[dict[str, Any]]
+    aiReport: RideAnalysisReportResponse | None = None
+
+
+class AdminRidePatchRequest(BaseModel):
+    title: str | None = None
+    locationName: str | None = None
+    startDate: datetime | None = None
+    endDate: datetime | None = None
+    totalDistance: float | None = None
+    movingTime: float | None = None
+    elapsedTime: float | None = None
+    totalElevationGain: float | None = None
+    totalElevationLoss: float | None = None
+    averageMovingSpeed: float | None = None
+    maxSpeed: float | None = None
+    averageHeartRate: int | None = None
+    maxHeartRate: int | None = None
+    averagePower: float | None = None
+    maxPower: float | None = None
+    normalizedPowerWatts: float | None = None
+    activeCalories: float | None = None
+
+
+class AdminRideCopyRequest(BaseModel):
+    sourceUserId: str
+    sourceRideId: str
+    targetUserId: str
+    clearHeartRate: bool = True
+    customTitle: str | None = None
+
+
+class AdminRideCopyResponse(BaseModel):
+    sourceUserId: str
+    sourceRideId: str
+    targetUserId: str
+    ride: RideSummaryResponse
+
+
+class AdminRideMergeRequest(BaseModel):
+    rideIds: list[str]
+    newTitle: str | None = None
+    deleteOriginals: bool = False
+
+
+class AdminRideMergeResponse(BaseModel):
+    userId: str
+    mergedFrom: list[str]
+    deletedOriginals: bool
+    ride: RideSummaryResponse
+
+
+class AdminRideCropRequest(BaseModel):
+    startIndex: int
+    endIndex: int
+
+
+class AdminRideCropResponse(BaseModel):
+    userId: str
+    ride: RideSummaryResponse
+    originalPointCount: int
+    croppedPointCount: int
+
+
+class AdminImportGpxResponse(BaseModel):
+    userId: str
+    ride: RideSummaryResponse
+    importedPointCount: int
+
+
+class AdminBackupFileItem(BaseModel):
+    filename: str
+    sizeBytes: int
+    sizeMb: float
+    modifiedAt: str
+
+
+class AdminUserBackupsItem(BaseModel):
+    userId: str
+    alias: str
+    files: list[AdminBackupFileItem]
+
+
+class AdminSystemResponse(BaseModel):
+    serverVersion: str
+    serverTimeUtc: str
+    totalDiskUsageBytes: int
+    totalDiskUsageMb: float
+    userCount: int
+    totalRideCount: int
+    aiQueueStatus: dict[str, Any]
+    recentAuditLogs: list[dict[str, Any]]
+    backups: list[AdminUserBackupsItem]
+
+
+def _build_admin_user_detail(user_id: str, meta_map: dict[str, dict[str, str]] | None = None) -> AdminUserDetail:
+    paths = get_user_storage_paths(user_id)
+    meta = (meta_map or {}).get(user_id) if meta_map is not None else get_user_meta(user_id)
+    if meta is None:
+        meta = {"alias": "", "tagColor": ADMIN_DEFAULT_TAG_COLOR}
+
+    ride_count = 0
+    total_distance_km = 0.0
+    total_elev_gain_m = 0.0
+    weekly_km = [0.0] * 12
+    last_ride_at: str | None = None
+    ignored_hk_count = 0
+    ai_report_count = 0
+    profile_dict: dict[str, Any] = {
+        "max_hr": DEFAULT_MAX_HR,
+        "rest_hr": DEFAULT_REST_HR,
+        "bike_type": None,
+        "has_custom_hr": False,
+    }
+
+    if paths.db_path.exists():
+        try:
+            ensure_user_storage_ready(user_id)
+            with get_user_db(paths) as conn:
+                agg = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt,
+                           COALESCE(SUM(total_distance), 0.0) AS sum_dist,
+                           COALESCE(SUM(total_elevation_gain), 0.0) AS sum_elev,
+                           MAX(start_date) AS last_start
+                    FROM rides;
+                    """
+                ).fetchone()
+                if agg is not None:
+                    ride_count = int(agg["cnt"] or 0)
+                    total_distance_km = round(float(agg["sum_dist"] or 0.0) / 1000.0, 2)
+                    total_elev_gain_m = round(float(agg["sum_elev"] or 0.0), 1)
+                    last_ride_at = str(agg["last_start"]) if agg["last_start"] else None
+
+                weekly_km = _compute_weekly_km_12w(conn)
+                profile_dict = _load_user_profile(conn)
+
+                hk_row = conn.execute("SELECT COUNT(*) FROM ignored_healthkit_uuids;").fetchone()
+                if hk_row is not None:
+                    ignored_hk_count = int(hk_row[0] or 0)
+
+                rep_row = conn.execute(
+                    "SELECT COUNT(*) FROM ride_ai_reports WHERE schema_version = ?;",
+                    (REPORT_SCHEMA_VERSION,),
+                ).fetchone()
+                if rep_row is not None:
+                    ai_report_count = int(rep_row[0] or 0)
+        except sqlite3.Error:
+            logger.warning("Failed to gather admin stats for user %s", user_id)
+
+    disk_bytes = _compute_directory_size_bytes(paths.root_dir)
+    disk_mb = round(disk_bytes / (1024.0 * 1024.0), 3)
+
+    return AdminUserDetail(
+        userId=user_id,
+        alias=meta.get("alias", ""),
+        tagColor=meta.get("tagColor", ADMIN_DEFAULT_TAG_COLOR),
+        rideCount=ride_count,
+        totalDistanceKm=total_distance_km,
+        totalElevationGainM=total_elev_gain_m,
+        weeklyKm=weekly_km,
+        lastRideAt=last_ride_at,
+        diskUsageMb=disk_mb,
+        diskUsageBytes=disk_bytes,
+        userProfile=AdminUserProfileModel(
+            maxHr=int(profile_dict["max_hr"]),
+            restHr=int(profile_dict["rest_hr"]),
+            bikeType=profile_dict["bike_type"],
+            hasCustomHr=bool(profile_dict["has_custom_hr"]),
+        ),
+        ignoredHealthKitCount=ignored_hk_count,
+        aiReportCount=ai_report_count,
+    )
+
+
+# MARK: - Admin Auth Endpoints
+
+
+@app.post("/api/admin/login", response_model=AdminLoginResponse)
+async def admin_login(
+    body: AdminLoginRequest,
+    request: Request,
+    response: Response,
+) -> AdminLoginResponse:
+    client_ip = _get_client_ip(request)
+    _check_admin_login_rate_limit(client_ip)
+
+    expected_password = get_admin_password()
+    candidate = body.password.strip() if isinstance(body.password, str) else ""
+    if not expected_password or not candidate or not hmac.compare_digest(candidate, expected_password):
+        _record_admin_login_failure(client_ip)
+        delay = _get_admin_login_fail_delay()
+        if delay > 0.0:
+            await asyncio.sleep(delay)
+        append_admin_audit_log("login_failed", detail=f"ip={client_ip}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid admin password",
+        )
+
+    _clear_admin_login_failures(client_ip)
+    token, expires_at = create_admin_session_token(ADMIN_SESSION_TTL_SECONDS)
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    response.set_cookie(
+        key=ADMIN_SESSION_COOKIE_NAME,
+        value=token,
+        max_age=ADMIN_SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+    append_admin_audit_log("login_success", detail=f"ip={client_ip}")
+    return AdminLoginResponse(authenticated=True, token=token, expiresAt=expires_at)
+
+
+@app.post("/api/admin/logout")
+def admin_logout(
+    response: Response,
+    admin_session: Annotated[str | None, Cookie(alias=ADMIN_SESSION_COOKIE_NAME)] = None,
+    x_admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> dict[str, Any]:
+    authenticated, _, _ = _resolve_admin_auth_context(admin_session, x_admin_token, x_api_key)
+    response.delete_cookie(key=ADMIN_SESSION_COOKIE_NAME, path="/")
+    if authenticated:
+        append_admin_audit_log("logout")
+    return {"authenticated": False, "status": "logged_out"}
+
+
+@app.get("/api/admin/session", response_model=AdminSessionResponse)
+def admin_session_status(
+    admin_session: Annotated[str | None, Cookie(alias=ADMIN_SESSION_COOKIE_NAME)] = None,
+    x_admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> AdminSessionResponse:
+    authenticated, method, expires_at = _resolve_admin_auth_context(admin_session, x_admin_token, x_api_key)
+    return AdminSessionResponse(
+        authenticated=authenticated,
+        expiresAt=expires_at,
+        authMethod=method,
+    )
+
+
+# MARK: - Admin Users Management Endpoints
+
+
+@app.get(
+    "/api/admin/users",
+    response_model=AdminUsersListResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_list_users() -> AdminUsersListResponse:
+    meta_map = get_all_user_meta()
+    users = [_build_admin_user_detail(uid, meta_map) for uid in list_existing_user_ids()]
+    return AdminUsersListResponse(users=users)
+
+
+@app.patch(
+    "/api/admin/users/{user_id}",
+    response_model=AdminUserDetail,
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_patch_user(
+    user_id: str,
+    body: AdminUserPatchRequest,
+) -> AdminUserDetail:
+    paths = ensure_existing_user_paths(user_id)
+    fields = body.model_fields_set
+
+    if "alias" in fields or "tagColor" in fields:
+        upsert_user_meta(
+            paths.user_id,
+            alias=body.alias if "alias" in fields else None,
+            tag_color=body.tagColor if "tagColor" in fields else None,
+        )
+
+    if any(k in fields for k in ("maxHr", "restHr", "bikeType")):
+        if "maxHr" in fields and body.maxHr is not None and not (100 <= body.maxHr <= 230):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="maxHr must be between 100 and 230")
+        if "restHr" in fields and body.restHr is not None and not (MIN_VALID_REST_HR <= body.restHr <= MAX_VALID_REST_HR):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"restHr must be between {MIN_VALID_REST_HR} and {MAX_VALID_REST_HR}",
+            )
+        cleaned_bike: str | None = None
+        if "bikeType" in fields and body.bikeType is not None and body.bikeType.strip():
+            candidate = body.bikeType.strip().lower()
+            if candidate not in VALID_BIKE_TYPES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="bikeType must be one of road/gravel/mountain/commuter",
+                )
+            cleaned_bike = candidate
+
+        with get_user_db(paths) as conn:
+            existing = conn.execute(
+                "SELECT max_hr, rest_hr, bike_type FROM user_profile WHERE id = 1;"
+            ).fetchone()
+            cur_max = int(existing["max_hr"]) if existing and existing["max_hr"] is not None else None
+            cur_rest = int(existing["rest_hr"]) if existing and existing["rest_hr"] is not None else None
+            cur_bike = str(existing["bike_type"]) if existing and existing["bike_type"] else None
+
+            new_max = body.maxHr if "maxHr" in fields else cur_max
+            new_rest = body.restHr if "restHr" in fields else cur_rest
+            new_bike = cleaned_bike if "bikeType" in fields else cur_bike
+
+            eff_max = new_max if new_max is not None else DEFAULT_MAX_HR
+            eff_rest = new_rest if new_rest is not None else DEFAULT_REST_HR
+            if eff_rest >= eff_max - 10:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="restHr must be at least 10 bpm lower than maxHr",
+                )
+
+            conn.execute(
+                """
+                INSERT INTO user_profile (id, max_hr, rest_hr, bike_type, updated_at)
+                VALUES (1, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    max_hr = excluded.max_hr,
+                    rest_hr = excluded.rest_hr,
+                    bike_type = excluded.bike_type,
+                    updated_at = excluded.updated_at;
+                """,
+                (new_max, new_rest, new_bike, utc_now_iso()),
+            )
+            conn.commit()
+        run_rolling_backup_if_needed(paths)
+
+    append_admin_audit_log(
+        "update_user",
+        target_user_id=paths.user_id,
+        detail=f"fields={','.join(sorted(fields))}",
+    )
+    return _build_admin_user_detail(paths.user_id)
+
+
+@app.delete(
+    "/api/admin/users/{user_id}/ignored-healthkit",
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_clear_user_ignored_healthkit(user_id: str) -> dict[str, Any]:
+    paths = ensure_existing_user_paths(user_id)
+    with get_user_db(paths) as conn:
+        cursor = conn.execute("DELETE FROM ignored_healthkit_uuids;")
+        cleared_count = int(cursor.rowcount or 0)
+        conn.commit()
+    run_rolling_backup_if_needed(paths)
+    append_admin_audit_log(
+        "clear_ignored_healthkit",
+        target_user_id=paths.user_id,
+        detail=f"cleared={cleared_count}",
+    )
+    return {"status": "cleared", "userId": paths.user_id, "clearedCount": cleared_count}
+
+
+@app.delete(
+    "/api/admin/users/{user_id}",
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_delete_user(user_id: str) -> dict[str, Any]:
+    paths = ensure_existing_user_paths(user_id)
+    _analysis_scheduler.cancel_user_threadsafe(paths.user_id)
+    with _user_lifecycle_lock:
+        with _backup_lock:
+            _last_backup_at_by_user.pop(paths.user_id, None)
+            if paths.root_dir.exists():
+                shutil.rmtree(paths.root_dir)
+    delete_user_meta(paths.user_id)
+    append_admin_audit_log("delete_user", target_user_id=paths.user_id)
+    logger.info("Admin deleted all remote storage for user %s", paths.user_id)
+    return {"status": "deleted", "userId": paths.user_id}
+
+
+# MARK: - Admin Rides Browse, Detail, Edit, Delete & GPX Export Endpoints
+
+
+@app.get(
+    "/api/admin/users/{user_id}/rides",
+    response_model=AdminRideListResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_list_user_rides(
+    user_id: str,
+    q: Annotated[str | None, Query(description="Keyword filter on title or locationName")] = None,
+    start_date: Annotated[str | None, Query(description="Filter rides starting on or after ISO date/timestamp")] = None,
+    end_date: Annotated[str | None, Query(description="Filter rides starting on or before ISO date/timestamp")] = None,
+    sort_by: Annotated[str, Query(description="Sort column")] = "startDate",
+    sort_order: Annotated[str, Query(description="asc or desc")] = "desc",
+    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> AdminRideListResponse:
+    paths = ensure_existing_user_paths(user_id)
+
+    sort_col_map = {
+        "startDate": "r.start_date",
+        "distance": "r.total_distance",
+        "movingTime": "r.moving_time",
+        "elevationGain": "r.total_elevation_gain",
+        "averageSpeed": "r.average_moving_speed",
+        "updatedAt": "r.updated_at",
+    }
+    order_col = sort_col_map.get(sort_by)
+    if order_col is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid sort_by value: {sort_by}",
+        )
+    order_dir = "ASC" if sort_order.strip().lower() == "asc" else "DESC"
+
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if q and q.strip():
+        like_pat = f"%{q.strip()}%"
+        clauses.append("(r.title LIKE ? OR COALESCE(r.location_name, '') LIKE ?)")
+        params.extend([like_pat, like_pat])
+
+    if start_date and start_date.strip():
+        raw_s = start_date.strip()
+        try:
+            if len(raw_s) == 10 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_s):
+                s_iso = f"{raw_s}T00:00:00Z"
+            else:
+                s_iso = parse_iso8601_utc(raw_s)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid start_date") from exc
+        clauses.append("r.start_date >= ?")
+        params.append(s_iso)
+
+    if end_date and end_date.strip():
+        raw_e = end_date.strip()
+        try:
+            if len(raw_e) == 10 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_e):
+                e_iso = f"{raw_e}T23:59:59Z"
+            else:
+                e_iso = parse_iso8601_utc(raw_e)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid end_date") from exc
+        clauses.append("r.start_date <= ?")
+        params.append(e_iso)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    with get_user_db(paths) as conn:
+        total_row = conn.execute(
+            f"SELECT COUNT(*) FROM rides r {where_sql};",
+            tuple(params),
+        ).fetchone()
+        total_count = int(total_row[0] or 0) if total_row is not None else 0
+
+        rows = conn.execute(
+            f"""
+            SELECT r.*,
+                   CASE
+                       WHEN rep.ride_id IS NOT NULL
+                        AND rep.schema_version = ?
+                        AND rep.ride_updated_at = r.updated_at
+                       THEN 1 ELSE 0
+                   END AS has_ai_report
+            FROM rides r
+            LEFT JOIN ride_ai_reports rep ON rep.ride_id = r.id
+            {where_sql}
+            ORDER BY {order_col} {order_dir}, r.id ASC
+            LIMIT ? OFFSET ?;
+            """,
+            (REPORT_SCHEMA_VERSION, *params, limit, offset),
+        ).fetchall()
+
+    items: list[AdminRideSummaryItem] = []
+    for row in rows:
+        base = row_to_summary(row)
+        items.append(
+            AdminRideSummaryItem(
+                **base.model_dump(),
+                hasAiReport=bool(row["has_ai_report"]),
+            )
+        )
+    return AdminRideListResponse(userId=paths.user_id, total=total_count, rides=items)
+
+
+@app.get(
+    "/api/admin/users/{user_id}/rides/{ride_id}",
+    response_model=AdminRideDetailResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_get_ride_detail(
+    user_id: str,
+    ride_id: str,
+    max_points: Annotated[int, Query(ge=50, le=5000)] = 600,
+) -> AdminRideDetailResponse:
+    paths = ensure_existing_user_paths(user_id)
+    normalized_id = normalize_ride_id(ride_id)
+
+    with get_user_db(paths) as conn:
+        row = conn.execute("SELECT * FROM rides WHERE id = ?;", (normalized_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
+        summary = row_to_summary(row)
+        ai_report = _read_cached_v2_analysis(conn, paths.user_id, normalized_id, str(row["updated_at"]))
+
+    raw_points = _load_ride_track_points_for_analysis(paths, normalized_id)
+    preview = _downsample_track_points_for_preview(raw_points, max_points=max_points)
+
+    return AdminRideDetailResponse(
+        ride=summary,
+        totalTrackPointCount=len(raw_points),
+        previewTrackPoints=preview,
+        aiReport=ai_report,
+    )
+
+
+@app.patch(
+    "/api/admin/users/{user_id}/rides/{ride_id}",
+    response_model=RideSummaryResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_patch_ride(
+    user_id: str,
+    ride_id: str,
+    body: AdminRidePatchRequest,
+) -> RideSummaryResponse:
+    paths = ensure_existing_user_paths(user_id)
+    normalized_id = normalize_ride_id(ride_id)
+    fields = body.model_fields_set
+    if not fields:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No fields provided for update")
+
+    with get_user_db(paths) as conn:
+        row = conn.execute("SELECT * FROM rides WHERE id = ?;", (normalized_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
+
+        updates: dict[str, Any] = {}
+        if "title" in fields:
+            cleaned_title = (body.title or "").strip()
+            if not cleaned_title:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Title cannot be empty")
+            updates["title"] = cleaned_title
+
+        if "locationName" in fields:
+            loc = body.locationName.strip() if isinstance(body.locationName, str) else ""
+            updates["location_name"] = loc or None
+
+        old_start_dt = _parse_utc_datetime(row["start_date"])
+        old_end_dt = _parse_utc_datetime(row["end_date"])
+        new_start_dt = _parse_utc_datetime(body.startDate) if ("startDate" in fields and body.startDate is not None) else old_start_dt
+        new_end_dt = _parse_utc_datetime(body.endDate) if ("endDate" in fields and body.endDate is not None) else old_end_dt
+
+        if "startDate" in fields and body.startDate is not None and "endDate" not in fields:
+            if old_start_dt is not None and old_end_dt is not None and new_start_dt is not None:
+                delta = old_end_dt - old_start_dt
+                new_end_dt = new_start_dt + max(timedelta(0), delta)
+        if new_start_dt is not None and new_end_dt is not None and new_end_dt < new_start_dt:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="endDate must not be earlier than startDate")
+        if "startDate" in fields and new_start_dt is not None:
+            updates["start_date"] = format_iso8601_utc(new_start_dt)
+        if ("endDate" in fields or ("startDate" in fields and new_end_dt is not None)) and new_end_dt is not None:
+            updates["end_date"] = format_iso8601_utc(new_end_dt)
+
+        numeric_nonneg_map = {
+            "totalDistance": "total_distance",
+            "movingTime": "moving_time",
+            "elapsedTime": "elapsed_time",
+            "totalElevationGain": "total_elevation_gain",
+            "totalElevationLoss": "total_elevation_loss",
+            "averageMovingSpeed": "average_moving_speed",
+            "maxSpeed": "max_speed",
+            "activeCalories": "active_calories",
+        }
+        for field_name, col_name in numeric_nonneg_map.items():
+            if field_name in fields:
+                val = getattr(body, field_name)
+                if val is None or not math.isfinite(val) or val < 0.0:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"{field_name} must be a non-negative finite number",
+                    )
+                updates[col_name] = float(val)
+
+        nullable_nonneg_map = {
+            "averagePower": "average_power",
+            "maxPower": "max_power",
+            "normalizedPowerWatts": "normalized_power_watts",
+        }
+        for field_name, col_name in nullable_nonneg_map.items():
+            if field_name in fields:
+                val = getattr(body, field_name)
+                if val is not None and (not math.isfinite(val) or val < 0.0):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"{field_name} must be null or non-negative",
+                    )
+                updates[col_name] = float(val) if val is not None else None
+
+        for hr_field, col_name in (("averageHeartRate", "average_heart_rate"), ("maxHeartRate", "max_heart_rate")):
+            if hr_field in fields:
+                val = getattr(body, hr_field)
+                if val is not None and not (30 <= val <= 240):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"{hr_field} must be null or between 30 and 240",
+                    )
+                updates[col_name] = int(val) if val is not None else None
+
+        new_updated_at = _bump_updated_at_iso(str(row["updated_at"]))
+        new_synced_at = utc_now_iso()
+        updates["updated_at"] = new_updated_at
+        updates["synced_at"] = new_synced_at
+
+        set_sql = ", ".join(f"{col} = ?" for col in updates.keys())
+        conn.execute(
+            f"UPDATE rides SET {set_sql} WHERE id = ?;",
+            (*updates.values(), normalized_id),
+        )
+        # Invalidate stale AI report cache when metrics/dates change
+        metric_fields_changed = bool(fields - {"title", "locationName"})
+        if metric_fields_changed:
+            conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (normalized_id,))
+        conn.commit()
+        updated_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (normalized_id,)).fetchone()
+
+    run_rolling_backup_if_needed(paths)
+    if metric_fields_changed and get_llm_api_key():
+        dist_val = float(updated_row["total_distance"] or 0.0)
+        move_val = float(updated_row["moving_time"] or 0.0)
+        if not (dist_val < 50.0 and move_val < 15.0):
+            _analysis_scheduler.enqueue_background_threadsafe(paths.user_id, normalized_id)
+
+    append_admin_audit_log(
+        "update_ride",
+        target_user_id=paths.user_id,
+        target_ride_id=normalized_id,
+        detail=f"fields={','.join(sorted(fields))}",
+    )
+    return row_to_summary(updated_row)
+
+
+@app.delete(
+    "/api/admin/users/{user_id}/rides/{ride_id}",
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_delete_ride(
+    user_id: str,
+    ride_id: str,
+    record_tombstone: Annotated[bool, Query(description="Record HealthKit UUID tombstone when deleting")] = True,
+) -> dict[str, Any]:
+    paths = ensure_existing_user_paths(user_id)
+    normalized_id = normalize_ride_id(ride_id)
+    target = track_file_path(paths, normalized_id)
+    _analysis_scheduler.cancel_ride_threadsafe(paths.user_id, normalized_id)
+
+    tombstone_recorded = False
+    with get_user_db(paths) as conn:
+        existing_row = conn.execute(
+            "SELECT healthkit_workout_uuid FROM rides WHERE id = ?;",
+            (normalized_id,),
+        ).fetchone()
+        cursor = conn.execute("DELETE FROM rides WHERE id = ?;", (normalized_id,))
+        deleted_db = cursor.rowcount > 0
+        conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (normalized_id,))
+        if record_tombstone and existing_row and existing_row["healthkit_workout_uuid"]:
+            hk_uuid = normalize_ride_id(existing_row["healthkit_workout_uuid"])
+            conn.execute(
+                "INSERT OR IGNORE INTO ignored_healthkit_uuids (uuid, created_at) VALUES (?, ?);",
+                (hk_uuid, utc_now_iso()),
+            )
+            tombstone_recorded = True
+        conn.commit()
+
+    deleted_file = False
+    if target.exists():
+        target.unlink(missing_ok=True)
+        deleted_file = True
+
+    if not deleted_db and not deleted_file:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
+
+    run_rolling_backup_if_needed(paths)
+    append_admin_audit_log(
+        "delete_ride",
+        target_user_id=paths.user_id,
+        target_ride_id=normalized_id,
+        detail=f"record_tombstone={record_tombstone},tombstone_recorded={tombstone_recorded}",
+    )
+    return {
+        "status": "deleted",
+        "userId": paths.user_id,
+        "id": normalized_id,
+        "tombstoneRecorded": tombstone_recorded,
+    }
+
+
+@app.get(
+    "/api/admin/users/{user_id}/rides/{ride_id}/gpx",
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_export_ride_gpx(
+    user_id: str,
+    ride_id: str,
+) -> Response:
+    paths = ensure_existing_user_paths(user_id)
+    normalized_id = normalize_ride_id(ride_id)
+
+    with get_user_db(paths) as conn:
+        row = conn.execute("SELECT title, start_date FROM rides WHERE id = ?;", (normalized_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
+
+    raw_points = _load_ride_track_points_for_analysis(paths, normalized_id)
+    gpx_bytes = _build_gpx_1_1_xml(str(row["title"]), str(row["start_date"]), raw_points)
+    filename = _make_safe_gpx_filename(str(row["title"]), str(row["start_date"]))
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", filename) or f"VeloPro_{normalized_id[:8]}.gpx"
+    encoded_utf8 = urllib.parse.quote(filename, safe="")
+
+    append_admin_audit_log(
+        "export_gpx",
+        target_user_id=paths.user_id,
+        target_ride_id=normalized_id,
+        detail=f"points={len(raw_points)}",
+    )
+    return Response(
+        content=gpx_bytes,
+        media_type="application/gpx+xml; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_utf8}',
+        },
+    )
+
+
+# MARK: - Admin Crown-Jewel Endpoints: Cross-User Copy, Merge, Crop & GPX Import
+
+
+@app.post(
+    "/api/admin/rides/copy",
+    response_model=AdminRideCopyResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_copy_ride(body: AdminRideCopyRequest) -> AdminRideCopyResponse:
+    src_paths = ensure_existing_user_paths(body.sourceUserId)
+    target_user_id = validate_admin_user_id(body.targetUserId)
+    src_ride_id = normalize_ride_id(body.sourceRideId)
+
+    with get_user_db(src_paths) as src_conn:
+        src_row = src_conn.execute("SELECT * FROM rides WHERE id = ?;", (src_ride_id,)).fetchone()
+        if src_row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source ride not found")
+        src_data = dict(src_row)
+
+    src_raw_points = _load_ride_track_points_for_analysis(src_paths, src_ride_id)
+    norm_points = _normalize_raw_track_for_recompute(src_raw_points)
+
+    target_paths = ensure_user_storage_ready(target_user_id)
+    with get_user_db(target_paths) as tgt_conn:
+        target_profile = _load_user_profile(tgt_conn)
+
+    if body.clearHeartRate:
+        copied_points = [{**pt, "heartRate": None} for pt in norm_points]
+        avg_hr: int | None = None
+        max_hr: int | None = None
+        zone_dict = {f"Z{i}": 0.0 for i in range(1, 6)}
+
+        # Recompute reasonable calories independent of source user's HealthKit HR calories
+        if len(copied_points) >= 2:
+            ts_list = [pt["ts"] for pt in copied_points]
+            despiked_p = _despike_series(
+                [pt["power"] for pt in copied_points],
+                ts_list,
+                max_reasonable=1500.0,
+                gap_threshold_seconds=60.0,
+            )
+            joules, _ = _compute_mechanical_work(copied_points, despiked_p)
+            if joules > 0.0:
+                recomputed_calories = round(joules / 1000.0, 2)
+            else:
+                est_p = _estimate_track_powers_martin1998(
+                    copied_points,
+                    bike_type=target_profile.get("bike_type"),
+                )
+                est_j, _ = _compute_mechanical_work(copied_points, est_p)
+                if est_j > 0.0:
+                    recomputed_calories = round(est_j / 1000.0, 2)
+                else:
+                    recomputed_calories = round(max(0.0, (float(src_data["total_distance"] or 0.0) / 1000.0) * 28.0), 2)
+        else:
+            avg_p = _safe_float(src_data.get("average_power"))
+            move_s = max(0.0, float(src_data.get("moving_time") or 0.0))
+            if avg_p and avg_p > 0.0 and move_s > 0.0:
+                recomputed_calories = round((avg_p * move_s) / 1000.0, 2)
+            else:
+                recomputed_calories = round(max(0.0, (float(src_data["total_distance"] or 0.0) / 1000.0) * 28.0), 2)
+    else:
+        copied_points = list(norm_points)
+        avg_hr = src_data["average_heart_rate"]
+        max_hr = src_data["max_heart_rate"]
+        recomputed_calories = float(src_data["active_calories"] or 0.0)
+        try:
+            persisted_zones = normalize_hr_zone_seconds(
+                json.loads(src_data["heart_rate_zone_seconds"] or "{}")
+            )
+        except json.JSONDecodeError:
+            persisted_zones = {f"Z{i}": 0.0 for i in range(1, 6)}
+        if copied_points and any(pt["heartRate"] is not None for pt in copied_points):
+            zone_dict = _recompute_hr_zones_from_track(
+                copied_points,
+                int(target_profile["max_hr"]),
+                int(target_profile["rest_hr"]),
+            )
+        else:
+            zone_dict = persisted_zones
+
+    new_ride_id = str(uuid.uuid4()).upper()
+    now_iso = utc_now_iso()
+    final_title = (body.customTitle.strip() if body.customTitle and body.customTitle.strip() else str(src_data["title"]))
+    track_models = _dict_points_to_track_models(copied_points)
+    write_tracks_gzip_atomic(target_paths, new_ride_id, track_models)
+
+    with get_user_db(target_paths) as tgt_conn:
+        tgt_conn.execute(
+            """
+            INSERT INTO rides (
+                id, title, start_date, end_date,
+                total_distance, moving_time, elapsed_time,
+                total_elevation_gain, total_elevation_loss,
+                average_moving_speed, max_speed,
+                average_heart_rate, max_heart_rate,
+                average_power, max_power, normalized_power_watts,
+                active_calories, heart_rate_zone_seconds,
+                track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                new_ride_id,
+                final_title,
+                src_data["start_date"],
+                src_data["end_date"],
+                float(src_data["total_distance"] or 0.0),
+                float(src_data["moving_time"] or 0.0),
+                float(src_data["elapsed_time"] or 0.0),
+                float(src_data["total_elevation_gain"] or 0.0),
+                float(src_data["total_elevation_loss"] or 0.0),
+                float(src_data["average_moving_speed"] or 0.0),
+                float(src_data["max_speed"] or 0.0),
+                avg_hr,
+                max_hr,
+                src_data["average_power"],
+                src_data["max_power"],
+                src_data["normalized_power_watts"],
+                recomputed_calories,
+                json.dumps(zone_dict, ensure_ascii=False),
+                len(track_models),
+                None,  # healthkit_workout_uuid = NULL
+                src_data.get("location_name"),
+                now_iso,
+                now_iso,
+            ),
+        )
+        tgt_conn.commit()
+        new_row = tgt_conn.execute("SELECT * FROM rides WHERE id = ?;", (new_ride_id,)).fetchone()
+
+    run_rolling_backup_if_needed(target_paths)
+    is_short = float(new_row["total_distance"] or 0.0) < 50.0 and float(new_row["moving_time"] or 0.0) < 15.0
+    if not is_short and get_llm_api_key():
+        _analysis_scheduler.enqueue_background_threadsafe(target_user_id, new_ride_id)
+
+    append_admin_audit_log(
+        "copy_ride",
+        target_user_id=target_user_id,
+        target_ride_id=new_ride_id,
+        detail=f"from={src_paths.user_id}/{src_ride_id},clearHeartRate={body.clearHeartRate}",
+    )
+    return AdminRideCopyResponse(
+        sourceUserId=src_paths.user_id,
+        sourceRideId=src_ride_id,
+        targetUserId=target_user_id,
+        ride=row_to_summary(new_row),
+    )
+
+
+@app.post(
+    "/api/admin/users/{user_id}/rides/merge",
+    response_model=AdminRideMergeResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_merge_rides(
+    user_id: str,
+    body: AdminRideMergeRequest,
+) -> AdminRideMergeResponse:
+    paths = ensure_existing_user_paths(user_id)
+    unique_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_rid in body.rideIds:
+        norm = normalize_ride_id(raw_rid)
+        if norm not in seen:
+            seen.add(norm)
+            unique_ids.append(norm)
+    if len(unique_ids) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least 2 distinct rideIds are required to merge",
+        )
+
+    loaded_rides: list[dict[str, Any]] = []
+    with get_user_db(paths) as conn:
+        user_profile = _load_user_profile(conn)
+        for rid in unique_ids:
+            row = conn.execute("SELECT * FROM rides WHERE id = ?;", (rid,)).fetchone()
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Ride not found: {rid}",
+                )
+            raw_pts = _load_ride_track_points_for_analysis(paths, rid)
+            norm_pts = _normalize_raw_track_for_recompute(raw_pts)
+            norm_pts.sort(key=lambda p: (p["ts"], p["orig_idx"]))
+            sort_ts = norm_pts[0]["ts"] if norm_pts else (_parse_utc_datetime(row["start_date"]) or datetime.min.replace(tzinfo=timezone.utc))
+            loaded_rides.append(
+                {
+                    "id": rid,
+                    "row": dict(row),
+                    "points": norm_pts,
+                    "sort_ts": sort_ts,
+                }
+            )
+
+    loaded_rides.sort(key=lambda item: (item["sort_ts"], str(item["row"]["start_date"])))
+    ordered_ids = [item["id"] for item in loaded_rides]
+
+    merged_points: list[dict[str, Any]] = []
+    segment_breaks: set[int] = set()
+    cumulative_distance_offset = 0.0
+
+    for item in loaded_rides:
+        seg_pts = item["points"]
+        if not seg_pts:
+            cumulative_distance_offset += max(0.0, float(item["row"]["total_distance"] or 0.0))
+            continue
+
+        rebased_seg = _rebase_segment_distances(seg_pts)
+        if merged_points:
+            last_ts = merged_points[-1]["ts"]
+            filtered_seg = [pt for pt in rebased_seg if pt["ts"] >= last_ts]
+            if not filtered_seg:
+                continue
+            rebased_seg = _rebase_segment_distances(filtered_seg)
+            segment_breaks.add(len(merged_points))
+
+        for pt in rebased_seg:
+            merged_points.append({**pt, "distance": round(cumulative_distance_offset + pt["distance"], 2)})
+        cumulative_distance_offset = merged_points[-1]["distance"]
+
+    if len(merged_points) >= 2:
+        metrics = _recompute_ride_metrics(
+            merged_points,
+            max_hr=int(user_profile["max_hr"]),
+            rest_hr=int(user_profile["rest_hr"]),
+            bike_type=user_profile.get("bike_type"),
+            segment_breaks=segment_breaks,
+        )
+        # If none of the tracks contained power data, preserve sum of original calories when larger
+        if metrics["average_power"] is None:
+            orig_cal_sum = sum(max(0.0, float(item["row"]["active_calories"] or 0.0)) for item in loaded_rides)
+            if orig_cal_sum > 0.0:
+                metrics["active_calories"] = round(orig_cal_sum, 2)
+    else:
+        # Fallback merge when source rides lack track points
+        first_row = loaded_rides[0]["row"]
+        last_row = loaded_rides[-1]["row"]
+        start_dt = _parse_utc_datetime(first_row["start_date"]) or datetime.now(timezone.utc)
+        end_dt = max(
+            _parse_utc_datetime(item["row"]["end_date"]) or start_dt
+            for item in loaded_rides
+        )
+        total_dist = sum(max(0.0, float(item["row"]["total_distance"] or 0.0)) for item in loaded_rides)
+        total_move = sum(max(0.0, float(item["row"]["moving_time"] or 0.0)) for item in loaded_rides)
+        avg_spd = (total_dist / total_move) if total_move > 0.0 else 0.0
+        max_spd = max([avg_spd, *(float(item["row"]["max_speed"] or 0.0) for item in loaded_rides)])
+        elev_gain = sum(max(0.0, float(item["row"]["total_elevation_gain"] or 0.0)) for item in loaded_rides)
+        elev_loss = sum(max(0.0, float(item["row"]["total_elevation_loss"] or 0.0)) for item in loaded_rides)
+        total_cal = sum(max(0.0, float(item["row"]["active_calories"] or 0.0)) for item in loaded_rides)
+        zones_acc = {f"Z{i}": 0.0 for i in range(1, 6)}
+        hr_sum = 0.0
+        hr_weight = 0.0
+        max_hr_vals: list[int] = []
+        p_sum = 0.0
+        p_weight = 0.0
+        max_p_vals: list[float] = []
+        for item in loaded_rides:
+            r = item["row"]
+            w = max(1.0, float(r["moving_time"] or 0.0))
+            if r["average_heart_rate"]:
+                hr_sum += float(r["average_heart_rate"]) * w
+                hr_weight += w
+            if r["max_heart_rate"]:
+                max_hr_vals.append(int(r["max_heart_rate"]))
+            if r["average_power"]:
+                p_sum += float(r["average_power"]) * w
+                p_weight += w
+            if r["max_power"]:
+                max_p_vals.append(float(r["max_power"]))
+            try:
+                z = normalize_hr_zone_seconds(json.loads(r["heart_rate_zone_seconds"] or "{}"))
+            except json.JSONDecodeError:
+                z = {}
+            for k, v in z.items():
+                zones_acc[k] += v
+        avg_p = (p_sum / p_weight) if p_weight > 0.0 else None
+        max_p = max(max_p_vals) if max_p_vals else avg_p
+        avg_p, np_p, max_p = _enforce_power_invariants(avg_p, avg_p, max_p)
+        metrics = {
+            "start_date": format_iso8601_utc(start_dt),
+            "end_date": format_iso8601_utc(end_dt),
+            "total_distance": round(total_dist, 2),
+            "moving_time": round(total_move, 2),
+            "elapsed_time": round(max(0.0, (end_dt - start_dt).total_seconds()), 2),
+            "total_elevation_gain": round(elev_gain, 2),
+            "total_elevation_loss": round(elev_loss, 2),
+            "average_moving_speed": round(avg_spd, 4),
+            "max_speed": round(max_spd, 4),
+            "average_heart_rate": int(round(hr_sum / hr_weight)) if hr_weight > 0.0 else None,
+            "max_heart_rate": max(max_hr_vals) if max_hr_vals else None,
+            "average_power": round(avg_p, 2) if avg_p is not None else None,
+            "max_power": round(max_p, 2) if max_p is not None else None,
+            "normalized_power_watts": round(np_p, 2) if np_p is not None else None,
+            "active_calories": round(total_cal, 2),
+            "heart_rate_zone_seconds": {k: round(v, 2) for k, v in zones_acc.items()},
+        }
+
+    first_title = str(loaded_rides[0]["row"]["title"]).strip() or "骑行"
+    resolved_title = (
+        body.newTitle.strip()
+        if body.newTitle and body.newTitle.strip()
+        else f"{first_title}（合并）"
+    )
+    resolved_location = next(
+        (
+            str(item["row"]["location_name"]).strip()
+            for item in loaded_rides
+            if item["row"].get("location_name") and str(item["row"]["location_name"]).strip()
+        ),
+        None,
+    )
+
+    new_ride_id = str(uuid.uuid4()).upper()
+    now_iso = utc_now_iso()
+    track_models = _dict_points_to_track_models(merged_points)
+    write_tracks_gzip_atomic(paths, new_ride_id, track_models)
+
+    with get_user_db(paths) as conn:
+        conn.execute(
+            """
+            INSERT INTO rides (
+                id, title, start_date, end_date,
+                total_distance, moving_time, elapsed_time,
+                total_elevation_gain, total_elevation_loss,
+                average_moving_speed, max_speed,
+                average_heart_rate, max_heart_rate,
+                average_power, max_power, normalized_power_watts,
+                active_calories, heart_rate_zone_seconds,
+                track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                new_ride_id,
+                resolved_title,
+                metrics["start_date"],
+                metrics["end_date"],
+                metrics["total_distance"],
+                metrics["moving_time"],
+                metrics["elapsed_time"],
+                metrics["total_elevation_gain"],
+                metrics["total_elevation_loss"],
+                metrics["average_moving_speed"],
+                metrics["max_speed"],
+                metrics["average_heart_rate"],
+                metrics["max_heart_rate"],
+                metrics["average_power"],
+                metrics["max_power"],
+                metrics["normalized_power_watts"],
+                metrics["active_calories"],
+                json.dumps(metrics["heart_rate_zone_seconds"], ensure_ascii=False),
+                len(track_models),
+                None,
+                resolved_location,
+                now_iso,
+                now_iso,
+            ),
+        )
+        if body.deleteOriginals:
+            for item in loaded_rides:
+                old_id = item["id"]
+                _analysis_scheduler.cancel_ride_threadsafe(paths.user_id, old_id)
+                conn.execute("DELETE FROM rides WHERE id = ?;", (old_id,))
+                conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (old_id,))
+                old_hk = item["row"].get("healthkit_workout_uuid")
+                if old_hk:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO ignored_healthkit_uuids (uuid, created_at) VALUES (?, ?);",
+                        (normalize_ride_id(old_hk), now_iso),
+                    )
+        conn.commit()
+        new_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (new_ride_id,)).fetchone()
+
+    if body.deleteOriginals:
+        for old_id in ordered_ids:
+            track_file_path(paths, old_id).unlink(missing_ok=True)
+
+    run_rolling_backup_if_needed(paths)
+    is_short = metrics["total_distance"] < 50.0 and metrics["moving_time"] < 15.0
+    if not is_short and get_llm_api_key():
+        _analysis_scheduler.enqueue_background_threadsafe(paths.user_id, new_ride_id)
+
+    append_admin_audit_log(
+        "merge_rides",
+        target_user_id=paths.user_id,
+        target_ride_id=new_ride_id,
+        detail=f"merged={','.join(ordered_ids)},deleteOriginals={body.deleteOriginals}",
+    )
+    return AdminRideMergeResponse(
+        userId=paths.user_id,
+        mergedFrom=ordered_ids,
+        deletedOriginals=body.deleteOriginals,
+        ride=row_to_summary(new_row),
+    )
+
+
+@app.post(
+    "/api/admin/users/{user_id}/rides/{ride_id}/crop",
+    response_model=AdminRideCropResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_crop_ride(
+    user_id: str,
+    ride_id: str,
+    body: AdminRideCropRequest,
+) -> AdminRideCropResponse:
+    paths = ensure_existing_user_paths(user_id)
+    normalized_id = normalize_ride_id(ride_id)
+
+    with get_user_db(paths) as conn:
+        row = conn.execute("SELECT * FROM rides WHERE id = ?;", (normalized_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
+        orig_calories = float(row["active_calories"] or 0.0)
+        old_updated_at = str(row["updated_at"])
+        user_profile = _load_user_profile(conn)
+
+    raw_points = _load_ride_track_points_for_analysis(paths, normalized_id)
+    norm_points = _normalize_raw_track_for_recompute(raw_points)
+    original_count = len(norm_points)
+    if original_count < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ride track has fewer than 2 valid points",
+        )
+    if body.startIndex < 0 or body.endIndex >= original_count or body.startIndex >= body.endIndex:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid crop index range: startIndex={body.startIndex}, endIndex={body.endIndex}, count={original_count}",
+        )
+
+    sliced = norm_points[body.startIndex : body.endIndex + 1]
+    rebased = _rebase_segment_distances(sliced)
+
+    metrics = _recompute_ride_metrics(
+        rebased,
+        max_hr=int(user_profile["max_hr"]),
+        rest_hr=int(user_profile["rest_hr"]),
+        bike_type=user_profile.get("bike_type"),
+        original_active_calories=orig_calories,
+        original_points_for_crop=norm_points,
+    )
+
+    _analysis_scheduler.cancel_ride_threadsafe(paths.user_id, normalized_id)
+    track_models = _dict_points_to_track_models(rebased)
+    write_tracks_gzip_atomic(paths, normalized_id, track_models)
+
+    new_updated_at = _bump_updated_at_iso(old_updated_at)
+    new_synced_at = utc_now_iso()
+
+    with get_user_db(paths) as conn:
+        conn.execute(
+            """
+            UPDATE rides SET
+                start_date = ?,
+                end_date = ?,
+                total_distance = ?,
+                moving_time = ?,
+                elapsed_time = ?,
+                total_elevation_gain = ?,
+                total_elevation_loss = ?,
+                average_moving_speed = ?,
+                max_speed = ?,
+                average_heart_rate = ?,
+                max_heart_rate = ?,
+                average_power = ?,
+                max_power = ?,
+                normalized_power_watts = ?,
+                active_calories = ?,
+                heart_rate_zone_seconds = ?,
+                track_point_count = ?,
+                updated_at = ?,
+                synced_at = ?
+            WHERE id = ?;
+            """,
+            (
+                metrics["start_date"],
+                metrics["end_date"],
+                metrics["total_distance"],
+                metrics["moving_time"],
+                metrics["elapsed_time"],
+                metrics["total_elevation_gain"],
+                metrics["total_elevation_loss"],
+                metrics["average_moving_speed"],
+                metrics["max_speed"],
+                metrics["average_heart_rate"],
+                metrics["max_heart_rate"],
+                metrics["average_power"],
+                metrics["max_power"],
+                metrics["normalized_power_watts"],
+                metrics["active_calories"],
+                json.dumps(metrics["heart_rate_zone_seconds"], ensure_ascii=False),
+                len(track_models),
+                new_updated_at,
+                new_synced_at,
+                normalized_id,
+            ),
+        )
+        conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (normalized_id,))
+        conn.commit()
+        updated_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (normalized_id,)).fetchone()
+
+    run_rolling_backup_if_needed(paths)
+    is_short = metrics["total_distance"] < 50.0 and metrics["moving_time"] < 15.0
+    if not is_short and get_llm_api_key():
+        _analysis_scheduler.enqueue_background_threadsafe(paths.user_id, normalized_id)
+
+    append_admin_audit_log(
+        "crop_ride",
+        target_user_id=paths.user_id,
+        target_ride_id=normalized_id,
+        detail=f"range={body.startIndex}..{body.endIndex},orig={original_count},new={len(track_models)}",
+    )
+    return AdminRideCropResponse(
+        userId=paths.user_id,
+        ride=row_to_summary(updated_row),
+        originalPointCount=original_count,
+        croppedPointCount=len(track_models),
+    )
+
+
+@app.post(
+    "/api/admin/users/{user_id}/import-gpx",
+    response_model=AdminImportGpxResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+async def admin_import_gpx(
+    user_id: str,
+    request: Request,
+    title: Annotated[str | None, Query()] = None,
+    location_name: Annotated[str | None, Query()] = None,
+    filename: Annotated[str | None, Query()] = None,
+) -> AdminImportGpxResponse:
+    valid_user_id = validate_admin_user_id(user_id)
+    paths = ensure_user_storage_ready(valid_user_id)
+
+    content_type = (request.headers.get("content-type") or "").lower()
+    xml_bytes = b""
+    override_title = title
+    override_location = location_name
+    uploaded_filename = filename
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        file_obj = form.get("file")
+        if file_obj is None or not hasattr(file_obj, "read"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Multipart upload requires a 'file' field",
+            )
+        xml_bytes = await file_obj.read()
+        if getattr(file_obj, "filename", None):
+            uploaded_filename = str(file_obj.filename)
+        if not override_title and isinstance(form.get("title"), str) and str(form.get("title")).strip():
+            override_title = str(form.get("title")).strip()
+        form_loc = form.get("locationName") or form.get("location_name")
+        if not override_location and isinstance(form_loc, str) and form_loc.strip():
+            override_location = form_loc.strip()
+    elif "application/json" in content_type:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON body") from exc
+        raw_xml = payload.get("gpxXml") or payload.get("content") or ""
+        if not isinstance(raw_xml, str):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing gpxXml string")
+        xml_bytes = raw_xml.encode("utf-8")
+        if not override_title and isinstance(payload.get("title"), str):
+            override_title = payload["title"].strip() or None
+        if not override_location and isinstance(payload.get("locationName"), str):
+            override_location = payload["locationName"].strip() or None
+        if not uploaded_filename and isinstance(payload.get("filename"), str):
+            uploaded_filename = payload["filename"].strip() or None
+    else:
+        xml_bytes = await request.body()
+
+    with get_user_db(paths) as conn:
+        user_profile = _load_user_profile(conn)
+
+    detected_title, parsed_points, segment_breaks = _parse_gpx_xml_to_points(
+        xml_bytes,
+        bike_type=user_profile.get("bike_type"),
+    )
+
+    metrics = _recompute_ride_metrics(
+        parsed_points,
+        max_hr=int(user_profile["max_hr"]),
+        rest_hr=int(user_profile["rest_hr"]),
+        bike_type=user_profile.get("bike_type"),
+        segment_breaks=segment_breaks,
+    )
+
+    fallback_name = ""
+    if uploaded_filename:
+        fallback_name = Path(uploaded_filename).stem.strip()
+    resolved_title = (
+        (override_title or "").strip()
+        or (detected_title or "").strip()
+        or fallback_name
+        or "GPX 导入骑行"
+    )
+    resolved_location = (override_location or "").strip() or None
+
+    new_ride_id = str(uuid.uuid4()).upper()
+    now_iso = utc_now_iso()
+    track_models = _dict_points_to_track_models(parsed_points)
+    write_tracks_gzip_atomic(paths, new_ride_id, track_models)
+
+    with get_user_db(paths) as conn:
+        conn.execute(
+            """
+            INSERT INTO rides (
+                id, title, start_date, end_date,
+                total_distance, moving_time, elapsed_time,
+                total_elevation_gain, total_elevation_loss,
+                average_moving_speed, max_speed,
+                average_heart_rate, max_heart_rate,
+                average_power, max_power, normalized_power_watts,
+                active_calories, heart_rate_zone_seconds,
+                track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                new_ride_id,
+                resolved_title,
+                metrics["start_date"],
+                metrics["end_date"],
+                metrics["total_distance"],
+                metrics["moving_time"],
+                metrics["elapsed_time"],
+                metrics["total_elevation_gain"],
+                metrics["total_elevation_loss"],
+                metrics["average_moving_speed"],
+                metrics["max_speed"],
+                metrics["average_heart_rate"],
+                metrics["max_heart_rate"],
+                metrics["average_power"],
+                metrics["max_power"],
+                metrics["normalized_power_watts"],
+                metrics["active_calories"],
+                json.dumps(metrics["heart_rate_zone_seconds"], ensure_ascii=False),
+                len(track_models),
+                None,
+                resolved_location,
+                now_iso,
+                now_iso,
+            ),
+        )
+        conn.commit()
+        new_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (new_ride_id,)).fetchone()
+
+    run_rolling_backup_if_needed(paths)
+    is_short = metrics["total_distance"] < 50.0 and metrics["moving_time"] < 15.0
+    if not is_short and get_llm_api_key():
+        _analysis_scheduler.enqueue_background_threadsafe(paths.user_id, new_ride_id)
+
+    append_admin_audit_log(
+        "import_gpx",
+        target_user_id=paths.user_id,
+        target_ride_id=new_ride_id,
+        detail=f"points={len(track_models)},title={resolved_title[:60]}",
+    )
+    return AdminImportGpxResponse(
+        userId=paths.user_id,
+        ride=row_to_summary(new_row),
+        importedPointCount=len(track_models),
+    )
+
+
+# MARK: - Admin System Ops & Hot Backup Download Endpoints
+
+
+@app.get(
+    "/api/admin/system",
+    response_model=AdminSystemResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_system_status() -> AdminSystemResponse:
+    user_ids = list_existing_user_ids()
+    meta_map = get_all_user_meta()
+    total_rides = 0
+    backups_list: list[AdminUserBackupsItem] = []
+
+    for uid in user_ids:
+        paths = get_user_storage_paths(uid)
+        if paths.db_path.exists():
+            try:
+                with sqlite3.connect(paths.db_path, check_same_thread=False) as conn:
+                    conn.execute("PRAGMA busy_timeout=5000;")
+                    row = conn.execute("SELECT COUNT(*) FROM rides;").fetchone()
+                    if row is not None:
+                        total_rides += int(row[0] or 0)
+            except sqlite3.Error:
+                pass
+
+        user_files: list[AdminBackupFileItem] = []
+        if paths.backups_dir.exists():
+            for fpath in sorted(paths.backups_dir.glob("velopro_*.db"), key=lambda p: p.name, reverse=True):
+                if not BACKUP_FILENAME_PATTERN.fullmatch(fpath.name) or not fpath.is_file():
+                    continue
+                try:
+                    st = fpath.stat()
+                except OSError:
+                    continue
+                user_files.append(
+                    AdminBackupFileItem(
+                        filename=fpath.name,
+                        sizeBytes=st.st_size,
+                        sizeMb=round(st.st_size / (1024.0 * 1024.0), 3),
+                        modifiedAt=format_iso8601_utc(datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)),
+                    )
+                )
+        backups_list.append(
+            AdminUserBackupsItem(
+                userId=uid,
+                alias=meta_map.get(uid, {}).get("alias", ""),
+                files=user_files[:BACKUP_RETENTION_DAYS],
+            )
+        )
+
+    total_disk_bytes = _compute_directory_size_bytes(get_data_dir())
+    return AdminSystemResponse(
+        serverVersion=app.version,
+        serverTimeUtc=utc_now_iso(),
+        totalDiskUsageBytes=total_disk_bytes,
+        totalDiskUsageMb=round(total_disk_bytes / (1024.0 * 1024.0), 3),
+        userCount=len(user_ids),
+        totalRideCount=total_rides,
+        aiQueueStatus=_analysis_scheduler.get_status_snapshot(),
+        recentAuditLogs=read_recent_audit_logs(limit=50),
+        backups=backups_list,
+    )
+
+
+@app.get(
+    "/api/admin/users/{user_id}/backups/{filename}",
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_download_backup(
+    user_id: str,
+    filename: str,
+) -> FileResponse:
+    paths = ensure_existing_user_paths(user_id)
+    cleaned_name = filename.strip()
+    if not BACKUP_FILENAME_PATTERN.fullmatch(cleaned_name):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid backup filename format",
+        )
+    backups_root = paths.backups_dir.resolve()
+    target_path = (backups_root / cleaned_name).resolve()
+    if target_path.parent != backups_root:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid backup path",
+        )
+    if not target_path.exists() or not target_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Backup file not found",
+        )
+
+    append_admin_audit_log(
+        "download_backup",
+        target_user_id=paths.user_id,
+        detail=f"filename={cleaned_name}",
+    )
+    return FileResponse(
+        path=target_path,
+        media_type="application/x-sqlite3",
+        filename=f"{paths.user_id}_{cleaned_name}",
+    )
+
+
+@app.post(
+    "/api/admin/users/{user_id}/rides/{ride_id}/analysis",
+    response_model=RideAnalysisReportResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+async def admin_generate_ride_analysis(
+    user_id: str,
+    ride_id: str,
+    force: Annotated[bool, Query(description="Set true to bypass cache and regenerate")] = False,
+) -> RideAnalysisReportResponse:
+    paths = ensure_existing_user_paths(user_id)
+    normalized_id = normalize_ride_id(ride_id)
+    report = await _analysis_scheduler.request_foreground(
+        user_id=paths.user_id,
+        ride_id=normalized_id,
+        force=force,
+        max_hr=None,
+        rest_hr=None,
+        bike_type=None,
+        post_workout_recovery=None,
+    )
+    append_admin_audit_log(
+        "generate_ai_report",
+        target_user_id=paths.user_id,
+        target_ride_id=normalized_id,
+        detail=f"force={force},cached={report.cached},model={report.model}",
+    )
+    return report
+
+
+# MARK: - Admin Web UI Static Hosting (/admin)
+
+ADMIN_STATIC_DIR = BASE_DIR / "admin"
+ADMIN_STATIC_MEDIA_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+}
+
+
+def _serve_admin_static_file(relative_path: str) -> FileResponse:
+    admin_root = ADMIN_STATIC_DIR.resolve()
+    if not admin_root.exists() or not admin_root.is_dir():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Admin UI is not installed")
+
+    cleaned = relative_path.strip().lstrip("/")
+    if not cleaned or "\x00" in cleaned:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
+
+    target = (admin_root / cleaned).resolve()
+    try:
+        target.relative_to(admin_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid asset path") from exc
+
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
+
+    suffix = target.suffix.lower()
+    media_type = ADMIN_STATIC_MEDIA_TYPES.get(suffix)
+    if media_type is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unsupported asset type")
+
+    return FileResponse(
+        path=target,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/admin", include_in_schema=False)
+@app.get("/admin/", include_in_schema=False)
+def serve_admin_index() -> FileResponse:
+    return _serve_admin_static_file("index.html")
+
+
+@app.get("/admin/{asset_path:path}", include_in_schema=False)
+def serve_admin_asset(asset_path: str) -> FileResponse:
+    return _serve_admin_static_file(asset_path)
+

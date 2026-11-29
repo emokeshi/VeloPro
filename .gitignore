@@ -1,0 +1,24 @@
+# macOS / Xcode 临时与构建产物
+.DS_Store
+DerivedData/
+build/
+*.xcuserstate
+xcuserdata/
+*.moved-aside
+
+# 后端敏感与运行期文件
+.env
+*.env
+!.env.example
+server/data/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
+venv/
+.venv/
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm

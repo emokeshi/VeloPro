@@ -1,0 +1,608 @@
+//
+//  RideAnalysisService.swift
+//  VeloPro
+//
+//  多用户严格隔离的双端缓存骑行分析服务：
+//  - 本地文件按用户分目录缓存：Application Support/VeloPro/Reports/<user_id>/<ride_id>.json
+//  - 校验 userID 归属、schemaVersion == 3 与 rideUpdatedAt 新鲜度；自动淘汰并清理旧版 v1 扁平缓存
+//  - 支持活动页后台低优先级静默预拉取最近 5 条有效骑行，打开详情页本地命中 0 延迟无感渲染
+//  - 自动携带当前用户最大心率、静息心率与车型上下文，使有氧/无氧分析因人而异
+//
+
+import Foundation
+import Synchronization
+
+/// 骑行分析报告按用户分目录本地文件缓存存储（`Application Support/VeloPro/Reports/<user_id>/<ride_id>.json`）。
+actor RideAnalysisCacheStore {
+    static let shared = RideAnalysisCacheStore()
+
+    private let reportsDirectoryName = "VeloPro/Reports"
+    private let baseDirectoryURL: URL?
+    private var hasCleanedLegacyFlatFiles = false
+
+    init(baseDirectoryURL: URL? = nil) {
+        self.baseDirectoryURL = baseDirectoryURL
+    }
+
+    nonisolated static func sanitizedUserDirectoryName(for rawUserID: String) -> String {
+        let trimmed = rawUserID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != ".", trimmed != ".." else {
+            return "default"
+        }
+        let isSafe = trimmed.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (0x61...0x7A).contains(v)
+                || (0x41...0x5A).contains(v)
+                || (0x30...0x39).contains(v)
+                || v == 0x5F // '_'
+                || v == 0x2D // '-'
+        }
+        return isSafe ? trimmed : "default"
+    }
+
+    nonisolated func reportsRootDirectoryURL() throws -> URL {
+        let baseURL = try resolveBaseDirectoryURL()
+        return baseURL.appending(path: reportsDirectoryName, directoryHint: .isDirectory)
+    }
+
+    nonisolated func userDirectoryURL(for userID: String) throws -> URL {
+        let rootURL = try reportsRootDirectoryURL()
+        let folderName = Self.sanitizedUserDirectoryName(for: userID)
+        return rootURL.appending(path: folderName, directoryHint: .isDirectory)
+    }
+
+    nonisolated func fileURL(for rideID: UUID, userID: String) throws -> URL {
+        try userDirectoryURL(for: userID)
+            .appending(path: "\(rideID.uuidString).json", directoryHint: .notDirectory)
+    }
+
+    /// 供详情页首帧 0 延迟读取本地已落盘的 `v2` 有效缓存（严格校验用户归属与 Schema 版本）。
+    nonisolated func loadSync(for rideID: UUID, userID: String) -> RideAnalysisReport? {
+        guard let url = try? fileURL(for: rideID, userID: userID),
+              FileManager.default.fileExists(atPath: url.path(percentEncoded: false)),
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        guard let decoded = try? RideAnalysisDateCoding.makeDecoder().decode(RideAnalysisReport.self, from: data),
+              decoded.rideID == rideID,
+              decoded.userID == userID,
+              decoded.schemaVersion == RideAnalysisReport.currentSchemaVersion else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return decoded
+    }
+
+    private nonisolated func resolveBaseDirectoryURL() throws -> URL {
+        if let customBase = baseDirectoryURL {
+            return customBase
+        }
+        if let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first {
+            return appSupport
+        }
+        throw TrackStorageError.applicationSupportUnavailable
+    }
+
+    private func cleanupLegacyFlatFilesIfNeeded() {
+        guard !hasCleanedLegacyFlatFiles else { return }
+        hasCleanedLegacyFlatFiles = true
+        performLegacyFlatFilesCleanup()
+    }
+
+    private func performLegacyFlatFilesCleanup() {
+        guard let rootURL = try? reportsRootDirectoryURL(),
+              FileManager.default.fileExists(atPath: rootURL.path(percentEncoded: false)),
+              let items = try? FileManager.default.contentsOfDirectory(
+                at: rootURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+              ) else {
+            return
+        }
+
+        for itemURL in items where itemURL.pathExtension.lowercased() == "json" {
+            let values = try? itemURL.resourceValues(forKeys: [.isRegularFileKey])
+            if values?.isRegularFile == true {
+                try? FileManager.default.removeItem(at: itemURL)
+            }
+        }
+    }
+
+    func cleanupLegacyFlatFiles() {
+        hasCleanedLegacyFlatFiles = true
+        performLegacyFlatFilesCleanup()
+    }
+
+    func load(for rideID: UUID, userID: String) -> RideAnalysisReport? {
+        cleanupLegacyFlatFilesIfNeeded()
+        return loadSync(for: rideID, userID: userID)
+    }
+
+    func save(_ report: RideAnalysisReport, for userID: String) throws {
+        cleanupLegacyFlatFilesIfNeeded()
+        let stamped = report.stamped(userID: userID)
+        let url = try fileURL(for: stamped.rideID, userID: userID)
+        let directoryURL = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: directoryURL,
+            withIntermediateDirectories: true
+        )
+        let data = try RideAnalysisDateCoding.makeEncoder().encode(stamped)
+        try data.write(to: url, options: [.atomic])
+    }
+
+    func delete(for rideID: UUID, userID: String) {
+        guard let url = try? fileURL(for: rideID, userID: userID),
+              FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) else {
+            return
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    func clearUser(_ userID: String) {
+        performLegacyFlatFilesCleanup()
+        guard let userDir = try? userDirectoryURL(for: userID),
+              FileManager.default.fileExists(atPath: userDir.path(percentEncoded: false)) else {
+            return
+        }
+        try? FileManager.default.removeItem(at: userDir)
+    }
+
+    func clearAll() {
+        guard let rootURL = try? reportsRootDirectoryURL(),
+              FileManager.default.fileExists(atPath: rootURL.path(percentEncoded: false)) else {
+            return
+        }
+        try? FileManager.default.removeItem(at: rootURL)
+    }
+}
+
+/// 骑行分析报告 ISO-8601 UTC 编解码辅助。
+nonisolated enum RideAnalysisDateCoding: Sendable {
+    static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let rawString = try container.decode(String.self)
+
+            if let wholeSecondDate = try? Date(
+                rawString,
+                strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+            ) {
+                return wholeSecondDate
+            }
+            if let fractionalDate = try? Date(
+                rawString,
+                strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+            ) {
+                return fractionalDate
+            }
+
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Invalid ISO-8601 date string: \(rawString)"
+            )
+        }
+        return decoder
+    }
+}
+
+private nonisolated struct PrefetchRideSnapshot: Sendable {
+    let rideID: UUID
+    let updatedAt: Date
+}
+
+/// 多用户严格隔离的双端缓存骑行分析服务实现。
+nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendable {
+    static let shared = RideAnalysisService()
+
+    static let maxPrefetchCount = 5
+    private static let requestTimeoutSeconds: TimeInterval = 55
+    private static let resourceTimeoutSeconds: TimeInterval = 65
+
+    private let session: URLSession
+    private let cacheStore: RideAnalysisCacheStore
+    private let trackStore: any TrackFileStoreProtocol
+    private let syncService: any RideSyncServiceProtocol
+    private let identityStore: any RideUserIdentityStoreProtocol
+    private let memoryCache = Mutex<[String: RideAnalysisReport]>([:])
+    private let inflightPrefetchKeys = Mutex<Set<String>>([])
+
+    static func makeDefaultSession() -> URLSession {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = requestTimeoutSeconds
+        configuration.timeoutIntervalForResource = resourceTimeoutSeconds
+        return URLSession(configuration: configuration)
+    }
+
+    init(
+        session: URLSession = RideAnalysisService.makeDefaultSession(),
+        cacheStore: RideAnalysisCacheStore = .shared,
+        trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
+        syncService: any RideSyncServiceProtocol = RideSyncService.shared,
+        identityStore: any RideUserIdentityStoreProtocol = RideUserIdentityStore.shared
+    ) {
+        self.session = session
+        self.cacheStore = cacheStore
+        self.trackStore = trackStore
+        self.syncService = syncService
+        self.identityStore = identityStore
+    }
+
+    func currentUserID() -> String {
+        identityStore.currentUserID()
+    }
+
+    private func compositeKey(userID: String, rideID: UUID) -> String {
+        "\(userID)|\(rideID.uuidString)"
+    }
+
+    private func memoryCachedReport(for rideID: UUID, userID: String) -> RideAnalysisReport? {
+        let key = compositeKey(userID: userID, rideID: rideID)
+        return memoryCache.withLock { $0[key] }
+    }
+
+    private func storeInMemoryCache(_ report: RideAnalysisReport, userID: String) {
+        let key = compositeKey(userID: userID, rideID: report.rideID)
+        let stamped = report.stamped(userID: userID)
+        memoryCache.withLock { $0[key] = stamped }
+    }
+
+    private func removeFromMemoryCache(rideID: UUID, userID: String) {
+        let key = compositeKey(userID: userID, rideID: rideID)
+        memoryCache.withLock { _ = $0.removeValue(forKey: key) }
+    }
+
+    private func clearMemoryCache(forUserID userID: String) {
+        let prefix = "\(userID)|"
+        memoryCache.withLock { cache in
+            cache = cache.filter { !$0.key.hasPrefix(prefix) }
+        }
+    }
+
+    @MainActor
+    func memoryCachedReportIfAvailable(for ride: RideRecord) -> RideAnalysisReport? {
+        let activeUserID = identityStore.currentUserID()
+        if let inMemory = memoryCachedReport(for: ride.id, userID: activeUserID),
+           inMemory.isValidCache(forUserID: activeUserID, rideUpdatedAt: ride.updatedAt) {
+            return inMemory
+        }
+        return nil
+    }
+
+    @MainActor
+    func cachedReportIfAvailable(for ride: RideRecord) -> RideAnalysisReport? {
+        if let inMemory = memoryCachedReportIfAvailable(for: ride) {
+            return inMemory
+        }
+        let activeUserID = identityStore.currentUserID()
+        if let onDisk = cacheStore.loadSync(for: ride.id, userID: activeUserID),
+           onDisk.isValidCache(forUserID: activeUserID, rideUpdatedAt: ride.updatedAt) {
+            storeInMemoryCache(onDisk, userID: activeUserID)
+            return onDisk
+        }
+        return nil
+    }
+
+    func loadCachedReport(for rideID: UUID) async -> RideAnalysisReport? {
+        let activeUserID = identityStore.currentUserID()
+        if let inMemory = memoryCachedReport(for: rideID, userID: activeUserID),
+           inMemory.userID == activeUserID,
+           inMemory.schemaVersion == RideAnalysisReport.currentSchemaVersion {
+            return inMemory
+        }
+        if let onDisk = await cacheStore.load(for: rideID, userID: activeUserID) {
+            storeInMemoryCache(onDisk, userID: activeUserID)
+            return onDisk
+        }
+        return nil
+    }
+
+    func deleteCachedReport(for rideID: UUID) async {
+        let activeUserID = identityStore.currentUserID()
+        removeFromMemoryCache(rideID: rideID, userID: activeUserID)
+        await cacheStore.delete(for: rideID, userID: activeUserID)
+    }
+
+    func clearCachedReportsForCurrentUser() async {
+        let activeUserID = identityStore.currentUserID()
+        await clearCachedReports(forUserID: activeUserID)
+    }
+
+    func clearCachedReports(forUserID userID: String) async {
+        clearMemoryCache(forUserID: userID)
+        await cacheStore.clearUser(userID)
+    }
+
+    func cleanupLegacyFlatCache() async {
+        await cacheStore.cleanupLegacyFlatFiles()
+    }
+
+    func clearAllCachedReports() async {
+        memoryCache.withLock { $0.removeAll() }
+        await cacheStore.clearAll()
+    }
+
+    @MainActor
+    func fetchAnalysis(
+        for ride: RideRecord,
+        settings: RideSettings,
+        forceRefresh: Bool = false,
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil
+    ) async throws -> RideAnalysisReport {
+        let requestUserID = identityStore.currentUserID()
+
+        // 1. 优先命中当前用户本地 v3 缓存（严格校验 userID 归属与 rideUpdatedAt 新鲜度；离线秒开）
+        if !forceRefresh {
+            if let inMemory = memoryCachedReport(for: ride.id, userID: requestUserID),
+               inMemory.isValidCache(forUserID: requestUserID, rideUpdatedAt: ride.updatedAt) {
+                return inMemory
+            }
+            if let cached = await cacheStore.load(for: ride.id, userID: requestUserID),
+               cached.isValidCache(forUserID: requestUserID, rideUpdatedAt: ride.updatedAt) {
+                storeInMemoryCache(cached, userID: requestUserID)
+                return cached
+            }
+        }
+
+        guard settings.hasConfiguredServer else {
+            throw RideAnalysisError.invalidServerURL
+        }
+
+        let isTooShort = RideRecord.shouldExcludeFromCloudSync(
+            totalDistance: ride.totalDistance,
+            movingTime: ride.movingTime
+        )
+
+        // 2. 若有效记录尚未同步至云端（.pendingUpload / .failed），先无感上传再拉取分析
+        var didAttemptUpload = false
+        if !isTooShort, ride.syncStatus == .pendingUpload || ride.syncStatus == .failed {
+            didAttemptUpload = true
+            let uploaded = await uploadRideBeforeAnalysis(ride: ride, settings: settings)
+            if !uploaded {
+                throw RideAnalysisError.uploadRequiredFailed
+            }
+        }
+
+        // 3. 拉取云端 v3 分析报告（若服务端返回 404 且本地记录有效，兜底补传一次后重试）
+        do {
+            let report = try await requestRemoteAnalysis(
+                rideID: ride.id,
+                userID: requestUserID,
+                forceRefresh: forceRefresh,
+                settings: settings,
+                postWorkoutRecovery: postWorkoutRecovery
+            )
+            await persistIfUserStillActive(report, expectedUserID: requestUserID)
+            return report
+        } catch RideAnalysisError.rideNotFound where !didAttemptUpload && !isTooShort && ride.syncStatus != .localOnly {
+            let uploaded = await uploadRideBeforeAnalysis(ride: ride, settings: settings)
+            guard uploaded else {
+                throw RideAnalysisError.rideNotFound
+            }
+            let report = try await requestRemoteAnalysis(
+                rideID: ride.id,
+                userID: requestUserID,
+                forceRefresh: forceRefresh,
+                settings: settings,
+                postWorkoutRecovery: postWorkoutRecovery
+            )
+            await persistIfUserStillActive(report, expectedUserID: requestUserID)
+            return report
+        }
+    }
+
+    /// 活动页加载或下拉同步完成后，后台低优先级串行为当前用户最近最多 5 条尚无本地 v2 缓存的有效已同步骑行静默落盘。
+    @MainActor
+    func prefetchRecentReports(
+        for rides: [RideRecord],
+        settings: RideSettings
+    ) async {
+        guard settings.hasConfiguredServer else { return }
+        let activeUserID = identityStore.currentUserID()
+
+        let candidates = rides
+            .filter { ride in
+                ride.syncStatus == .synced && !RideRecord.shouldExcludeFromCloudSync(
+                    totalDistance: ride.totalDistance,
+                    movingTime: ride.movingTime
+                )
+            }
+            .sorted { $0.startDate > $1.startDate }
+            .prefix(Self.maxPrefetchCount)
+            .map { PrefetchRideSnapshot(rideID: $0.id, updatedAt: $0.updatedAt) }
+
+        guard !candidates.isEmpty else { return }
+
+        await runSerialPrefetch(
+            snapshots: Array(candidates),
+            userID: activeUserID,
+            settings: settings
+        )
+    }
+
+    private func runSerialPrefetch(
+        snapshots: [PrefetchRideSnapshot],
+        userID: String,
+        settings: RideSettings
+    ) async {
+        for snapshot in snapshots {
+            guard !Task.isCancelled else { return }
+            guard identityStore.currentUserID() == userID else { return }
+
+            if let inMemory = memoryCachedReport(for: snapshot.rideID, userID: userID),
+               inMemory.isValidCache(forUserID: userID, rideUpdatedAt: snapshot.updatedAt) {
+                continue
+            }
+            if let onDisk = await cacheStore.load(for: snapshot.rideID, userID: userID),
+               onDisk.isValidCache(forUserID: userID, rideUpdatedAt: snapshot.updatedAt) {
+                storeInMemoryCache(onDisk, userID: userID)
+                continue
+            }
+
+            let dedupeKey = compositeKey(userID: userID, rideID: snapshot.rideID)
+            let inserted = inflightPrefetchKeys.withLock { keys -> Bool in
+                if keys.contains(dedupeKey) {
+                    return false
+                }
+                keys.insert(dedupeKey)
+                return true
+            }
+            guard inserted else { continue }
+            defer {
+                inflightPrefetchKeys.withLock { _ = $0.remove(dedupeKey) }
+            }
+
+            do {
+                let fetched = try await requestRemoteAnalysis(
+                    rideID: snapshot.rideID,
+                    userID: userID,
+                    forceRefresh: false,
+                    settings: settings
+                )
+                await persistIfUserStillActive(fetched, expectedUserID: userID)
+            } catch {
+                // 后台静默预缓存失败绝不打扰用户，继续处理下一条
+                continue
+            }
+        }
+    }
+
+    private func persistIfUserStillActive(
+        _ report: RideAnalysisReport,
+        expectedUserID: String
+    ) async {
+        guard identityStore.currentUserID() == expectedUserID else { return }
+        let owned = report.stamped(userID: expectedUserID)
+        storeInMemoryCache(owned, userID: expectedUserID)
+        try? await cacheStore.save(owned, for: expectedUserID)
+    }
+
+    @MainActor
+    private func uploadRideBeforeAnalysis(
+        ride: RideRecord,
+        settings: RideSettings
+    ) async -> Bool {
+        let points: [TrackPoint]
+        if let loaded = try? await trackStore.loadTrackPoints(relativePath: ride.trackFileRelativePath) {
+            points = loaded
+        } else {
+            points = []
+        }
+        return await syncService.upload(ride: ride, trackPoints: points, settings: settings)
+    }
+
+    private func requestRemoteAnalysis(
+        rideID: UUID,
+        userID: String,
+        forceRefresh: Bool,
+        settings: RideSettings,
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil
+    ) async throws -> RideAnalysisReport {
+        let request = try makeAnalysisRequest(
+            rideID: rideID,
+            userID: userID,
+            forceRefresh: forceRefresh,
+            settings: settings,
+            postWorkoutRecovery: postWorkoutRecovery
+        )
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw RideAnalysisError.networkError(error.localizedDescription)
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw RideAnalysisError.invalidResponse
+        }
+
+        switch httpResponse.statusCode {
+        case 200..<300:
+            break
+        case 401, 403:
+            throw RideAnalysisError.unauthorized
+        case 404:
+            throw RideAnalysisError.rideNotFound
+        case 503:
+            throw RideAnalysisError.serviceUnavailable
+        case 502, 504:
+            throw RideAnalysisError.upstreamFailure
+        default:
+            throw RideAnalysisError.httpError(statusCode: httpResponse.statusCode)
+        }
+
+        let decoded: RideAnalysisReport
+        do {
+            decoded = try RideAnalysisDateCoding.makeDecoder().decode(RideAnalysisReport.self, from: data)
+        } catch {
+            throw RideAnalysisError.invalidResponse
+        }
+
+        guard decoded.schemaVersion == RideAnalysisReport.currentSchemaVersion else {
+            throw RideAnalysisError.invalidResponse
+        }
+        if !decoded.userID.isEmpty, decoded.userID != userID {
+            throw RideAnalysisError.invalidResponse
+        }
+        return decoded.stamped(userID: userID)
+    }
+
+    private func makeAnalysisRequest(
+        rideID: UUID,
+        userID: String,
+        forceRefresh: Bool,
+        settings: RideSettings,
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil
+    ) throws -> URLRequest {
+        guard let baseURL = settings.resolvedServerBaseURL else {
+            throw RideAnalysisError.invalidServerURL
+        }
+
+        var targetURL = baseURL.appending(path: "api/rides/\(rideID.uuidString)/analysis")
+        if var components = URLComponents(url: targetURL, resolvingAgainstBaseURL: false) {
+            var items: [URLQueryItem] = [
+                URLQueryItem(name: "force", value: forceRefresh ? "true" : "false"),
+                URLQueryItem(name: "max_hr", value: String(settings.maxHeartRate)),
+                URLQueryItem(name: "rest_hr", value: String(settings.restingHeartRate)),
+                URLQueryItem(name: "bike_type", value: settings.bikeType.rawValue),
+            ]
+            if let recovery = postWorkoutRecovery {
+                if let drop = recovery.oneMinuteDropBpm {
+                    items.append(URLQueryItem(name: "recovery_drop_1m", value: String(drop)))
+                }
+                items.append(URLQueryItem(name: "recovery_start_hr", value: String(recovery.startHeartRate)))
+                items.append(URLQueryItem(name: "recovery_end_hr", value: String(recovery.endHeartRate)))
+            }
+            components.queryItems = items
+            if let composed = components.url {
+                targetURL = composed
+            }
+        }
+
+        var request = URLRequest(url: targetURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = Self.requestTimeoutSeconds
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(
+            settings.serverAPIKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            forHTTPHeaderField: "X-API-Key"
+        )
+        request.setValue(
+            userID,
+            forHTTPHeaderField: "X-User-Id"
+        )
+        return request
+    }
+}

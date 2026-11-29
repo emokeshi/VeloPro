@@ -1,0 +1,750 @@
+//
+//  RideFinishSheetView.swift
+//  VeloPro
+//
+
+import CoreLocation
+import Foundation
+import MapKit
+import SwiftData
+import SwiftUI
+import UIKit
+
+#if canImport(MAMapKit)
+@preconcurrency import MAMapKit
+
+/// 骑行结束结算页顶部静态高德路线预览封装（日夜自适应 + 3.8pt 骑行橙轨迹 + 起终点标注）。
+private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
+    let coordinates: [CLLocationCoordinate2D]
+    let colorScheme: ColorScheme
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> MAMapView {
+        let mapView = AmapMapStyleHelper.makeConfiguredMapView(interactive: false)
+        mapView.delegate = context.coordinator
+        AmapMapStyleHelper.applyAppearance(
+            to: mapView,
+            colorScheme: colorScheme,
+            isSatelliteEnabled: false,
+            is3DEnabled: false
+        )
+        return mapView
+    }
+
+    func updateUIView(_ mapView: MAMapView, context: Context) {
+        let coordinator = context.coordinator
+
+        AmapMapStyleHelper.applyAppearance(
+            to: mapView,
+            colorScheme: colorScheme,
+            isSatelliteEnabled: false,
+            is3DEnabled: false
+        )
+
+        let key = "\(coordinates.count)-\(coordinates.first?.latitude ?? 0)-\(coordinates.last?.longitude ?? 0)"
+        if coordinator.lastRouteKey != key {
+            coordinator.lastRouteKey = key
+            coordinator.rebuildContent(on: mapView, coordinates: coordinates)
+            coordinator.fitRoute(on: mapView, coordinates: coordinates)
+        } else if coordinator.pendingFit, !coordinates.isEmpty, mapView.bounds.width > 20, mapView.bounds.height > 20 {
+            coordinator.fitRoute(on: mapView, coordinates: coordinates)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: MAMapView, coordinator: Coordinator) {
+        coordinator.polyline = nil
+        coordinator.startAnnotation = nil
+        coordinator.endAnnotation = nil
+        AmapMapStyleHelper.teardown(mapView: uiView)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, MAMapViewDelegate {
+        var lastRouteKey: String = ""
+        var pendingFit: Bool = false
+        var polyline: VeloStyledPolyline?
+        var startAnnotation: VeloAmapPointAnnotation?
+        var endAnnotation: VeloAmapPointAnnotation?
+
+        func rebuildContent(on mapView: MAMapView, coordinates: [CLLocationCoordinate2D]) {
+            if let existing = polyline {
+                mapView.remove(existing)
+                polyline = nil
+            }
+            if let existing = startAnnotation {
+                mapView.removeAnnotation(existing)
+                startAnnotation = nil
+            }
+            if let existing = endAnnotation {
+                mapView.removeAnnotation(existing)
+                endAnnotation = nil
+            }
+
+            if coordinates.count >= 2,
+               let line = VeloStyledPolyline.make(
+                   coordinates: coordinates,
+                   strokeColor: VeloAmapMarkerImages.cyclingOrangeUI,
+                   lineWidth: 3.8
+               ) {
+                polyline = line
+                mapView.add(line, level: .aboveLabels)
+            }
+
+            if let start = coordinates.first {
+                let ann = VeloAmapPointAnnotation(kind: .cropStartDot, coordinate: start)
+                startAnnotation = ann
+                mapView.addAnnotation(ann)
+            }
+
+            if coordinates.count >= 2, let end = coordinates.last {
+                let ann = VeloAmapPointAnnotation(kind: .finishPreviewEndDot, coordinate: end)
+                endAnnotation = ann
+                mapView.addAnnotation(ann)
+            }
+        }
+
+        func fitRoute(on mapView: MAMapView, coordinates: [CLLocationCoordinate2D]) {
+            guard let mapRect = AmapMapStyleHelper.boundingMapRect(for: coordinates) else { return }
+
+            let apply: (MAMapView) -> Void = { [weak self] view in
+                guard let self else { return }
+                guard view.bounds.width > 20, view.bounds.height > 20 else {
+                    self.pendingFit = true
+                    return
+                }
+                self.pendingFit = false
+                view.setVisibleMapRect(
+                    mapRect,
+                    edgePadding: UIEdgeInsets(top: 24, left: 24, bottom: 24, right: 24),
+                    animated: false
+                )
+            }
+
+            if mapView.bounds.width > 20, mapView.bounds.height > 20 {
+                apply(mapView)
+            } else {
+                pendingFit = true
+                DispatchQueue.main.async { [weak mapView] in
+                    guard let mapView else { return }
+                    apply(mapView)
+                }
+            }
+        }
+
+        nonisolated func mapView(_ mapView: MAMapView!, rendererFor overlay: (any MAOverlay)!) -> MAOverlayRenderer! {
+            guard let overlay else { return nil }
+            return MainActor.assumeIsolated {
+                AmapMapStyleHelper.makeOverlayRenderer(for: overlay)
+            }
+        }
+
+        nonisolated func mapView(_ mapView: MAMapView!, viewFor annotation: (any MAAnnotation)!) -> MAAnnotationView! {
+            guard let mapView, let veloAnnotation = annotation as? VeloAmapPointAnnotation else {
+                return nil
+            }
+            return MainActor.assumeIsolated {
+                AmapMapStyleHelper.makeBadgeAnnotationView(on: mapView, for: veloAnnotation)
+            }
+        }
+    }
+}
+#endif
+
+/// Strava 风格骑行结束保存结算页：
+/// 顶部高德可视化轨迹预览图 + 标题输入 + 大留白无网格核心成果展示 + 底部通栏骑行橙“保存活动”按钮。
+struct RideFinishSheetView: View {
+    @Environment(CyclingSessionManager.self) private var sessionManager
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var rideTitle: String = ""
+    @State private var isSaving = false
+    @State private var isDiscardConfirmPresented = false
+    @State private var saveErrorMessage: String?
+    @FocusState private var isTitleFocused: Bool
+
+    #if !canImport(MAMapKit)
+    @State private var cameraPosition: MapCameraPosition = .automatic
+    #endif
+
+    private var liveState: LiveRideState {
+        sessionManager.liveState
+    }
+
+    private var defaultRideTitle: String {
+        RideTitleGenerator.defaultTitle(for: liveState.startDate ?? Date())
+    }
+
+    private var routeCoordinates: [CLLocationCoordinate2D] {
+        let points = liveState.trackPoints
+        guard !points.isEmpty else { return [] }
+
+        let maxRenderedPoints = 2_000
+        let coords: [CLLocationCoordinate2D]
+        if points.count <= maxRenderedPoints {
+            coords = points.map { ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate) }
+        } else {
+            let step = max(1, points.count / maxRenderedPoints)
+            var sampled: [CLLocationCoordinate2D] = []
+            sampled.reserveCapacity(maxRenderedPoints + 2)
+            var index = 0
+            while index < points.count {
+                sampled.append(ChinaCoordinateConverter.wgs84ToGcj02(points[index].coordinate))
+                index += step
+            }
+            if let last = points.last {
+                let lastDisplay = ChinaCoordinateConverter.wgs84ToGcj02(last.coordinate)
+                if sampled.last?.latitude != lastDisplay.latitude || sampled.last?.longitude != lastDisplay.longitude {
+                    sampled.append(lastDisplay)
+                }
+            }
+            coords = sampled
+        }
+        return RouteSmoothing.smooth(coords)
+    }
+
+    #if !canImport(MAMapKit)
+    private var fittedRegion: MKCoordinateRegion? {
+        guard !routeCoordinates.isEmpty else { return nil }
+
+        var minLat = Double.infinity
+        var maxLat = -Double.infinity
+        var minLon = Double.infinity
+        var maxLon = -Double.infinity
+
+        for coord in routeCoordinates {
+            if coord.latitude.isFinite, coord.longitude.isFinite {
+                minLat = min(minLat, coord.latitude)
+                maxLat = max(maxLat, coord.latitude)
+                minLon = min(minLon, coord.longitude)
+                maxLon = max(maxLon, coord.longitude)
+            }
+        }
+
+        guard minLat.isFinite, maxLat.isFinite, minLon.isFinite, maxLon.isFinite else {
+            return nil
+        }
+
+        let center = CLLocationCoordinate2D(
+            latitude: (minLat + maxLat) * 0.5,
+            longitude: (minLon + maxLon) * 0.5
+        )
+        let latSpan = max((maxLat - minLat) * 1.4, 0.004)
+        let lonSpan = max((maxLon - minLon) * 1.4, 0.004)
+        return MKCoordinateRegion(
+            center: center,
+            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan)
+        )
+    }
+    #endif
+
+    private var formattedStartMetadata: String {
+        let date = liveState.startDate ?? Date()
+        let bikeName = sessionManager.currentSettings.bikeType.displayName
+        return "\(RideMetricsFormatter.detailDateTime(date)) · \(bikeName)"
+    }
+
+    private var heartRateSummaryValue: String {
+        switch (liveState.averageHeartRate, liveState.maxHeartRate) {
+        case let (avg?, max?):
+            return "\(avg) / \(max)"
+        case let (avg?, nil):
+            return "\(avg)"
+        case let (nil, max?):
+            return "-- / \(max)"
+        case (nil, nil):
+            return "--"
+        }
+    }
+
+    private var estimatedPowerSummaryValue: String {
+        guard liveState.averagePower.isFinite, liveState.averagePower > 0.5 else {
+            return "--"
+        }
+        return RideMetricsFormatter.powerWatts(liveState.averagePower)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        routePreviewSection
+                        titleEditorSection
+                        coreSummarySection
+
+                        if let saveErrorMessage {
+                            errorNoticeBanner(message: saveErrorMessage)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+                    .padding(.bottom, 36)
+                }
+                .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+
+                stickySaveButtonBar
+            }
+            .background(VeloPalette.canvas.ignoresSafeArea())
+            .navigationTitle("保存骑行")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("舍弃") {
+                        isTitleFocused = false
+                        isDiscardConfirmPresented = true
+                    }
+                    .foregroundStyle(VeloPalette.destructiveRed)
+                    .disabled(isSaving || sessionManager.isSaving)
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("返回") {
+                        isTitleFocused = false
+                        dismiss()
+                    }
+                    .foregroundStyle(VeloPalette.secondaryText)
+                    .disabled(isSaving || sessionManager.isSaving)
+                }
+
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") {
+                        isTitleFocused = false
+                    }
+                    .fontWeight(.semibold)
+                    .tint(VeloPalette.cyclingOrange)
+                }
+            }
+            .interactiveDismissDisabled(isSaving)
+            .onAppear {
+                if rideTitle.isEmpty {
+                    rideTitle = defaultRideTitle
+                }
+                #if !canImport(MAMapKit)
+                if let region = fittedRegion {
+                    cameraPosition = .region(region)
+                }
+                #endif
+            }
+            .confirmationDialog(
+                "舍弃本次骑行记录？",
+                isPresented: $isDiscardConfirmPresented,
+                titleVisibility: .visible
+            ) {
+                Button("舍弃", role: .destructive) {
+                    discardRide()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("舍弃后本地轨迹与统计数据将不会保存。")
+            }
+        }
+        .presentationBackground(VeloPalette.canvas)
+    }
+
+    // MARK: - 顶部大块可视化路线预览图
+
+    private var routePreviewSection: some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+
+        return Group {
+            if routeCoordinates.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "map")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundStyle(VeloPalette.secondaryText)
+                    Text("暂无 GPS 轨迹路线")
+                        .font(.system(size: 13, weight: .medium))
+                        .tracking(0.6)
+                        .foregroundStyle(VeloPalette.secondaryText)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 196)
+                .background(VeloPalette.detailCardBackground)
+            } else {
+                #if canImport(MAMapKit)
+                AmapRideFinishMapRepresentable(
+                    coordinates: routeCoordinates,
+                    colorScheme: colorScheme
+                )
+                .frame(height: 196)
+                #else
+                Map(position: $cameraPosition, interactionModes: []) {
+                    if routeCoordinates.count >= 2 {
+                        MapPolyline(coordinates: routeCoordinates)
+                            .stroke(
+                                VeloPalette.cyclingOrange,
+                                style: StrokeStyle(
+                                    lineWidth: 3.8,
+                                    lineCap: .round,
+                                    lineJoin: .round
+                                )
+                            )
+                    }
+
+                    if let start = routeCoordinates.first {
+                        Annotation("起点", coordinate: start, anchor: .center) {
+                            Image(uiImage: VeloAmapMarkerImages.cropStartDot)
+                        }
+                        .annotationTitles(.hidden)
+                    }
+
+                    if routeCoordinates.count >= 2, let end = routeCoordinates.last {
+                        Annotation("终点", coordinate: end, anchor: .center) {
+                            Image(uiImage: VeloAmapMarkerImages.finishPreviewEndDot)
+                        }
+                        .annotationTitles(.hidden)
+                    }
+                }
+                .mapStyle(.standard(elevation: .flat, pointsOfInterest: .excludingAll))
+                .mapControlVisibility(.hidden)
+                .frame(height: 196)
+                #endif
+            }
+        }
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(
+                VeloPalette.cardBorderGradient(for: colorScheme),
+                lineWidth: 0.5
+            )
+        }
+        .shadow(
+            color: colorScheme == .light ? VeloPalette.cardAmbientShadow : .clear,
+            radius: 10,
+            x: 0,
+            y: 2
+        )
+    }
+
+    // MARK: - 干净的骑行标题输入框
+
+    private var titleEditorSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(formattedStartMetadata)
+                .font(.system(size: 13, weight: .medium))
+                .tracking(0.4)
+                .monospacedDigit()
+                .foregroundStyle(VeloPalette.secondaryText)
+
+            HStack(spacing: 10) {
+                TextField(defaultRideTitle, text: $rideTitle)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($isTitleFocused)
+                    .disabled(isSaving)
+                    .submitLabel(.done)
+
+                if !rideTitle.isEmpty && isTitleFocused {
+                    Button {
+                        rideTitle = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(VeloPalette.secondaryText)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空标题")
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 54)
+            .veloCardChrome(cornerRadius: 16)
+        }
+    }
+
+    // MARK: - 统一精工卡片材质的核心成果展示区
+
+    private var coreSummarySection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .firstTextBaseline, spacing: 20) {
+                heroMetricBlock(
+                    label: "距离",
+                    value: RideMetricsFormatter.distanceKm(liveState.totalDistance),
+                    unit: "公里",
+                    valueSize: 38
+                )
+
+                heroMetricBlock(
+                    label: "移动时间",
+                    value: RideMetricsFormatter.duration(liveState.movingTime),
+                    unit: nil,
+                    valueSize: 34
+                )
+            }
+
+            HairlineDivider(axis: .horizontal)
+                .opacity(0.6)
+
+            HStack(alignment: .top, spacing: 20) {
+                secondaryMetricBlock(
+                    label: "平均速度",
+                    value: RideMetricsFormatter.speedKmh(liveState.averageMovingSpeed),
+                    unit: "km/h"
+                )
+
+                secondaryMetricBlock(
+                    label: "海拔爬升",
+                    value: RideMetricsFormatter.elevationMeters(liveState.totalElevationGain),
+                    unit: "m"
+                )
+            }
+
+            HStack(alignment: .top, spacing: 20) {
+                secondaryMetricBlock(
+                    label: "平均 / 最大心率",
+                    value: heartRateSummaryValue,
+                    unit: "bpm"
+                )
+
+                secondaryMetricBlock(
+                    label: "估算功率",
+                    value: estimatedPowerSummaryValue,
+                    unit: "W"
+                )
+            }
+
+            HStack(alignment: .top, spacing: 20) {
+                secondaryMetricBlock(
+                    label: "活跃千卡",
+                    value: RideMetricsFormatter.calories(liveState.activeCalories),
+                    unit: "kcal"
+                )
+
+                secondaryMetricBlock(
+                    label: "最高速度",
+                    value: RideMetricsFormatter.speedKmh(liveState.maxSpeed),
+                    unit: "km/h"
+                )
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .veloCardChrome(cornerRadius: 20)
+    }
+
+    private func heroMetricBlock(
+        label: String,
+        value: String,
+        unit: String?,
+        valueSize: CGFloat
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label)
+                .font(.system(size: 13, weight: .medium))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.secondaryText)
+
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(value)
+                    .font(.system(size: valueSize, weight: .bold))
+                    .fontWidth(.condensed)
+                    .monospacedDigit()
+                    .tracking(-0.5)
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.68)
+
+                if let unit {
+                    Text(unit)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(VeloPalette.secondaryText)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func secondaryMetricBlock(
+        label: String,
+        value: String,
+        unit: String?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label)
+                .font(.system(size: 13, weight: .medium))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.secondaryText)
+
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(value)
+                    .font(.system(size: 26, weight: .bold))
+                    .fontWidth(.condensed)
+                    .monospacedDigit()
+                    .foregroundStyle(
+                        value == "--"
+                            ? VeloPalette.secondaryText.opacity(0.60)
+                            : VeloPalette.primaryText
+                    )
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+
+                if let unit {
+                    Text(unit)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(VeloPalette.secondaryText)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func errorNoticeBanner(message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 14, weight: .semibold))
+            Text(message)
+                .font(.system(size: 14, weight: .medium))
+            Spacer()
+        }
+        .foregroundStyle(VeloPalette.destructiveRed)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(VeloPalette.destructiveRed.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    // MARK: - 底部固定通栏大号骑行橙“保存活动”主按钮
+
+    private var stickySaveButtonBar: some View {
+        VStack(spacing: 0) {
+            HairlineDivider(axis: .horizontal)
+                .opacity(0.75)
+
+            Button {
+                saveRide()
+            } label: {
+                HStack(spacing: 8) {
+                    if isSaving {
+                        ProgressView()
+                            .tint(.white)
+                    }
+                    Text(isSaving ? "保存中" : "保存活动")
+                        .font(.system(size: 17, weight: .bold))
+                        .tracking(0.4)
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 54)
+                .background(VeloPalette.cyclingOrange)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: VeloPalette.cyclingOrange.opacity(0.24), radius: 10, x: 0, y: 4)
+            }
+            .buttonStyle(.veloTactilePress)
+            .disabled(isSaving || sessionManager.isSaving)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 12)
+        }
+        .background(VeloPalette.canvas.ignoresSafeArea(edges: .bottom))
+    }
+
+    // MARK: - 业务操作
+
+    private func saveRide() {
+        guard !isSaving else { return }
+        isTitleFocused = false
+        isSaving = true
+        saveErrorMessage = nil
+
+        HapticFeedback.medium()
+
+        let trimmedTitle = rideTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = trimmedTitle.isEmpty ? defaultRideTitle : trimmedTitle
+
+        Task { @MainActor in
+            do {
+                _ = try await sessionManager.finishRide(
+                    modelContext: modelContext,
+                    customTitle: finalTitle
+                )
+                HapticFeedback.success()
+                sessionManager.resetToIdle()
+                isSaving = false
+                dismiss()
+            } catch {
+                isSaving = false
+                saveErrorMessage = "保存失败，请重试"
+            }
+        }
+    }
+
+    private func discardRide() {
+        guard !isSaving else { return }
+        isTitleFocused = false
+        isSaving = true
+
+        Task { @MainActor in
+            await sessionManager.discardRide()
+            isSaving = false
+            dismiss()
+        }
+    }
+}
+
+#Preview {
+    let manager = CyclingSessionManager()
+    manager.liveState.state = .manualPaused
+    manager.liveState.startDate = Date()
+    manager.liveState.totalDistance = 24_800
+    manager.liveState.movingTime = 3_120
+    manager.liveState.averageMovingSpeed = 28.6 / 3.6
+    manager.liveState.maxSpeed = 46.2 / 3.6
+    manager.liveState.totalElevationGain = 310
+    manager.liveState.averageHeartRate = 151
+    manager.liveState.maxHeartRate = 178
+    manager.liveState.averagePower = 192
+    manager.liveState.activeCalories = 540
+    manager.liveState.trackPoints = [
+        TrackPoint(
+            timestamp: Date(),
+            latitude: 31.5400,
+            longitude: 120.2650,
+            altitude: 12,
+            horizontalAccuracy: 5,
+            speed: 8.0,
+            heartRate: 145,
+            estimatedPower: 185,
+            grade: 0.4,
+            distanceFromStart: 0
+        ),
+        TrackPoint(
+            timestamp: Date().addingTimeInterval(600),
+            latitude: 31.5520,
+            longitude: 120.2780,
+            altitude: 28,
+            horizontalAccuracy: 5,
+            speed: 8.5,
+            heartRate: 158,
+            estimatedPower: 205,
+            grade: 1.2,
+            distanceFromStart: 2_500
+        ),
+        TrackPoint(
+            timestamp: Date().addingTimeInterval(1200),
+            latitude: 31.5610,
+            longitude: 120.2690,
+            altitude: 18,
+            horizontalAccuracy: 5,
+            speed: 7.9,
+            heartRate: 152,
+            estimatedPower: 190,
+            grade: -0.5,
+            distanceFromStart: 5_100
+        )
+    ]
+
+    return RideFinishSheetView()
+        .environment(manager)
+        .modelContainer(for: RideRecord.self, inMemory: true)
+}

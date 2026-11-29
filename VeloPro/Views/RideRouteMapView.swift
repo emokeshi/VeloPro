@@ -1,0 +1,1062 @@
+//
+//  RideRouteMapView.swift
+//  VeloPro
+//
+//  全出血交互式骑行轨迹地图（高德官方 3D 矢量引擎 + 原生 120Hz 多色渐变折线）：
+//  - 边缘到边缘铺满屏幕顶部直通状态栏，日夜自适应标准/暗黑底图、卫星图与 3D 俯仰视角
+//  - 原生高德 `MAMultiPolyline` + `MAMultiColoredPolylineRenderer`（开启 `isGradient = true`，4.0pt 圆角锐利细线）
+//  - 原生矢量起终点标注（鲜绿白边起点圆点 + 黑白方格终点旗圆形徽章，零 Emoji）
+//  - 智能可视区域居中算法，自动避开顶部悬浮按钮与底部三段式 Sheet
+//  - 内置 60Hz 丝滑轨迹动态回放引擎与图表拖动游标联动
+//
+
+import CoreLocation
+import Foundation
+import MapKit
+import SwiftUI
+import UIKit
+
+#if canImport(MAMapKit)
+@preconcurrency import MAMapKit
+#endif
+
+/// 轨迹动态回放的实时遥测快照（供顶部低调浮条显示当前回放距离与瞬时速度）。
+nonisolated struct RoutePlaybackMetrics: Sendable, Equatable {
+    let distanceMeters: Double
+    let speedMps: Double
+    let progress: Double
+}
+
+/// 轨迹动态回放采样节点（坐标已对齐 GCJ-02 平滑折线）。
+nonisolated struct RoutePlaybackWaypoint: Sendable {
+    let coordinate: CLLocationCoordinate2D
+    let distanceMeters: Double
+    let speedMps: Double
+    let arcFraction: Double
+}
+
+/// 轨迹地图可视区域拟合与回放插值纯逻辑引擎（`nonisolated Sendable`，支持单元测试）。
+nonisolated enum RideRouteMapGeometry: Sendable {
+    /// 计算适配底部 Sheet 遮挡与顶部留白后的最佳地图显示区域，确保整条轨迹完整居中于 Sheet 上方可视区域。
+    static func fittedRegion(
+        for coordinates: [CLLocationCoordinate2D],
+        viewportSize: CGSize,
+        topInset: CGFloat,
+        bottomInset: CGFloat
+    ) -> MKCoordinateRegion? {
+        let validCoords = coordinates.filter { $0.latitude.isFinite && $0.longitude.isFinite }
+        guard !validCoords.isEmpty else { return nil }
+
+        let totalWidth = max(Double(viewportSize.width), 320.0)
+        let totalHeight = max(Double(viewportSize.height), 560.0)
+        let safeTop = min(max(Double(topInset), 0.0), totalHeight * 0.40)
+        let safeBottom = min(max(Double(bottomInset), 0.0), totalHeight * 0.72)
+
+        let visibleTop = safeTop
+        let visibleBottom = max(visibleTop + 96.0, totalHeight - safeBottom)
+        let usableHeight = max(96.0, visibleBottom - visibleTop)
+        let targetCenterY = (visibleTop + visibleBottom) * 0.5
+        let screenCenterY = totalHeight * 0.5
+        let upwardShiftRatio = (screenCenterY - targetCenterY) / totalHeight
+
+        if validCoords.count == 1 {
+            let baseLatDelta = 0.0055
+            let shiftedCenterLat = clampLatitude(validCoords[0].latitude - baseLatDelta * upwardShiftRatio)
+            return MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: shiftedCenterLat, longitude: validCoords[0].longitude),
+                span: MKCoordinateSpan(latitudeDelta: baseLatDelta, longitudeDelta: 0.0055)
+            )
+        }
+
+        var minLat = Double.infinity
+        var maxLat = -Double.infinity
+        var minLon = Double.infinity
+        var maxLon = -Double.infinity
+
+        for coord in validCoords {
+            minLat = min(minLat, coord.latitude)
+            maxLat = max(maxLat, coord.latitude)
+            minLon = min(minLon, coord.longitude)
+            maxLon = max(maxLon, coord.longitude)
+        }
+
+        guard minLat.isFinite, maxLat.isFinite, minLon.isFinite, maxLon.isFinite else {
+            return nil
+        }
+
+        let midLat = (minLat + maxLat) * 0.5
+        let midLon = (minLon + maxLon) * 0.5
+        let rawLatDelta = max(maxLat - minLat, 0.0004)
+        let rawLonDelta = max(maxLon - minLon, 0.0004)
+
+        let cosLat = max(0.2, cos(midLat * .pi / 180.0))
+        let paddingFactor = 1.40
+
+        let requiredFullLatDelta = (rawLatDelta * paddingFactor) * (totalHeight / usableHeight)
+        let paddedLonDelta = max(rawLonDelta * 1.42, 0.0030)
+        let latDeltaFromWidth = (paddedLonDelta * cosLat) * (totalHeight / totalWidth)
+
+        let finalLatDelta = min(max(requiredFullLatDelta, latDeltaFromWidth, 0.0045), 140.0)
+        let finalLonDelta = min(
+            max(paddedLonDelta, (finalLatDelta / cosLat) * (totalWidth / totalHeight), 0.0045),
+            180.0
+        )
+
+        let cameraCenterLat = clampLatitude(midLat - finalLatDelta * upwardShiftRatio)
+
+        return MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: cameraCenterLat, longitude: midLon),
+            span: MKCoordinateSpan(latitudeDelta: finalLatDelta, longitudeDelta: finalLonDelta)
+        )
+    }
+
+    /// 按归一化进度 `progress`（`0.0 ... 1.0`）沿采样点序列执行平滑线性插值。
+    static func interpolatePlayback(
+        in waypoints: [RoutePlaybackWaypoint],
+        progress: Double
+    ) -> (coordinate: CLLocationCoordinate2D, metrics: RoutePlaybackMetrics)? {
+        guard !waypoints.isEmpty else { return nil }
+        let clamped = min(max(progress.isFinite ? progress : 0.0, 0.0), 1.0)
+
+        if waypoints.count == 1 || clamped <= 0.0 {
+            let first = waypoints[0]
+            return (
+                first.coordinate,
+                RoutePlaybackMetrics(
+                    distanceMeters: first.distanceMeters,
+                    speedMps: first.speedMps,
+                    progress: clamped
+                )
+            )
+        }
+
+        if clamped >= 1.0 {
+            let last = waypoints[waypoints.count - 1]
+            return (
+                last.coordinate,
+                RoutePlaybackMetrics(
+                    distanceMeters: last.distanceMeters,
+                    speedMps: last.speedMps,
+                    progress: 1.0
+                )
+            )
+        }
+
+        var low = 0
+        var high = waypoints.count - 1
+        while low < high {
+            let mid = low + (high - low) / 2
+            if waypoints[mid].arcFraction < clamped {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        let upperIndex = max(1, low)
+        let lowerIndex = upperIndex - 1
+        let w0 = waypoints[lowerIndex]
+        let w1 = waypoints[upperIndex]
+
+        let span = w1.arcFraction - w0.arcFraction
+        let localT = span > 1e-6 ? min(max((clamped - w0.arcFraction) / span, 0.0), 1.0) : 0.0
+
+        let lat = w0.coordinate.latitude + (w1.coordinate.latitude - w0.coordinate.latitude) * localT
+        let lon = w0.coordinate.longitude + (w1.coordinate.longitude - w0.coordinate.longitude) * localT
+        let distance = w0.distanceMeters + (w1.distanceMeters - w0.distanceMeters) * localT
+        let speed = w0.speedMps + (w1.speedMps - w0.speedMps) * localT
+
+        return (
+            CLLocationCoordinate2D(latitude: lat, longitude: lon),
+            RoutePlaybackMetrics(
+                distanceMeters: max(0.0, distance),
+                speedMps: max(0.0, speed),
+                progress: clamped
+            )
+        )
+    }
+
+    private static func clampLatitude(_ value: Double) -> Double {
+        min(max(value, -85.0), 85.0)
+    }
+}
+
+#if !canImport(MAMapKit)
+@MainActor
+private final class MapCameraStateBox {
+    var lastCamera: MapCamera?
+}
+#endif
+
+/// 后台预计算的轨迹渲染数据包（零主线程阻塞）。
+private nonisolated struct PreparedRouteRenderData: Sendable {
+    let gradient: ColoredRouteGradient
+    let smoothedCoords: [CLLocationCoordinate2D]
+    let multiPolylineSpec: AmapGradientPolylineSpec?
+    let segments: [RouteColorSegment]
+    let playbackWaypoints: [RoutePlaybackWaypoint]
+
+    static let empty = PreparedRouteRenderData(
+        gradient: .empty(),
+        smoothedCoords: [],
+        multiPolylineSpec: nil,
+        segments: [],
+        playbackWaypoints: []
+    )
+}
+
+#if canImport(MAMapKit)
+/// 骑行详情大地图高德 3D 矢量引擎封装：
+/// - 原生 `MAMultiPolyline` + `MAMultiColoredPolylineRenderer`（开启 `isGradient = true`，4.0pt 圆角锐利细线）；
+/// - 完整支持日夜模式、卫星图层、3D 俯仰、底部留白智能居中、起终点徽章、图表游标联动与 60Hz 动态回放圆点。
+private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
+    let smoothedCoords: [CLLocationCoordinate2D]
+    let multiPolylineSpec: AmapGradientPolylineSpec?
+    let effectiveMode: RouteColorMode
+    let routeOverlayKey: String
+    let geometryKey: String
+    let colorScheme: ColorScheme
+    let isSatelliteEnabled: Bool
+    let is3DEnabled: Bool
+    let playbackCoordinate: CLLocationCoordinate2D?
+    let scrubCoordinate: CLLocationCoordinate2D?
+    let visibleTopInset: CGFloat
+    let visibleBottomInset: CGFloat
+    let refitTrigger: Int
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> MAMapView {
+        let mapView = AmapMapStyleHelper.makeConfiguredMapView(interactive: true)
+        mapView.delegate = context.coordinator
+        AmapMapStyleHelper.applyAppearance(
+            to: mapView,
+            colorScheme: colorScheme,
+            isSatelliteEnabled: isSatelliteEnabled,
+            is3DEnabled: is3DEnabled
+        )
+        return mapView
+    }
+
+    func updateUIView(_ mapView: MAMapView, context: Context) {
+        let coordinator = context.coordinator
+
+        AmapMapStyleHelper.applyAppearance(
+            to: mapView,
+            colorScheme: colorScheme,
+            isSatelliteEnabled: isSatelliteEnabled,
+            is3DEnabled: is3DEnabled
+        )
+
+        let appearanceTag = "\(colorScheme == .dark ? "d" : "l")-\(isSatelliteEnabled ? "s" : "n")"
+        let fullOverlayKey = "\(routeOverlayKey)-\(appearanceTag)"
+        if coordinator.lastOverlayKey != fullOverlayKey {
+            coordinator.lastOverlayKey = fullOverlayKey
+            coordinator.rebuildRouteOverlaysAndEndpoints(
+                on: mapView,
+                smoothedCoords: smoothedCoords,
+                multiPolylineSpec: multiPolylineSpec,
+                effectiveMode: effectiveMode,
+                colorScheme: colorScheme,
+                isSatelliteEnabled: isSatelliteEnabled
+            )
+        }
+
+        // 就地更新回放圆点或图表联动游标（60Hz 零折线重建）
+        coordinator.syncDynamicMarker(
+            on: mapView,
+            playbackCoordinate: playbackCoordinate,
+            scrubCoordinate: scrubCoordinate
+        )
+
+        // 首次加载或几何变化时自动居中拟合；用户点击重置按钮时平滑拟合
+        let geometryChanged = coordinator.lastFittedGeometryKey != geometryKey && !smoothedCoords.isEmpty
+        let explicitRefit = coordinator.lastHandledRefitTrigger != refitTrigger && !smoothedCoords.isEmpty
+        if geometryChanged {
+            coordinator.lastFittedGeometryKey = geometryKey
+            coordinator.lastHandledRefitTrigger = refitTrigger
+            coordinator.scheduleFitRoute(
+                on: mapView,
+                coordinates: smoothedCoords,
+                topInset: visibleTopInset,
+                bottomInset: visibleBottomInset,
+                is3DEnabled: is3DEnabled,
+                animated: false
+            )
+        } else if explicitRefit {
+            coordinator.lastHandledRefitTrigger = refitTrigger
+            coordinator.scheduleFitRoute(
+                on: mapView,
+                coordinates: smoothedCoords,
+                topInset: visibleTopInset,
+                bottomInset: visibleBottomInset,
+                is3DEnabled: is3DEnabled,
+                animated: true
+            )
+        } else if coordinator.pendingInitialFit, !smoothedCoords.isEmpty, mapView.bounds.width > 20, mapView.bounds.height > 20 {
+            coordinator.scheduleFitRoute(
+                on: mapView,
+                coordinates: smoothedCoords,
+                topInset: visibleTopInset,
+                bottomInset: visibleBottomInset,
+                is3DEnabled: is3DEnabled,
+                animated: false
+            )
+        }
+
+        if coordinator.last3DEnabled != is3DEnabled {
+            let hadPrevious = coordinator.last3DEnabled != nil
+            coordinator.last3DEnabled = is3DEnabled
+            if hadPrevious, !smoothedCoords.isEmpty {
+                coordinator.apply3DTransition(on: mapView, enabled: is3DEnabled)
+            }
+        }
+    }
+
+    static func dismantleUIView(_ uiView: MAMapView, coordinator: Coordinator) {
+        coordinator.casingOverlay = nil
+        coordinator.routeOverlay = nil
+        coordinator.startAnnotation = nil
+        coordinator.endAnnotation = nil
+        coordinator.playbackAnnotation = nil
+        coordinator.scrubAnnotation = nil
+        AmapMapStyleHelper.teardown(mapView: uiView)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, MAMapViewDelegate {
+        var lastOverlayKey: String = ""
+        var lastFittedGeometryKey: String = ""
+        var lastHandledRefitTrigger: Int = 0
+        var last3DEnabled: Bool?
+        var pendingInitialFit: Bool = false
+
+        var casingOverlay: VeloStyledPolyline?
+        var routeOverlay: (any MAOverlay)?
+        var startAnnotation: VeloAmapPointAnnotation?
+        var endAnnotation: VeloAmapPointAnnotation?
+        var playbackAnnotation: VeloAmapPointAnnotation?
+        var scrubAnnotation: VeloAmapPointAnnotation?
+
+        func rebuildRouteOverlaysAndEndpoints(
+            on mapView: MAMapView,
+            smoothedCoords: [CLLocationCoordinate2D],
+            multiPolylineSpec: AmapGradientPolylineSpec?,
+            effectiveMode: RouteColorMode,
+            colorScheme: ColorScheme,
+            isSatelliteEnabled: Bool
+        ) {
+            if let existingCasing = casingOverlay {
+                mapView.remove(existingCasing)
+                casingOverlay = nil
+            }
+            if let existingRoute = routeOverlay {
+                mapView.remove(existingRoute)
+                routeOverlay = nil
+            }
+
+            if smoothedCoords.count >= 2 {
+                let casingColor: UIColor
+                if isSatelliteEnabled {
+                    casingColor = UIColor.black.withAlphaComponent(0.45)
+                } else if colorScheme == .dark {
+                    casingColor = UIColor(white: 0.05, alpha: 0.55)
+                } else {
+                    casingColor = UIColor.white.withAlphaComponent(0.78)
+                }
+
+                if let casing = VeloStyledPolyline.make(
+                    coordinates: smoothedCoords,
+                    strokeColor: casingColor,
+                    lineWidth: 5.4
+                ) {
+                    casingOverlay = casing
+                    mapView.add(casing, level: .aboveLabels)
+                }
+
+                if effectiveMode == .classicOrange {
+                    if let classic = VeloStyledPolyline.make(
+                        coordinates: smoothedCoords,
+                        strokeColor: VeloAmapMarkerImages.cyclingOrangeUI,
+                        lineWidth: 4.0
+                    ) {
+                        routeOverlay = classic
+                        mapView.add(classic, level: .aboveLabels)
+                    }
+                } else if let spec = multiPolylineSpec,
+                          let multi = VeloGradientMultiPolyline.make(
+                              from: spec,
+                              lineWidth: 4.0,
+                              isGradient: true
+                          ) {
+                    routeOverlay = multi
+                    mapView.add(multi, level: .aboveLabels)
+                }
+            }
+
+            // 起点 / 终点标注
+            if let startCoord = smoothedCoords.first {
+                if let existing = startAnnotation {
+                    existing.coordinate = startCoord
+                } else {
+                    let ann = VeloAmapPointAnnotation(kind: .startDot, coordinate: startCoord)
+                    startAnnotation = ann
+                    mapView.addAnnotation(ann)
+                }
+            } else if let existing = startAnnotation {
+                mapView.removeAnnotation(existing)
+                startAnnotation = nil
+            }
+
+            if smoothedCoords.count >= 2, let endCoord = smoothedCoords.last {
+                if let existing = endAnnotation {
+                    existing.coordinate = endCoord
+                } else {
+                    let ann = VeloAmapPointAnnotation(kind: .finishFlag, coordinate: endCoord)
+                    endAnnotation = ann
+                    mapView.addAnnotation(ann)
+                }
+            } else if let existing = endAnnotation {
+                mapView.removeAnnotation(existing)
+                endAnnotation = nil
+            }
+        }
+
+        func syncDynamicMarker(
+            on mapView: MAMapView,
+            playbackCoordinate: CLLocationCoordinate2D?,
+            scrubCoordinate: CLLocationCoordinate2D?
+        ) {
+            if let playbackCoordinate {
+                if let existingScrub = scrubAnnotation {
+                    mapView.removeAnnotation(existingScrub)
+                    scrubAnnotation = nil
+                }
+                if let existing = playbackAnnotation {
+                    existing.coordinate = playbackCoordinate
+                } else {
+                    let ann = VeloAmapPointAnnotation(kind: .playbackDot, coordinate: playbackCoordinate)
+                    playbackAnnotation = ann
+                    mapView.addAnnotation(ann)
+                }
+            } else {
+                if let existing = playbackAnnotation {
+                    mapView.removeAnnotation(existing)
+                    playbackAnnotation = nil
+                }
+
+                if let scrubCoordinate {
+                    if let existing = scrubAnnotation {
+                        existing.coordinate = scrubCoordinate
+                    } else {
+                        let ann = VeloAmapPointAnnotation(kind: .scrubCursorDot, coordinate: scrubCoordinate)
+                        scrubAnnotation = ann
+                        mapView.addAnnotation(ann)
+                    }
+                } else if let existing = scrubAnnotation {
+                    mapView.removeAnnotation(existing)
+                    scrubAnnotation = nil
+                }
+            }
+        }
+
+        func scheduleFitRoute(
+            on mapView: MAMapView,
+            coordinates: [CLLocationCoordinate2D],
+            topInset: CGFloat,
+            bottomInset: CGFloat,
+            is3DEnabled: Bool,
+            animated: Bool
+        ) {
+            guard let mapRect = AmapMapStyleHelper.boundingMapRect(for: coordinates) else { return }
+
+            let applyFit: (MAMapView) -> Void = { [weak self] view in
+                guard let self else { return }
+                guard view.bounds.width > 20, view.bounds.height > 20 else {
+                    self.pendingInitialFit = true
+                    return
+                }
+                self.pendingInitialFit = false
+                let maxBottom = max(24, view.bounds.height * 0.72)
+                let maxTop = max(24, view.bounds.height * 0.35)
+                let insets = UIEdgeInsets(
+                    top: min(max(topInset + 18, 24), maxTop),
+                    left: 28,
+                    bottom: min(max(bottomInset + 18, 24), maxBottom),
+                    right: 28
+                )
+                view.setVisibleMapRect(mapRect, edgePadding: insets, animated: animated)
+                if is3DEnabled {
+                    let degree: CGFloat = view.zoomLevel >= 16.0
+                        ? AmapMapConfiguration.defaultLive3DCameraDegree
+                        : AmapMapConfiguration.defaultDetail3DCameraDegree
+                    view.setCameraDegree(degree, animated: animated, duration: 0.34)
+                } else if view.cameraDegree > 0.1 || view.rotationDegree > 0.1 {
+                    view.setCameraDegree(0, animated: animated, duration: 0.30)
+                    view.setRotationDegree(0, animated: animated, duration: 0.30)
+                }
+            }
+
+            if mapView.bounds.width > 20, mapView.bounds.height > 20 {
+                applyFit(mapView)
+            } else {
+                pendingInitialFit = true
+                DispatchQueue.main.async { [weak mapView] in
+                    guard let mapView else { return }
+                    applyFit(mapView)
+                }
+            }
+        }
+
+        func apply3DTransition(on mapView: MAMapView, enabled: Bool) {
+            if enabled {
+                let degree: CGFloat = mapView.zoomLevel >= 16.0
+                    ? AmapMapConfiguration.defaultLive3DCameraDegree
+                    : AmapMapConfiguration.defaultDetail3DCameraDegree
+                mapView.setCameraDegree(degree, animated: true, duration: 0.34)
+            } else {
+                mapView.setCameraDegree(0, animated: true, duration: 0.32)
+                mapView.setRotationDegree(0, animated: true, duration: 0.32)
+            }
+        }
+
+        // MARK: - MAMapViewDelegate（严格并发隔离）
+
+        nonisolated func mapView(_ mapView: MAMapView!, rendererFor overlay: (any MAOverlay)!) -> MAOverlayRenderer! {
+            guard let overlay else { return nil }
+            return MainActor.assumeIsolated {
+                AmapMapStyleHelper.makeOverlayRenderer(for: overlay)
+            }
+        }
+
+        nonisolated func mapView(_ mapView: MAMapView!, viewFor annotation: (any MAAnnotation)!) -> MAAnnotationView! {
+            guard let mapView, let veloAnnotation = annotation as? VeloAmapPointAnnotation else {
+                return nil
+            }
+            return MainActor.assumeIsolated {
+                AmapMapStyleHelper.makeBadgeAnnotationView(on: mapView, for: veloAnnotation)
+            }
+        }
+    }
+}
+#endif
+
+/// 骑行详情页全出血交互式轨迹地图视图。
+struct RideRouteMapView: View {
+    let trackPoints: [TrackPoint]
+    let analyticsVersion: Int
+    let maxHeartRate: Int
+    var restingHeartRate: Int = RideSettings.default.restingHeartRate
+    let colorMode: RouteColorMode
+    let isSatelliteEnabled: Bool
+    let is3DEnabled: Bool
+    let selectedPoint: TrackPoint?
+    let isLoading: Bool
+    let viewportSize: CGSize
+    let visibleTopInset: CGFloat
+    let visibleBottomInset: CGFloat
+    let refitTrigger: Int
+    @Binding var isPlaying: Bool
+    @Binding var playbackMetrics: RoutePlaybackMetrics?
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var cachedGradient: ColoredRouteGradient = .empty()
+    @State private var cachedSmoothedCoords: [CLLocationCoordinate2D] = []
+    @State private var cachedMultiPolylineSpec: AmapGradientPolylineSpec?
+    @State private var cachedSegments: [RouteColorSegment] = []
+    @State private var cachedPlaybackWaypoints: [RoutePlaybackWaypoint] = []
+    @State private var lastGeometryKey: String = ""
+    @State private var playbackCoordinate: CLLocationCoordinate2D?
+    @State private var playbackTask: Task<Void, Never>?
+
+    #if !canImport(MAMapKit)
+    @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var cameraBox = MapCameraStateBox()
+    #endif
+
+    init(
+        trackPoints: [TrackPoint],
+        analyticsVersion: Int = 0,
+        maxHeartRate: Int,
+        restingHeartRate: Int = RideSettings.default.restingHeartRate,
+        colorMode: RouteColorMode,
+        isSatelliteEnabled: Bool,
+        is3DEnabled: Bool,
+        selectedPoint: TrackPoint?,
+        isLoading: Bool,
+        viewportSize: CGSize,
+        visibleTopInset: CGFloat,
+        visibleBottomInset: CGFloat,
+        refitTrigger: Int,
+        isPlaying: Binding<Bool>,
+        playbackMetrics: Binding<RoutePlaybackMetrics?>
+    ) {
+        self.trackPoints = trackPoints
+        self.analyticsVersion = analyticsVersion
+        self.maxHeartRate = maxHeartRate
+        self.restingHeartRate = restingHeartRate
+        self.colorMode = colorMode
+        self.isSatelliteEnabled = isSatelliteEnabled
+        self.is3DEnabled = is3DEnabled
+        self.selectedPoint = selectedPoint
+        self.isLoading = isLoading
+        self.viewportSize = viewportSize
+        self.visibleTopInset = visibleTopInset
+        self.visibleBottomInset = visibleBottomInset
+        self.refitTrigger = refitTrigger
+        self._isPlaying = isPlaying
+        self._playbackMetrics = playbackMetrics
+    }
+
+    private var geometryKey: String {
+        let firstTS = trackPoints.first?.timestamp.timeIntervalSince1970 ?? 0
+        let lastTS = trackPoints.last?.timestamp.timeIntervalSince1970 ?? 0
+        return "\(analyticsVersion)-\(trackPoints.count)-\(firstTS)-\(lastTS)"
+    }
+
+    private var gradientRebuildKey: String {
+        "\(geometryKey)-\(colorMode.rawValue)-\(maxHeartRate)-\(restingHeartRate)"
+    }
+
+    private var selectedScrubCoordinate: CLLocationCoordinate2D? {
+        guard let selectedPoint else { return nil }
+        return ChinaCoordinateConverter.wgs84ToGcj02(selectedPoint.coordinate)
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if isLoading {
+                loadingPlaceholder
+            } else if cachedGradient.samples.isEmpty {
+                emptyPlaceholder
+            } else {
+                vectorRouteMap
+            }
+
+            // 顶部状态栏防撞车极轻柔渐隐遮罩（约 64pt，不拦截交互）
+            topStatusBarScrim
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(VeloPalette.surface)
+        .onDisappear {
+            stopPlayback(resetBinding: true)
+        }
+        .task(id: gradientRebuildKey) {
+            await rebuildGradientAsync()
+        }
+        .onChange(of: isPlaying) { _, newValue in
+            if newValue {
+                startPlayback()
+            } else {
+                stopPlayback(resetBinding: false)
+            }
+        }
+        #if !canImport(MAMapKit)
+        .onChange(of: refitTrigger) { _, _ in
+            guard !cachedSmoothedCoords.isEmpty else { return }
+            fitRoute(animated: true)
+        }
+        .onChange(of: is3DEnabled) { _, newValue in
+            apply3DCameraTransition(enabled: newValue)
+        }
+        #endif
+    }
+
+    // MARK: - 原生矢量地图层（真机高德 MAMultiPolyline / 模拟器 MapKit 回退）
+
+    @ViewBuilder
+    private var vectorRouteMap: some View {
+        #if canImport(MAMapKit)
+        AmapRideRouteMapRepresentable(
+            smoothedCoords: cachedSmoothedCoords,
+            multiPolylineSpec: cachedMultiPolylineSpec,
+            effectiveMode: cachedGradient.effectiveMode,
+            routeOverlayKey: gradientRebuildKey,
+            geometryKey: geometryKey,
+            colorScheme: colorScheme,
+            isSatelliteEnabled: isSatelliteEnabled,
+            is3DEnabled: is3DEnabled,
+            playbackCoordinate: playbackCoordinate,
+            scrubCoordinate: selectedScrubCoordinate,
+            visibleTopInset: visibleTopInset,
+            visibleBottomInset: visibleBottomInset,
+            refitTrigger: refitTrigger
+        )
+        #else
+        simulatorFallbackMap
+        #endif
+    }
+
+    #if !canImport(MAMapKit)
+    private var casingStrokeColor: Color {
+        if isSatelliteEnabled {
+            return Color.black.opacity(0.42)
+        }
+        return colorScheme == .dark
+            ? Color(white: 0.06).opacity(0.50)
+            : Color.white.opacity(0.75)
+    }
+
+    private var currentMapStyle: MapStyle {
+        let elevation: MapStyle.Elevation = is3DEnabled ? .realistic : .flat
+        if isSatelliteEnabled {
+            return .hybrid(elevation: elevation, pointsOfInterest: .excludingAll, showsTraffic: false)
+        }
+        return .standard(elevation: elevation, emphasis: .automatic, pointsOfInterest: .excludingAll, showsTraffic: false)
+    }
+
+    private var simulatorFallbackMap: some View {
+        Map(position: $cameraPosition, interactionModes: [.pan, .zoom, .rotate, .pitch]) {
+            if cachedSmoothedCoords.count >= 2 {
+                MapPolyline(coordinates: cachedSmoothedCoords)
+                    .stroke(
+                        casingStrokeColor,
+                        style: StrokeStyle(lineWidth: 5.2, lineCap: .round, lineJoin: .round)
+                    )
+
+                if cachedGradient.effectiveMode == .classicOrange {
+                    MapPolyline(coordinates: cachedSmoothedCoords)
+                        .stroke(
+                            VeloPalette.cyclingOrange,
+                            style: StrokeStyle(lineWidth: 4.0, lineCap: .round, lineJoin: .round)
+                        )
+                } else {
+                    ForEach(cachedSegments) { segment in
+                        MapPolyline(coordinates: segment.coordinates)
+                            .stroke(
+                                segment.color.swiftUIColor,
+                                style: StrokeStyle(lineWidth: 4.0, lineCap: .round, lineJoin: .round)
+                            )
+                    }
+                }
+            }
+
+            if let startCoord = cachedSmoothedCoords.first {
+                Annotation("", coordinate: startCoord, anchor: .center) {
+                    Image(uiImage: VeloAmapMarkerImages.startDot)
+                }
+                .annotationTitles(.hidden)
+            }
+
+            if cachedSmoothedCoords.count >= 2, let endCoord = cachedSmoothedCoords.last {
+                Annotation("", coordinate: endCoord, anchor: .center) {
+                    Image(uiImage: VeloAmapMarkerImages.finishFlag)
+                }
+                .annotationTitles(.hidden)
+            }
+
+            if let playbackCoordinate {
+                Annotation("", coordinate: playbackCoordinate, anchor: .center) {
+                    Image(uiImage: VeloAmapMarkerImages.playbackDot)
+                }
+                .annotationTitles(.hidden)
+            } else if let cursorCoord = selectedScrubCoordinate {
+                Annotation("", coordinate: cursorCoord, anchor: .center) {
+                    Image(uiImage: VeloAmapMarkerImages.scrubCursorDot)
+                }
+                .annotationTitles(.hidden)
+            }
+        }
+        .mapStyle(currentMapStyle)
+        .mapControlVisibility(.hidden)
+        .onMapCameraChange(frequency: .onEnd) { context in
+            cameraBox.lastCamera = context.camera
+        }
+    }
+
+    private func fitRoute(animated: Bool) {
+        guard let region = RideRouteMapGeometry.fittedRegion(
+            for: cachedSmoothedCoords,
+            viewportSize: viewportSize,
+            topInset: visibleTopInset,
+            bottomInset: visibleBottomInset
+        ) else {
+            return
+        }
+
+        let targetPosition: MapCameraPosition
+        if is3DEnabled {
+            let distance = estimatedCameraDistance(for: region)
+            targetPosition = .camera(
+                MapCamera(
+                    centerCoordinate: region.center,
+                    distance: distance,
+                    heading: cameraBox.lastCamera?.heading ?? 0,
+                    pitch: 58
+                )
+            )
+        } else {
+            targetPosition = .region(region)
+        }
+
+        if animated {
+            withAnimation(.easeInOut(duration: 0.34)) {
+                cameraPosition = targetPosition
+            }
+        } else {
+            cameraPosition = targetPosition
+        }
+    }
+
+    private func apply3DCameraTransition(enabled: Bool) {
+        guard !cachedSmoothedCoords.isEmpty else { return }
+
+        if enabled {
+            if let current = cameraBox.lastCamera {
+                let updated = MapCamera(
+                    centerCoordinate: current.centerCoordinate,
+                    distance: max(350.0, current.distance * 0.92),
+                    heading: current.heading,
+                    pitch: 58
+                )
+                withAnimation(.easeInOut(duration: 0.34)) {
+                    cameraPosition = .camera(updated)
+                }
+            } else {
+                fitRoute(animated: true)
+            }
+        } else {
+            if let current = cameraBox.lastCamera {
+                let flattened = MapCamera(
+                    centerCoordinate: current.centerCoordinate,
+                    distance: max(400.0, current.distance * 1.05),
+                    heading: 0,
+                    pitch: 0
+                )
+                withAnimation(.easeInOut(duration: 0.32)) {
+                    cameraPosition = .camera(flattened)
+                }
+            } else {
+                fitRoute(animated: true)
+            }
+        }
+    }
+
+    private func estimatedCameraDistance(for region: MKCoordinateRegion) -> Double {
+        let latMeters = region.span.latitudeDelta * 111_000.0
+        let cosLat = max(0.2, cos(region.center.latitude * .pi / 180.0))
+        let lonMeters = region.span.longitudeDelta * 111_000.0 * cosLat
+        return max(480.0, max(latMeters, lonMeters) * 1.38)
+    }
+    #endif
+
+    // MARK: - 顶部状态栏防撞车渐隐遮罩
+
+    private var topStatusBarScrim: some View {
+        let baseColor = colorScheme == .dark ? Color.black : Color.white
+        let peakOpacity = colorScheme == .dark ? 0.65 : 0.75
+
+        return VStack(spacing: 0) {
+            LinearGradient(
+                stops: [
+                    .init(color: baseColor.opacity(peakOpacity), location: 0.0),
+                    .init(color: baseColor.opacity(peakOpacity * 0.52), location: 0.55),
+                    .init(color: baseColor.opacity(0.0), location: 1.0),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 64)
+
+            Spacer(minLength: 0)
+        }
+        .ignoresSafeArea(edges: .top)
+        .allowsHitTesting(false)
+    }
+
+    // MARK: - 占位状态
+
+    private var loadingPlaceholder: some View {
+        VStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text("正在加载轨迹")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, max(0, visibleBottomInset - visibleTopInset) * 0.5)
+    }
+
+    private var emptyPlaceholder: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "map")
+                .font(.system(size: 22, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text("暂无轨迹数据")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, max(0, visibleBottomInset - visibleTopInset) * 0.5)
+    }
+
+    // MARK: - 梯度后台预计算
+
+    private func rebuildGradientAsync() async {
+        let currentGeometryKey = geometryKey
+        let didChangeGeometry = lastGeometryKey != currentGeometryKey
+        if didChangeGeometry {
+            stopPlayback(resetBinding: true)
+        }
+
+        if trackPoints.isEmpty {
+            cachedGradient = .empty()
+            cachedSmoothedCoords = []
+            cachedMultiPolylineSpec = nil
+            cachedSegments = []
+            cachedPlaybackWaypoints = []
+            lastGeometryKey = currentGeometryKey
+            return
+        }
+
+        let pointsSnapshot = trackPoints
+        let mode = colorMode
+        let maxHR = maxHeartRate
+        let restHR = restingHeartRate
+
+        let prepared = await Task.detached(priority: .userInitiated) { () -> PreparedRouteRenderData in
+            let gradient = RouteColorizer.buildGradient(
+                from: pointsSnapshot,
+                mode: mode,
+                maxHeartRate: maxHR,
+                restingHeartRate: restHR
+            )
+            let rawCoords = gradient.samples.map { ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate) }
+            let smoothedCoords = RouteSmoothing.smooth(rawCoords)
+            let multiSpec = gradient.effectiveMode == .classicOrange
+                ? nil
+                : AmapMapConfiguration.buildMultiPolylineGradientSpec(
+                    from: gradient,
+                    smoothedCoordinates: smoothedCoords,
+                    maxColorAnchors: 80
+                )
+            let segments = gradient.effectiveMode == .classicOrange
+                ? []
+                : RouteColorizer.buildColorSegments(
+                    from: gradient,
+                    coordinates: smoothedCoords,
+                    targetSegmentCount: 80
+                )
+            let waypoints = Self.buildPlaybackWaypoints(
+                validPoints: pointsSnapshot.filter { $0.latitude.isFinite && $0.longitude.isFinite },
+                samples: gradient.samples,
+                smoothedCoords: smoothedCoords
+            )
+            return PreparedRouteRenderData(
+                gradient: gradient,
+                smoothedCoords: smoothedCoords,
+                multiPolylineSpec: multiSpec,
+                segments: segments,
+                playbackWaypoints: waypoints
+            )
+        }.value
+
+        guard !Task.isCancelled else { return }
+
+        cachedGradient = prepared.gradient
+        cachedSmoothedCoords = prepared.smoothedCoords
+        cachedMultiPolylineSpec = prepared.multiPolylineSpec
+        cachedSegments = prepared.segments
+        cachedPlaybackWaypoints = prepared.playbackWaypoints
+
+        if didChangeGeometry {
+            lastGeometryKey = currentGeometryKey
+            #if !canImport(MAMapKit)
+            fitRoute(animated: false)
+            #endif
+        }
+    }
+
+    private nonisolated static func buildPlaybackWaypoints(
+        validPoints: [TrackPoint],
+        samples: [ColoredRouteSample],
+        smoothedCoords: [CLLocationCoordinate2D]
+    ) -> [RoutePlaybackWaypoint] {
+        let count = min(samples.count, smoothedCoords.count)
+        guard count > 0, !validPoints.isEmpty else { return [] }
+
+        let lastSourceIndex = validPoints.count - 1
+        var result: [RoutePlaybackWaypoint] = []
+        result.reserveCapacity(count)
+
+        for idx in 0..<count {
+            let sourceIndex: Int
+            if count == 1 {
+                sourceIndex = 0
+            } else {
+                let rawIdx = Int((Double(idx) * Double(lastSourceIndex) / Double(count - 1)).rounded())
+                sourceIndex = min(max(rawIdx, 0), lastSourceIndex)
+            }
+            let pt = validPoints[sourceIndex]
+            let safeDist = pt.distanceFromStart.isFinite ? max(0.0, pt.distanceFromStart) : 0.0
+            let safeSpeed = pt.speed.isFinite ? max(0.0, pt.speed) : 0.0
+            result.append(
+                RoutePlaybackWaypoint(
+                    coordinate: smoothedCoords[idx],
+                    distanceMeters: safeDist,
+                    speedMps: safeSpeed,
+                    arcFraction: samples[idx].location
+                )
+            )
+        }
+        return result
+    }
+
+    // MARK: - 60Hz 丝滑路线动态回放
+
+    private func startPlayback() {
+        stopPlayback(resetBinding: false)
+        guard cachedPlaybackWaypoints.count >= 2 else {
+            isPlaying = false
+            return
+        }
+
+        let waypoints = cachedPlaybackWaypoints
+        let totalDistance = waypoints.last?.distanceMeters ?? 0.0
+        let durationSeconds = min(max(totalDistance / 600.0, 7.0), 13.0)
+        let startTime = Date()
+
+        if let initial = RideRouteMapGeometry.interpolatePlayback(in: waypoints, progress: 0.0) {
+            playbackCoordinate = initial.coordinate
+            playbackMetrics = initial.metrics
+        }
+
+        playbackTask = Task { @MainActor in
+            while !Task.isCancelled {
+                let elapsed = Date().timeIntervalSince(startTime)
+                let progress = min(1.0, max(0.0, elapsed / durationSeconds))
+
+                if let sample = RideRouteMapGeometry.interpolatePlayback(in: waypoints, progress: progress) {
+                    playbackCoordinate = sample.coordinate
+                    playbackMetrics = sample.metrics
+                }
+
+                if progress >= 1.0 {
+                    try? await Task.sleep(for: .milliseconds(360))
+                    guard !Task.isCancelled else { return }
+                    playbackCoordinate = nil
+                    playbackMetrics = nil
+                    isPlaying = false
+                    playbackTask = nil
+                    return
+                }
+
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
+    }
+
+    private func stopPlayback(resetBinding: Bool) {
+        playbackTask?.cancel()
+        playbackTask = nil
+        playbackCoordinate = nil
+        playbackMetrics = nil
+        if resetBinding && isPlaying {
+            isPlaying = false
+        }
+    }
+}

@@ -1,0 +1,15 @@
+services:
+  velopro-server:
+    build: .
+    container_name: velopro-sync-server
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./data:/app/data
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - VELOPRO_API_KEY=${VELOPRO_API_KEY:-}
+      - VELOPRO_DATA_DIR=/app/data

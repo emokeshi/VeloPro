@@ -1,0 +1,835 @@
+//
+//  RideScreenView.swift
+//  VeloPro
+//
+
+import Foundation
+import SwiftData
+import SwiftUI
+import UIKit
+
+/// 骑行主视图显示模式：地图优先（默认） / 全屏大字码表（展开态）。
+enum RideDisplayMode: Equatable {
+    case map
+    case dashboard
+}
+
+/// 骑行主页面：
+/// - 待命态（`.idle`）与骑行态（`.riding` / `.autoPaused` / `.manualPaused`）的地图视图中均在底部操控底座上方 12pt 处保留独立悬浮白色圆角“骑行”数据方格（时间 ｜ 速度 ｜ 距离，右上角 `↗↙` 展开全屏码表）；
+/// - 待命态底部底座保留车型 ｜ 大橙开始 ｜ 设置及可点击/上拉展开的 3 行快捷选项（自动暂停 / 声音提示 / 心率传感器）；
+/// - 骑行态底部底座保持简洁低矮（仅保留暂停或继续 + 长按结束，禁用上拉抽屉），全屏码表态在无缝画布上直接承接操控按钮。
+struct RideScreenView: View {
+    @Environment(CyclingSessionManager.self) private var sessionManager
+    @Environment(RideSettingsStore.self) private var settingsStore
+
+    @State private var displayMode: RideDisplayMode = .map
+    @State private var isSatelliteMapEnabled = false
+    @State private var is3DMapEnabled = false
+    @State private var mapTrackingMode: MapTrackingMode = .followLocation
+    @State private var floatingSpeedDisplayMode: RideSpeedDisplayMode = .defaultMode
+    @State private var isScreenLocked = false
+    @State private var isStartingRide = false
+    @State private var isFinishSheetPresented = false
+    @State private var isSettingsSheetPresented = false
+    @State private var isQuickPanelExpanded = false
+    @State private var bottomPanelHeight: CGFloat = 290
+
+    private var liveState: LiveRideState {
+        sessionManager.liveState
+    }
+
+    private var activeSettings: RideSettings {
+        liveState.state.isActiveSession ? sessionManager.currentSettings : settingsStore.settings
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            if displayMode == .dashboard {
+                fullScreenDashboardStage
+                    .transition(.opacity)
+            } else {
+                mapStage
+                    .transition(.opacity)
+            }
+        }
+        .overlay(alignment: .top) {
+            if let errorMessage = sessionManager.lastErrorMessage {
+                floatingErrorBanner(message: errorMessage)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .background(VeloPalette.canvas)
+        .onChange(of: liveState.state, initial: true) { oldState, newState in
+            UIApplication.shared.isIdleTimerDisabled = (newState != .idle)
+            if newState == .idle || newState == .finished {
+                isScreenLocked = false
+                if oldState != .idle {
+                    displayMode = .map
+                }
+                isQuickPanelExpanded = false
+            } else if oldState == .idle, newState == .riding, settingsStore.settings.isScreenLockEnabled {
+                isScreenLocked = true
+            }
+            if newState.isActiveSession {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                    isQuickPanelExpanded = false
+                }
+            }
+        }
+        .onChange(of: settingsStore.settings) { _, updatedSettings in
+            sessionManager.syncPreferences(updatedSettings)
+            if liveState.state.isActiveSession {
+                isScreenLocked = updatedSettings.isScreenLockEnabled
+            }
+        }
+        .onDisappear {
+            if liveState.state == .idle {
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
+        .sheet(isPresented: $isFinishSheetPresented) {
+            RideFinishSheetView()
+                .presentationDragIndicator(.visible)
+                .presentationBackground(VeloPalette.canvas)
+        }
+        .sheet(isPresented: $isSettingsSheetPresented) {
+            SettingsView()
+                .presentationBackground(VeloPalette.canvas)
+        }
+    }
+
+    // MARK: - 地图态主舞台（悬浮白色“骑行”数据方格 + 底部操控底座）
+
+    private var mapStage: some View {
+        ZStack(alignment: .bottom) {
+            LiveRideMapView(
+                liveState: liveState,
+                isSatelliteEnabled: $isSatelliteMapEnabled,
+                is3DEnabled: $is3DMapEnabled,
+                trackingMode: $mapTrackingMode,
+                isScreenLocked: isScreenLocked,
+                bottomInset: bottomPanelHeight,
+                onLockScreen: lockScreenAction
+            )
+
+            VStack(spacing: 12) {
+                floatingRideMetricsCard
+                    .padding(.horizontal, 16)
+
+                if liveState.state.isActiveSession {
+                    activeBottomControlDock
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else {
+                    idleBottomControlDock
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                bottomPanelHeight = newHeight
+            }
+        }
+        .animation(.spring(response: 0.34, dampingFraction: 0.88), value: liveState.state.isActiveSession)
+    }
+
+    // MARK: - 全屏大字码表态（无缝纯白/纯黑一体化画布，无独立白盒边框与投影）
+
+    private var fullScreenDashboardStage: some View {
+        VStack(spacing: 0) {
+            RideDashboardGridView(
+                liveState: liveState,
+                settings: activeSettings,
+                isScreenLocked: isScreenLocked,
+                onCollapseToMap: {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                        displayMode = .map
+                    }
+                },
+                onLockScreen: lockScreenAction
+            )
+
+            if liveState.state.isActiveSession {
+                activeRideControls
+                    .padding(.horizontal, 24)
+                    .padding(.top, 8)
+                    .padding(.bottom, 16)
+            } else {
+                idleControlsRow
+                    .padding(.horizontal, 24)
+                    .padding(.top, 8)
+                    .padding(.bottom, 16)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(VeloPalette.canvas.ignoresSafeArea())
+    }
+
+    // MARK: - 顶部悬浮错误提示条
+
+    private func floatingErrorBanner(message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(VeloPalette.destructiveRed)
+
+            Text(message)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+
+            Spacer(minLength: 6)
+
+            Button("关闭") {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    sessionManager.clearErrorMessage()
+                }
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(VeloPalette.cyclingOrange)
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(VeloPalette.floatingCard)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
+    }
+
+    // MARK: - 悬浮白色“骑行”数据方格（待命态与骑行态通用，严控 3 列核心等宽数字）
+
+    private var floatingRideMetricsCard: some View {
+        let speedText = RideMetricsFormatter.speedKmh(
+            floatingSpeedDisplayMode.resolvedSpeedMetersPerSecond(
+                averageMovingSpeed: liveState.averageMovingSpeed,
+                currentSpeed: liveState.currentSpeed
+            )
+        )
+
+        return VStack(spacing: 0) {
+            // 顶部居中“骑行”（暂停时为橙色状态）+ 右上角 ↗↙ 展开全屏大字码表按钮
+            ZStack {
+                floatingCardHeader
+
+                HStack {
+                    Spacer()
+
+                    Button {
+                        guard !isScreenLocked else { return }
+                        HapticFeedback.light()
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                            isQuickPanelExpanded = false
+                            displayMode = .dashboard
+                        }
+                    } label: {
+                        DiagonalResizeGlyph(mode: .expand, size: 15)
+                            .foregroundStyle(isScreenLocked ? Color.secondary.opacity(0.45) : Color.primary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.veloTactilePress)
+                    .disabled(isScreenLocked)
+                    .accessibilityLabel("展开全屏大字码表")
+                }
+            }
+            .frame(height: 26)
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+
+            // 主体清爽 3 列等宽大字：三个数值严格按 `.firstTextBaseline` 对齐，标签行水平齐平
+            VStack(spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    floatingCardValueText(
+                        RideMetricsFormatter.compactDuration(liveState.movingTime),
+                        size: 26
+                    )
+
+                    Button {
+                        toggleFloatingSpeedDisplayMode()
+                    } label: {
+                        floatingCardValueText(
+                            speedText,
+                            size: 44,
+                            tracking: -0.6
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isScreenLocked)
+                    .accessibilityLabel(floatingSpeedDisplayMode.accessibilityLabel)
+                    .accessibilityValue("\(speedText) 公里每小时")
+
+                    floatingCardValueText(
+                        RideMetricsFormatter.distanceKm(liveState.totalDistance),
+                        size: 26
+                    )
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    floatingCardLabelText("时间")
+
+                    Button {
+                        toggleFloatingSpeedDisplayMode()
+                    } label: {
+                        floatingCardLabelText(floatingSpeedDisplayMode.label)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isScreenLocked)
+                    .accessibilityHidden(true)
+
+                    floatingCardLabelText("距离 (公里)")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+            .padding(.bottom, 15)
+        }
+        .frame(maxWidth: .infinity)
+        .veloCardChrome(cornerRadius: 20, isFloatingOverMap: true)
+    }
+
+    @ViewBuilder
+    private var floatingCardHeader: some View {
+        switch liveState.state {
+        case .autoPaused:
+            Text("自动暂停")
+                .font(.system(size: 14, weight: .bold))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.cyclingOrange)
+        case .manualPaused:
+            Text("已暂停")
+                .font(.system(size: 14, weight: .bold))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.cyclingOrange)
+        case .idle, .riding, .finished:
+            Text("骑行")
+                .font(.system(size: 14, weight: .semibold))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.secondaryText)
+        }
+    }
+
+    private func toggleFloatingSpeedDisplayMode() {
+        guard !isScreenLocked else { return }
+        HapticFeedback.light()
+        withAnimation(.easeInOut(duration: 0.16)) {
+            floatingSpeedDisplayMode.toggle()
+        }
+    }
+
+    private func floatingCardValueText(
+        _ value: String,
+        size: CGFloat,
+        tracking: CGFloat = 0
+    ) -> some View {
+        Text(value)
+            .font(.system(size: size, weight: .bold, design: .default))
+            .fontWidth(.condensed)
+            .monospacedDigit()
+            .tracking(tracking)
+            .foregroundStyle(VeloPalette.primaryText)
+            .lineLimit(1)
+            .minimumScaleFactor(0.65)
+            .frame(maxWidth: .infinity)
+    }
+
+    private func floatingCardLabelText(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: 12, weight: .regular))
+            .tracking(0.6)
+            .foregroundStyle(VeloPalette.secondaryText)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .frame(maxWidth: .infinity)
+    }
+
+    // MARK: - 骑行中（非 .idle）简洁低矮底部操控底座（禁用上拉抽屉）
+
+    private var activeBottomControlDock: some View {
+        VStack(spacing: 0) {
+            activeRideControls
+                .padding(.horizontal, 24)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+        }
+        .frame(maxWidth: .infinity)
+        .background {
+            UnevenRoundedRectangle(
+                topLeadingRadius: 24,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 24,
+                style: .continuous
+            )
+            .fill(VeloPalette.canvas)
+            .shadow(color: Color.black.opacity(0.08), radius: 14, x: 0, y: -4)
+            .ignoresSafeArea(edges: .bottom)
+        }
+    }
+
+    // MARK: - 骑行中操控按钮组（地图一体化面板与全屏码表无缝共用）
+
+    @ViewBuilder
+    private var activeRideControls: some View {
+        Group {
+            if isScreenLocked {
+                CircularLongPressHoldButton(
+                    label: "长按解锁",
+                    systemImage: "lock.open.fill",
+                    duration: 1.0,
+                    diameter: 72,
+                    fillColor: VeloPalette.darkActionButton,
+                    iconColor: .white,
+                    ringColor: VeloPalette.cyclingOrange,
+                    labelColor: .primary
+                ) {
+                    isScreenLocked = false
+                }
+            } else if liveState.state == .manualPaused {
+                pausedControlsRow
+            } else {
+                ridingPauseControl
+            }
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: liveState.state)
+        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: isScreenLocked)
+    }
+
+    // MARK: - 待命态（.idle）底部圆角操控底座与 3 行快捷开关面板
+
+    private var idleBottomControlDock: some View {
+        VStack(spacing: 0) {
+            // 顶部短横条（仅待命态可用，轻点或上下滑动展开/收起 3 行快捷开关）
+            dockGrabberArea
+
+            // 主操控按钮区（车型 ｜ 大橙开始 ｜ 设置）
+            idleControlsRow
+                .padding(.horizontal, 24)
+                .padding(.top, 4)
+                .padding(.bottom, isQuickPanelExpanded ? 18 : 16)
+
+            // 展开后的极简 3 行快捷开关面板
+            if isQuickPanelExpanded {
+                quickOptionsPanel
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .background {
+            UnevenRoundedRectangle(
+                topLeadingRadius: 24,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 24,
+                style: .continuous
+            )
+            .fill(VeloPalette.canvas)
+            .shadow(color: Color.black.opacity(0.08), radius: 14, x: 0, y: -4)
+            .ignoresSafeArea(edges: .bottom)
+        }
+        .gesture(dockSwipeGesture)
+    }
+
+    private var dockGrabberArea: some View {
+        Button {
+            toggleQuickPanel()
+        } label: {
+            VStack(spacing: 0) {
+                Capsule()
+                    .fill(Color(uiColor: .systemGray4))
+                    .frame(width: 38, height: 4)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isQuickPanelExpanded ? "收起快捷面板" : "展开快捷面板")
+    }
+
+    private var dockSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 16, coordinateSpace: .local)
+            .onEnded { value in
+                let verticalDrag = value.translation.height
+                if verticalDrag < -28, !isQuickPanelExpanded {
+                    setQuickPanelExpanded(true)
+                } else if verticalDrag > 28, isQuickPanelExpanded {
+                    setQuickPanelExpanded(false)
+                }
+            }
+    }
+
+    // MARK: - 未开始（.idle）：左车型按钮 ｜ 中央超大橙色开始 ｜ 右快捷设置圆按钮
+
+    private var idleControlsRow: some View {
+        HStack(alignment: .center, spacing: 0) {
+            bikeTypeQuickButton
+                .frame(maxWidth: .infinity)
+
+            startCircularButton
+                .frame(maxWidth: .infinity)
+
+            quickSettingsButton
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var bikeTypeQuickButton: some View {
+        Menu {
+            ForEach(BikeType.allCases) { bikeType in
+                Button {
+                    HapticFeedback.light()
+                    settingsStore.settings.applyBikeTypeDefaults(bikeType)
+                } label: {
+                    if settingsStore.settings.bikeType == bikeType {
+                        Label(bikeType.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(bikeType.displayName)
+                    }
+                }
+            }
+        } label: {
+            VStack(spacing: 8) {
+                ZStack(alignment: .topTrailing) {
+                    Circle()
+                        .fill(VeloPalette.orangeTintSurface)
+                        .frame(width: 58, height: 58)
+                        .overlay {
+                            Image(systemName: "bicycle")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(VeloPalette.cyclingOrange)
+                        }
+
+                    Circle()
+                        .fill(VeloPalette.cyclingOrange)
+                        .frame(width: 19, height: 19)
+                        .overlay {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        .overlay {
+                            Circle()
+                                .strokeBorder(VeloPalette.canvas, lineWidth: 1.5)
+                        }
+                        .offset(x: 2, y: -1)
+                }
+                .frame(width: 74, height: 74)
+
+                Text(settingsStore.settings.bikeType.displayName)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("切换当前车型：\(settingsStore.settings.bikeType.displayName)")
+    }
+
+    private var startCircularButton: some View {
+        Button {
+            startRideAction()
+        } label: {
+            VStack(spacing: 8) {
+                Circle()
+                    .fill(VeloPalette.cyclingOrange)
+                    .frame(width: 74, height: 74)
+                    .shadow(color: VeloPalette.cyclingOrange.opacity(0.28), radius: 10, x: 0, y: 4)
+                    .overlay {
+                        if isStartingRide {
+                            ProgressView()
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 28, weight: .bold))
+                                .foregroundStyle(.white)
+                                .offset(x: 2)
+                        }
+                    }
+
+                Text(isStartingRide ? "启动中" : "开始")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(VeloPalette.cyclingOrange)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.veloTactilePress)
+        .disabled(isStartingRide)
+        .accessibilityLabel(isStartingRide ? "正在启动骑行" : "开始骑行")
+    }
+
+    private var quickSettingsButton: some View {
+        Button {
+            HapticFeedback.light()
+            isQuickPanelExpanded = false
+            isSettingsSheetPresented = true
+        } label: {
+            VStack(spacing: 8) {
+                Circle()
+                    .fill(VeloPalette.secondaryControlFill)
+                    .frame(width: 58, height: 58)
+                    .overlay {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 21, weight: .medium))
+                            .foregroundStyle(Color.primary)
+                    }
+                    .frame(width: 74, height: 74)
+
+                Text("设置")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.veloTactilePress)
+        .accessibilityLabel("打开设置")
+    }
+
+    // MARK: - 骑行中（.riding / .autoPaused）：中央大橙色暂停圆按钮
+
+    private var ridingPauseControl: some View {
+        Button {
+            HapticFeedback.medium()
+            sessionManager.manualPause()
+        } label: {
+            VStack(spacing: 8) {
+                Circle()
+                    .fill(VeloPalette.cyclingOrange)
+                    .frame(width: 72, height: 72)
+                    .shadow(color: VeloPalette.cyclingOrange.opacity(0.28), radius: 10, x: 0, y: 4)
+                    .overlay {
+                        Image(systemName: "pause.fill")
+                            .font(.system(size: 26, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                    .frame(width: 86, height: 86)
+
+                Text("暂停")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+            }
+        }
+        .buttonStyle(.veloTactilePress)
+        .accessibilityLabel("暂停骑行")
+    }
+
+    // MARK: - 暂停中（.manualPaused）：左大橙色继续 ｜ 右深色环形进度长按结束
+
+    private var pausedControlsRow: some View {
+        HStack(alignment: .top, spacing: 44) {
+            Button {
+                HapticFeedback.medium()
+                sessionManager.manualResume()
+            } label: {
+                VStack(spacing: 8) {
+                    ZStack {
+                        Circle()
+                            .fill(VeloPalette.cyclingOrange)
+                            .frame(width: 72, height: 72)
+                            .shadow(color: VeloPalette.cyclingOrange.opacity(0.28), radius: 10, x: 0, y: 4)
+                            .overlay {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 26, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .offset(x: 2)
+                            }
+                    }
+                    .frame(width: 86, height: 86)
+
+                    Text("继续")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(VeloPalette.cyclingOrange)
+                }
+            }
+            .buttonStyle(.veloTactilePress)
+            .accessibilityLabel("继续骑行")
+
+            CircularLongPressHoldButton(
+                label: "长按结束",
+                systemImage: "stop.fill",
+                duration: 1.1,
+                diameter: 72,
+                fillColor: VeloPalette.darkActionButton,
+                iconColor: .white,
+                ringColor: VeloPalette.cyclingOrange,
+                labelColor: .primary
+            ) {
+                isQuickPanelExpanded = false
+                isFinishSheetPresented = true
+            }
+        }
+    }
+
+    // MARK: - 上拉快捷开关列表（极简 3 行 Strava 风格：自动暂停 / 声音提示 / 心率传感器）
+
+    private var quickOptionsPanel: some View {
+        @Bindable var bindableStore = settingsStore
+
+        return VStack(spacing: 0) {
+            // 1. 自动暂停
+            quickToggleRow(
+                icon: "pause.circle",
+                title: "自动暂停",
+                isOn: $bindableStore.settings.isAutoPauseEnabled
+            )
+
+            quickPanelSeparator
+
+            // 2. 声音提示（循环切换：提示音 -> 语音 -> 关闭）
+            Button {
+                HapticFeedback.light()
+                settingsStore.settings.audioCueMode = settingsStore.settings.audioCueMode.next
+            } label: {
+                quickStatusRow(
+                    icon: "speaker.wave.2",
+                    iconColor: .primary,
+                    title: "声音提示",
+                    detail: settingsStore.settings.audioCueMode.displayName,
+                    detailColor: settingsStore.settings.audioCueMode.isEnabled
+                        ? VeloPalette.cyclingOrange
+                        : .secondary
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            quickPanelSeparator
+
+            // 3. 心率传感器（极简状态，绝不暴露具体设备硬件型号）
+            quickStatusRow(
+                icon: liveState.heartRateSignalStatus == .active ? "heart.fill" : "heart",
+                iconColor: heartRateQuickStatus.iconTint,
+                title: "心率传感器",
+                detail: heartRateQuickStatus.text,
+                detailColor: heartRateQuickStatus.textTint
+            )
+        }
+        .background(VeloPalette.quickPanelSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func quickToggleRow(
+        icon: String,
+        title: String,
+        isOn: Binding<Bool>
+    ) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .regular))
+                .foregroundStyle(.primary)
+                .frame(width: 24)
+
+            Text(title)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.primary)
+
+            Spacer(minLength: 8)
+
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .tint(VeloPalette.cyclingOrange)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 54)
+    }
+
+    private func quickStatusRow(
+        icon: String,
+        iconColor: Color,
+        title: String,
+        detail: String,
+        detailColor: Color
+    ) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .regular))
+                .foregroundStyle(iconColor)
+                .frame(width: 24)
+
+            Text(title)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.primary)
+
+            Spacer(minLength: 8)
+
+            Text(detail)
+                .font(.system(size: 14, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(detailColor)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 54)
+    }
+
+    private var quickPanelSeparator: some View {
+        Rectangle()
+            .fill(VeloPalette.hairline.opacity(0.35))
+            .frame(height: 0.5)
+            .padding(.leading, 52)
+    }
+
+    private var heartRateQuickStatus: (text: String, iconTint: Color, textTint: Color) {
+        switch liveState.heartRateSignalStatus {
+        case .active:
+            if let hr = liveState.currentHeartRate {
+                return ("\(hr) bpm · 已连接", VeloPalette.destructiveRed, VeloPalette.statusGreen)
+            }
+            return ("已连接", VeloPalette.destructiveRed, VeloPalette.statusGreen)
+        case .stale:
+            return ("信号断流", VeloPalette.statusAmber, VeloPalette.statusAmber)
+        case .noSignal:
+            return ("未连接", .secondary, .secondary)
+        }
+    }
+
+    // MARK: - 动作
+
+    private func toggleQuickPanel() {
+        setQuickPanelExpanded(!isQuickPanelExpanded)
+    }
+
+    private func setQuickPanelExpanded(_ expanded: Bool) {
+        HapticFeedback.light()
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            isQuickPanelExpanded = expanded
+        }
+    }
+
+    private func lockScreenAction() {
+        guard liveState.state.isActiveSession, !isScreenLocked else { return }
+        HapticFeedback.medium()
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
+            isQuickPanelExpanded = false
+            isScreenLocked = true
+        }
+    }
+
+    private func startRideAction() {
+        guard !isStartingRide else { return }
+        isStartingRide = true
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
+            isQuickPanelExpanded = false
+        }
+
+        HapticFeedback.medium()
+
+        let settings = settingsStore.settings
+        Task { @MainActor in
+            await sessionManager.startRide(settings: settings)
+            isStartingRide = false
+        }
+    }
+}
+
+#Preview {
+    RideScreenView()
+        .environment(CyclingSessionManager())
+        .environment(RideSettingsStore())
+        .modelContainer(for: RideRecord.self, inMemory: true)
+}

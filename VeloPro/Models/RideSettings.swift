@@ -1,0 +1,617 @@
+//
+//  RideSettings.swift
+//  VeloPro
+//
+
+import Foundation
+
+/// 内置云端同步服务配置（开箱即用，前端零手动输入）。
+nonisolated enum BuiltInServerConfig: Sendable {
+    static let baseURL = "http://YOUR_SERVER_IP:8765"
+    static let apiKey = "YOUR_SYNC_API_KEY"
+    static let defaultEnableAutoSync = true
+}
+
+/// 骑行声音提示模式。
+nonisolated enum AudioCueMode: String, Codable, CaseIterable, Sendable, Identifiable {
+    /// 默认：清脆克制的 iOS 系统短提示音 + 轻触感反馈（不打断背景音乐）。
+    case soundEffect
+    /// 高品质中文自然人声短指令播报（优先 .premium -> .enhanced）。
+    case voice
+    /// 关闭声音提示。
+    case off
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .soundEffect: "提示音"
+        case .voice: "语音"
+        case .off: "关闭"
+        }
+    }
+
+    var isEnabled: Bool {
+        self != .off
+    }
+
+    /// 单击循环切换顺序：提示音 -> 语音 -> 关闭 -> 提示音。
+    var next: AudioCueMode {
+        switch self {
+        case .soundEffect: .voice
+        case .voice: .off
+        case .off: .soundEffect
+        }
+    }
+}
+
+/// 车辆类型预设，后台自动匹配对应滚阻系数与风阻面积。
+nonisolated enum BikeType: String, Codable, CaseIterable, Sendable, Identifiable {
+    case road
+    case gravel
+    case mountain
+    case commuter
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .road: "公路车"
+        case .gravel: "砾石车"
+        case .mountain: "山地车"
+        case .commuter: "通勤车"
+        }
+    }
+
+    /// 默认滚动阻力系数 Crr（无量纲，按真实户外柏油/混合路况与日常轮胎校准）。
+    var defaultRollingResistance: Double {
+        switch self {
+        case .road: 0.0060
+        case .gravel: 0.0085
+        case .mountain: 0.0125
+        case .commuter: 0.0090
+        }
+    }
+
+    /// 默认有效风阻面积 CdA（平方米，按真实户外上把位/常规坐姿与日常骑行着装校准）。
+    var defaultDragArea: Double {
+        switch self {
+        case .road: 0.42
+        case .gravel: 0.46
+        case .mountain: 0.56
+        case .commuter: 0.52
+        }
+    }
+
+    /// v1 旧版偏竞赛风洞默认滚阻系数（仅用于旧版 UserDefaults 平滑迁移识别）。
+    var legacyDefaultRollingResistance: Double {
+        switch self {
+        case .road: 0.0040
+        case .gravel: 0.0065
+        case .mountain: 0.0100
+        case .commuter: 0.0075
+        }
+    }
+
+    /// v1 旧版偏竞赛风洞默认风阻面积（仅用于旧版 UserDefaults 平滑迁移识别）。
+    var legacyDefaultDragArea: Double {
+        switch self {
+        case .road: 0.32
+        case .gravel: 0.36
+        case .mountain: 0.45
+        case .commuter: 0.42
+        }
+    }
+
+    /// 判断解码得到的 `(Crr, CdA)` 是否属于 v1 旧版预设默认值。
+    func matchesLegacyDefaults(rollingResistance: Double, dragArea: Double) -> Bool {
+        abs(rollingResistance - legacyDefaultRollingResistance) < 1e-5
+            && abs(dragArea - legacyDefaultDragArea) < 1e-4
+    }
+}
+
+/// 心率训练区间（基于最大心率百分比划分）。
+nonisolated enum HeartRateZone: String, Codable, CaseIterable, Sendable, Identifiable {
+    case z1 = "Z1"
+    case z2 = "Z2"
+    case z3 = "Z3"
+    case z4 = "Z4"
+    case z5 = "Z5"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .z1: "Z1 恢复"
+        case .z2: "Z2 耐力"
+        case .z3: "Z3 节奏"
+        case .z4: "Z4 阈值"
+        case .z5: "Z5 最大摄氧"
+        }
+    }
+
+    /// 苹果健身风格简洁区间标题（`区间 1`~`区间 5`）。
+    var appleFitnessTitle: String {
+        switch self {
+        case .z1: "区间 1"
+        case .z2: "区间 2"
+        case .z3: "区间 3"
+        case .z4: "区间 4"
+        case .z5: "区间 5"
+        }
+    }
+
+    /// 基于给定 `RideSettings`（Karvonen 储备心率法）实时格式化精确心率范围文案，
+    /// 如 `<145 次/分`、`146–157 次/分`、`158–169 次/分`、`170–182 次/分`、`183+ 次/分`。
+    func bpmRangeText(for settings: RideSettings) -> String {
+        let bounds = settings.heartRateZoneBoundaries()
+        switch self {
+        case .z1:
+            return "<\(max(1, bounds.z2Lower - 1)) 次/分"
+        case .z2:
+            return "\(bounds.z2Lower)–\(max(bounds.z2Lower, bounds.z3Lower - 1)) 次/分"
+        case .z3:
+            return "\(bounds.z3Lower)–\(max(bounds.z3Lower, bounds.z4Lower - 1)) 次/分"
+        case .z4:
+            return "\(bounds.z4Lower)–\(max(bounds.z4Lower, bounds.z5Lower - 1)) 次/分"
+        case .z5:
+            return "\(bounds.z5Lower)+ 次/分"
+        }
+    }
+
+    static var zeroDistribution: [HeartRateZone: TimeInterval] {
+        Dictionary(uniqueKeysWithValues: allCases.map { ($0, 0) })
+    }
+
+    static var zeroRawDistribution: [String: TimeInterval] {
+        Dictionary(uniqueKeysWithValues: allCases.map { ($0.rawValue, 0) })
+    }
+}
+
+/// 兼容多格式的心率区间分布编解码与键名规范化器。
+/// 同时兼容 `"Z1"..."Z5"`、`"z1"..."z5"`、`"1"..."5"`、整型键字典以及 Swift `[Int: Double]` 交替数组。
+nonisolated enum HeartRateZoneCodec: Sendable {
+    static func parseZone(_ rawKey: String) -> HeartRateZone? {
+        let normalized = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if let direct = HeartRateZone(rawValue: normalized) {
+            return direct
+        }
+        switch normalized {
+        case "1": return .z1
+        case "2": return .z2
+        case "3": return .z3
+        case "4": return .z4
+        case "5": return .z5
+        default: return nil
+        }
+    }
+
+    static func parseZone(_ intKey: Int) -> HeartRateZone? {
+        switch intKey {
+        case 1: return .z1
+        case 2: return .z2
+        case 3: return .z3
+        case 4: return .z4
+        case 5: return .z5
+        default: return nil
+        }
+    }
+
+    /// 将字符串键字典规范化为标准 `"Z1"..."Z5"` 分布。
+    static func normalize(_ raw: [String: TimeInterval]) -> [String: TimeInterval] {
+        var result = HeartRateZone.zeroRawDistribution
+        for (key, value) in raw {
+            guard let zone = parseZone(key), value.isFinite else { continue }
+            result[zone.rawValue, default: 0] += max(0, value)
+        }
+        return result
+    }
+
+    /// 将整型键字典规范化为标准 `"Z1"..."Z5"` 分布。
+    static func normalize(_ raw: [Int: TimeInterval]) -> [String: TimeInterval] {
+        var result = HeartRateZone.zeroRawDistribution
+        for (key, value) in raw {
+            guard let zone = parseZone(key), value.isFinite else { continue }
+            result[zone.rawValue, default: 0] += max(0, value)
+        }
+        return result
+    }
+
+    /// 从任意兼容 JSON 结构解码心率区间耗时字典。
+    static func decode<K: CodingKey>(
+        from container: KeyedDecodingContainer<K>,
+        forKey key: K
+    ) -> [String: TimeInterval] {
+        guard container.contains(key) else {
+            return HeartRateZone.zeroRawDistribution
+        }
+        if (try? container.decodeNil(forKey: key)) == true {
+            return HeartRateZone.zeroRawDistribution
+        }
+        if let stringDict = try? container.decode([String: TimeInterval].self, forKey: key) {
+            return normalize(stringDict)
+        }
+        if let intDict = try? container.decode([Int: TimeInterval].self, forKey: key) {
+            return normalize(intDict)
+        }
+        if let wrapper = try? container.decode(HeartRateZoneArrayOrDictWrapper.self, forKey: key) {
+            return wrapper.normalized
+        }
+        return HeartRateZone.zeroRawDistribution
+    }
+}
+
+private nonisolated struct HeartRateZoneArrayOrDictWrapper: Decodable {
+    let normalized: [String: TimeInterval]
+
+    init(from decoder: any Decoder) throws {
+        if var unkeyed = try? decoder.unkeyedContainer() {
+            var result = HeartRateZone.zeroRawDistribution
+            while !unkeyed.isAtEnd {
+                let parsedZone: HeartRateZone?
+                if let intKey = try? unkeyed.decode(Int.self) {
+                    parsedZone = HeartRateZoneCodec.parseZone(intKey)
+                } else if let strKey = try? unkeyed.decode(String.self) {
+                    parsedZone = HeartRateZoneCodec.parseZone(strKey)
+                } else {
+                    break
+                }
+                guard !unkeyed.isAtEnd else { break }
+                let value = (try? unkeyed.decode(TimeInterval.self)) ?? 0
+                if let zone = parsedZone, value.isFinite {
+                    result[zone.rawValue, default: 0] += max(0, value)
+                }
+            }
+            self.normalized = result
+            return
+        }
+        self.normalized = HeartRateZone.zeroRawDistribution
+    }
+}
+
+/// 用户骑行物理参数、心率阈值、自动启停、声音提示与云端同步配置。
+nonisolated struct RideSettings: Codable, Sendable, Equatable {
+    /// 骑行者体重（kg，未授权或未填写健康数据时默认 70.0 kg）。
+    var riderWeightKg: Double
+    /// 用户是否手动微调过体重（为 false 时允许 Apple 健康自动更新）。
+    var hasCustomRiderWeight: Bool
+    /// 整车重量（kg）。
+    var bikeWeightKg: Double
+    /// 车型预设。
+    var bikeType: BikeType
+    /// 滚动阻力系数 Crr（随车型自动匹配）。
+    var rollingResistanceCoefficient: Double
+    /// 有效风阻面积 CdA（m²，随车型自动匹配）。
+    var dragAreaCdA: Double
+    /// 最大心率（bpm，自动根据 Apple 健康出生日期按 Tanaka 公式 `208 - 0.7 * 年龄` 推算，默认 190 bpm；骑行实测连续 5 秒突破时自动上调）。
+    var maxHeartRate: Int
+    /// 静息心率（bpm，自动从 Apple 健康读取最近样本并受骑行稳态最低心率交叉校验，无数据时静默回退 60 bpm）。
+    var restingHeartRate: Int
+    /// 骑行移动中观测到的真实稳态最低有效心率（连续 >= 5 秒，>= 40 bpm），用于反证校验静息心率上限。
+    var observedLowestActiveHeartRate: Int?
+    /// 骑行中观测到的真实稳态峰值心率（连续 >= 5 秒，<= 215 bpm），避免 Tanaka 公式将实测高最大心率回调。
+    var observedPeakHeartRate: Int?
+    /// 用户是否手动锁定最大心率（为 false 时允许实测突破与健康档案自动更新）。
+    var isMaxHeartRateLockedManually: Bool
+    /// 用户是否手动锁定静息心率（为 false 时允许健康档案与交叉校验自动更新）。
+    var isRestingHeartRateLockedManually: Bool
+    /// 是否开启骑行屏幕锁定防误触。
+    var isScreenLockEnabled: Bool
+    /// 是否启用自动启停。
+    var isAutoPauseEnabled: Bool
+    /// 触发自动暂停的速度阈值（km/h）。
+    var autoPauseSpeedThresholdKmh: Double
+    /// 触发自动恢复的速度阈值（km/h，与暂停阈值构成滞回区间）。
+    var autoResumeSpeedThresholdKmh: Double
+    /// 低于暂停阈值后的持续防抖时间（秒）。
+    var autoPauseDelaySeconds: TimeInterval
+    /// 自动恢复需离开停车锚点的最小距离（米）。
+    var autoResumeDistanceMeters: Double
+    /// 声音提示模式（默认清脆提示音）。
+    var audioCueMode: AudioCueMode
+    /// 云端同步服务器基础地址（默认内置）。
+    var serverBaseURL: String
+    /// 云端同步访问密钥（对应请求头 `X-API-Key`，默认内置）。
+    var serverAPIKey: String
+    /// 骑行结束后是否自动同步至云端（默认开启）。
+    var enableAutoSync: Bool
+    /// 骑行物理参数默认校准版本（v2 启用真实路况 Crr/CdA 校准并自动迁移 v1 旧默认值）。
+    var physicsCalibrationVersion: Int
+
+    static let userDefaultsKey = "com.aaron.VeloPro.rideSettings"
+    static let currentPhysicsCalibrationVersion: Int = 2
+    static let `default` = RideSettings()
+
+    init(
+        riderWeightKg: Double = 70.0,
+        hasCustomRiderWeight: Bool = false,
+        bikeWeightKg: Double = 9.0,
+        bikeType: BikeType = .road,
+        rollingResistanceCoefficient: Double? = nil,
+        dragAreaCdA: Double? = nil,
+        maxHeartRate: Int = 190,
+        restingHeartRate: Int = 60,
+        observedLowestActiveHeartRate: Int? = nil,
+        observedPeakHeartRate: Int? = nil,
+        isMaxHeartRateLockedManually: Bool = false,
+        isRestingHeartRateLockedManually: Bool = false,
+        isScreenLockEnabled: Bool = false,
+        isAutoPauseEnabled: Bool = true,
+        autoPauseSpeedThresholdKmh: Double = 3.0,
+        autoResumeSpeedThresholdKmh: Double = 5.0,
+        autoPauseDelaySeconds: TimeInterval = 3.0,
+        autoResumeDistanceMeters: Double = 12.0,
+        audioCueMode: AudioCueMode = .soundEffect,
+        serverBaseURL: String = BuiltInServerConfig.baseURL,
+        serverAPIKey: String = BuiltInServerConfig.apiKey,
+        enableAutoSync: Bool = BuiltInServerConfig.defaultEnableAutoSync,
+        physicsCalibrationVersion: Int = RideSettings.currentPhysicsCalibrationVersion
+    ) {
+        self.riderWeightKg = riderWeightKg
+        self.hasCustomRiderWeight = hasCustomRiderWeight
+        self.bikeWeightKg = bikeWeightKg
+        self.bikeType = bikeType
+        self.rollingResistanceCoefficient = rollingResistanceCoefficient ?? bikeType.defaultRollingResistance
+        self.dragAreaCdA = dragAreaCdA ?? bikeType.defaultDragArea
+        self.maxHeartRate = maxHeartRate
+        self.restingHeartRate = restingHeartRate
+        self.observedLowestActiveHeartRate = observedLowestActiveHeartRate
+        self.observedPeakHeartRate = observedPeakHeartRate
+        self.isMaxHeartRateLockedManually = isMaxHeartRateLockedManually
+        self.isRestingHeartRateLockedManually = isRestingHeartRateLockedManually
+        self.isScreenLockEnabled = isScreenLockEnabled
+        self.isAutoPauseEnabled = isAutoPauseEnabled
+        self.autoPauseSpeedThresholdKmh = autoPauseSpeedThresholdKmh
+        self.autoResumeSpeedThresholdKmh = autoResumeSpeedThresholdKmh
+        self.autoPauseDelaySeconds = autoPauseDelaySeconds
+        self.autoResumeDistanceMeters = autoResumeDistanceMeters
+        self.audioCueMode = audioCueMode
+        self.serverBaseURL = serverBaseURL
+        self.serverAPIKey = serverAPIKey
+        self.enableAutoSync = enableAutoSync
+        self.physicsCalibrationVersion = physicsCalibrationVersion
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case riderWeightKg
+        case hasCustomRiderWeight
+        case bikeWeightKg
+        case bikeType
+        case rollingResistanceCoefficient
+        case dragAreaCdA
+        case maxHeartRate
+        case restingHeartRate
+        case observedLowestActiveHeartRate
+        case observedPeakHeartRate
+        case isMaxHeartRateLockedManually
+        case isRestingHeartRateLockedManually
+        case isScreenLockEnabled
+        case isAutoPauseEnabled
+        case autoPauseSpeedThresholdKmh
+        case autoResumeSpeedThresholdKmh
+        case autoPauseDelaySeconds
+        case autoResumeDistanceMeters
+        case audioCueMode
+        case isVoiceAnnouncementEnabled // 仅用于向后兼容旧版 UserDefaults 解码
+        case serverBaseURL
+        case serverAPIKey
+        case enableAutoSync
+        case physicsCalibrationVersion
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = RideSettings.default
+        let decodedBikeType = try container.decodeIfPresent(BikeType.self, forKey: .bikeType) ?? defaults.bikeType
+        let decodedCalibrationVersion = try container.decodeIfPresent(Int.self, forKey: .physicsCalibrationVersion) ?? 1
+
+        self.riderWeightKg = try container.decodeIfPresent(Double.self, forKey: .riderWeightKg) ?? defaults.riderWeightKg
+        self.hasCustomRiderWeight = try container.decodeIfPresent(Bool.self, forKey: .hasCustomRiderWeight) ?? defaults.hasCustomRiderWeight
+        self.bikeWeightKg = try container.decodeIfPresent(Double.self, forKey: .bikeWeightKg) ?? defaults.bikeWeightKg
+        self.bikeType = decodedBikeType
+
+        let decodedRollingResistance = try container.decodeIfPresent(Double.self, forKey: .rollingResistanceCoefficient)
+        let decodedDragArea = try container.decodeIfPresent(Double.self, forKey: .dragAreaCdA)
+        let shouldMigrateLegacyPhysicsDefaults: Bool
+        if decodedCalibrationVersion < Self.currentPhysicsCalibrationVersion {
+            if let decodedRollingResistance, let decodedDragArea {
+                shouldMigrateLegacyPhysicsDefaults = decodedBikeType.matchesLegacyDefaults(
+                    rollingResistance: decodedRollingResistance,
+                    dragArea: decodedDragArea
+                )
+            } else {
+                shouldMigrateLegacyPhysicsDefaults = true
+            }
+        } else {
+            shouldMigrateLegacyPhysicsDefaults = false
+        }
+
+        if shouldMigrateLegacyPhysicsDefaults {
+            self.rollingResistanceCoefficient = decodedBikeType.defaultRollingResistance
+            self.dragAreaCdA = decodedBikeType.defaultDragArea
+        } else {
+            self.rollingResistanceCoefficient = decodedRollingResistance ?? decodedBikeType.defaultRollingResistance
+            self.dragAreaCdA = decodedDragArea ?? decodedBikeType.defaultDragArea
+        }
+        self.physicsCalibrationVersion = max(decodedCalibrationVersion, Self.currentPhysicsCalibrationVersion)
+        self.maxHeartRate = try container.decodeIfPresent(Int.self, forKey: .maxHeartRate) ?? defaults.maxHeartRate
+        let decodedObservedLowestActiveHR = try container.decodeIfPresent(Int.self, forKey: .observedLowestActiveHeartRate)
+        let decodedObservedPeakHR = try container.decodeIfPresent(Int.self, forKey: .observedPeakHeartRate)
+        let decodedIsMaxLocked = try container.decodeIfPresent(Bool.self, forKey: .isMaxHeartRateLockedManually) ?? false
+        let decodedIsRestLocked = try container.decodeIfPresent(Bool.self, forKey: .isRestingHeartRateLockedManually) ?? false
+        self.observedLowestActiveHeartRate = decodedObservedLowestActiveHR
+        self.observedPeakHeartRate = decodedObservedPeakHR
+        self.isMaxHeartRateLockedManually = decodedIsMaxLocked
+        self.isRestingHeartRateLockedManually = decodedIsRestLocked
+
+        let rawRestingHR = try container.decodeIfPresent(Int.self, forKey: .restingHeartRate) ?? defaults.restingHeartRate
+        // 解码迁移护栏：旧缓存若被白天异常读数污染（如 103 bpm > 85）或低于生理下限（< 38），自动无感清洗回 65 bpm
+        let sanitizedRestingHR: Int
+        if rawRestingHR > HeartRateBaselineCalibrator.maxValidRestingHeartRate
+            || rawRestingHR < HeartRateBaselineCalibrator.minValidRestingHeartRate {
+            sanitizedRestingHR = HeartRateBaselineCalibrator.fallbackRestingHeartRate
+        } else {
+            sanitizedRestingHR = rawRestingHR
+        }
+        if !decodedIsRestLocked, let lowestActive = decodedObservedLowestActiveHR {
+            let ceiling = HeartRateBaselineCalibrator.restingHeartRateCeiling(
+                observedLowestActiveHeartRate: lowestActive
+            )
+            self.restingHeartRate = min(sanitizedRestingHR, ceiling)
+        } else {
+            self.restingHeartRate = sanitizedRestingHR
+        }
+        self.isScreenLockEnabled = try container.decodeIfPresent(Bool.self, forKey: .isScreenLockEnabled) ?? defaults.isScreenLockEnabled
+        self.isAutoPauseEnabled = try container.decodeIfPresent(Bool.self, forKey: .isAutoPauseEnabled) ?? defaults.isAutoPauseEnabled
+        self.autoPauseSpeedThresholdKmh = try container.decodeIfPresent(Double.self, forKey: .autoPauseSpeedThresholdKmh)
+            ?? defaults.autoPauseSpeedThresholdKmh
+        self.autoResumeSpeedThresholdKmh = try container.decodeIfPresent(Double.self, forKey: .autoResumeSpeedThresholdKmh)
+            ?? defaults.autoResumeSpeedThresholdKmh
+        self.autoPauseDelaySeconds = try container.decodeIfPresent(TimeInterval.self, forKey: .autoPauseDelaySeconds)
+            ?? defaults.autoPauseDelaySeconds
+        self.autoResumeDistanceMeters = try container.decodeIfPresent(Double.self, forKey: .autoResumeDistanceMeters)
+            ?? defaults.autoResumeDistanceMeters
+
+        if let decodedMode = try container.decodeIfPresent(AudioCueMode.self, forKey: .audioCueMode) {
+            self.audioCueMode = decodedMode
+        } else if let legacyVoiceEnabled = try container.decodeIfPresent(Bool.self, forKey: .isVoiceAnnouncementEnabled) {
+            self.audioCueMode = legacyVoiceEnabled ? .soundEffect : .off
+        } else {
+            self.audioCueMode = defaults.audioCueMode
+        }
+
+        let decodedURL = try container.decodeIfPresent(String.self, forKey: .serverBaseURL)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let decodedKey = try container.decodeIfPresent(String.self, forKey: .serverAPIKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hadLegacyEmptyServer = (decodedURL ?? "").isEmpty && (decodedKey ?? "").isEmpty
+
+        if let decodedURL, !decodedURL.isEmpty {
+            self.serverBaseURL = decodedURL
+        } else {
+            self.serverBaseURL = BuiltInServerConfig.baseURL
+        }
+
+        if let decodedKey, !decodedKey.isEmpty {
+            self.serverAPIKey = decodedKey
+        } else {
+            self.serverAPIKey = BuiltInServerConfig.apiKey
+        }
+
+        if let decodedAutoSync = try container.decodeIfPresent(Bool.self, forKey: .enableAutoSync) {
+            self.enableAutoSync = hadLegacyEmptyServer ? BuiltInServerConfig.defaultEnableAutoSync : decodedAutoSync
+        } else {
+            self.enableAutoSync = defaults.enableAutoSync
+        }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(riderWeightKg, forKey: .riderWeightKg)
+        try container.encode(hasCustomRiderWeight, forKey: .hasCustomRiderWeight)
+        try container.encode(bikeWeightKg, forKey: .bikeWeightKg)
+        try container.encode(bikeType, forKey: .bikeType)
+        try container.encode(rollingResistanceCoefficient, forKey: .rollingResistanceCoefficient)
+        try container.encode(dragAreaCdA, forKey: .dragAreaCdA)
+        try container.encode(maxHeartRate, forKey: .maxHeartRate)
+        try container.encode(restingHeartRate, forKey: .restingHeartRate)
+        try container.encodeIfPresent(observedLowestActiveHeartRate, forKey: .observedLowestActiveHeartRate)
+        try container.encodeIfPresent(observedPeakHeartRate, forKey: .observedPeakHeartRate)
+        try container.encode(isMaxHeartRateLockedManually, forKey: .isMaxHeartRateLockedManually)
+        try container.encode(isRestingHeartRateLockedManually, forKey: .isRestingHeartRateLockedManually)
+        try container.encode(isScreenLockEnabled, forKey: .isScreenLockEnabled)
+        try container.encode(isAutoPauseEnabled, forKey: .isAutoPauseEnabled)
+        try container.encode(autoPauseSpeedThresholdKmh, forKey: .autoPauseSpeedThresholdKmh)
+        try container.encode(autoResumeSpeedThresholdKmh, forKey: .autoResumeSpeedThresholdKmh)
+        try container.encode(autoPauseDelaySeconds, forKey: .autoPauseDelaySeconds)
+        try container.encode(autoResumeDistanceMeters, forKey: .autoResumeDistanceMeters)
+        try container.encode(audioCueMode, forKey: .audioCueMode)
+        try container.encode(serverBaseURL, forKey: .serverBaseURL)
+        try container.encode(serverAPIKey, forKey: .serverAPIKey)
+        try container.encode(enableAutoSync, forKey: .enableAutoSync)
+        try container.encode(physicsCalibrationVersion, forKey: .physicsCalibrationVersion)
+    }
+
+    /// 是否已配置有效的云端同步服务器地址。
+    var hasConfiguredServer: Bool {
+        resolvedServerBaseURL != nil
+    }
+
+    /// 规范化解析后的云端同步服务器基础 URL。
+    var resolvedServerBaseURL: URL? {
+        let trimmed = serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let candidate = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard var components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        if components.path == "/" {
+            components.path = ""
+        } else if components.path.hasSuffix("/") {
+            components.path.removeLast()
+        }
+        return components.url
+    }
+
+    /// 人车总质量（kg）。
+    var totalMassKg: Double {
+        max(1.0, riderWeightKg + bikeWeightKg)
+    }
+
+    /// 自动暂停速度阈值（m/s）。
+    var autoPauseSpeedMetersPerSecond: Double {
+        max(0, autoPauseSpeedThresholdKmh / 3.6)
+    }
+
+    /// 自动恢复速度阈值（m/s）。
+    var autoResumeSpeedMetersPerSecond: Double {
+        max(autoPauseSpeedMetersPerSecond, autoResumeSpeedThresholdKmh / 3.6)
+    }
+
+    /// 切换车型时后台静默匹配对应滚阻与风阻参数。
+    mutating func applyBikeTypeDefaults(_ type: BikeType) {
+        bikeType = type
+        rollingResistanceCoefficient = type.defaultRollingResistance
+        dragAreaCdA = type.defaultDragArea
+    }
+
+    /// 计算基于 Karvonen 储备心率法（60%/70%/80%/90% HRR）的 Z2~Z5 起始整点心率边界（bpm）。
+    func heartRateZoneBoundaries() -> (z2Lower: Int, z3Lower: Int, z4Lower: Int, z5Lower: Int) {
+        let maxHR = max(100, maxHeartRate)
+        let restHR = min(max(30, restingHeartRate), maxHR - 1)
+        let hrr = Double(max(1, maxHR - restHR))
+        let rest = Double(restHR)
+
+        let z2Lower = Int((rest + 0.60 * hrr).rounded())
+        let z3Lower = max(z2Lower + 1, Int((rest + 0.70 * hrr).rounded()))
+        let z4Lower = max(z3Lower + 1, Int((rest + 0.80 * hrr).rounded()))
+        let z5Lower = max(z4Lower + 1, Int((rest + 0.90 * hrr).rounded()))
+        return (z2Lower, z3Lower, z4Lower, z5Lower)
+    }
+
+    /// 根据当前最大心率与静息心率，按 Karvonen 储备心率法（HRR）计算指定心率所属区间。
+    func heartRateZone(for heartRate: Int) -> HeartRateZone {
+        let maxHR = max(100, maxHeartRate)
+        let restHR = min(max(30, restingHeartRate), maxHR - 1)
+        let hrr = Double(max(1, maxHR - restHR))
+        let hr = Double(heartRate)
+        let rest = Double(restHR)
+
+        switch hr {
+        case ..<(rest + 0.60 * hrr):
+            return .z1
+        case (rest + 0.60 * hrr)..<(rest + 0.70 * hrr):
+            return .z2
+        case (rest + 0.70 * hrr)..<(rest + 0.80 * hrr):
+            return .z3
+        case (rest + 0.80 * hrr)..<(rest + 0.90 * hrr):
+            return .z4
+        default:
+            return .z5
+        }
+    }
+}

@@ -1,0 +1,2169 @@
+//
+//  RideAnalyticsProcessor.swift
+//  VeloPro
+//
+//  纯逻辑骑行数据分析引擎：
+//  - ChartDownsampler：保留首尾与局部极值的 Min-Max 分桶降采样器
+//  - ChartElevationScale：海拔剖面与主指标曲线双层归一化映射器
+//  - RideSplitCalculator：基于累计距离的每公里分段统计器（支持末段非整公里与边界线性插值）
+//  - HeartRateZoneAnalyzer：Z1~Z5 心率区间时长与占比归一化计算器
+//
+
+import CoreLocation
+import Foundation
+
+// MARK: - 分析图表指标枚举
+
+/// 骑行详情页独立实心面积图与分析图表支持的指标类型。
+nonisolated enum RideChartMetric: String, CaseIterable, Identifiable, Sendable, Hashable {
+    case speed
+    case heartRate
+    case power
+    case grade
+    case altitude
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .speed: "速度"
+        case .heartRate: "心率"
+        case .power: "功率"
+        case .grade: "坡度"
+        case .altitude: "海拔"
+        }
+    }
+
+    var unit: String {
+        switch self {
+        case .speed: "km/h"
+        case .heartRate: "bpm"
+        case .power: "W"
+        case .grade: "%"
+        case .altitude: "m"
+        }
+    }
+
+    /// 从轨迹点提取当前指标的展示数值（单位与 `unit` 一致）。
+    func value(from point: TrackPoint) -> Double? {
+        switch self {
+        case .speed:
+            let kmh = point.speed * 3.6
+            return kmh.isFinite ? max(0, kmh) : 0
+        case .heartRate:
+            return point.heartRate.map(Double.init)
+        case .power:
+            return point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
+        case .grade:
+            return point.grade.isFinite ? point.grade : 0
+        case .altitude:
+            return point.altitude.isFinite ? point.altitude : nil
+        }
+    }
+}
+
+// MARK: - Min-Max 局部极值降采样器
+
+/// 面向 Swift Charts 120Hz 交互滑动的高性能轨迹降采样器。
+/// 将数万级原始轨迹点压缩至约 240~300 点，严格保留首尾点、单调顺序以及各分桶内的局部极大/极小值。
+nonisolated enum ChartDownsampler: Sendable {
+    static let defaultMaxPoints: Int = 260
+
+    /// 按自定义指标提取器对轨迹点进行 Min-Max 分桶降采样。
+    /// - Parameters:
+    ///   - points: 原始轨迹切片数组。
+    ///   - maxPoints: 目标最大输出点数（默认 260）。
+    ///   - value: 局部极值判定指标提取器；若某分桶内全部返回 `nil`，回退至海拔极值以保持海拔剖面连续。
+    /// - Returns: 点数不超过 `maxPoints` 且保留首尾与局部极值的有序子集。
+    static func downsample(
+        _ points: [TrackPoint],
+        maxPoints: Int = defaultMaxPoints,
+        value: (TrackPoint) -> Double? = { $0.speed }
+    ) -> [TrackPoint] {
+        guard !points.isEmpty, maxPoints > 0 else {
+            return []
+        }
+        if maxPoints == 1 {
+            return [points[0]]
+        }
+        if points.count <= maxPoints {
+            return points
+        }
+
+        let lastIndex = points.count - 1
+        let interiorBudget = maxPoints - 2
+        if interiorBudget <= 0 {
+            return [points[0], points[lastIndex]]
+        }
+
+        if interiorBudget == 1 {
+            return [points[0], points[points.count / 2], points[lastIndex]]
+        }
+
+        let interiorCount = points.count - 2
+        let bucketCount = max(1, interiorBudget / 2)
+
+        var result: [TrackPoint] = []
+        result.reserveCapacity(maxPoints)
+        result.append(points[0])
+
+        for bucket in 0..<bucketCount {
+            let start = 1 + (bucket * interiorCount) / bucketCount
+            let end = min(lastIndex, 1 + ((bucket + 1) * interiorCount) / bucketCount)
+            guard start < end else { continue }
+
+            var minIndex: Int?
+            var maxIndex: Int?
+            var minVal = Double.infinity
+            var maxVal = -Double.infinity
+
+            for idx in start..<end {
+                if let candidate = value(points[idx]), candidate.isFinite {
+                    if candidate < minVal {
+                        minVal = candidate
+                        minIndex = idx
+                    }
+                    if candidate > maxVal {
+                        maxVal = candidate
+                        maxIndex = idx
+                    }
+                }
+            }
+
+            // 当该分桶内主指标全缺失（例如心率断流）时，回退至海拔局部极值以维持背景剖面形状
+            if minIndex == nil || maxIndex == nil {
+                var altMinIdx = start
+                var altMaxIdx = start
+                var altMin = points[start].altitude
+                var altMax = points[start].altitude
+                for idx in (start + 1)..<end {
+                    let alt = points[idx].altitude
+                    if alt.isFinite {
+                        if alt < altMin {
+                            altMin = alt
+                            altMinIdx = idx
+                        }
+                        if alt > altMax {
+                            altMax = alt
+                            altMaxIdx = idx
+                        }
+                    }
+                }
+                minIndex = altMinIdx
+                maxIndex = altMaxIdx
+            }
+
+            if let lo = minIndex, let hi = maxIndex {
+                if lo == hi {
+                    result.append(points[lo])
+                } else if lo < hi {
+                    result.append(points[lo])
+                    result.append(points[hi])
+                } else {
+                    result.append(points[hi])
+                    result.append(points[lo])
+                }
+            }
+        }
+
+        result.append(points[lastIndex])
+        return result
+    }
+
+    /// 按图表指标枚举执行降采样。
+    static func downsample(
+        _ points: [TrackPoint],
+        metric: RideChartMetric,
+        maxPoints: Int = defaultMaxPoints
+    ) -> [TrackPoint] {
+        downsample(points, maxPoints: maxPoints) { metric.value(from: $0) }
+    }
+
+    /// 按累计距离（km）查找最邻近的轨迹点，用于图表手势滑动与地图游标实时联动。
+    static func nearestPoint(
+        in points: [TrackPoint],
+        toDistanceKm targetKm: Double
+    ) -> TrackPoint? {
+        guard !points.isEmpty else { return nil }
+        guard targetKm.isFinite else { return points.first }
+        if points.count == 1 { return points[0] }
+
+        let targetMeters = max(0, targetKm * 1000.0)
+        if targetMeters <= points[0].distanceFromStart {
+            return points[0]
+        }
+        if targetMeters >= points[points.count - 1].distanceFromStart {
+            return points[points.count - 1]
+        }
+
+        // 二分查找首个 distanceFromStart >= targetMeters 的位置
+        var low = 0
+        var high = points.count - 1
+        while low < high {
+            let mid = low + (high - low) / 2
+            if points[mid].distanceFromStart < targetMeters {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        let upper = points[low]
+        guard low > 0 else { return upper }
+        let lower = points[low - 1]
+
+        let diffLower = abs(targetMeters - lower.distanceFromStart)
+        let diffUpper = abs(upper.distanceFromStart - targetMeters)
+        return diffLower <= diffUpper ? lower : upper
+    }
+
+    /// 为地图折线渲染生成轻量抽稀后的坐标数组（始终保留首尾点）。
+    static func downsampleCoordinates(
+        _ points: [TrackPoint],
+        maxPoints: Int = 2_400
+    ) -> [CLLocationCoordinate2D] {
+        guard points.count >= 2, maxPoints >= 2 else {
+            return points.map(\.coordinate)
+        }
+        if points.count <= maxPoints {
+            return points.map(\.coordinate)
+        }
+
+        let step = max(1, points.count / maxPoints)
+        var coords: [CLLocationCoordinate2D] = []
+        coords.reserveCapacity(maxPoints + 2)
+        var index = 0
+        while index < points.count {
+            coords.append(points[index].coordinate)
+            index += step
+        }
+        if let last = points.last {
+            let lastCoord = last.coordinate
+            if coords.last?.latitude != lastCoord.latitude || coords.last?.longitude != lastCoord.longitude {
+                coords.append(lastCoord)
+            }
+        }
+        return coords
+    }
+}
+
+// MARK: - 海拔剖面双轴归一化映射
+
+/// 将底层海拔剖面平滑映射至主曲线 Y 轴坐标空间，确保背景地形山影清晰且不遮挡主曲线。
+nonisolated struct ChartElevationScale: Sendable, Equatable {
+    let metricDomain: ClosedRange<Double>
+    let altitudeRange: ClosedRange<Double>
+    let elevationBandRatio: Double
+
+    /// 当前轨迹点海拔极差是否 >= 1 m（决定是否绘制背景海拔山影）。
+    var hasMeaningfulElevation: Bool {
+        let span = altitudeRange.upperBound - altitudeRange.lowerBound
+        return span.isFinite && span >= 1.0
+    }
+
+    init(
+        points: [TrackPoint],
+        metric: RideChartMetric,
+        elevationBandRatio: Double = 0.52
+    ) {
+        self.elevationBandRatio = min(max(elevationBandRatio, 0.2), 0.95)
+
+        let altitudes = points.map(\.altitude).filter(\.isFinite)
+        if let minAlt = altitudes.min(), let maxAlt = altitudes.max() {
+            self.altitudeRange = minAlt...maxAlt
+        } else {
+            self.altitudeRange = 0...100
+        }
+
+        let metricValues = points.compactMap { metric.value(from: $0) }.filter(\.isFinite)
+        self.metricDomain = Self.computeMetricDomain(values: metricValues, metric: metric)
+    }
+
+    /// 将真实海拔（m）映射至主曲线 Y 轴坐标空间，用于底层灰阶 `AreaMark` 渲染。
+    func mappedAltitude(_ altitude: Double) -> Double {
+        let safeAlt = altitude.isFinite ? altitude : altitudeRange.lowerBound
+        let domainSpan = max(1e-6, metricDomain.upperBound - metricDomain.lowerBound)
+        let altSpan = altitudeRange.upperBound - altitudeRange.lowerBound
+
+        guard altSpan > 0.5 else {
+            return metricDomain.lowerBound + domainSpan * 0.16
+        }
+
+        let normalized = min(max((safeAlt - altitudeRange.lowerBound) / altSpan, 0), 1)
+        let baselineRatio = 0.08
+        let usableRatio = max(0.1, elevationBandRatio - baselineRatio)
+        return metricDomain.lowerBound + domainSpan * (baselineRatio + normalized * usableRatio)
+    }
+
+    private static func computeMetricDomain(
+        values: [Double],
+        metric: RideChartMetric
+    ) -> ClosedRange<Double> {
+        guard let minVal = values.min(),
+              let maxVal = values.max(),
+              minVal.isFinite,
+              maxVal.isFinite else {
+            switch metric {
+            case .speed: return 0...40
+            case .heartRate: return 60...190
+            case .power: return 0...300
+            case .grade: return -10...10
+            case .altitude: return 0...20
+            }
+        }
+
+        let span = max(0, maxVal - minVal)
+
+        switch metric {
+        case .speed:
+            let lower: Double = minVal >= 0 ? 0.0 : (minVal - 2.0).rounded(.down)
+            let upperPad = max(span * 0.25, 6.0)
+            let upper = max(maxVal + 2.0, max(lower + 10.0, (maxVal + upperPad).rounded(.up)))
+            return lower...upper
+
+        case .power:
+            let lower: Double = minVal >= 0 ? 0.0 : (minVal - 20.0).rounded(.down)
+            let upperPad = max(span * 0.20, 30.0)
+            let upper = max(maxVal + 20.0, max(lower + 50.0, (maxVal + upperPad).rounded(.up)))
+            return lower...upper
+
+        case .heartRate:
+            let lowerPad = max(span * 0.14, 10.0)
+            let upperPad = max(span * 0.16, 12.0)
+            let rawLower = max(0.0, (minVal - lowerPad).rounded(.down))
+            let lower = minVal > 0 ? min(minVal - 1.0, rawLower) : rawLower
+            let upper = max(maxVal + 8.0, max(lower + 20.0, (maxVal + upperPad).rounded(.up)))
+            return lower...upper
+
+        case .altitude:
+            let lowerPad = max(span * 0.10, 1.0)
+            let upperPad = span < 30.0 ? max(span * 0.45, 10.0) : max(span * 0.28, 12.0)
+            let lower = min(minVal - 0.5, (minVal - lowerPad).rounded(.down))
+            let upper = max(maxVal + 2.5, (maxVal + upperPad).rounded(.up))
+            return lower...upper
+
+        case .grade:
+            let padding = max(span * 0.15, 1.5)
+            let lower = min(minVal, (minVal - padding).rounded(.down))
+            let upper = max(maxVal, max(lower + 3.0, (maxVal + padding).rounded(.up)))
+            return lower...upper
+        }
+    }
+}
+
+// MARK: - 坐标轴刻度计算（纯逻辑）
+
+/// 生成干净均匀的 X 轴距离刻度与 Y 轴数值刻度，确保底角单位标签不与刻度重叠。
+nonisolated enum ChartAxisTicks: Sendable {
+    /// 计算 X 轴公里刻度步长与内部标注刻度（不含 `0.0 km` 以避让左下角单位标签）。
+    static func distanceTicks(maxDistanceKm: Double) -> (step: Double, labeledTicks: [Double]) {
+        guard maxDistanceKm.isFinite, maxDistanceKm > 0.05 else {
+            return (0.1, [])
+        }
+
+        let targetCount = 4.0
+        let rawStep = maxDistanceKm / targetCount
+        let step = niceStep(for: rawStep)
+
+        var ticks: [Double] = []
+        let rightMargin = maxDistanceKm * 0.96
+        var current = step
+        while current < rightMargin {
+            ticks.append((current * 1000.0).rounded() / 1000.0)
+            current += step
+            if ticks.count >= 8 { break }
+        }
+        return (step, ticks)
+    }
+
+    /// 格式化 X 轴公里标签（例如 `0.5 km`、`1.0 km`、`5 km`）。
+    static func formatDistanceTick(_ km: Double, step: Double) -> String {
+        if step < 1.0 {
+            return String(format: "%.1f km", km)
+        }
+        return "\(Int(km.rounded())) km"
+    }
+
+    /// 计算严格位于 `domain` 内部的 Y 轴可读数值刻度（避让底角单位标签与顶边线）。
+    static func yAxisTicks(
+        domain: ClosedRange<Double>,
+        desiredCount: Int = 4
+    ) -> [Double] {
+        let span = domain.upperBound - domain.lowerBound
+        guard span.isFinite, span > 1e-6 else { return [] }
+
+        let targetCount = max(2, desiredCount)
+        let step = niceStep(for: span / Double(targetCount))
+
+        let minBound = domain.lowerBound + span * 0.08
+        let maxBound = domain.upperBound - span * 0.04
+
+        let firstMultiple = ceil(minBound / step) * step
+        var ticks: [Double] = []
+        var current = firstMultiple
+        while current <= maxBound + 1e-9 {
+            let rounded = (current * 1000.0).rounded() / 1000.0
+            if rounded >= minBound - 1e-9 && rounded <= maxBound + 1e-9 {
+                ticks.append(rounded)
+            }
+            current += step
+            if ticks.count >= 10 { break }
+        }
+        return ticks
+    }
+
+    private static func niceStep(for rawStep: Double) -> Double {
+        guard rawStep.isFinite, rawStep > 0 else { return 1.0 }
+        let exponent = floor(log10(rawStep))
+        let magnitude = pow(10.0, exponent)
+        let fraction = rawStep / magnitude
+
+        let niceFraction: Double
+        if fraction <= 1.5 {
+            niceFraction = 1.0
+        } else if fraction <= 3.0 {
+            niceFraction = 2.0
+        } else if fraction <= 7.0 {
+            niceFraction = 5.0
+        } else {
+            niceFraction = 10.0
+        }
+        return niceFraction * magnitude
+    }
+}
+
+// MARK: - 每公里分段计算器
+
+/// 单段公里拆分统计结果。
+nonisolated struct RideSplit: Identifiable, Equatable, Sendable {
+    /// 分段序号（从 1 开始）。
+    let index: Int
+    /// 本段实际覆盖水平距离（米；整公里为 1000，末段余量可小于 1000）。
+    let distanceMeters: Double
+    /// 本段耗时（秒）。
+    let duration: TimeInterval
+    /// 本段平均速度（m/s）。
+    let averageSpeed: Double
+    /// 本段平均心率（bpm，无心率数据时为 nil）。
+    let averageHeartRate: Int?
+    /// 本段平均估算功率（W，无有效数据时为 nil）。
+    let averagePower: Double?
+    /// 本段净海拔变化（米，终点海拔 - 起点海拔）。
+    let elevationDelta: Double
+    /// 是否为末段不足标准分段长度的余量段。
+    let isPartial: Bool
+
+    var id: Int { index }
+}
+
+/// 每公里分段纯逻辑计算器。
+/// 通过边界线性插值精确切分 `1.0 km`（或自定义间距）与末段余量段，并剔除 `dt > 10s` 暂停间隙与 `< 0.7 m/s` 红灯静止时长，
+/// 使分段移动耗时、分段均速与整体移动均速严格自洽，同时保持总距离与净爬升守恒。
+nonisolated enum RideSplitCalculator: Sendable {
+    static let defaultSplitDistanceMeters: Double = 1_000.0
+    /// 相邻采样点间隔超过 10 秒视为暂停/停顿间隙（与 `HealthKitWorkoutImportConverter.pauseGapThresholdSeconds` 保持一致）。
+    static let pauseGapThresholdSeconds: TimeInterval = 10.0
+    /// 区间速度低于 0.7 m/s（约 2.5 km/h）判定为红灯/停车静止段，不计入分段移动时长与均速分母。
+    static let movingSpeedThresholdMetersPerSecond: Double = 0.7
+    private static let distanceEpsilon: Double = 1e-3
+
+    static func calculateSplits(
+        from points: [TrackPoint],
+        splitDistanceMeters: Double = defaultSplitDistanceMeters
+    ) -> [RideSplit] {
+        guard points.count >= 2, splitDistanceMeters > distanceEpsilon else {
+            return []
+        }
+
+        // 计算轨迹中位采样步长：常规连续记录（中位步长 <= 10s）严格剔除 dt > 10s 的暂停断档；
+        // 极度抽稀的稀疏轨迹（中位步长 > 10s）仅按速度阈值剔除红灯/停车静止段。
+        var positiveDts: [TimeInterval] = []
+        positiveDts.reserveCapacity(points.count - 1)
+        for idx in 1..<points.count {
+            let dt = points[idx].timestamp.timeIntervalSince(points[idx - 1].timestamp)
+            if dt.isFinite && dt > 0 {
+                positiveDts.append(dt)
+            }
+        }
+        positiveDts.sort()
+        let medianPositiveDt: TimeInterval? = positiveDts.isEmpty
+            ? nil
+            : positiveDts[positiveDts.count / 2]
+        let effectiveGapThreshold: TimeInterval = {
+            if let median = medianPositiveDt, median > pauseGapThresholdSeconds {
+                return .infinity
+            }
+            return pauseGapThresholdSeconds
+        }()
+
+        let baseDistance = points[0].distanceFromStart
+        var splits: [RideSplit] = []
+
+        var splitIndex = 1
+        var nextBoundary = splitDistanceMeters
+
+        // 当前分段累计器
+        var splitStartAltitude = points[0].altitude
+        var splitEndAltitude = points[0].altitude
+        var splitDistance: Double = 0
+        var splitDuration: TimeInterval = 0
+
+        var hrWeightedSum: Double = 0
+        var hrDuration: TimeInterval = 0
+        var hrFallbackSum: Double = 0
+        var hrFallbackCount: Int = 0
+
+        var powerWeightedSum: Double = 0
+        var powerDuration: TimeInterval = 0
+        var powerFallbackSum: Double = 0
+        var powerFallbackCount: Int = 0
+
+        var speedFallbackSum: Double = 0
+        var speedFallbackCount: Int = 0
+
+        func accumulateInterval(
+            distance: Double,
+            dt: TimeInterval,
+            startAlt: Double,
+            endAlt: Double,
+            startSpeed: Double,
+            endSpeed: Double,
+            startHR: Double?,
+            endHR: Double?,
+            startPower: Double,
+            endPower: Double
+        ) {
+            if splitDistance <= distanceEpsilon && splitDuration <= 0 {
+                splitStartAltitude = startAlt
+            }
+            splitEndAltitude = endAlt
+            splitDistance += max(0, distance)
+
+            let safeDt = max(0, dt)
+            guard safeDt > 0 else { return }
+            splitDuration += safeDt
+
+            let avgSpeed = max(0, (startSpeed + endSpeed) * 0.5)
+            if avgSpeed.isFinite {
+                speedFallbackSum += avgSpeed
+                speedFallbackCount += 1
+            }
+
+            let avgPower = max(0, (startPower + endPower) * 0.5)
+            if avgPower.isFinite {
+                powerWeightedSum += avgPower * safeDt
+                powerDuration += safeDt
+                powerFallbackSum += avgPower
+                powerFallbackCount += 1
+            }
+
+            let intervalHR: Double?
+            switch (startHR, endHR) {
+            case let (a?, b?):
+                intervalHR = (a + b) * 0.5
+            case let (a?, nil):
+                intervalHR = a
+            case let (nil, b?):
+                intervalHR = b
+            case (nil, nil):
+                intervalHR = nil
+            }
+
+            if let hr = intervalHR, hr.isFinite, hr > 0 {
+                hrWeightedSum += hr * safeDt
+                hrDuration += safeDt
+                hrFallbackSum += hr
+                hrFallbackCount += 1
+            }
+        }
+
+        func flushSplit(isPartial: Bool) {
+            guard splitDistance > distanceEpsilon else { return }
+
+            let avgSpeed: Double
+            if splitDuration > 0 {
+                avgSpeed = splitDistance / splitDuration
+            } else if speedFallbackCount > 0 {
+                avgSpeed = speedFallbackSum / Double(speedFallbackCount)
+            } else {
+                avgSpeed = 0
+            }
+
+            let avgHR: Int?
+            if hrDuration > 0 {
+                avgHR = Int((hrWeightedSum / hrDuration).rounded())
+            } else if hrFallbackCount > 0 {
+                avgHR = Int((hrFallbackSum / Double(hrFallbackCount)).rounded())
+            } else {
+                avgHR = nil
+            }
+
+            let avgPower: Double?
+            if powerDuration > 0 {
+                avgPower = powerWeightedSum / powerDuration
+            } else if powerFallbackCount > 0 {
+                avgPower = powerFallbackSum / Double(powerFallbackCount)
+            } else {
+                avgPower = nil
+            }
+
+            let elevationDelta = splitEndAltitude - splitStartAltitude
+
+            splits.append(
+                RideSplit(
+                    index: splitIndex,
+                    distanceMeters: splitDistance,
+                    duration: splitDuration,
+                    averageSpeed: avgSpeed,
+                    averageHeartRate: avgHR,
+                    averagePower: avgPower,
+                    elevationDelta: elevationDelta,
+                    isPartial: isPartial
+                )
+            )
+
+            splitIndex += 1
+            nextBoundary = Double(splitIndex) * splitDistanceMeters
+
+            splitStartAltitude = splitEndAltitude
+            splitDistance = 0
+            splitDuration = 0
+            hrWeightedSum = 0
+            hrDuration = 0
+            hrFallbackSum = 0
+            hrFallbackCount = 0
+            powerWeightedSum = 0
+            powerDuration = 0
+            powerFallbackSum = 0
+            powerFallbackCount = 0
+            speedFallbackSum = 0
+            speedFallbackCount = 0
+        }
+
+        for i in 1..<points.count {
+            let p0 = points[i - 1]
+            let p1 = points[i]
+
+            var curDist = max(0, p0.distanceFromStart - baseDistance)
+            let targetDist = max(curDist, p1.distanceFromStart - baseDistance)
+            let rawDt = max(0, p1.timestamp.timeIntervalSince(p0.timestamp))
+
+            var curAlt = p0.altitude
+            let endAlt = p1.altitude
+
+            var curSpeed = p0.speed.isFinite ? max(0, p0.speed) : 0
+            let endSpeed = p1.speed.isFinite ? max(0, p1.speed) : 0
+
+            var curHR = p0.heartRate.map(Double.init)
+            let endHR = p1.heartRate.map(Double.init)
+
+            var curPower = p0.estimatedPower.isFinite ? max(0, p0.estimatedPower) : 0
+            let endPower = p1.estimatedPower.isFinite ? max(0, p1.estimatedPower) : 0
+
+            let segDist = targetDist - curDist
+            let distanceSpeed = rawDt > 0 ? (segDist / rawDt) : 0
+            // 仅将非暂停间隙（dt <= 10s）且有效移动速度 >= 0.7 m/s 的区间计入分段移动耗时
+            let isMovingInterval = rawDt > 0
+                && rawDt <= effectiveGapThreshold
+                && distanceSpeed >= movingSpeedThresholdMetersPerSecond
+                && endSpeed >= movingSpeedThresholdMetersPerSecond
+            var remainingDt: TimeInterval = isMovingInterval ? rawDt : 0
+
+            if segDist <= distanceEpsilon {
+                // 静止或重复里程点不计入分段移动时长，避免红灯停顿拉低分段均速
+                continue
+            }
+
+            while targetDist + distanceEpsilon >= nextBoundary {
+                let remainingDist = targetDist - curDist
+                let neededDist = max(0, nextBoundary - curDist)
+                let fraction = remainingDist > distanceEpsilon
+                    ? min(1.0, neededDist / remainingDist)
+                    : 1.0
+
+                let subDt = remainingDt * fraction
+                let midAlt = curAlt + (endAlt - curAlt) * fraction
+                let midSpeed = curSpeed + (endSpeed - curSpeed) * fraction
+                let midPower = curPower + (endPower - curPower) * fraction
+                let midHR: Double? = switch (curHR, endHR) {
+                case let (a?, b?): a + (b - a) * fraction
+                case let (a?, nil): a
+                case let (nil, b?): b
+                case (nil, nil): nil
+                }
+
+                accumulateInterval(
+                    distance: neededDist,
+                    dt: subDt,
+                    startAlt: curAlt,
+                    endAlt: midAlt,
+                    startSpeed: curSpeed,
+                    endSpeed: midSpeed,
+                    startHR: curHR,
+                    endHR: midHR,
+                    startPower: curPower,
+                    endPower: midPower
+                )
+
+                flushSplit(isPartial: false)
+
+                curDist = Double(splitIndex - 1) * splitDistanceMeters
+                remainingDt = max(0, remainingDt - subDt)
+                curAlt = midAlt
+                curSpeed = midSpeed
+                curHR = midHR
+                curPower = midPower
+
+                if targetDist - curDist <= distanceEpsilon {
+                    break
+                }
+            }
+
+            let tailDist = targetDist - curDist
+            if tailDist > distanceEpsilon {
+                accumulateInterval(
+                    distance: tailDist,
+                    dt: remainingDt,
+                    startAlt: curAlt,
+                    endAlt: endAlt,
+                    startSpeed: curSpeed,
+                    endSpeed: endSpeed,
+                    startHR: curHR,
+                    endHR: endHR,
+                    startPower: curPower,
+                    endPower: endPower
+                )
+            }
+        }
+
+        if splitDistance > distanceEpsilon {
+            let isPartial = splitDistance < splitDistanceMeters - distanceEpsilon
+            flushSplit(isPartial: isPartial)
+        }
+
+        return splits
+    }
+}
+
+// MARK: - 心率区间分布计算器
+
+/// Z1~Z5 心率区间展示条目。
+nonisolated struct HeartRateZoneEntry: Identifiable, Equatable, Sendable {
+    let zone: HeartRateZone
+    let duration: TimeInterval
+    /// 占全部有效心率区间的百分比（`0...100`）。
+    let percentage: Double
+
+    var id: HeartRateZone { zone }
+}
+
+/// 将 `RideRecord.heartRateZoneSeconds` 转换为有序的 Z1~Z5 区间分布数据。
+nonisolated enum HeartRateZoneAnalyzer: Sendable {
+    static func totalDuration(of rawZoneSeconds: [String: TimeInterval]) -> TimeInterval {
+        let normalized = HeartRateZoneCodec.normalize(rawZoneSeconds)
+        return HeartRateZone.allCases.reduce(0.0) { partial, zone in
+            let value = normalized[zone.rawValue] ?? 0
+            return partial + (value.isFinite ? max(0, value) : 0)
+        }
+    }
+
+    static func buildEntries(
+        from rawZoneSeconds: [String: TimeInterval]
+    ) -> [HeartRateZoneEntry] {
+        let normalized = HeartRateZoneCodec.normalize(rawZoneSeconds)
+        let clamped: [(HeartRateZone, TimeInterval)] = HeartRateZone.allCases.map { zone in
+            let raw = normalized[zone.rawValue] ?? 0
+            let safe = raw.isFinite ? max(0, raw) : 0
+            return (zone, safe)
+        }
+
+        let totalDuration = clamped.reduce(0.0) { $0 + $1.1 }
+
+        return clamped.map { zone, duration in
+            let percentage = totalDuration > 0 ? (duration / totalDuration) * 100.0 : 0.0
+            return HeartRateZoneEntry(
+                zone: zone,
+                duration: duration,
+                percentage: percentage
+            )
+        }
+    }
+
+    /// 当持久化 `heartRateZoneSeconds` 为空时，基于去毛刺后的轨迹点心率与当前 `RideSettings`（Tanaka + Karvonen HRR）现场重算 Z1~Z5 区间。
+    static func calculateZoneSeconds(
+        from trackPoints: [TrackPoint],
+        settings: RideSettings
+    ) -> [String: TimeInterval] {
+        let rawHRPoints = trackPoints
+            .compactMap { point -> (timestamp: Date, bpm: Double)? in
+                guard let hr = point.heartRate, (25...250).contains(hr) else { return nil }
+                return (point.timestamp, Double(hr))
+            }
+            .sorted { $0.timestamp < $1.timestamp }
+
+        guard !rawHRPoints.isEmpty else {
+            return HeartRateZone.zeroRawDistribution
+        }
+
+        let despikedHRPoints = HeartRateMetricsProcessor.despikeSamples(rawHRPoints)
+
+        var processor = HeartRateMetricsProcessor(
+            settings: settings,
+            signalTimeoutSeconds: 45.0,
+            maxAccumulationIntervalSeconds: 120.0
+        )
+        for item in despikedHRPoints {
+            processor.process(heartRate: Int(item.bpm.rounded()), at: item.timestamp)
+        }
+        let endDate = trackPoints.map(\.timestamp).max() ?? despikedHRPoints[despikedHRPoints.count - 1].timestamp
+        let snapshot = processor.finalize(at: endDate)
+
+        if snapshot.effectiveDuration > 0 {
+            return snapshot.rawZoneSeconds
+        }
+
+        // 极端兜底：仅有一个孤立心率点且位于结束时刻（dt == 0）
+        var fallback = HeartRateZone.zeroRawDistribution
+        for item in despikedHRPoints {
+            let zone = settings.heartRateZone(for: Int(item.bpm.rounded()))
+            fallback[zone.rawValue, default: 0] += 1.0
+        }
+        return fallback
+    }
+
+    /// 优先使用持久化心率区间；若总时长为 0、持久化结果完全坍缩于单一 Z1 区间但轨迹心率在当前设置下包含有效中高强度（Z2~Z5 >= 5 秒），
+    /// 或持久化结果出现高于去毛刺最大心率对应区间的孤立毛刺污染时，使用当前 `RideSettings` 现场重算 Z1~Z5 分布。
+    static func resolveZoneSeconds(
+        persisted: [String: TimeInterval],
+        trackPoints: [TrackPoint],
+        settings: RideSettings
+    ) -> [String: TimeInterval] {
+        let normalizedPersisted = HeartRateZoneCodec.normalize(persisted)
+        let persistedTotal = totalDuration(of: normalizedPersisted)
+        let rawHRPoints = trackPoints.compactMap { point -> (timestamp: Date, bpm: Double)? in
+            guard let hr = point.heartRate, (25...250).contains(hr) else { return nil }
+            return (point.timestamp, Double(hr))
+        }
+        let hasTrackHeartRate = !rawHRPoints.isEmpty
+
+        if persistedTotal > 0 {
+            if hasTrackHeartRate {
+                let persistedHigherZones = (normalizedPersisted[HeartRateZone.z2.rawValue] ?? 0)
+                    + (normalizedPersisted[HeartRateZone.z3.rawValue] ?? 0)
+                    + (normalizedPersisted[HeartRateZone.z4.rawValue] ?? 0)
+                    + (normalizedPersisted[HeartRateZone.z5.rawValue] ?? 0)
+                if persistedHigherZones <= 1e-3 {
+                    let recomputed = calculateZoneSeconds(from: trackPoints, settings: settings)
+                    let recomputedHigherZones = (recomputed[HeartRateZone.z2.rawValue] ?? 0)
+                        + (recomputed[HeartRateZone.z3.rawValue] ?? 0)
+                        + (recomputed[HeartRateZone.z4.rawValue] ?? 0)
+                        + (recomputed[HeartRateZone.z5.rawValue] ?? 0)
+                    if recomputedHigherZones >= 5.0 {
+                        return recomputed
+                    }
+                }
+
+                // 若持久化区间在高于清洗后最大心率所属区间的位置存在非零耗时（典型历史光学单点 195 bpm 毛刺污染 Z5），现场重算自洽分布
+                let despikedHRs = HeartRateMetricsProcessor.despikeSamples(
+                    rawHRPoints.sorted { $0.timestamp < $1.timestamp }
+                )
+                if let maxCleanHR = despikedHRs.map({ Int($0.bpm.rounded()) }).max() {
+                    let maxAllowedZoneIndex = HeartRateZone.allCases.firstIndex(of: settings.heartRateZone(for: maxCleanHR)) ?? 0
+                    let hasImpossibleHighZone = HeartRateZone.allCases.enumerated().contains { idx, zone in
+                        idx > maxAllowedZoneIndex && (normalizedPersisted[zone.rawValue] ?? 0) > 1e-3
+                    }
+                    if hasImpossibleHighZone {
+                        return calculateZoneSeconds(from: trackPoints, settings: settings)
+                    }
+                }
+            }
+            return normalizedPersisted
+        }
+
+        if hasTrackHeartRate {
+            return calculateZoneSeconds(from: trackPoints, settings: settings)
+        }
+        return HeartRateZone.zeroRawDistribution
+    }
+}
+
+// MARK: - 速度 / 功率 / 海拔图表序列清洗与平滑构建器
+
+/// 面向距离横轴（`distanceFromStart`）的展示层图表序列清洗与平滑器：
+/// - 剔除红灯/自动暂停边界在相同距离处堆积的 0 km/h 垂刺与重复 X 坐标点，消除 `.monotone` 样条折返与纵向断崖；
+/// - 对速度与功率采用 3 点中值去毛刺 + 距离等宽分桶均值降采样 + 1 轮轻度 3 点平滑（`0.25 / 0.50 / 0.25`），
+///   避免 Min-Max 降采样把 1 Hz GPS 微抖放大成锯齿鲨鱼牙，还原 Strava 级真实顺滑曲线；
+/// - 严格保持原始 `trackPoints` 与汇总指标不变，仅作用于图表展示层。
+nonisolated enum RideChartSeriesBuilder: Sendable {
+    static let defaultSpeedPowerBins: Int = 200
+    private static let duplicateDistanceEpsilonMeters: Double = 0.5
+    private static let pauseGapSeconds: TimeInterval = 5.0
+    private static let stationarySpeedThresholdMps: Double = 0.5
+
+    /// 按指标类型构建严格单调 X 轴、无重复距离粘连、滤除单点假毛刺且忠实保留真实持续峰值的图表轨迹序列。
+    static func prepareSeries(
+        from sanitizedPoints: [TrackPoint],
+        metric: RideChartMetric,
+        maxPoints: Int = ChartDownsampler.defaultMaxPoints
+    ) -> [TrackPoint] {
+        guard sanitizedPoints.count >= 2 else { return sanitizedPoints }
+
+        switch metric {
+        case .speed:
+            return buildSmoothDistanceBinnedSeries(
+                from: sanitizedPoints,
+                metric: .speed,
+                targetBins: min(maxPoints, defaultSpeedPowerBins)
+            )
+        case .power:
+            return buildSmoothDistanceBinnedSeries(
+                from: sanitizedPoints,
+                metric: .power,
+                targetBins: min(maxPoints, defaultSpeedPowerBins)
+            )
+        case .heartRate:
+            let despiked = despikeHeartRatePoints(sanitizedPoints)
+            let deStaircased = HeartRateChartSmoother.deStaircase(despiked)
+            let downsampled = ChartDownsampler.downsample(deStaircased, metric: .heartRate, maxPoints: maxPoints)
+            let deduped = collapseDuplicateDistances(downsampled, preferMovingSpeed: false)
+            return HeartRateChartSmoother.smoothThreePoint(deduped, preserveGlobalPeak: true)
+        case .altitude:
+            let despiked = despikeAltitudePoints(sanitizedPoints)
+            let downsampled = ChartDownsampler.downsample(despiked, metric: .altitude, maxPoints: maxPoints)
+            return collapseDuplicateDistances(
+                downsampled,
+                preferMovingSpeed: false,
+                preserveAltitudeExtrema: true
+            )
+        case .grade:
+            let downsampled = ChartDownsampler.downsample(sanitizedPoints, metric: .grade, maxPoints: maxPoints)
+            return collapseDuplicateDistances(downsampled, preferMovingSpeed: false)
+        }
+    }
+
+    /// 对轨迹点中的光学心率孤立单点跳变执行与统计层同源的清洗，返回清洗后的轨迹点副本。
+    static func despikeHeartRatePoints(_ points: [TrackPoint]) -> [TrackPoint] {
+        let validIndices = points.indices.filter {
+            guard let hr = points[$0].heartRate else { return false }
+            return (25...250).contains(hr)
+        }
+        guard validIndices.count >= 3 else { return points }
+
+        let validSamples: [(timestamp: Date, bpm: Double)] = validIndices.map { idx in
+            (timestamp: points[idx].timestamp, bpm: Double(points[idx].heartRate ?? 0))
+        }
+        let cleanedSamples = HeartRateMetricsProcessor.despikeSamples(validSamples)
+
+        var result = points
+        for (pos, originalIdx) in validIndices.enumerated() {
+            let cleanedHR = Int(cleanedSamples[pos].bpm.rounded())
+            if cleanedHR != result[originalIdx].heartRate {
+                let old = result[originalIdx]
+                result[originalIdx] = TrackPoint(
+                    timestamp: old.timestamp,
+                    latitude: old.latitude,
+                    longitude: old.longitude,
+                    altitude: old.altitude,
+                    horizontalAccuracy: old.horizontalAccuracy,
+                    speed: old.speed,
+                    heartRate: cleanedHR,
+                    estimatedPower: old.estimatedPower,
+                    grade: old.grade,
+                    distanceFromStart: old.distanceFromStart
+                )
+            }
+        }
+        return result
+    }
+
+    /// 对轨迹点中的孤立单点海拔毛刺执行与统计层同源的清洗，返回清洗后的轨迹点副本。
+    static func despikeAltitudePoints(_ points: [TrackPoint]) -> [TrackPoint] {
+        guard points.count >= 3 else { return points }
+        let cleanedAlts = AltitudeGradeProcessor.despikeAltitudes(
+            points.map(\.altitude),
+            distances: points.map(\.distanceFromStart),
+            timestamps: points.map(\.timestamp)
+        )
+        var result = points
+        for idx in points.indices where abs(cleanedAlts[idx] - points[idx].altitude) > 1e-6 {
+            let old = points[idx]
+            result[idx] = TrackPoint(
+                timestamp: old.timestamp,
+                latitude: old.latitude,
+                longitude: old.longitude,
+                altitude: cleanedAlts[idx],
+                horizontalAccuracy: old.horizontalAccuracy,
+                speed: old.speed,
+                heartRate: old.heartRate,
+                estimatedPower: old.estimatedPower,
+                grade: old.grade,
+                distanceFromStart: old.distanceFromStart
+            )
+        }
+        return result
+    }
+
+    /// 合并距离几乎相同（`< 0.5 m`）的停顿粘连点，确保 X 轴距离严格递增。
+    static func collapseDuplicateDistances(
+        _ points: [TrackPoint],
+        preferMovingSpeed: Bool,
+        preserveAltitudeExtrema: Bool = false
+    ) -> [TrackPoint] {
+        guard points.count >= 2 else { return points }
+
+        let globalMinAlt = preserveAltitudeExtrema ? points.map(\.altitude).filter(\.isFinite).min() : nil
+        let globalMaxAlt = preserveAltitudeExtrema ? points.map(\.altitude).filter(\.isFinite).max() : nil
+
+        var collapsed: [TrackPoint] = []
+        collapsed.reserveCapacity(points.count)
+
+        var idx = 0
+        while idx < points.count {
+            let groupStart = idx
+            let anchorDistance = points[idx].distanceFromStart
+            var groupEnd = idx
+            while groupEnd + 1 < points.count,
+                  (points[groupEnd + 1].distanceFromStart - anchorDistance) < duplicateDistanceEpsilonMeters {
+                groupEnd += 1
+            }
+
+            if groupStart == groupEnd {
+                collapsed.append(points[groupStart])
+            } else {
+                let slice = points[groupStart...groupEnd]
+                let representative = mergeCluster(
+                    slice,
+                    preferMovingSpeed: preferMovingSpeed,
+                    globalMinAltitude: globalMinAlt,
+                    globalMaxAltitude: globalMaxAlt
+                )
+                collapsed.append(representative)
+            }
+            idx = groupEnd + 1
+        }
+
+        // 若整段里程几乎为 0 被折叠成单点，保留首尾确保图表具备合法起终点
+        if collapsed.count == 1, let first = points.first, let last = points.last {
+            return [first, last]
+        }
+        return collapsed
+    }
+
+    /// 剔除嵌入在连续骑行路段中的孤立停车/自动暂停前尾点（防止距离横轴速度图出现纵向 0 km/h 针刺）。
+    static func stripEmbeddedStationaryTails(_ points: [TrackPoint]) -> [TrackPoint] {
+        guard points.count >= 3 else { return points }
+
+        let hasActiveMotion = points.contains { $0.speed >= 1.5 }
+        guard hasActiveMotion else { return points }
+
+        var result: [TrackPoint] = []
+        result.reserveCapacity(points.count)
+
+        for idx in points.indices {
+            let pt = points[idx]
+            if idx == 0 || idx == points.count - 1 {
+                result.append(pt)
+                continue
+            }
+
+            let prev = points[idx - 1]
+            let next = points[idx + 1]
+            let isNearZeroSpeed = pt.speed < stationarySpeedThresholdMps
+            let dtToNext = next.timestamp.timeIntervalSince(pt.timestamp)
+            let dtFromPrev = pt.timestamp.timeIntervalSince(prev.timestamp)
+            let isPauseBoundary = dtToNext > pauseGapSeconds || dtFromPrev > pauseGapSeconds
+            let isStuckInPlace = (pt.distanceFromStart - prev.distanceFromStart) < duplicateDistanceEpsilonMeters
+                || (next.distanceFromStart - pt.distanceFromStart) < duplicateDistanceEpsilonMeters
+            let neighborsMoving = prev.speed >= 1.0 || next.speed >= 1.0
+
+            if isNearZeroSpeed && (isPauseBoundary || isStuckInPlace) && neighborsMoving {
+                continue
+            }
+            result.append(pt)
+        }
+
+        return result.count >= 2 ? result : points
+    }
+
+    private static func buildSmoothDistanceBinnedSeries(
+        from sanitizedPoints: [TrackPoint],
+        metric: RideChartMetric,
+        targetBins: Int
+    ) -> [TrackPoint] {
+        let cleaned = stripEmbeddedStationaryTails(sanitizedPoints)
+        let deduped = collapseDuplicateDistances(cleaned, preferMovingSpeed: true)
+        guard deduped.count >= 3 else { return deduped }
+
+        // 1. 与统计层同源的抗毛刺清洗（3 点中值 + 首尾孤立极端跳变保护），先彻底滤除单点假毛刺
+        let despiked = applyDespike(to: deduped, metric: metric)
+
+        // 2. 计算逐点 3 秒持续窗口均值：既彻底抹除 1 Hz 微抖，又严格与 3 秒持续峰值口径对齐
+        let sustained = applyThreeSecondSustainedWindow(to: despiked, metric: metric)
+
+        // 3. 距离等宽分桶降采样（保峰混合策略）：巡航段取分桶均值保持顺滑，真实冲刺/爬坡波峰与全局峰值分桶保留持续峰值，绝不把真实 3 秒峰值过度抹扁
+        let startDist = sustained[0].distanceFromStart
+        let endDist = sustained[sustained.count - 1].distanceFromStart
+        let totalSpan = endDist - startDist
+
+        let binned: [TrackPoint]
+        if totalSpan > 10.0 && sustained.count > targetBins {
+            binned = downsampleByDistanceBins(
+                sustained,
+                metric: metric,
+                startDistance: startDist,
+                endDistance: endDist,
+                binCount: max(20, targetBins)
+            )
+        } else {
+            binned = sustained
+        }
+
+        // 4. 轻度 3 点加权平滑（0.25 / 0.50 / 0.25），但保护全局与显著局部波峰不被二次削平
+        return applyThreePointSmoothing(to: binned, metric: metric)
+    }
+
+    private static func mergeCluster(
+        _ slice: ArraySlice<TrackPoint>,
+        preferMovingSpeed: Bool,
+        globalMinAltitude: Double? = nil,
+        globalMaxAltitude: Double? = nil
+    ) -> TrackPoint {
+        let base = slice.last!
+        let movingPoints = slice.filter { $0.speed >= stationarySpeedThresholdMps }
+        let speedSource = (preferMovingSpeed && !movingPoints.isEmpty) ? movingPoints : Array(slice)
+        let avgSpeed = speedSource.reduce(0.0) { $0 + max(0, $1.speed) } / Double(speedSource.count)
+        let avgPower = speedSource.reduce(0.0) { $0 + max(0, $1.estimatedPower) } / Double(speedSource.count)
+
+        let resolvedAltitude: Double
+        if let globalMax = globalMaxAltitude,
+           slice.contains(where: { abs($0.altitude - globalMax) <= 1e-6 }) {
+            resolvedAltitude = globalMax
+        } else if let globalMin = globalMinAltitude,
+                  slice.contains(where: { abs($0.altitude - globalMin) <= 1e-6 }) {
+            resolvedAltitude = globalMin
+        } else {
+            resolvedAltitude = slice.reduce(0.0) { $0 + $1.altitude } / Double(slice.count)
+        }
+
+        let avgGrade = slice.reduce(0.0) { $0 + $1.grade } / Double(slice.count)
+
+        let validHRs = slice.compactMap(\.heartRate).filter { $0 > 0 }
+        let avgHR: Int? = validHRs.isEmpty
+            ? base.heartRate
+            : Int((Double(validHRs.reduce(0, +)) / Double(validHRs.count)).rounded())
+
+        return TrackPoint(
+            timestamp: base.timestamp,
+            latitude: base.latitude,
+            longitude: base.longitude,
+            altitude: resolvedAltitude,
+            horizontalAccuracy: base.horizontalAccuracy,
+            speed: avgSpeed,
+            heartRate: avgHR,
+            estimatedPower: avgPower,
+            grade: avgGrade,
+            distanceFromStart: base.distanceFromStart
+        )
+    }
+
+    private static func applyDespike(
+        to points: [TrackPoint],
+        metric: RideChartMetric
+    ) -> [TrackPoint] {
+        guard points.count >= 3 else { return points }
+        let timestamps = points.map(\.timestamp)
+        let despikedSpeeds: [Double]? = metric == .speed
+            ? PeakSpeedTracker.despikeSpeedSeries(points.map(\.speed), timestamps: timestamps, gapThresholdSeconds: 15.0)
+            : nil
+        let despikedPowers: [Double]? = metric == .power
+            ? PeakPowerTracker.despikePowerSeries(points.map(\.estimatedPower), timestamps: timestamps, gapThresholdSeconds: 15.0)
+            : nil
+
+        var result = points
+        for idx in points.indices {
+            let old = points[idx]
+            let newSpeed = despikedSpeeds?[idx] ?? old.speed
+            let newPower = despikedPowers?[idx] ?? old.estimatedPower
+            if abs(newSpeed - old.speed) > 1e-6 || abs(newPower - old.estimatedPower) > 1e-6 {
+                result[idx] = TrackPoint(
+                    timestamp: old.timestamp,
+                    latitude: old.latitude,
+                    longitude: old.longitude,
+                    altitude: old.altitude,
+                    horizontalAccuracy: old.horizontalAccuracy,
+                    speed: newSpeed,
+                    heartRate: old.heartRate,
+                    estimatedPower: newPower,
+                    grade: old.grade,
+                    distanceFromStart: old.distanceFromStart
+                )
+            }
+        }
+        return result
+    }
+
+    /// 计算与 3 秒持续峰值同源的逐点 3 秒滑动窗口均值（不跨越 >15s 暂停断档；稀疏采样 dt >= 3s 时保持原清洗值）。
+    private static func applyThreeSecondSustainedWindow(
+        to points: [TrackPoint],
+        metric: RideChartMetric
+    ) -> [TrackPoint] {
+        guard points.count >= 3, metric == .speed || metric == .power else { return points }
+        let windowSeconds: TimeInterval = 3.0
+        let maxGap: TimeInterval = 15.0
+
+        var result = points
+        var windowStart = 0
+
+        for idx in points.indices {
+            if idx > 0 {
+                let stepDt = points[idx].timestamp.timeIntervalSince(points[idx - 1].timestamp)
+                if !stepDt.isFinite || stepDt < 0 || stepDt > maxGap {
+                    windowStart = idx
+                }
+            }
+
+            let currTime = points[idx].timestamp
+            while windowStart < idx,
+                  currTime.timeIntervalSince(points[windowStart].timestamp) >= windowSeconds - 1e-9 {
+                windowStart += 1
+            }
+
+            let windowCount = idx - windowStart + 1
+            guard windowCount >= 2 else { continue }
+
+            var sum = 0.0
+            for j in windowStart...idx {
+                sum += (metric == .speed) ? max(0, points[j].speed) : max(0, points[j].estimatedPower)
+            }
+            let avg = sum / Double(windowCount)
+            let old = points[idx]
+            result[idx] = TrackPoint(
+                timestamp: old.timestamp,
+                latitude: old.latitude,
+                longitude: old.longitude,
+                altitude: old.altitude,
+                horizontalAccuracy: old.horizontalAccuracy,
+                speed: metric == .speed ? avg : old.speed,
+                heartRate: old.heartRate,
+                estimatedPower: metric == .power ? avg : old.estimatedPower,
+                grade: old.grade,
+                distanceFromStart: old.distanceFromStart
+            )
+        }
+        return result
+    }
+
+    private static func downsampleByDistanceBins(
+        _ points: [TrackPoint],
+        metric: RideChartMetric,
+        startDistance: Double,
+        endDistance: Double,
+        binCount: Int
+    ) -> [TrackPoint] {
+        let span = max(1e-3, endDistance - startDistance)
+        let interiorBins = max(2, binCount - 2)
+        let binWidth = span / Double(interiorBins)
+
+        let globalPeakValue: Double = points.reduce(0.0) { partial, pt in
+            let v = (metric == .speed) ? max(0, pt.speed) : max(0, pt.estimatedPower)
+            return max(partial, v)
+        }
+        let peakProminenceAbsThreshold: Double = (metric == .power) ? 25.0 : 1.0
+
+        var output: [TrackPoint] = []
+        output.reserveCapacity(binCount)
+        output.append(points[0])
+
+        var cursor = 1
+        let lastIndex = points.count - 1
+
+        for bin in 0..<interiorBins {
+            let binEnd = startDistance + Double(bin + 1) * binWidth
+            var sumDist = 0.0
+            var sumSpeed = 0.0
+            var sumPower = 0.0
+            var sumAlt = 0.0
+            var sumGrade = 0.0
+            var sumHR = 0.0
+            var hrCount = 0
+            var count = 0
+            var peakIndexInBin = cursor
+            var peakValInBin = -Double.infinity
+
+            let binStartCursor = cursor
+            while cursor < lastIndex && points[cursor].distanceFromStart <= binEnd {
+                let pt = points[cursor]
+                let metricVal = (metric == .speed) ? max(0, pt.speed) : max(0, pt.estimatedPower)
+                if metricVal > peakValInBin {
+                    peakValInBin = metricVal
+                    peakIndexInBin = cursor
+                }
+                sumDist += pt.distanceFromStart
+                sumSpeed += max(0, pt.speed)
+                sumPower += max(0, pt.estimatedPower)
+                sumAlt += pt.altitude
+                sumGrade += pt.grade
+                if let hr = pt.heartRate, hr > 0 {
+                    sumHR += Double(hr)
+                    hrCount += 1
+                }
+                count += 1
+                cursor += 1
+            }
+
+            guard count > 0 else { continue }
+            let meanSpeed = sumSpeed / Double(count)
+            let meanPower = sumPower / Double(count)
+            let meanMetric = (metric == .speed) ? meanSpeed : meanPower
+
+            // 若本桶包含全局峰值，或存在显著持续冲刺/爬坡波峰，则保留分桶持续峰值避免过度抹平
+            let containsGlobalPeak = globalPeakValue > 0 && peakValInBin >= globalPeakValue - 1e-4
+            let hasProminentPeak = peakValInBin > meanMetric * 1.15 && (peakValInBin - meanMetric) > peakProminenceAbsThreshold
+            let usePeak = containsGlobalPeak || hasProminentPeak
+
+            let anchor = usePeak ? points[peakIndexInBin] : points[binStartCursor + count / 2]
+            let targetDist = usePeak ? anchor.distanceFromStart : (sumDist / Double(count))
+
+            // 确保与前一点的距离严格递增
+            let prevDist = output.last?.distanceFromStart ?? startDistance
+            let safeDist = max(targetDist, prevDist + 1e-3)
+            if safeDist >= endDistance - 1e-3 {
+                continue
+            }
+
+            let resolvedSpeed = (metric == .speed && usePeak) ? max(0, anchor.speed) : meanSpeed
+            let resolvedPower = (metric == .power && usePeak) ? max(0, anchor.estimatedPower) : meanPower
+
+            output.append(
+                TrackPoint(
+                    timestamp: anchor.timestamp,
+                    latitude: anchor.latitude,
+                    longitude: anchor.longitude,
+                    altitude: sumAlt / Double(count),
+                    horizontalAccuracy: anchor.horizontalAccuracy,
+                    speed: resolvedSpeed,
+                    heartRate: hrCount > 0 ? Int((sumHR / Double(hrCount)).rounded()) : anchor.heartRate,
+                    estimatedPower: resolvedPower,
+                    grade: sumGrade / Double(count),
+                    distanceFromStart: safeDist
+                )
+            )
+        }
+
+        if let last = points.last {
+            if let prev = output.last, last.distanceFromStart > prev.distanceFromStart + 1e-4 {
+                output.append(last)
+            } else if output.count == 1 {
+                output.append(last)
+            }
+        }
+        return output
+    }
+
+    private static func applyThreePointSmoothing(
+        to points: [TrackPoint],
+        metric: RideChartMetric
+    ) -> [TrackPoint] {
+        guard points.count >= 3 else { return points }
+
+        let globalPeak: Double = points.reduce(0.0) { partial, pt in
+            let v = (metric == .speed) ? pt.speed : pt.estimatedPower
+            return max(partial, v.isFinite ? v : 0)
+        }
+
+        var result = points
+        for idx in 1..<(points.count - 1) {
+            let prev = points[idx - 1]
+            let curr = points[idx]
+            let next = points[idx + 1]
+
+            let currVal = (metric == .speed) ? curr.speed : curr.estimatedPower
+            let prevVal = (metric == .speed) ? prev.speed : prev.estimatedPower
+            let nextVal = (metric == .speed) ? next.speed : next.estimatedPower
+
+            // 保护全局持续峰值与显著局部波峰不被 3 点平滑二次削平，确保图表视觉最高点与下方统计数字口径一致
+            let isGlobalPeak = globalPeak > 0 && currVal >= globalPeak - 1e-4
+            let isProminentLocalPeak = currVal >= prevVal && currVal >= nextVal
+                && currVal > max(prevVal, nextVal) * 1.08
+            if isGlobalPeak || isProminentLocalPeak {
+                continue
+            }
+
+            let smoothedSpeed = metric == .speed
+                ? (prev.speed * 0.25 + curr.speed * 0.50 + next.speed * 0.25)
+                : curr.speed
+            let smoothedPower = metric == .power
+                ? (prev.estimatedPower * 0.25 + curr.estimatedPower * 0.50 + next.estimatedPower * 0.25)
+                : curr.estimatedPower
+
+            result[idx] = TrackPoint(
+                timestamp: curr.timestamp,
+                latitude: curr.latitude,
+                longitude: curr.longitude,
+                altitude: curr.altitude,
+                horizontalAccuracy: curr.horizontalAccuracy,
+                speed: max(0, smoothedSpeed),
+                heartRate: curr.heartRate,
+                estimatedPower: max(0, smoothedPower),
+                grade: curr.grade,
+                distanceFromStart: curr.distanceFromStart
+            )
+        }
+        return result
+    }
+}
+
+// MARK: - 心率图表序列去阶梯与轻度平滑器
+
+/// 仅用于心率面积图渲染的显示层去阶梯线性插值与 3 点加权平滑（绝不修改原始 `trackPoints` 及平均/最大心率汇总值）。
+nonisolated enum HeartRateChartSmoother: Sendable {
+    static let defaultMaxBridgeGapSeconds: TimeInterval = 360.0
+
+    /// 对历史遗留或低频传感器复制产生的等值心率平台执行按时间戳线性插值，消除矩形阶梯跳变。
+    static func deStaircase(
+        _ points: [TrackPoint],
+        maxBridgeGapSeconds: TimeInterval = defaultMaxBridgeGapSeconds
+    ) -> [TrackPoint] {
+        guard points.count >= 4 else { return points }
+
+        var result = points
+        var segmentStart = 0
+
+        while segmentStart < points.count {
+            guard let firstHR = points[segmentStart].heartRate, firstHR > 0 else {
+                segmentStart += 1
+                continue
+            }
+
+            var segmentEnd = segmentStart
+            while segmentEnd + 1 < points.count {
+                let curr = points[segmentEnd]
+                let next = points[segmentEnd + 1]
+                guard let nextHR = next.heartRate, nextHR > 0 else { break }
+                let dt = next.timestamp.timeIntervalSince(curr.timestamp)
+                if !dt.isFinite || dt < 0 || dt > maxBridgeGapSeconds {
+                    break
+                }
+                segmentEnd += 1
+            }
+
+            if segmentEnd - segmentStart + 1 >= 4 {
+                applyPlateauLinearInterpolation(
+                    to: &result,
+                    source: points,
+                    range: segmentStart...segmentEnd
+                )
+            }
+
+            segmentStart = segmentEnd + 1
+        }
+
+        return result
+    }
+
+    /// 对降采样后的心率图表序列执行 1 轮轻度 3 点加权平滑（`0.25 / 0.50 / 0.25`），严格保留每段起终点且不跨断流平滑。
+    /// 当 `preserveGlobalPeak == true` 时保留全局最高心率点不被削平，确保曲线顶点与峰值标注严格自洽。
+    static func smoothThreePoint(
+        _ points: [TrackPoint],
+        maxBridgeGapSeconds: TimeInterval = defaultMaxBridgeGapSeconds,
+        preserveGlobalPeak: Bool = false
+    ) -> [TrackPoint] {
+        guard points.count >= 3 else { return points }
+
+        let globalPeakHR: Int? = preserveGlobalPeak
+            ? points.compactMap(\.heartRate).filter { $0 > 0 }.max()
+            : nil
+
+        var result = points
+        for index in 1..<(points.count - 1) {
+            let prev = points[index - 1]
+            let curr = points[index]
+            let next = points[index + 1]
+
+            guard let prevHR = prev.heartRate, prevHR > 0,
+                  let currHR = curr.heartRate, currHR > 0,
+                  let nextHR = next.heartRate, nextHR > 0 else {
+                continue
+            }
+
+            if let globalPeakHR, currHR == globalPeakHR {
+                continue
+            }
+
+            let leftDt = curr.timestamp.timeIntervalSince(prev.timestamp)
+            let rightDt = next.timestamp.timeIntervalSince(curr.timestamp)
+            guard leftDt.isFinite, leftDt >= 0, leftDt <= maxBridgeGapSeconds,
+                  rightDt.isFinite, rightDt >= 0, rightDt <= maxBridgeGapSeconds else {
+                continue
+            }
+
+            let smoothedHR = Int((Double(prevHR) * 0.25 + Double(currHR) * 0.50 + Double(nextHR) * 0.25).rounded())
+            if smoothedHR != currHR {
+                result[index] = TrackPoint(
+                    timestamp: curr.timestamp,
+                    latitude: curr.latitude,
+                    longitude: curr.longitude,
+                    altitude: curr.altitude,
+                    horizontalAccuracy: curr.horizontalAccuracy,
+                    speed: curr.speed,
+                    heartRate: smoothedHR,
+                    estimatedPower: curr.estimatedPower,
+                    grade: curr.grade,
+                    distanceFromStart: curr.distanceFromStart
+                )
+            }
+        }
+        return result
+    }
+
+    private struct ConstantRun {
+        let start: Int
+        let end: Int
+        let heartRate: Int
+        var length: Int { end - start + 1 }
+    }
+
+    private static func applyPlateauLinearInterpolation(
+        to target: inout [TrackPoint],
+        source: [TrackPoint],
+        range: ClosedRange<Int>
+    ) {
+        var runs: [ConstantRun] = []
+        var runStart = range.lowerBound
+        var runHR = source[runStart].heartRate ?? 0
+
+        for idx in (range.lowerBound + 1)...range.upperBound {
+            let hr = source[idx].heartRate ?? runHR
+            if hr != runHR {
+                runs.append(ConstantRun(start: runStart, end: idx - 1, heartRate: runHR))
+                runStart = idx
+                runHR = hr
+            }
+        }
+        runs.append(ConstantRun(start: runStart, end: range.upperBound, heartRate: runHR))
+
+        // 仅当存在至少 2 个不同平台且包含连续 >= 3 点的等值平台与 >= 2 bpm 阶跃时才执行去阶梯插值
+        guard runs.count >= 2 else { return }
+        let hasStaircasePlateau = runs.contains { $0.length >= 3 }
+        var hasStepJump = false
+        for i in 1..<runs.count where abs(runs[i].heartRate - runs[i - 1].heartRate) >= 2 {
+            hasStepJump = true
+            break
+        }
+        guard hasStaircasePlateau && hasStepJump else { return }
+
+        // 为每个平台取时间锚点：首段取起点、中间段取平台中点（精确还原旧版最近邻分割前的原始样本时刻）、末段取终点
+        var anchors: [(timestamp: Date, bpm: Double)] = []
+        anchors.reserveCapacity(runs.count)
+        for (idx, run) in runs.enumerated() {
+            let anchorDate: Date
+            if idx == 0 {
+                anchorDate = source[run.start].timestamp
+            } else if idx == runs.count - 1 {
+                anchorDate = source[run.end].timestamp
+            } else {
+                let startT = source[run.start].timestamp.timeIntervalSince1970
+                let endT = source[run.end].timestamp.timeIntervalSince1970
+                anchorDate = Date(timeIntervalSince1970: (startT + endT) * 0.5)
+            }
+            anchors.append((timestamp: anchorDate, bpm: Double(run.heartRate)))
+        }
+
+        var cursor = 0
+        for idx in range {
+            let point = source[idx]
+            let t = point.timestamp
+
+            while cursor + 1 < anchors.count && anchors[cursor + 1].timestamp <= t {
+                cursor += 1
+            }
+
+            let interpolatedBpm: Double
+            if t <= anchors[0].timestamp {
+                interpolatedBpm = anchors[0].bpm
+            } else if cursor + 1 >= anchors.count {
+                interpolatedBpm = anchors[anchors.count - 1].bpm
+            } else {
+                let left = anchors[cursor]
+                let right = anchors[cursor + 1]
+                let gap = right.timestamp.timeIntervalSince(left.timestamp)
+                if gap > 1e-6 {
+                    let fraction = min(1.0, max(0.0, t.timeIntervalSince(left.timestamp) / gap))
+                    interpolatedBpm = left.bpm + (right.bpm - left.bpm) * fraction
+                } else {
+                    interpolatedBpm = (left.bpm + right.bpm) * 0.5
+                }
+            }
+
+            let roundedHR = Int(interpolatedBpm.rounded())
+            if roundedHR != point.heartRate {
+                target[idx] = TrackPoint(
+                    timestamp: point.timestamp,
+                    latitude: point.latitude,
+                    longitude: point.longitude,
+                    altitude: point.altitude,
+                    horizontalAccuracy: point.horizontalAccuracy,
+                    speed: point.speed,
+                    heartRate: roundedHR,
+                    estimatedPower: point.estimatedPower,
+                    grade: point.grade,
+                    distanceFromStart: point.distanceFromStart
+                )
+            }
+        }
+    }
+}
+
+// MARK: - 详情页图表与汇总同源展示指标
+
+/// 详情页四大指标卡片（心率 / 速度 / 功率 / 海拔）与渲染图表严格自洽的最终展示指标。
+/// 若历史老记录持久化的极值字段存在旧算法单点毛刺污染，自动平滑采用与清洗后轨迹/图表一致的稳健极值，彻底消除图文打架。
+nonisolated struct RideDisplayMetrics: Sendable, Equatable {
+    let averageMovingSpeed: Double
+    let maxSpeed: Double
+    let averageHeartRate: Int?
+    let maxHeartRate: Int?
+    let averagePower: Double?
+    let normalizedPower: Double?
+    let maxPower: Double?
+    let minAltitude: Double?
+    let maxAltitude: Double?
+}
+
+// MARK: - 详情页预计算数据包
+
+/// 在后台线程一次性完成降采样、地图坐标抽稀、去毛刺稳健极值统计与每公里分段计算的不可变快照。
+nonisolated struct RideAnalyticsSnapshot: Sendable {
+    let trackPoints: [TrackPoint]
+    let routeCoordinates: [CLLocationCoordinate2D]
+    let downsampledSeries: [RideChartMetric: [TrackPoint]]
+    let splits: [RideSplit]
+    /// 清洗后轨迹有效海拔最小值（米，与海拔面积图完全同源）；无有效海拔点时为 `nil`。
+    let minAltitude: Double?
+    /// 清洗后轨迹有效海拔最大值（米，与海拔面积图完全同源）；无有效海拔点时为 `nil`。
+    let maxAltitude: Double?
+    /// 清洗后轨迹 3 秒持续峰值极速（m/s）。
+    let sustainedMaxSpeed: Double?
+    /// 清洗后轨迹 3 秒持续峰值功率（W）。
+    let sustainedMaxPower: Double?
+    /// 清洗后轨迹稳健平均功率（W）。
+    let robustAveragePower: Double?
+    /// 清洗后轨迹稳健标准化功率（W）。
+    let robustNormalizedPower: Double?
+    /// 清洗后轨迹稳健平均心率（bpm）。
+    let robustAverageHeartRate: Int?
+    /// 清洗后轨迹稳健最大心率（bpm，与心率面积图顶点完全同源）。
+    let robustMaxHeartRate: Int?
+
+    static let empty = RideAnalyticsSnapshot(
+        trackPoints: [],
+        routeCoordinates: [],
+        downsampledSeries: [:],
+        splits: [],
+        minAltitude: nil,
+        maxAltitude: nil,
+        sustainedMaxSpeed: nil,
+        sustainedMaxPower: nil,
+        robustAveragePower: nil,
+        robustNormalizedPower: nil,
+        robustAverageHeartRate: nil,
+        robustMaxHeartRate: nil
+    )
+
+    /// 海拔极差（最高海拔 - 最低海拔，米）。
+    var altitudeSpan: Double? {
+        guard let minAltitude, let maxAltitude else { return nil }
+        return max(0, maxAltitude - minAltitude)
+    }
+
+    /// 轨迹是否包含有效海拔点。
+    var hasValidAltitude: Bool {
+        minAltitude != nil && maxAltitude != nil
+    }
+
+    /// 海拔极差是否 >= 1 m（决定是否在心率/速度/功率图背后渲染浅灰海拔山影轮廓）。
+    var hasMeaningfulElevation: Bool {
+        guard let span = altitudeSpan else { return false }
+        return span.isFinite && span >= 1.0
+    }
+
+    /// 轨迹是否包含有效心率样本。
+    var hasHeartRateData: Bool {
+        trackPoints.contains { ($0.heartRate ?? 0) > 0 }
+    }
+
+    /// 轨迹是否包含有效功率样本。
+    var hasPowerData: Bool {
+        trackPoints.contains { $0.estimatedPower.isFinite && $0.estimatedPower > 0 }
+    }
+
+    /// 从清洗后轨迹点计算的平均心率（bpm）。
+    var averageHeartRate: Int? {
+        robustAverageHeartRate
+    }
+
+    /// 从清洗后轨迹点计算的最大心率（bpm）。
+    var maxHeartRate: Int? {
+        robustMaxHeartRate
+    }
+
+    /// 从清洗后轨迹点计算的平均功率（W）。
+    var averagePower: Double? {
+        robustAveragePower
+    }
+
+    /// 从清洗后轨迹点计算的 3 秒持续最大功率（W）。
+    var maxPower: Double? {
+        sustainedMaxPower
+    }
+
+    /// 速度图表渲染序列的视觉峰值（m/s）。
+    var chartPeakSpeed: Double? {
+        let values = chartPoints(for: .speed).map(\.speed).filter { $0.isFinite && $0 >= 0 }
+        return values.max()
+    }
+
+    /// 功率图表渲染序列的视觉峰值（W）。
+    var chartPeakPower: Double? {
+        let values = chartPoints(for: .power).map(\.estimatedPower).filter { $0.isFinite && $0 > 0 }
+        return values.max()
+    }
+
+    /// 心率图表渲染序列的视觉峰值（bpm）。
+    var chartPeakHeartRate: Int? {
+        chartPoints(for: .heartRate).compactMap(\.heartRate).filter { $0 > 0 }.max()
+    }
+
+    /// 融合持久化记录与清洗后轨迹稳健指标，生成与四张面积图严格同源一致的展示汇总数字：
+    /// - 正常新记录直接保留精确持久化值；
+    /// - 历史旧记录若存在单点毛刺导致持久化极值明显偏离清洗后轨迹/图表持续峰值，自动平滑采用稳健值；
+    /// - 严格满足全部数学不变量：`avgSpeed <= maxSpeed`、`avgPower <= NP <= maxPower`、`avgHR <= maxHR`、`minAltitude <= maxAltitude`。
+    func resolvedDisplayMetrics(
+        persistedAverageSpeed: Double,
+        persistedMaxSpeed: Double,
+        persistedAverageHeartRate: Int?,
+        persistedMaxHeartRate: Int?,
+        persistedAveragePower: Double?,
+        persistedNormalizedPower: Double?,
+        persistedMaxPower: Double?
+    ) -> RideDisplayMetrics {
+        let safeAvgSpeed = persistedAverageSpeed.isFinite ? max(0, persistedAverageSpeed) : 0
+        let safePersistedMaxSpeed = persistedMaxSpeed.isFinite ? max(0, persistedMaxSpeed) : 0
+
+        // 1. 速度：与清洗后 3 秒持续峰值 / 速度面积图峰值对齐
+        let resolvedMaxSpeed: Double
+        if let trackPeakSpeed = [sustainedMaxSpeed, chartPeakSpeed].compactMap({ $0 }).max(),
+           trackPeakSpeed > 0 {
+            let consistentTrackPeak = max(trackPeakSpeed, safeAvgSpeed)
+            let speedDeviation = abs(safePersistedMaxSpeed - consistentTrackPeak)
+            let speedTolerance = max(1.0, consistentTrackPeak * 0.12)
+            if safePersistedMaxSpeed <= 0
+                || safePersistedMaxSpeed + 0.05 < safeAvgSpeed
+                || speedDeviation > speedTolerance {
+                resolvedMaxSpeed = consistentTrackPeak
+            } else {
+                resolvedMaxSpeed = max(safePersistedMaxSpeed, safeAvgSpeed)
+            }
+        } else {
+            resolvedMaxSpeed = max(safePersistedMaxSpeed, safeAvgSpeed)
+        }
+
+        // 2. 心率：与去毛刺后心率曲线峰值对齐并保证 avgHR <= maxHR
+        let validPersistedAvgHR = (persistedAverageHeartRate ?? 0) > 0 ? persistedAverageHeartRate : nil
+        let validPersistedMaxHR = (persistedMaxHeartRate ?? 0) > 0 ? persistedMaxHeartRate : nil
+        let resolvedAverageHeartRate: Int?
+        let resolvedMaxHeartRate: Int?
+        if hasHeartRateData, let trackPeakHR = chartPeakHeartRate ?? robustMaxHeartRate {
+            let candidateAvg = validPersistedAvgHR ?? robustAverageHeartRate
+            let candidateMax: Int
+            if let pMax = validPersistedMaxHR, abs(pMax - trackPeakHR) <= 6 {
+                candidateMax = pMax
+            } else {
+                candidateMax = trackPeakHR
+            }
+            if let avg = candidateAvg, avg > candidateMax {
+                let fallbackAvg = min(robustAverageHeartRate ?? candidateMax, candidateMax)
+                resolvedAverageHeartRate = fallbackAvg
+                resolvedMaxHeartRate = max(candidateMax, fallbackAvg)
+            } else {
+                resolvedAverageHeartRate = candidateAvg
+                resolvedMaxHeartRate = candidateMax
+            }
+        } else {
+            resolvedAverageHeartRate = validPersistedAvgHR ?? robustAverageHeartRate
+            let rawMax = validPersistedMaxHR ?? robustMaxHeartRate
+            if let avg = resolvedAverageHeartRate, let peak = rawMax {
+                resolvedMaxHeartRate = max(peak, avg)
+            } else {
+                resolvedMaxHeartRate = rawMax ?? resolvedAverageHeartRate
+            }
+        }
+
+        // 3. 功率：若持久化 maxPower（如 521 W 单点毛刺）明显偏离清洗后持续峰值/图峰值（如 200 W），自动切换为同源稳健峰值，
+        //    并严格保证 avgPower <= normalizedPower <= maxPower
+        let validPersistedAvgPower = (persistedAveragePower?.isFinite == true && (persistedAveragePower ?? 0) > 0)
+            ? persistedAveragePower
+            : nil
+        let validPersistedMaxPower = (persistedMaxPower?.isFinite == true && (persistedMaxPower ?? 0) > 0)
+            ? persistedMaxPower
+            : nil
+        let validPersistedNP = (persistedNormalizedPower?.isFinite == true && (persistedNormalizedPower ?? 0) > 0)
+            ? persistedNormalizedPower
+            : nil
+
+        let resolvedAvgPower: Double?
+        let resolvedNP: Double?
+        let resolvedMaxPower: Double?
+        if hasPowerData,
+           let trackPeakPower = [sustainedMaxPower, chartPeakPower].compactMap({ $0 }).max(),
+           trackPeakPower > 0 {
+            let maxDeviation = validPersistedMaxPower.map { abs($0 - trackPeakPower) } ?? .infinity
+            let maxTolerance = max(15.0, trackPeakPower * 0.12)
+            let chosenMax: Double
+            if let pMax = validPersistedMaxPower, maxDeviation <= maxTolerance {
+                chosenMax = pMax
+            } else {
+                chosenMax = trackPeakPower
+            }
+
+            let chosenAvg: Double?
+            if let pAvg = validPersistedAvgPower, pAvg <= chosenMax + 1.0 {
+                chosenAvg = pAvg
+            } else {
+                chosenAvg = robustAveragePower ?? validPersistedAvgPower
+            }
+
+            let chosenNP: Double?
+            if let pNP = validPersistedNP,
+               pNP <= chosenMax + 1.0,
+               (chosenAvg == nil || pNP + 1.0 >= (chosenAvg ?? 0)) {
+                chosenNP = pNP
+            } else {
+                chosenNP = robustNormalizedPower ?? validPersistedNP
+            }
+
+            let enforced = PeakPowerTracker.enforceInvariants(
+                averagePower: chosenAvg,
+                normalizedPower: chosenNP,
+                maxPower: chosenMax
+            )
+            resolvedAvgPower = enforced.averagePower
+            resolvedNP = enforced.normalizedPower
+            resolvedMaxPower = enforced.maxPower
+        } else {
+            let enforced = PeakPowerTracker.enforceInvariants(
+                averagePower: validPersistedAvgPower,
+                normalizedPower: validPersistedNP,
+                maxPower: validPersistedMaxPower
+            )
+            resolvedAvgPower = enforced.averagePower
+            resolvedNP = enforced.normalizedPower
+            resolvedMaxPower = enforced.maxPower
+        }
+
+        // 4. 海拔：直接采用去毛刺后的同源极值（严格保证 minAltitude <= maxAltitude）
+        let safeMinAlt: Double?
+        let safeMaxAlt: Double?
+        if let lo = minAltitude, let hi = maxAltitude {
+            safeMinAlt = min(lo, hi)
+            safeMaxAlt = max(lo, hi)
+        } else {
+            safeMinAlt = minAltitude
+            safeMaxAlt = maxAltitude
+        }
+
+        return RideDisplayMetrics(
+            averageMovingSpeed: safeAvgSpeed,
+            maxSpeed: resolvedMaxSpeed,
+            averageHeartRate: resolvedAverageHeartRate,
+            maxHeartRate: resolvedMaxHeartRate,
+            averagePower: resolvedAvgPower,
+            normalizedPower: resolvedNP,
+            maxPower: resolvedMaxPower,
+            minAltitude: safeMinAlt,
+            maxAltitude: safeMaxAlt
+        )
+    }
+
+    static func build(from trackPoints: [TrackPoint]) -> RideAnalyticsSnapshot {
+        let hasRawValidAltitude = trackPoints.contains { point in
+            point.latitude.isFinite
+                && point.longitude.isFinite
+                && abs(point.latitude) <= 90.0
+                && abs(point.longitude) <= 180.0
+                && point.altitude.isFinite
+        }
+
+        let sanitizedPoints = sanitizeTrackPoints(trackPoints)
+        guard !sanitizedPoints.isEmpty else { return .empty }
+
+        let routeCoordinates = ChartDownsampler.downsampleCoordinates(sanitizedPoints)
+        var series: [RideChartMetric: [TrackPoint]] = [:]
+        for metric in RideChartMetric.allCases {
+            series[metric] = RideChartSeriesBuilder.prepareSeries(
+                from: sanitizedPoints,
+                metric: metric
+            )
+        }
+        let splits = RideSplitCalculator.calculateSplits(from: sanitizedPoints)
+
+        // 海拔极值：与海拔面积图使用完全同源的去毛刺海拔序列
+        let minAltitude: Double?
+        let maxAltitude: Double?
+        if hasRawValidAltitude {
+            let chartAlts = (series[.altitude] ?? []).map(\.altitude).filter(\.isFinite)
+            if !chartAlts.isEmpty {
+                minAltitude = chartAlts.min()
+                maxAltitude = chartAlts.max()
+            } else {
+                let despikedAlts = AltitudeGradeProcessor.despikeAltitudes(
+                    sanitizedPoints.map(\.altitude),
+                    distances: sanitizedPoints.map(\.distanceFromStart),
+                    timestamps: sanitizedPoints.map(\.timestamp)
+                ).filter(\.isFinite)
+                minAltitude = despikedAlts.min()
+                maxAltitude = despikedAlts.max()
+            }
+        } else {
+            minAltitude = nil
+            maxAltitude = nil
+        }
+
+        // 速度稳健 3 秒持续峰值
+        let sustainedSpeedVal = PeakSpeedTracker.computeSustainedPeak(
+            from: sanitizedPoints,
+            gapThresholdSeconds: 15.0,
+            despike: true
+        )
+        let sustainedMaxSpeed: Double? = sustainedSpeedVal > 0 ? sustainedSpeedVal : nil
+
+        // 功率去毛刺后统一计算均功、3 秒持续峰值与标准化功率
+        let timestamps = sanitizedPoints.map(\.timestamp)
+        let despikedPowers = PeakPowerTracker.despikePowerSeries(
+            sanitizedPoints.map(\.estimatedPower),
+            timestamps: timestamps,
+            gapThresholdSeconds: 15.0
+        )
+        let positivePowers = despikedPowers.filter { $0.isFinite && $0 > 0 }
+        let robustAveragePower: Double?
+        let sustainedMaxPower: Double?
+        let robustNormalizedPower: Double?
+        if !positivePowers.isEmpty {
+            var weightedWork = 0.0
+            var activeDuration: TimeInterval = 0
+            var expandedPowers: [Double] = []
+            expandedPowers.reserveCapacity(sanitizedPoints.count)
+
+            for idx in 1..<sanitizedPoints.count {
+                let dt = timestamps[idx].timeIntervalSince(timestamps[idx - 1])
+                guard dt.isFinite, dt > 0, dt <= 60.0 else { continue }
+                let p = despikedPowers[idx]
+                let isMoving = p > 0 || sanitizedPoints[idx].speed >= 0.5
+                guard isMoving else { continue }
+                weightedWork += p * dt
+                activeDuration += dt
+                let secCount = min(60, max(1, Int(dt.rounded())))
+                for _ in 0..<secCount {
+                    expandedPowers.append(p)
+                }
+            }
+
+            let rawAvg = activeDuration > 0
+                ? (weightedWork / activeDuration)
+                : (positivePowers.reduce(0.0, +) / Double(positivePowers.count))
+            let rawPeak = PeakPowerTracker.computeSustainedPeak(
+                powers: despikedPowers,
+                timestamps: timestamps,
+                gapThresholdSeconds: 15.0
+            )
+            let rawNP = (!expandedPowers.isEmpty
+                ? NormalizedPowerCalculator.calculate(from: expandedPowers)
+                : NormalizedPowerCalculator.calculate(from: despikedPowers)) ?? rawAvg
+
+            let enforced = PeakPowerTracker.enforceInvariants(
+                averagePower: rawAvg,
+                normalizedPower: rawNP,
+                maxPower: rawPeak
+            )
+            robustAveragePower = enforced.averagePower
+            robustNormalizedPower = enforced.normalizedPower
+            sustainedMaxPower = enforced.maxPower
+        } else {
+            robustAveragePower = nil
+            robustNormalizedPower = nil
+            sustainedMaxPower = nil
+        }
+
+        // 心率去毛刺后统一计算均值与峰值
+        let despikedHRPoints = RideChartSeriesBuilder.despikeHeartRatePoints(sanitizedPoints)
+        let validHRValues = despikedHRPoints.compactMap { point -> Int? in
+            guard let hr = point.heartRate, (25...250).contains(hr) else { return nil }
+            return hr
+        }
+        let robustAverageHeartRate: Int?
+        let robustMaxHeartRate: Int?
+        if !validHRValues.isEmpty {
+            let avg = Int((Double(validHRValues.reduce(0, +)) / Double(validHRValues.count)).rounded())
+            let peak = validHRValues.max() ?? avg
+            robustAverageHeartRate = avg
+            robustMaxHeartRate = max(peak, avg)
+        } else {
+            robustAverageHeartRate = nil
+            robustMaxHeartRate = nil
+        }
+
+        return RideAnalyticsSnapshot(
+            trackPoints: sanitizedPoints,
+            routeCoordinates: routeCoordinates,
+            downsampledSeries: series,
+            splits: splits,
+            minAltitude: minAltitude,
+            maxAltitude: maxAltitude,
+            sustainedMaxSpeed: sustainedMaxSpeed,
+            sustainedMaxPower: sustainedMaxPower,
+            robustAveragePower: robustAveragePower,
+            robustNormalizedPower: robustNormalizedPower,
+            robustAverageHeartRate: robustAverageHeartRate,
+            robustMaxHeartRate: robustMaxHeartRate
+        )
+    }
+
+    /// 清洗非有限值并在 `distanceFromStart` 异常（全 0 / 非单调）或速度全 0 时按坐标差分兜底重建。
+    static func sanitizeTrackPoints(_ rawPoints: [TrackPoint]) -> [TrackPoint] {
+        guard !rawPoints.isEmpty else { return [] }
+
+        var cleaned: [TrackPoint] = []
+        cleaned.reserveCapacity(rawPoints.count)
+
+        var lastValidAltitude = rawPoints.first(where: { $0.altitude.isFinite })?.altitude ?? 0.0
+        var hasInvalidDistance = false
+
+        for point in rawPoints {
+            guard point.latitude.isFinite,
+                  point.longitude.isFinite,
+                  abs(point.latitude) <= 90.0,
+                  abs(point.longitude) <= 180.0 else {
+                continue
+            }
+
+            let safeAltitude: Double
+            if point.altitude.isFinite {
+                safeAltitude = point.altitude
+                lastValidAltitude = point.altitude
+            } else {
+                safeAltitude = lastValidAltitude
+            }
+
+            let safeAccuracy = (point.horizontalAccuracy.isFinite && point.horizontalAccuracy >= 0)
+                ? point.horizontalAccuracy
+                : 10.0
+            let safeSpeed = (point.speed.isFinite && point.speed >= 0) ? point.speed : 0.0
+            let safePower = (point.estimatedPower.isFinite && point.estimatedPower >= 0) ? point.estimatedPower : 0.0
+            let safeGrade = point.grade.isFinite ? point.grade : 0.0
+            let safeDistance: Double
+            if point.distanceFromStart.isFinite && point.distanceFromStart >= 0 {
+                safeDistance = point.distanceFromStart
+            } else {
+                safeDistance = 0.0
+                hasInvalidDistance = true
+            }
+
+            cleaned.append(
+                TrackPoint(
+                    timestamp: point.timestamp,
+                    latitude: point.latitude,
+                    longitude: point.longitude,
+                    altitude: safeAltitude,
+                    horizontalAccuracy: safeAccuracy,
+                    speed: safeSpeed,
+                    heartRate: point.heartRate,
+                    estimatedPower: safePower,
+                    grade: safeGrade,
+                    distanceFromStart: safeDistance
+                )
+            )
+        }
+
+        guard !cleaned.isEmpty else { return [] }
+
+        // 检查 distanceFromStart 是否非单调或全 0 坍缩
+        if cleaned.count >= 2 {
+            var isNonMonotonic = false
+            var coordCumulativeDistances = [Double](repeating: 0, count: cleaned.count)
+            var totalCoordDistance = 0.0
+            var prevLocation = CLLocation(latitude: cleaned[0].latitude, longitude: cleaned[0].longitude)
+
+            for idx in 1..<cleaned.count {
+                if cleaned[idx].distanceFromStart + 1e-3 < cleaned[idx - 1].distanceFromStart {
+                    isNonMonotonic = true
+                }
+                let currLocation = CLLocation(latitude: cleaned[idx].latitude, longitude: cleaned[idx].longitude)
+                let delta = prevLocation.distance(from: currLocation)
+                if delta.isFinite && delta > 0 {
+                    totalCoordDistance += delta
+                }
+                coordCumulativeDistances[idx] = totalCoordDistance
+                prevLocation = currLocation
+            }
+
+            let recordedSpan = cleaned[cleaned.count - 1].distanceFromStart - cleaned[0].distanceFromStart
+            let isCollapsed = recordedSpan <= 1.0 && totalCoordDistance > 10.0
+
+            if hasInvalidDistance || isNonMonotonic || isCollapsed {
+                for idx in cleaned.indices {
+                    let old = cleaned[idx]
+                    cleaned[idx] = TrackPoint(
+                        timestamp: old.timestamp,
+                        latitude: old.latitude,
+                        longitude: old.longitude,
+                        altitude: old.altitude,
+                        horizontalAccuracy: old.horizontalAccuracy,
+                        speed: old.speed,
+                        heartRate: old.heartRate,
+                        estimatedPower: old.estimatedPower,
+                        grade: old.grade,
+                        distanceFromStart: coordCumulativeDistances[idx]
+                    )
+                }
+            }
+
+            // 若轨迹有明显位移但所有点速度 <= 0.05 m/s，现场按相邻距离/时间差分补算展示速度
+            let finalSpan = cleaned[cleaned.count - 1].distanceFromStart - cleaned[0].distanceFromStart
+            if finalSpan > 10.0 && cleaned.allSatisfy({ $0.speed <= 0.05 }) {
+                var derivedSpeeds = [Double](repeating: 0, count: cleaned.count)
+                for idx in 1..<cleaned.count {
+                    let dt = cleaned[idx].timestamp.timeIntervalSince(cleaned[idx - 1].timestamp)
+                    let ds = max(0, cleaned[idx].distanceFromStart - cleaned[idx - 1].distanceFromStart)
+                    if dt > 0 {
+                        let rawSpeed = ds / dt
+                        derivedSpeeds[idx] = rawSpeed.isFinite ? min(35.0, max(0, rawSpeed)) : 0
+                    }
+                }
+                if derivedSpeeds[0] <= 0.05 && derivedSpeeds[1] > 0.05 {
+                    derivedSpeeds[0] = derivedSpeeds[1]
+                }
+                for idx in cleaned.indices {
+                    let old = cleaned[idx]
+                    cleaned[idx] = TrackPoint(
+                        timestamp: old.timestamp,
+                        latitude: old.latitude,
+                        longitude: old.longitude,
+                        altitude: old.altitude,
+                        horizontalAccuracy: old.horizontalAccuracy,
+                        speed: derivedSpeeds[idx],
+                        heartRate: old.heartRate,
+                        estimatedPower: old.estimatedPower,
+                        grade: old.grade,
+                        distanceFromStart: old.distanceFromStart
+                    )
+                }
+            }
+        }
+
+        return cleaned
+    }
+
+    func chartPoints(for metric: RideChartMetric) -> [TrackPoint] {
+        downsampledSeries[metric] ?? []
+    }
+}

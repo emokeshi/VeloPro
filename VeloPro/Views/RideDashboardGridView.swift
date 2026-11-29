@@ -1,0 +1,335 @@
+//
+//  RideDashboardGridView.swift
+//  VeloPro
+//
+//  展开态：Strava 1:1 全屏大字极简码表
+//  - 纯净纯白/深色纯黑大留白，零彩色迷你小图标、零网格边框、零底部拥挤小字
+//  - 顶部居中 28pt 移动时间 + 右上角 ↙↗ 收起回地图与骑行中锁屏按钮 + 左上角仅暂停态低调橙字提示
+//  - 正中央 112pt 巨型粗体平均速度（轻点切换实时速度）+ 下方 2×2 54pt 粗体核心指标
+//
+
+import Foundation
+import SwiftUI
+
+/// 码表主速度位显示模式（默认展示移动平均速度，轻点可切换查看实时瞬时速度）。
+nonisolated enum RideSpeedDisplayMode: Equatable, Sendable {
+    case average
+    case current
+
+    static let defaultMode: RideSpeedDisplayMode = .average
+
+    var label: String {
+        switch self {
+        case .average:
+            "平均速度 (公里/小时)"
+        case .current:
+            "实时速度 (公里/小时)"
+        }
+    }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .average:
+            "平均速度，轻点切换实时速度"
+        case .current:
+            "实时速度，轻点切换平均速度"
+        }
+    }
+
+    mutating func toggle() {
+        self = (self == .average) ? .current : .average
+    }
+
+    func resolvedSpeedMetersPerSecond(
+        averageMovingSpeed: Double,
+        currentSpeed: Double
+    ) -> Double {
+        switch self {
+        case .average:
+            averageMovingSpeed
+        case .current:
+            currentSpeed
+        }
+    }
+}
+
+struct RideDashboardGridView: View {
+    let liveState: LiveRideState
+    let settings: RideSettings
+    let isScreenLocked: Bool
+    let onCollapseToMap: () -> Void
+    let onLockScreen: () -> Void
+
+    @State private var speedDisplayMode: RideSpeedDisplayMode = .defaultMode
+
+    init(
+        liveState: LiveRideState,
+        settings: RideSettings,
+        isScreenLocked: Bool = false,
+        onCollapseToMap: @escaping () -> Void = {},
+        onLockScreen: @escaping () -> Void = {}
+    ) {
+        self.liveState = liveState
+        self.settings = settings
+        self.isScreenLocked = isScreenLocked
+        self.onCollapseToMap = onCollapseToMap
+        self.onLockScreen = onLockScreen
+    }
+
+    private var currentHeartRateZone: HeartRateZone? {
+        guard liveState.heartRateSignalStatus == .active,
+              let hr = liveState.currentHeartRate else {
+            return nil
+        }
+        return settings.heartRateZone(for: hr)
+    }
+
+    private var displayedSpeed: Double {
+        speedDisplayMode.resolvedSpeedMetersPerSecond(
+            averageMovingSpeed: liveState.averageMovingSpeed,
+            currentSpeed: liveState.currentSpeed
+        )
+    }
+
+    private var pausedStatusText: String? {
+        switch liveState.state {
+        case .autoPaused:
+            return "自动暂停"
+        case .manualPaused:
+            return "已暂停"
+        case .idle, .riding, .finished:
+            return nil
+        }
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let isCompactHeight = proxy.size.height < 560
+            let heroFontSize: CGFloat = isCompactHeight ? 96 : 112
+            let metricFontSize: CGFloat = isCompactHeight ? 44 : 54
+            let rowSpacing: CGFloat = isCompactHeight ? 30 : 44
+
+            VStack(spacing: 0) {
+                topBar
+                    .padding(.top, 8)
+
+                Spacer(minLength: isCompactHeight ? 20 : 40)
+
+                heroSpeedBlock(fontSize: heroFontSize)
+
+                Spacer(minLength: isCompactHeight ? 28 : 48)
+
+                VStack(spacing: rowSpacing) {
+                    // 第一行：距离 (公里) ｜ 心率 (bpm)
+                    HStack(alignment: .top, spacing: 20) {
+                        largeMetricColumn(
+                            value: RideMetricsFormatter.distanceKm(liveState.totalDistance),
+                            label: "距离 (公里)",
+                            fontSize: metricFontSize
+                        )
+
+                        heartRateMetricColumn(fontSize: metricFontSize)
+                    }
+
+                    // 第二行：估算功率 (W) ｜ 海拔爬升 (米)
+                    HStack(alignment: .top, spacing: 20) {
+                        largeMetricColumn(
+                            value: RideMetricsFormatter.powerWatts(liveState.currentPower),
+                            label: "估算功率 (W)",
+                            fontSize: metricFontSize
+                        )
+
+                        largeMetricColumn(
+                            value: RideMetricsFormatter.elevationMeters(liveState.totalElevationGain),
+                            label: "海拔爬升 (米)",
+                            fontSize: metricFontSize
+                        )
+                    }
+                }
+                .padding(.horizontal, 24)
+
+                Spacer(minLength: isCompactHeight ? 20 : 36)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .background(VeloPalette.canvas)
+        }
+    }
+
+    // MARK: - 顶部栏：左上角平时留白（暂停态低调橙字）｜ 居中 28pt 00:00:00 ｜ 右上角 ↙↗ 收起与锁屏
+
+    private var topBar: some View {
+        ZStack {
+            HStack(spacing: 0) {
+                if let pausedStatusText {
+                    Text(pausedStatusText)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(VeloPalette.cyclingOrange)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    if liveState.state.isActiveSession {
+                        Button {
+                            guard !isScreenLocked else { return }
+                            onLockScreen()
+                        } label: {
+                            Image(systemName: isScreenLocked ? "lock.fill" : "lock.open")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(isScreenLocked ? VeloPalette.cyclingOrange : Color.secondary)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.veloTactilePress)
+                        .disabled(isScreenLocked)
+                        .accessibilityLabel(isScreenLocked ? "屏幕已锁定" : "锁定防误触")
+                    }
+
+                    Button {
+                        guard !isScreenLocked else { return }
+                        HapticFeedback.light()
+                        onCollapseToMap()
+                    } label: {
+                        DiagonalResizeGlyph(mode: .collapse, size: 18)
+                            .foregroundStyle(isScreenLocked ? Color.secondary.opacity(0.45) : Color.primary)
+                            .frame(width: 38, height: 38)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.veloTactilePress)
+                    .disabled(isScreenLocked)
+                    .accessibilityLabel("收起回地图视图")
+                }
+            }
+
+            Text(RideMetricsFormatter.duration(liveState.movingTime))
+                .font(.system(size: 28, weight: .bold, design: .default))
+                .fontWidth(.condensed)
+                .monospacedDigit()
+                .foregroundStyle(VeloPalette.primaryText)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 20)
+        .frame(minHeight: 44)
+    }
+
+    // MARK: - 中央巨型粗体平均速度（默认展示移动均速，轻点切换实时速度，零图标）
+
+    private func heroSpeedBlock(fontSize: CGFloat) -> some View {
+        Button {
+            guard !isScreenLocked else { return }
+            HapticFeedback.light()
+            withAnimation(.easeInOut(duration: 0.18)) {
+                speedDisplayMode.toggle()
+            }
+        } label: {
+            VStack(spacing: 5) {
+                Text(RideMetricsFormatter.speedKmh(displayedSpeed))
+                    .font(.system(size: fontSize, weight: .bold, design: .default))
+                    .fontWidth(.condensed)
+                    .monospacedDigit()
+                    .tracking(-1.5)
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+
+                Text(speedDisplayMode.label)
+                    .font(.system(size: 13, weight: .regular))
+                    .tracking(0.6)
+                    .foregroundStyle(VeloPalette.secondaryText)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 20)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isScreenLocked)
+        .accessibilityLabel(speedDisplayMode.accessibilityLabel)
+    }
+
+    // MARK: - 两列大号粗体数据（纯灰标签在数值下方，零彩色小图标）
+
+    private func largeMetricColumn(
+        value: String,
+        label: String,
+        fontSize: CGFloat
+    ) -> some View {
+        VStack(spacing: 5) {
+            Text(value)
+                .font(.system(size: fontSize, weight: .bold, design: .default))
+                .fontWidth(.condensed)
+                .monospacedDigit()
+                .tracking(-0.5)
+                .foregroundStyle(VeloPalette.primaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+
+            Text(label)
+                .font(.system(size: 13, weight: .regular))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.secondaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func heartRateMetricColumn(fontSize: CGFloat) -> some View {
+        let displayHR: Int? = liveState.heartRateSignalStatus == .active ? liveState.currentHeartRate : nil
+        let zoneColor = currentHeartRateZone.map { VeloPalette.heartRateZoneColor($0) }
+
+        return VStack(spacing: 5) {
+            HStack(alignment: .center, spacing: 6) {
+                if let zoneColor {
+                    Circle()
+                        .fill(zoneColor)
+                        .frame(width: 6, height: 6)
+                }
+
+                Text(RideMetricsFormatter.heartRate(displayHR))
+                    .font(.system(size: fontSize, weight: .bold, design: .default))
+                    .fontWidth(.condensed)
+                    .monospacedDigit()
+                    .tracking(-0.5)
+                    .foregroundStyle(
+                        displayHR == nil
+                            ? VeloPalette.secondaryText.opacity(0.55)
+                            : VeloPalette.primaryText
+                    )
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
+            }
+
+            Text("心率 (bpm)")
+                .font(.system(size: 13, weight: .regular))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.secondaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+#Preview {
+    let state = LiveRideState()
+    state.state = .riding
+    state.currentSpeed = 31.4 / 3.6
+    state.movingTime = 4328
+    state.elapsedTime = 4610
+    state.totalDistance = 35_420
+    state.currentHeartRate = 158
+    state.averageHeartRate = 148
+    state.maxHeartRate = 176
+    state.heartRateSignalStatus = .active
+    state.currentPower = 214
+    state.averagePower = 188
+    state.averageMovingSpeed = 29.5 / 3.6
+    state.maxSpeed = 46.8 / 3.6
+    state.currentGrade = 3.4
+    state.totalElevationGain = 412
+    state.activeCalories = 684
+
+    return RideDashboardGridView(liveState: state, settings: .default)
+}
