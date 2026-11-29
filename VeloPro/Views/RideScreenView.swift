@@ -62,7 +62,7 @@ struct RideScreenView: View {
         }
         .background(VeloPalette.canvas)
         .onChange(of: liveState.state, initial: true) { oldState, newState in
-            UIApplication.shared.isIdleTimerDisabled = (newState != .idle)
+            UIApplication.shared.isIdleTimerDisabled = RideIdleTimerPolicy.shouldDisableIdleTimer(for: newState)
             if newState == .idle || newState == .finished {
                 isScreenLocked = false
                 if oldState != .idle {
@@ -85,12 +85,12 @@ struct RideScreenView: View {
             }
         }
         .onDisappear {
-            if liveState.state == .idle {
+            if RideIdleTimerPolicy.shouldResetIdleTimerOnDisappear(for: liveState.state) {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
         }
         .sheet(isPresented: $isFinishSheetPresented) {
-            RideFinishSheetView()
+            RideFinishSheetView(initialTrackPoints: sessionManager.liveState.trackPoints)
                 .presentationDragIndicator(.visible)
                 .presentationBackground(VeloPalette.canvas)
         }
@@ -115,8 +115,19 @@ struct RideScreenView: View {
             )
 
             VStack(spacing: 12) {
-                floatingRideMetricsCard
-                    .padding(.horizontal, 16)
+                FloatingRideMetricsCardView(
+                    liveState: liveState,
+                    speedDisplayMode: $floatingSpeedDisplayMode,
+                    isScreenLocked: isScreenLocked,
+                    onExpandDashboard: {
+                        HapticFeedback.light()
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                            isQuickPanelExpanded = false
+                            displayMode = .dashboard
+                        }
+                    }
+                )
+                .padding(.horizontal, 16)
 
                 if liveState.state.isActiveSession {
                     activeBottomControlDock
@@ -196,154 +207,6 @@ struct RideScreenView: View {
         .background(VeloPalette.floatingCard)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
-    }
-
-    // MARK: - 悬浮白色“骑行”数据方格（待命态与骑行态通用，严控 3 列核心等宽数字）
-
-    private var floatingRideMetricsCard: some View {
-        let speedText = RideMetricsFormatter.speedKmh(
-            floatingSpeedDisplayMode.resolvedSpeedMetersPerSecond(
-                averageMovingSpeed: liveState.averageMovingSpeed,
-                currentSpeed: liveState.currentSpeed
-            )
-        )
-
-        return VStack(spacing: 0) {
-            // 顶部居中“骑行”（暂停时为橙色状态）+ 右上角 ↗↙ 展开全屏大字码表按钮
-            ZStack {
-                floatingCardHeader
-
-                HStack {
-                    Spacer()
-
-                    Button {
-                        guard !isScreenLocked else { return }
-                        HapticFeedback.light()
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                            isQuickPanelExpanded = false
-                            displayMode = .dashboard
-                        }
-                    } label: {
-                        DiagonalResizeGlyph(mode: .expand, size: 15)
-                            .foregroundStyle(isScreenLocked ? Color.secondary.opacity(0.45) : Color.primary)
-                            .frame(width: 32, height: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.veloTactilePress)
-                    .disabled(isScreenLocked)
-                    .accessibilityLabel("展开全屏大字码表")
-                }
-            }
-            .frame(height: 26)
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-
-            // 主体清爽 3 列等宽大字：三个数值严格按 `.firstTextBaseline` 对齐，标签行水平齐平
-            VStack(spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    floatingCardValueText(
-                        RideMetricsFormatter.compactDuration(liveState.movingTime),
-                        size: 26
-                    )
-
-                    Button {
-                        toggleFloatingSpeedDisplayMode()
-                    } label: {
-                        floatingCardValueText(
-                            speedText,
-                            size: 44,
-                            tracking: -0.6
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isScreenLocked)
-                    .accessibilityLabel(floatingSpeedDisplayMode.accessibilityLabel)
-                    .accessibilityValue("\(speedText) 公里每小时")
-
-                    floatingCardValueText(
-                        RideMetricsFormatter.distanceKm(liveState.totalDistance),
-                        size: 26
-                    )
-                }
-
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    floatingCardLabelText("时间")
-
-                    Button {
-                        toggleFloatingSpeedDisplayMode()
-                    } label: {
-                        floatingCardLabelText(floatingSpeedDisplayMode.label)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isScreenLocked)
-                    .accessibilityHidden(true)
-
-                    floatingCardLabelText("距离 (公里)")
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 4)
-            .padding(.bottom, 15)
-        }
-        .frame(maxWidth: .infinity)
-        .veloCardChrome(cornerRadius: 20, isFloatingOverMap: true)
-    }
-
-    @ViewBuilder
-    private var floatingCardHeader: some View {
-        switch liveState.state {
-        case .autoPaused:
-            Text("自动暂停")
-                .font(.system(size: 14, weight: .bold))
-                .tracking(0.6)
-                .foregroundStyle(VeloPalette.cyclingOrange)
-        case .manualPaused:
-            Text("已暂停")
-                .font(.system(size: 14, weight: .bold))
-                .tracking(0.6)
-                .foregroundStyle(VeloPalette.cyclingOrange)
-        case .idle, .riding, .finished:
-            Text("骑行")
-                .font(.system(size: 14, weight: .semibold))
-                .tracking(0.6)
-                .foregroundStyle(VeloPalette.secondaryText)
-        }
-    }
-
-    private func toggleFloatingSpeedDisplayMode() {
-        guard !isScreenLocked else { return }
-        HapticFeedback.light()
-        withAnimation(.easeInOut(duration: 0.16)) {
-            floatingSpeedDisplayMode.toggle()
-        }
-    }
-
-    private func floatingCardValueText(
-        _ value: String,
-        size: CGFloat,
-        tracking: CGFloat = 0
-    ) -> some View {
-        Text(value)
-            .font(.system(size: size, weight: .bold, design: .default))
-            .fontWidth(.condensed)
-            .monospacedDigit()
-            .tracking(tracking)
-            .foregroundStyle(VeloPalette.primaryText)
-            .lineLimit(1)
-            .minimumScaleFactor(0.65)
-            .frame(maxWidth: .infinity)
-    }
-
-    private func floatingCardLabelText(_ label: String) -> some View {
-        Text(label)
-            .font(.system(size: 12, weight: .regular))
-            .tracking(0.6)
-            .foregroundStyle(VeloPalette.secondaryText)
-            .lineLimit(1)
-            .minimumScaleFactor(0.85)
-            .frame(maxWidth: .infinity)
     }
 
     // MARK: - 骑行中（非 .idle）简洁低矮底部操控底座（禁用上拉抽屉）
@@ -700,14 +563,8 @@ struct RideScreenView: View {
 
             quickPanelSeparator
 
-            // 3. 心率传感器（极简状态，绝不暴露具体设备硬件型号）
-            quickStatusRow(
-                icon: liveState.heartRateSignalStatus == .active ? "heart.fill" : "heart",
-                iconColor: heartRateQuickStatus.iconTint,
-                title: "心率传感器",
-                detail: heartRateQuickStatus.text,
-                detailColor: heartRateQuickStatus.textTint
-            )
+            // 3. 心率传感器（独立子视图收敛 1Hz 心率观测，绝不暴露具体设备硬件型号）
+            HeartRateQuickStatusRowView(liveState: liveState)
         }
         .background(VeloPalette.quickPanelSurface)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -774,20 +631,6 @@ struct RideScreenView: View {
             .padding(.leading, 52)
     }
 
-    private var heartRateQuickStatus: (text: String, iconTint: Color, textTint: Color) {
-        switch liveState.heartRateSignalStatus {
-        case .active:
-            if let hr = liveState.currentHeartRate {
-                return ("\(hr) bpm · 已连接", VeloPalette.destructiveRed, VeloPalette.statusGreen)
-            }
-            return ("已连接", VeloPalette.destructiveRed, VeloPalette.statusGreen)
-        case .stale:
-            return ("信号断流", VeloPalette.statusAmber, VeloPalette.statusAmber)
-        case .noSignal:
-            return ("未连接", .secondary, .secondary)
-        }
-    }
-
     // MARK: - 动作
 
     private func toggleQuickPanel() {
@@ -824,6 +667,200 @@ struct RideScreenView: View {
             await sessionManager.startRide(settings: settings)
             isStartingRide = false
         }
+    }
+}
+
+// MARK: - 独立 1Hz 遥测数据子视图（将高频数值观测与外层 RideScreenView / 地图容器彻底隔离）
+
+/// 悬浮白色“骑行”数据方格（待命态与骑行态通用，仅此子视图订阅 1Hz 时间/速度/距离更新）。
+private struct FloatingRideMetricsCardView: View {
+    let liveState: LiveRideState
+    @Binding var speedDisplayMode: RideSpeedDisplayMode
+    let isScreenLocked: Bool
+    let onExpandDashboard: () -> Void
+
+    var body: some View {
+        let speedText = RideMetricsFormatter.speedKmh(
+            speedDisplayMode.resolvedSpeedMetersPerSecond(
+                averageMovingSpeed: liveState.averageMovingSpeed,
+                currentSpeed: liveState.currentSpeed
+            )
+        )
+
+        VStack(spacing: 0) {
+            ZStack {
+                floatingCardHeader
+
+                HStack {
+                    Spacer()
+
+                    Button {
+                        guard !isScreenLocked else { return }
+                        onExpandDashboard()
+                    } label: {
+                        DiagonalResizeGlyph(mode: .expand, size: 15)
+                            .foregroundStyle(isScreenLocked ? Color.secondary.opacity(0.45) : Color.primary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.veloTactilePress)
+                    .disabled(isScreenLocked)
+                    .accessibilityLabel("展开全屏大字码表")
+                }
+            }
+            .frame(height: 26)
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+
+            VStack(spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    floatingCardValueText(
+                        RideMetricsFormatter.compactDuration(liveState.movingTime),
+                        size: 26
+                    )
+
+                    Button {
+                        toggleSpeedDisplayMode()
+                    } label: {
+                        floatingCardValueText(
+                            speedText,
+                            size: 44,
+                            tracking: -0.6
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isScreenLocked)
+                    .accessibilityLabel(speedDisplayMode.accessibilityLabel)
+                    .accessibilityValue("\(speedText) 公里每小时")
+
+                    floatingCardValueText(
+                        RideMetricsFormatter.distanceKm(liveState.totalDistance),
+                        size: 26
+                    )
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    floatingCardLabelText("时间")
+
+                    Button {
+                        toggleSpeedDisplayMode()
+                    } label: {
+                        floatingCardLabelText(speedDisplayMode.label)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isScreenLocked)
+                    .accessibilityHidden(true)
+
+                    floatingCardLabelText("距离 (公里)")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+            .padding(.bottom, 15)
+        }
+        .frame(maxWidth: .infinity)
+        .veloCardChrome(cornerRadius: 20, isFloatingOverMap: true)
+    }
+
+    @ViewBuilder
+    private var floatingCardHeader: some View {
+        switch liveState.state {
+        case .autoPaused:
+            Text("自动暂停")
+                .font(.system(size: 14, weight: .bold))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.cyclingOrange)
+        case .manualPaused:
+            Text("已暂停")
+                .font(.system(size: 14, weight: .bold))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.cyclingOrange)
+        case .idle, .riding, .finished:
+            Text("骑行")
+                .font(.system(size: 14, weight: .semibold))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.secondaryText)
+        }
+    }
+
+    private func toggleSpeedDisplayMode() {
+        guard !isScreenLocked else { return }
+        HapticFeedback.light()
+        withAnimation(.easeInOut(duration: 0.16)) {
+            speedDisplayMode.toggle()
+        }
+    }
+
+    private func floatingCardValueText(
+        _ value: String,
+        size: CGFloat,
+        tracking: CGFloat = 0
+    ) -> some View {
+        Text(value)
+            .font(.system(size: size, weight: .bold, design: .default))
+            .fontWidth(.condensed)
+            .monospacedDigit()
+            .tracking(tracking)
+            .foregroundStyle(VeloPalette.primaryText)
+            .lineLimit(1)
+            .minimumScaleFactor(0.65)
+            .frame(maxWidth: .infinity)
+    }
+
+    private func floatingCardLabelText(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: 12, weight: .regular))
+            .tracking(0.6)
+            .foregroundStyle(VeloPalette.secondaryText)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .frame(maxWidth: .infinity)
+    }
+}
+
+/// 快捷面板心率传感器状态行（独立收敛 1Hz 心率观测，不触发外层 `RideScreenView` 重建）。
+private struct HeartRateQuickStatusRowView: View {
+    let liveState: LiveRideState
+
+    private var statusDisplay: (text: String, iconTint: Color, textTint: Color) {
+        switch liveState.heartRateSignalStatus {
+        case .active:
+            if let hr = liveState.currentHeartRate {
+                return ("\(hr) bpm · 已连接", VeloPalette.destructiveRed, VeloPalette.statusGreen)
+            }
+            return ("已连接", VeloPalette.destructiveRed, VeloPalette.statusGreen)
+        case .stale:
+            return ("信号断流", VeloPalette.statusAmber, VeloPalette.statusAmber)
+        case .noSignal:
+            return ("未连接", .secondary, .secondary)
+        }
+    }
+
+    var body: some View {
+        let status = statusDisplay
+
+        HStack(spacing: 12) {
+            Image(systemName: liveState.heartRateSignalStatus == .active ? "heart.fill" : "heart")
+                .font(.system(size: 17, weight: .regular))
+                .foregroundStyle(status.iconTint)
+                .frame(width: 24)
+
+            Text("心率传感器")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.primary)
+
+            Spacer(minLength: 8)
+
+            Text(status.text)
+                .font(.system(size: 14, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(status.textTint)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 54)
     }
 }
 

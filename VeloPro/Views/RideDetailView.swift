@@ -462,12 +462,11 @@ struct RideDetailView: View {
     @State private var hasResolvedPostWorkoutRecovery = false
     @State private var scrubState = RideDetailScrubState()
 
-    // 地图与回放控制状态
+    // 地图与回放控制状态（60Hz 回放状态隔离在独立的 RideRoutePlaybackModel 中，RideDetailView.body 绝不观测其逐帧属性）
     @State private var selectedColorMode: RouteColorMode = .speed
     @State private var isSatelliteEnabled = false
     @State private var is3DEnabled = false
-    @State private var isPlayingRoute = false
-    @State private var playbackMetrics: RoutePlaybackMetrics?
+    @State private var playbackModel = RideRoutePlaybackModel()
     @State private var cameraFitTrigger = 0
 
     // 仅记录已落定的 Sheet 档位（拖拽期间绝不改动，确保地图层 0 重绘）
@@ -572,8 +571,7 @@ struct RideDetailView: View {
                             visibleTopInset: cameraTopInset,
                             visibleBottomInset: cameraBottomInset,
                             refitTrigger: cameraFitTrigger,
-                            isPlaying: $isPlayingRoute,
-                            playbackMetrics: $playbackMetrics
+                            playbackModel: playbackModel
                         )
                         .frame(width: totalWidth, height: totalHeight)
 
@@ -590,8 +588,7 @@ struct RideDetailView: View {
                             canPlayRoute: !isLoadingTrack && analytics.trackPoints.count >= 2,
                             isSatelliteEnabled: $isSatelliteEnabled,
                             is3DEnabled: $is3DEnabled,
-                            isPlayingRoute: $isPlayingRoute,
-                            playbackMetrics: playbackMetrics,
+                            playbackModel: playbackModel,
                             scrubState: scrubState,
                             isExportingGPX: isExportingGPX,
                             canCropRoute: !isLoadingTrack && analytics.trackPoints.count >= 4,
@@ -616,7 +613,7 @@ struct RideDetailView: View {
                                 }
                             },
                             onDismissRequested: {
-                                isPlayingRoute = false
+                                playbackModel.stop()
                                 dismiss()
                             },
                             onCancelTitleEdit: {
@@ -624,8 +621,8 @@ struct RideDetailView: View {
                             },
                             onDetentCommitted: { outcome in
                                 committedSheetDetent = outcome.detent
-                                if outcome.shouldStopPlayback && isPlayingRoute {
-                                    isPlayingRoute = false
+                                if outcome.shouldStopPlayback {
+                                    playbackModel.stop()
                                 }
                                 if outcome.shouldRefitCamera {
                                     cameraFitTrigger += 1
@@ -710,8 +707,7 @@ struct RideDetailView: View {
         isLoadingTrack = true
         trackLoadFailed = false
         scrubState.selectedPoint = nil
-        isPlayingRoute = false
-        playbackMetrics = nil
+        playbackModel.stop()
 
         let relativePath = ride.trackFileRelativePath
         let store = trackStore
@@ -864,8 +860,7 @@ private struct RideDetailMapLayer: View {
     let visibleTopInset: CGFloat
     let visibleBottomInset: CGFloat
     let refitTrigger: Int
-    @Binding var isPlaying: Bool
-    @Binding var playbackMetrics: RoutePlaybackMetrics?
+    let playbackModel: RideRoutePlaybackModel
 
     var body: some View {
         RideRouteMapView(
@@ -882,8 +877,7 @@ private struct RideDetailMapLayer: View {
             visibleTopInset: visibleTopInset,
             visibleBottomInset: visibleBottomInset,
             refitTrigger: refitTrigger,
-            isPlaying: $isPlaying,
-            playbackMetrics: $playbackMetrics
+            playbackModel: playbackModel
         )
     }
 }
@@ -911,8 +905,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 
     @Binding var isSatelliteEnabled: Bool
     @Binding var is3DEnabled: Bool
-    @Binding var isPlayingRoute: Bool
-    let playbackMetrics: RoutePlaybackMetrics?
+    let playbackModel: RideRoutePlaybackModel
     let scrubState: RideDetailScrubState
 
     let isExportingGPX: Bool
@@ -1161,10 +1154,12 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 
                 Spacer(minLength: 4)
 
-                if isPlayingRoute, let metrics = playbackMetrics {
-                    playbackTelemetryPill(metrics: metrics)
-                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
-                }
+                RideDetailPlaybackTelemetryPillView(
+                    playbackModel: playbackModel,
+                    surfaceFill: floatingSurfaceFill,
+                    surfaceStroke: floatingSurfaceStroke,
+                    shadowColor: floatingShadowColor
+                )
 
                 Spacer(minLength: 4)
 
@@ -1214,70 +1209,21 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
             .padding(.top, topBarY + buttonDiameter + 12.0)
             .opacity(chromeOpacity)
 
-            Button {
-                guard canPlayRoute else { return }
-                HapticFeedback.light()
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isPlayingRoute.toggle()
-                }
-            } label: {
-                floatingCircleSurface(
-                    diameter: playDiameter,
-                    isHighlighted: isPlayingRoute
-                ) {
-                    if isPlayingRoute {
-                        Image(systemName: "pause.fill")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(VeloPalette.cyclingOrange)
-                    } else {
-                        Image(systemName: "play")
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .offset(x: 1.5)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .disabled(!canPlayRoute)
+            RideDetailPlaybackToggleButtonView(
+                playbackModel: playbackModel,
+                canPlayRoute: canPlayRoute,
+                diameter: playDiameter,
+                surfaceFill: floatingSurfaceFill,
+                surfaceStroke: floatingSurfaceStroke,
+                shadowColor: floatingShadowColor
+            )
             .opacity(canPlayRoute ? playOpacity : playOpacity * 0.45)
-            .accessibilityLabel(isPlayingRoute ? "停止路线回放" : "播放路线动态回放")
             .position(
                 x: totalWidth - 16.0 - playDiameter * 0.5,
                 y: playTopY + playDiameter * 0.5
             )
         }
         .allowsHitTesting(chromeOpacity > 0.15)
-    }
-
-    private func playbackTelemetryPill(metrics: RoutePlaybackMetrics) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(VeloPalette.cyclingOrange)
-                .frame(width: 7, height: 7)
-
-            Text("\(RideMetricsFormatter.distanceKm(metrics.distanceMeters)) km")
-                .font(.system(size: 13, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(.primary)
-
-            Text("·")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.secondary)
-
-            Text("\(RideMetricsFormatter.speedKmh(metrics.speedMps)) km/h")
-                .font(.system(size: 13, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(.primary)
-        }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 8)
-        .background(floatingSurfaceFill, in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(floatingSurfaceStroke, lineWidth: 0.5)
-        )
-        .shadow(color: floatingShadowColor, radius: 8, x: 0, y: 2)
-        .allowsHitTesting(false)
     }
 
     private func floatingCircleSurface<Content: View>(
@@ -1533,6 +1479,100 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
             from: nil,
             for: nil
         )
+    }
+}
+
+// MARK: - 独立 60Hz 路线回放悬浮子视图（彻底隔离外层 RideDetailView 与 RideDetailSheetStage）
+
+/// 顶部回放悬浮读数 HUD：唯一观测 `playbackModel.metrics`（60Hz）的最小文本胶囊。
+private struct RideDetailPlaybackTelemetryPillView: View {
+    let playbackModel: RideRoutePlaybackModel
+    let surfaceFill: Color
+    let surfaceStroke: Color
+    let shadowColor: Color
+
+    var body: some View {
+        if playbackModel.isPlaying, let metrics = playbackModel.metrics {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(VeloPalette.cyclingOrange)
+                    .frame(width: 7, height: 7)
+
+                Text("\(RideMetricsFormatter.distanceKm(metrics.distanceMeters)) km")
+                    .font(.system(size: 13, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+
+                Text("·")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                Text("\(RideMetricsFormatter.speedKmh(metrics.speedMps)) km/h")
+                    .font(.system(size: 13, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8)
+            .background(surfaceFill, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(surfaceStroke, lineWidth: 0.5)
+            )
+            .shadow(color: shadowColor, radius: 8, x: 0, y: 2)
+            .allowsHitTesting(false)
+            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+        }
+    }
+}
+
+/// 右下角回放播放/暂停圆形按钮：仅观测低频 `playbackModel.isPlaying`。
+private struct RideDetailPlaybackToggleButtonView: View {
+    let playbackModel: RideRoutePlaybackModel
+    let canPlayRoute: Bool
+    let diameter: CGFloat
+    let surfaceFill: Color
+    let surfaceStroke: Color
+    let shadowColor: Color
+
+    var body: some View {
+        let isPlaying = playbackModel.isPlaying
+
+        Button {
+            guard canPlayRoute else { return }
+            HapticFeedback.light()
+            withAnimation(.easeInOut(duration: 0.18)) {
+                playbackModel.toggle()
+            }
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(surfaceFill)
+                    .frame(width: diameter, height: diameter)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                isPlaying ? VeloPalette.cyclingOrange.opacity(0.65) : surfaceStroke,
+                                lineWidth: isPlaying ? 1.25 : 0.5
+                            )
+                    )
+                    .shadow(color: shadowColor, radius: 8, x: 0, y: 2)
+
+                if isPlaying {
+                    Image(systemName: "pause.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(VeloPalette.cyclingOrange)
+                } else {
+                    Image(systemName: "play")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .offset(x: 1.5)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(!canPlayRoute)
+        .accessibilityLabel(isPlaying ? "停止路线回放" : "播放路线动态回放")
     }
 }
 

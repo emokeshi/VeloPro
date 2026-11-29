@@ -13,6 +13,7 @@
 import CoreLocation
 import Foundation
 import MapKit
+import Observation
 import SwiftUI
 import UIKit
 
@@ -25,6 +26,79 @@ nonisolated struct RoutePlaybackMetrics: Sendable, Equatable {
     let distanceMeters: Double
     let speedMps: Double
     let progress: Double
+}
+
+/// 路线 60Hz 动态回放隔离状态模型（`@MainActor @Observable`）：
+/// - 由 `RideDetailView` 以 `@State` 持有引用，但 `RideDetailView.body` 与 `RideDetailSheetStage.body` 不读取其 60Hz 逐帧属性；
+/// - 仅由回放悬浮读数 HUD、播放按钮与地图回放标注订阅，保证底栏卡片与图表树在回放期间 0Hz 零重建；
+/// - 同时提供非 `@Observable` 坐标监听通道，供高德 `MAMapView` `Coordinator` 原地更新标注，零 `updateUIView` 穿透。
+@MainActor
+@Observable
+final class RideRoutePlaybackModel {
+    private(set) var isPlaying: Bool = false
+    private(set) var metrics: RoutePlaybackMetrics?
+    private(set) var coordinate: CLLocationCoordinate2D?
+
+    @ObservationIgnored private var latestCoordinateStorage: CLLocationCoordinate2D?
+    @ObservationIgnored private var coordinateListeners: [UUID: @MainActor (CLLocationCoordinate2D?) -> Void] = [:]
+
+    /// 非观察型最新回放坐标读取（不会建立 SwiftUI Observation 依赖）。
+    var latestCoordinate: CLLocationCoordinate2D? {
+        latestCoordinateStorage
+    }
+
+    @discardableResult
+    func addCoordinateListener(_ listener: @escaping @MainActor (CLLocationCoordinate2D?) -> Void) -> UUID {
+        let token = UUID()
+        coordinateListeners[token] = listener
+        return token
+    }
+
+    func removeCoordinateListener(_ token: UUID) {
+        coordinateListeners.removeValue(forKey: token)
+    }
+
+    func start() {
+        guard !isPlaying else { return }
+        isPlaying = true
+    }
+
+    func toggle() {
+        if isPlaying {
+            stop()
+        } else {
+            start()
+        }
+    }
+
+    func updateFrame(coordinate newCoordinate: CLLocationCoordinate2D, metrics newMetrics: RoutePlaybackMetrics) {
+        guard isPlaying else { return }
+        latestCoordinateStorage = newCoordinate
+        coordinate = newCoordinate
+        metrics = newMetrics
+        for listener in coordinateListeners.values {
+            listener(newCoordinate)
+        }
+    }
+
+    func stop() {
+        let hadCoordinate = latestCoordinateStorage != nil || coordinate != nil
+        latestCoordinateStorage = nil
+        if coordinate != nil {
+            coordinate = nil
+        }
+        if metrics != nil {
+            metrics = nil
+        }
+        if isPlaying {
+            isPlaying = false
+        }
+        if hadCoordinate {
+            for listener in coordinateListeners.values {
+                listener(nil)
+            }
+        }
+    }
 }
 
 /// 轨迹动态回放采样节点（坐标已对齐 GCJ-02 平滑折线）。
@@ -218,7 +292,7 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
     let colorScheme: ColorScheme
     let isSatelliteEnabled: Bool
     let is3DEnabled: Bool
-    let playbackCoordinate: CLLocationCoordinate2D?
+    let playbackModel: RideRoutePlaybackModel
     let scrubCoordinate: CLLocationCoordinate2D?
     let visibleTopInset: CGFloat
     let visibleBottomInset: CGFloat
@@ -231,6 +305,9 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> MAMapView {
         let mapView = AmapMapStyleHelper.makeConfiguredMapView(interactive: true)
         mapView.delegate = context.coordinator
+        context.coordinator.mapView = mapView
+        context.coordinator.latestScrubCoordinate = scrubCoordinate
+        context.coordinator.attachPlaybackModel(playbackModel)
         AmapMapStyleHelper.applyAppearance(
             to: mapView,
             colorScheme: colorScheme,
@@ -242,6 +319,9 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
 
     func updateUIView(_ mapView: MAMapView, context: Context) {
         let coordinator = context.coordinator
+        coordinator.mapView = mapView
+        coordinator.latestScrubCoordinate = scrubCoordinate
+        coordinator.attachPlaybackModel(playbackModel)
 
         AmapMapStyleHelper.applyAppearance(
             to: mapView,
@@ -264,10 +344,10 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             )
         }
 
-        // 就地更新回放圆点或图表联动游标（60Hz 零折线重建）
+        // 就地更新回放圆点或图表联动游标（60Hz 回放经 Coordinator 直接回调，零折线重建）
         coordinator.syncDynamicMarker(
             on: mapView,
-            playbackCoordinate: playbackCoordinate,
+            playbackCoordinate: playbackModel.latestCoordinate,
             scrubCoordinate: scrubCoordinate
         )
 
@@ -316,6 +396,8 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: MAMapView, coordinator: Coordinator) {
+        coordinator.detachPlaybackModel()
+        coordinator.mapView = nil
         coordinator.casingOverlay = nil
         coordinator.routeOverlay = nil
         coordinator.startAnnotation = nil
@@ -327,11 +409,13 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, MAMapViewDelegate {
+        weak var mapView: MAMapView?
         var lastOverlayKey: String = ""
         var lastFittedGeometryKey: String = ""
         var lastHandledRefitTrigger: Int = 0
         var last3DEnabled: Bool?
         var pendingInitialFit: Bool = false
+        var latestScrubCoordinate: CLLocationCoordinate2D?
 
         var casingOverlay: VeloStyledPolyline?
         var routeOverlay: (any MAOverlay)?
@@ -339,6 +423,33 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
         var endAnnotation: VeloAmapPointAnnotation?
         var playbackAnnotation: VeloAmapPointAnnotation?
         var scrubAnnotation: VeloAmapPointAnnotation?
+
+        private weak var playbackModel: RideRoutePlaybackModel?
+        private var playbackListenerToken: UUID?
+
+        func attachPlaybackModel(_ model: RideRoutePlaybackModel) {
+            if playbackModel === model, playbackListenerToken != nil {
+                return
+            }
+            detachPlaybackModel()
+            playbackModel = model
+            playbackListenerToken = model.addCoordinateListener { [weak self] coord in
+                guard let self, let mapView = self.mapView else { return }
+                self.syncDynamicMarker(
+                    on: mapView,
+                    playbackCoordinate: coord,
+                    scrubCoordinate: self.latestScrubCoordinate
+                )
+            }
+        }
+
+        func detachPlaybackModel() {
+            if let token = playbackListenerToken {
+                playbackModel?.removeCoordinateListener(token)
+            }
+            playbackListenerToken = nil
+            playbackModel = nil
+        }
 
         func rebuildRouteOverlaysAndEndpoints(
             on mapView: MAMapView,
@@ -558,8 +669,7 @@ struct RideRouteMapView: View {
     let visibleTopInset: CGFloat
     let visibleBottomInset: CGFloat
     let refitTrigger: Int
-    @Binding var isPlaying: Bool
-    @Binding var playbackMetrics: RoutePlaybackMetrics?
+    let playbackModel: RideRoutePlaybackModel
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -569,7 +679,6 @@ struct RideRouteMapView: View {
     @State private var cachedSegments: [RouteColorSegment] = []
     @State private var cachedPlaybackWaypoints: [RoutePlaybackWaypoint] = []
     @State private var lastGeometryKey: String = ""
-    @State private var playbackCoordinate: CLLocationCoordinate2D?
     @State private var playbackTask: Task<Void, Never>?
 
     #if !canImport(MAMapKit)
@@ -591,8 +700,7 @@ struct RideRouteMapView: View {
         visibleTopInset: CGFloat,
         visibleBottomInset: CGFloat,
         refitTrigger: Int,
-        isPlaying: Binding<Bool>,
-        playbackMetrics: Binding<RoutePlaybackMetrics?>
+        playbackModel: RideRoutePlaybackModel
     ) {
         self.trackPoints = trackPoints
         self.analyticsVersion = analyticsVersion
@@ -607,8 +715,7 @@ struct RideRouteMapView: View {
         self.visibleTopInset = visibleTopInset
         self.visibleBottomInset = visibleBottomInset
         self.refitTrigger = refitTrigger
-        self._isPlaying = isPlaying
-        self._playbackMetrics = playbackMetrics
+        self.playbackModel = playbackModel
     }
 
     private var geometryKey: String {
@@ -642,16 +749,16 @@ struct RideRouteMapView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VeloPalette.surface)
         .onDisappear {
-            stopPlayback(resetBinding: true)
+            stopPlayback(resetModel: true)
         }
         .task(id: gradientRebuildKey) {
             await rebuildGradientAsync()
         }
-        .onChange(of: isPlaying) { _, newValue in
+        .onChange(of: playbackModel.isPlaying) { _, newValue in
             if newValue {
                 startPlayback()
             } else {
-                stopPlayback(resetBinding: false)
+                stopPlayback(resetModel: false)
             }
         }
         #if !canImport(MAMapKit)
@@ -679,14 +786,24 @@ struct RideRouteMapView: View {
             colorScheme: colorScheme,
             isSatelliteEnabled: isSatelliteEnabled,
             is3DEnabled: is3DEnabled,
-            playbackCoordinate: playbackCoordinate,
+            playbackModel: playbackModel,
             scrubCoordinate: selectedScrubCoordinate,
             visibleTopInset: visibleTopInset,
             visibleBottomInset: visibleBottomInset,
             refitTrigger: refitTrigger
         )
         #else
-        simulatorFallbackMap
+        SimulatorFallbackRouteMapView(
+            cameraPosition: $cameraPosition,
+            cameraBox: cameraBox,
+            smoothedCoords: cachedSmoothedCoords,
+            effectiveMode: cachedGradient.effectiveMode,
+            segments: cachedSegments,
+            casingStrokeColor: casingStrokeColor,
+            mapStyle: currentMapStyle,
+            playbackModel: playbackModel,
+            selectedScrubCoordinate: selectedScrubCoordinate
+        )
         #endif
     }
 
@@ -706,65 +823,6 @@ struct RideRouteMapView: View {
             return .hybrid(elevation: elevation, pointsOfInterest: .excludingAll, showsTraffic: false)
         }
         return .standard(elevation: elevation, emphasis: .automatic, pointsOfInterest: .excludingAll, showsTraffic: false)
-    }
-
-    private var simulatorFallbackMap: some View {
-        Map(position: $cameraPosition, interactionModes: [.pan, .zoom, .rotate, .pitch]) {
-            if cachedSmoothedCoords.count >= 2 {
-                MapPolyline(coordinates: cachedSmoothedCoords)
-                    .stroke(
-                        casingStrokeColor,
-                        style: StrokeStyle(lineWidth: 5.2, lineCap: .round, lineJoin: .round)
-                    )
-
-                if cachedGradient.effectiveMode == .classicOrange {
-                    MapPolyline(coordinates: cachedSmoothedCoords)
-                        .stroke(
-                            VeloPalette.cyclingOrange,
-                            style: StrokeStyle(lineWidth: 4.0, lineCap: .round, lineJoin: .round)
-                        )
-                } else {
-                    ForEach(cachedSegments) { segment in
-                        MapPolyline(coordinates: segment.coordinates)
-                            .stroke(
-                                segment.color.swiftUIColor,
-                                style: StrokeStyle(lineWidth: 4.0, lineCap: .round, lineJoin: .round)
-                            )
-                    }
-                }
-            }
-
-            if let startCoord = cachedSmoothedCoords.first {
-                Annotation("", coordinate: startCoord, anchor: .center) {
-                    Image(uiImage: VeloAmapMarkerImages.startDot)
-                }
-                .annotationTitles(.hidden)
-            }
-
-            if cachedSmoothedCoords.count >= 2, let endCoord = cachedSmoothedCoords.last {
-                Annotation("", coordinate: endCoord, anchor: .center) {
-                    Image(uiImage: VeloAmapMarkerImages.finishFlag)
-                }
-                .annotationTitles(.hidden)
-            }
-
-            if let playbackCoordinate {
-                Annotation("", coordinate: playbackCoordinate, anchor: .center) {
-                    Image(uiImage: VeloAmapMarkerImages.playbackDot)
-                }
-                .annotationTitles(.hidden)
-            } else if let cursorCoord = selectedScrubCoordinate {
-                Annotation("", coordinate: cursorCoord, anchor: .center) {
-                    Image(uiImage: VeloAmapMarkerImages.scrubCursorDot)
-                }
-                .annotationTitles(.hidden)
-            }
-        }
-        .mapStyle(currentMapStyle)
-        .mapControlVisibility(.hidden)
-        .onMapCameraChange(frequency: .onEnd) { context in
-            cameraBox.lastCamera = context.camera
-        }
     }
 
     private func fitRoute(animated: Bool) {
@@ -900,7 +958,7 @@ struct RideRouteMapView: View {
         let currentGeometryKey = geometryKey
         let didChangeGeometry = lastGeometryKey != currentGeometryKey
         if didChangeGeometry {
-            stopPlayback(resetBinding: true)
+            stopPlayback(resetModel: true)
         }
 
         if trackPoints.isEmpty {
@@ -1009,9 +1067,9 @@ struct RideRouteMapView: View {
     // MARK: - 60Hz 丝滑路线动态回放
 
     private func startPlayback() {
-        stopPlayback(resetBinding: false)
+        stopPlayback(resetModel: false)
         guard cachedPlaybackWaypoints.count >= 2 else {
-            isPlaying = false
+            playbackModel.stop()
             return
         }
 
@@ -1019,10 +1077,10 @@ struct RideRouteMapView: View {
         let totalDistance = waypoints.last?.distanceMeters ?? 0.0
         let durationSeconds = min(max(totalDistance / 600.0, 7.0), 13.0)
         let startTime = Date()
+        let model = playbackModel
 
         if let initial = RideRouteMapGeometry.interpolatePlayback(in: waypoints, progress: 0.0) {
-            playbackCoordinate = initial.coordinate
-            playbackMetrics = initial.metrics
+            model.updateFrame(coordinate: initial.coordinate, metrics: initial.metrics)
         }
 
         playbackTask = Task { @MainActor in
@@ -1031,16 +1089,13 @@ struct RideRouteMapView: View {
                 let progress = min(1.0, max(0.0, elapsed / durationSeconds))
 
                 if let sample = RideRouteMapGeometry.interpolatePlayback(in: waypoints, progress: progress) {
-                    playbackCoordinate = sample.coordinate
-                    playbackMetrics = sample.metrics
+                    model.updateFrame(coordinate: sample.coordinate, metrics: sample.metrics)
                 }
 
                 if progress >= 1.0 {
                     try? await Task.sleep(for: .milliseconds(360))
                     guard !Task.isCancelled else { return }
-                    playbackCoordinate = nil
-                    playbackMetrics = nil
-                    isPlaying = false
+                    model.stop()
                     playbackTask = nil
                     return
                 }
@@ -1050,13 +1105,85 @@ struct RideRouteMapView: View {
         }
     }
 
-    private func stopPlayback(resetBinding: Bool) {
+    private func stopPlayback(resetModel: Bool) {
         playbackTask?.cancel()
         playbackTask = nil
-        playbackCoordinate = nil
-        playbackMetrics = nil
-        if resetBinding && isPlaying {
-            isPlaying = false
+        if resetModel {
+            playbackModel.stop()
         }
     }
 }
+
+#if !canImport(MAMapKit)
+/// 模拟器回退地图子视图：将 60Hz `playbackModel.coordinate` 观测严格隔离在此最小地图容器内。
+private struct SimulatorFallbackRouteMapView: View {
+    @Binding var cameraPosition: MapCameraPosition
+    let cameraBox: MapCameraStateBox
+    let smoothedCoords: [CLLocationCoordinate2D]
+    let effectiveMode: RouteColorMode
+    let segments: [RouteColorSegment]
+    let casingStrokeColor: Color
+    let mapStyle: MapStyle
+    let playbackModel: RideRoutePlaybackModel
+    let selectedScrubCoordinate: CLLocationCoordinate2D?
+
+    var body: some View {
+        Map(position: $cameraPosition, interactionModes: [.pan, .zoom, .rotate, .pitch]) {
+            if smoothedCoords.count >= 2 {
+                MapPolyline(coordinates: smoothedCoords)
+                    .stroke(
+                        casingStrokeColor,
+                        style: StrokeStyle(lineWidth: 5.2, lineCap: .round, lineJoin: .round)
+                    )
+
+                if effectiveMode == .classicOrange {
+                    MapPolyline(coordinates: smoothedCoords)
+                        .stroke(
+                            VeloPalette.cyclingOrange,
+                            style: StrokeStyle(lineWidth: 4.0, lineCap: .round, lineJoin: .round)
+                        )
+                } else {
+                    ForEach(segments) { segment in
+                        MapPolyline(coordinates: segment.coordinates)
+                            .stroke(
+                                segment.color.swiftUIColor,
+                                style: StrokeStyle(lineWidth: 4.0, lineCap: .round, lineJoin: .round)
+                            )
+                    }
+                }
+            }
+
+            if let startCoord = smoothedCoords.first {
+                Annotation("", coordinate: startCoord, anchor: .center) {
+                    Image(uiImage: VeloAmapMarkerImages.startDot)
+                }
+                .annotationTitles(.hidden)
+            }
+
+            if smoothedCoords.count >= 2, let endCoord = smoothedCoords.last {
+                Annotation("", coordinate: endCoord, anchor: .center) {
+                    Image(uiImage: VeloAmapMarkerImages.finishFlag)
+                }
+                .annotationTitles(.hidden)
+            }
+
+            if let playbackCoordinate = playbackModel.coordinate {
+                Annotation("", coordinate: playbackCoordinate, anchor: .center) {
+                    Image(uiImage: VeloAmapMarkerImages.playbackDot)
+                }
+                .annotationTitles(.hidden)
+            } else if let cursorCoord = selectedScrubCoordinate {
+                Annotation("", coordinate: cursorCoord, anchor: .center) {
+                    Image(uiImage: VeloAmapMarkerImages.scrubCursorDot)
+                }
+                .annotationTitles(.hidden)
+            }
+        }
+        .mapStyle(mapStyle)
+        .mapControlVisibility(.hidden)
+        .onMapCameraChange(frequency: .onEnd) { context in
+            cameraBox.lastCamera = context.camera
+        }
+    }
+}
+#endif

@@ -35,6 +35,24 @@ nonisolated enum RideState: String, Codable, Sendable, Equatable {
             false
         }
     }
+
+    /// 是否应禁用系统自动息屏（仅活跃骑行会话态常亮，待命与结束结算态均恢复自动息屏）。
+    var shouldDisableIdleTimer: Bool {
+        isActiveSession
+    }
+}
+
+/// 骑行主界面屏幕常亮生命周期判定纯逻辑（便于单元测试覆盖）。
+nonisolated enum RideIdleTimerPolicy: Sendable {
+    /// 根据当前骑行状态判定是否应保持屏幕常亮。
+    static func shouldDisableIdleTimer(for state: RideState) -> Bool {
+        state.shouldDisableIdleTimer
+    }
+
+    /// 视图消失时是否应明确恢复自动息屏（仅非活跃态恢复，避免骑行中切换 Tab 被意外息屏）。
+    static func shouldResetIdleTimerOnDisappear(for state: RideState) -> Bool {
+        !state.shouldDisableIdleTimer
+    }
 }
 
 /// 实时码表界面可观察状态模型（主线程隔离）。

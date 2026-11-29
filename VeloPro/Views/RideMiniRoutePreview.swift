@@ -16,14 +16,118 @@ import SwiftUI
 import Synchronization
 import UIKit
 
+/// 自动反注册 `NotificationCenter` 观察者的线程安全令牌（Swift 6.4 严格并发安全）。
+private nonisolated final class SnapshotNotificationObserverToken: @unchecked Sendable {
+    private let center: NotificationCenter
+    private nonisolated(unsafe) let token: any NSObjectProtocol
+
+    init(center: NotificationCenter, token: any NSObjectProtocol) {
+        self.center = center
+        self.token = token
+    }
+
+    deinit {
+        center.removeObserver(token)
+    }
+}
+
+/// 内存位图 LRU 缓存容器：以单把 `Mutex` 原子维护 `images` 与 `accessOrder`，
+/// 确保系统发出内存告警时可在任意线程同步立即清空所有预解压 3× 位图且零竞态。
+private nonisolated final class SnapshotMemoryCache: Sendable {
+    private struct State {
+        var images: [String: UIImage] = [:]
+        var accessOrder: [String] = []
+    }
+
+    let maxEntries: Int
+    private let storage = Mutex<State>(State())
+
+    init(maxEntries: Int) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    var count: Int {
+        storage.withLock { $0.images.count }
+    }
+
+    func image(forKey key: String) -> UIImage? {
+        storage.withLock { $0.images[key] }
+    }
+
+    func touch(_ key: String) {
+        storage.withLock { state in
+            guard state.images[key] != nil else { return }
+            state.accessOrder.removeAll { $0 == key }
+            state.accessOrder.append(key)
+        }
+    }
+
+    func insert(_ image: UIImage, forKey key: String) {
+        storage.withLock { state in
+            state.images[key] = image
+            state.accessOrder.removeAll { $0 == key }
+            state.accessOrder.append(key)
+            while state.accessOrder.count > maxEntries {
+                let evicted = state.accessOrder.removeFirst()
+                state.images[evicted] = nil
+            }
+        }
+    }
+
+    func removeEntries(matching predicate: (String) -> Bool) {
+        storage.withLock { state in
+            let matchingKeys = state.images.keys.filter(predicate)
+            for key in matchingKeys {
+                state.images[key] = nil
+            }
+            state.accessOrder.removeAll(where: predicate)
+        }
+    }
+
+    func removeAll() {
+        storage.withLock { state in
+            state.images.removeAll(keepingCapacity: false)
+            state.accessOrder.removeAll(keepingCapacity: false)
+        }
+    }
+}
+
 /// 轨迹彩色快照内存与磁盘缓存管理器（Swift 6 严格并发安全）。
+/// - 监听 `UIApplication.didReceiveMemoryWarningNotification`，收到内存警告时立即清空内存位图 LRU 缓存，
+///   同时完整保留 `crisp_v7` 磁盘缓存，防止长途骑行或浏览历史列表时被系统因内存峰值杀后台。
 actor RideRouteSnapshotStore {
     static let shared = RideRouteSnapshotStore()
 
-    private let maxMemoryEntries = 48
-    private let fastMemoryCache = Mutex<[String: UIImage]>([:])
-    private var accessOrder: [String] = []
+    private let memoryCache: SnapshotMemoryCache
+    private let snapshotsDirectoryOverride: URL?
+    private let memoryWarningObserver: SnapshotNotificationObserverToken
     private var inFlightTasks: [String: Task<UIImage?, Never>] = [:]
+
+    init(
+        notificationCenter: NotificationCenter = .default,
+        snapshotsDirectory: URL? = nil,
+        maxMemoryEntries: Int = 48
+    ) {
+        let cache = SnapshotMemoryCache(maxEntries: maxMemoryEntries)
+        self.memoryCache = cache
+        self.snapshotsDirectoryOverride = snapshotsDirectory
+
+        let observerToken = notificationCenter.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak cache] _ in
+            cache?.removeAll()
+        }
+        self.memoryWarningObserver = SnapshotNotificationObserverToken(
+            center: notificationCenter,
+            token: observerToken
+        )
+    }
+
+    private nonisolated var effectiveSnapshotsDirectoryURL: URL? {
+        snapshotsDirectoryOverride ?? Self.snapshotsDirectoryURL()
+    }
 
     /// 缓存目录：`Caches/VeloPro/Snapshots`。
     nonisolated static func snapshotsDirectoryURL() -> URL? {
@@ -105,7 +209,28 @@ actor RideRouteSnapshotStore {
         isDarkMode: Bool
     ) -> UIImage? {
         let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
-        return fastMemoryCache.withLock { $0[key] }
+        return memoryCache.image(forKey: key)
+    }
+
+    /// 当前内存位图缓存条目数（便于监控与单元测试验证）。
+    nonisolated var memoryCacheCount: Int {
+        memoryCache.count
+    }
+
+    /// 清空内存中的位图 LRU 缓存，同时保留 `crisp_v7` 磁盘缓存以便后续滚动无感恢复。
+    nonisolated func purgeMemoryCache() {
+        memoryCache.removeAll()
+    }
+
+    /// 直接写入内存位图缓存（供内部与单元测试验证 LRU / 内存告警淘汰行为）。
+    nonisolated func storeInMemoryCache(
+        _ image: UIImage,
+        for rideID: UUID,
+        updatedAt: Date,
+        isDarkMode: Bool
+    ) {
+        let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
+        memoryCache.insert(image, forKey: key)
     }
 
     /// 优先从内存/磁盘读取快照；未命中时在后台并发渲染并预先完成离屏位图解压，写入缓存并清理同活动旧时间戳文件。
@@ -120,8 +245,8 @@ actor RideRouteSnapshotStore {
     ) async -> UIImage? {
         let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
 
-        if let cached = fastMemoryCache.withLock({ $0[key] }) {
-            touchKey(key)
+        if let cached = memoryCache.image(forKey: key) {
+            memoryCache.touch(key)
             return cached
         }
 
@@ -129,13 +254,15 @@ actor RideRouteSnapshotStore {
             return await existingTask.value
         }
 
+        let directoryURL = effectiveSnapshotsDirectoryURL
         let task = Task.detached(priority: .userInitiated) { () -> UIImage? in
             // 1. 尝试读取当前时间戳磁盘缓存并在后台完成 PNG 位图预解压，杜绝主线程提交卡顿
             if let diskImage = Self.loadFromDisk(
                 rideID: rideID,
                 updatedAt: updatedAt,
                 isDarkMode: isDarkMode,
-                scale: scale
+                scale: scale,
+                in: directoryURL
             ) {
                 return diskImage.preparingForDisplay() ?? diskImage
             }
@@ -164,7 +291,13 @@ actor RideRouteSnapshotStore {
                 return nil
             }
 
-            Self.saveToDisk(rendered, rideID: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
+            Self.saveToDisk(
+                rendered,
+                rideID: rideID,
+                updatedAt: updatedAt,
+                isDarkMode: isDarkMode,
+                in: directoryURL
+            )
             return rendered.preparingForDisplay() ?? rendered
         }
 
@@ -175,7 +308,7 @@ actor RideRouteSnapshotStore {
         if let result {
             let activePrefix = "\(rideID.uuidString)_u\(Self.versionTimestamp(for: updatedAt))_"
             evictStaleMemoryEntries(for: rideID, keepingPrefix: activePrefix)
-            storeInMemory(result, forKey: key)
+            memoryCache.insert(result, forKey: key)
         }
         return result
     }
@@ -190,42 +323,20 @@ actor RideRouteSnapshotStore {
             inFlightTasks[taskKey] = nil
         }
 
-        fastMemoryCache.withLock { cache in
-            let staleKeys = cache.keys.filter { $0.hasPrefix(ridePrefix) }
-            for key in staleKeys {
-                cache[key] = nil
-            }
-        }
-        accessOrder.removeAll { $0.hasPrefix(ridePrefix) }
+        memoryCache.removeEntries { $0.hasPrefix(ridePrefix) }
 
-        Self.cleanupStaleDiskSnapshots(for: rideID, keepingFilenames: [])
+        Self.cleanupStaleDiskSnapshots(
+            for: rideID,
+            keepingFilenames: [],
+            in: effectiveSnapshotsDirectoryURL
+        )
     }
 
     // MARK: - 内存 LRU 维护
 
     private func evictStaleMemoryEntries(for rideID: UUID, keepingPrefix: String) {
         let ridePrefix = "\(rideID.uuidString)_"
-        fastMemoryCache.withLock { cache in
-            let staleKeys = cache.keys.filter { $0.hasPrefix(ridePrefix) && !$0.hasPrefix(keepingPrefix) }
-            for key in staleKeys {
-                cache[key] = nil
-            }
-        }
-        accessOrder.removeAll { $0.hasPrefix(ridePrefix) && !$0.hasPrefix(keepingPrefix) }
-    }
-
-    private func touchKey(_ key: String) {
-        accessOrder.removeAll { $0 == key }
-        accessOrder.append(key)
-    }
-
-    private func storeInMemory(_ image: UIImage, forKey key: String) {
-        fastMemoryCache.withLock { $0[key] = image }
-        touchKey(key)
-        while accessOrder.count > maxMemoryEntries {
-            let evicted = accessOrder.removeFirst()
-            fastMemoryCache.withLock { $0[evicted] = nil }
-        }
+        memoryCache.removeEntries { $0.hasPrefix(ridePrefix) && !$0.hasPrefix(keepingPrefix) }
     }
 
     // MARK: - 磁盘读写与离屏渲染（全部 nonisolated，避免阻塞主线程与跨 Actor 传递非 Sendable 对象）
@@ -234,9 +345,15 @@ actor RideRouteSnapshotStore {
         rideID: UUID,
         updatedAt: Date,
         isDarkMode: Bool,
-        scale: CGFloat
+        scale: CGFloat,
+        in directoryURL: URL?
     ) -> UIImage? {
-        guard let fileURL = cacheFileURL(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode),
+        guard let fileURL = cacheFileURL(
+            for: rideID,
+            updatedAt: updatedAt,
+            isDarkMode: isDarkMode,
+            in: directoryURL
+        ),
               let data = try? Data(contentsOf: fileURL),
               let image = UIImage(data: data, scale: max(1.0, scale)) else {
             return nil
@@ -248,9 +365,10 @@ actor RideRouteSnapshotStore {
         _ image: UIImage,
         rideID: UUID,
         updatedAt: Date,
-        isDarkMode: Bool
+        isDarkMode: Bool,
+        in directoryURL: URL?
     ) {
-        guard let directoryURL = snapshotsDirectoryURL(),
+        guard let directoryURL,
               let fileURL = cacheFileURL(
                   for: rideID,
                   updatedAt: updatedAt,

@@ -18,6 +18,8 @@ import UIKit
 /// - 基于 `CLLocationManager.startUpdatingHeading()`，设置 `headingFilter = 2` 度；
 /// - 优先使用真北航向（`trueHeading >= 0`），未校准真北时回退磁北航向；
 /// - 模拟器或无磁力计设备下 `headingDegrees` 保持 `nil`，不显示朝向扇形；
+/// - 提供非 `@Observable` 的直接监听通道（`addHeadingListener`）与 `latestHeadingDegrees` 只读访问，
+///   供高德 3D 地图 `Coordinator` 直接驱动 UIKit 雷达图层旋转，彻底绕开 SwiftUI `body` 重建与 `updateUIView` 穿透；
 /// - 地图视图消失时调用 `stop()` 主动停止磁力计以省电。
 @MainActor
 @Observable
@@ -26,6 +28,13 @@ final class CompassHeadingTracker: NSObject, CLLocationManagerDelegate {
 
     @ObservationIgnored private let locationManager: CLLocationManager
     @ObservationIgnored private var isUpdating = false
+    @ObservationIgnored private var latestHeadingStorage: Double?
+    @ObservationIgnored private var headingListeners: [UUID: @MainActor (Double?) -> Void] = [:]
+
+    /// 非观察型最新航向角读取（不会建立 SwiftUI Observation 依赖）。
+    var latestHeadingDegrees: Double? {
+        latestHeadingStorage
+    }
 
     override init() {
         self.locationManager = CLLocationManager()
@@ -34,10 +43,36 @@ final class CompassHeadingTracker: NSObject, CLLocationManagerDelegate {
         self.locationManager.headingFilter = 2
     }
 
+    @discardableResult
+    func addHeadingListener(_ listener: @escaping @MainActor (Double?) -> Void) -> UUID {
+        let token = UUID()
+        headingListeners[token] = listener
+        return token
+    }
+
+    func removeHeadingListener(_ token: UUID) {
+        headingListeners.removeValue(forKey: token)
+    }
+
+    func publishHeading(_ rawHeading: Double?) {
+        let normalized: Double? = if let rawHeading, rawHeading.isFinite {
+            rawHeading
+        } else {
+            nil
+        }
+        latestHeadingStorage = normalized
+        if headingDegrees != normalized {
+            headingDegrees = normalized
+        }
+        for listener in headingListeners.values {
+            listener(normalized)
+        }
+    }
+
     func start() {
         guard !isUpdating else { return }
         guard CLLocationManager.headingAvailable() else {
-            headingDegrees = nil
+            publishHeading(nil)
             return
         }
         locationManager.headingFilter = 2
@@ -45,7 +80,7 @@ final class CompassHeadingTracker: NSObject, CLLocationManagerDelegate {
         if let latest = locationManager.heading, latest.headingAccuracy >= 0 {
             let resolved = latest.trueHeading >= 0 ? latest.trueHeading : latest.magneticHeading
             if resolved.isFinite {
-                headingDegrees = resolved
+                publishHeading(resolved)
             }
         }
         isUpdating = true
@@ -67,7 +102,7 @@ final class CompassHeadingTracker: NSObject, CLLocationManagerDelegate {
         guard resolved.isFinite else { return }
 
         Task { @MainActor [weak self] in
-            self?.headingDegrees = resolved
+            self?.publishHeading(resolved)
         }
     }
 
@@ -162,6 +197,47 @@ private struct UserLocationRadarMarker: View {
         }
         .frame(width: Self.beamRadius * 2, height: Self.beamRadius * 2)
         .allowsHitTesting(false)
+    }
+}
+
+/// 模拟器分支地图相机航向微模型（仅由雷达子视图观测 `cameraHeadingDegrees`，`lastCamera` 非观察存储，避免污染外层 `LiveRideMapView`）。
+@MainActor
+@Observable
+private final class SimulatorMapCameraHeadingModel {
+    var cameraHeadingDegrees: Double = 0
+    @ObservationIgnored var lastCamera: MapCamera?
+}
+
+/// 模拟器分支最小朝向观测子视图：将 10–30Hz 罗盘与相机航向刷新严格收敛在用户蓝点标注叶节点内。
+private struct ObservingUserLocationRadarMarker: View {
+    let headingTracker: CompassHeadingTracker
+    let cameraHeadingModel: SimulatorMapCameraHeadingModel
+
+    @State private var continuousRelativeHeading: Double?
+
+    var body: some View {
+        let userHeading = headingTracker.headingDegrees
+        let cameraHeading = cameraHeadingModel.cameraHeadingDegrees
+
+        UserLocationRadarMarker(relativeHeadingDegrees: continuousRelativeHeading)
+            .onChange(of: userHeading, initial: true) { _, newHeading in
+                updateRelativeHeading(userHeading: newHeading, cameraHeading: cameraHeading)
+            }
+            .onChange(of: cameraHeading) { _, newCameraHeading in
+                updateRelativeHeading(userHeading: userHeading, cameraHeading: newCameraHeading)
+            }
+    }
+
+    private func updateRelativeHeading(userHeading: Double?, cameraHeading: Double) {
+        guard let userHeading else {
+            continuousRelativeHeading = nil
+            return
+        }
+        let rawRelative = userHeading - cameraHeading
+        continuousRelativeHeading = CompassHeadingTracker.nextContinuousAngle(
+            from: continuousRelativeHeading,
+            target: rawRelative
+        )
     }
 }
 #endif
@@ -419,7 +495,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
     let routeCoordinates: [CLLocationCoordinate2D]
     let routeVersion: Int
     let userDisplayCoordinate: CLLocationCoordinate2D?
-    let userHeadingDegrees: Double?
+    let headingTracker: CompassHeadingTracker
     let colorScheme: ColorScheme
     let isSatelliteEnabled: Bool
     let is3DEnabled: Bool
@@ -438,6 +514,13 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         let mapView = AmapMapStyleHelper.makeConfiguredMapView(interactive: !isScreenLocked)
         mapView.delegate = context.coordinator
         context.coordinator.mapView = mapView
+        context.coordinator.trackingMode = trackingMode
+        context.coordinator.is3DEnabled = is3DEnabled
+        context.coordinator.isScreenLocked = isScreenLocked
+        context.coordinator.latestUserDisplayCoordinate = userDisplayCoordinate
+        context.coordinator.attachHeadingTracker(headingTracker)
+
+        let initialHeading = headingTracker.latestHeadingDegrees
 
         AmapMapStyleHelper.applyAppearance(
             to: mapView,
@@ -455,7 +538,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             context.coordinator.syncUserAnnotation(
                 on: mapView,
                 coordinate: coord,
-                headingDegrees: userHeadingDegrees,
+                headingDegrees: initialHeading,
                 animated: false
             )
             let zoom = AmapMapConfiguration.resolvedFollowZoomLevel(
@@ -490,8 +573,13 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.onUserDidInteract = onUserDidInteract
         coordinator.trackingMode = trackingMode
-        coordinator.latestHeadingDegrees = userHeadingDegrees
+        coordinator.is3DEnabled = is3DEnabled
         coordinator.isScreenLocked = isScreenLocked
+        coordinator.latestUserDisplayCoordinate = userDisplayCoordinate
+        coordinator.attachHeadingTracker(headingTracker)
+
+        let currentHeading = headingTracker.latestHeadingDegrees
+        coordinator.latestHeadingDegrees = currentHeading
 
         AmapMapStyleHelper.applyAppearance(
             to: mapView,
@@ -525,7 +613,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             coordinator.syncUserAnnotation(
                 on: mapView,
                 coordinate: coord,
-                headingDegrees: userHeadingDegrees,
+                headingDegrees: currentHeading,
                 animated: true
             )
         }
@@ -537,7 +625,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
                 command,
                 on: mapView,
                 userCoordinate: userDisplayCoordinate,
-                userHeadingDegrees: userHeadingDegrees,
+                userHeadingDegrees: currentHeading,
                 is3DEnabled: is3DEnabled,
                 trackingMode: trackingMode
             )
@@ -555,7 +643,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             coordinator.applyFollowCamera(
                 on: mapView,
                 coordinate: targetCoord,
-                userHeadingDegrees: userHeadingDegrees,
+                userHeadingDegrees: currentHeading,
                 is3DEnabled: is3DEnabled,
                 trackingMode: trackingMode,
                 animated: false,
@@ -572,7 +660,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         )
 
         let needsHeadingRotate: Bool
-        if trackingMode == .followHeading, let heading = userHeadingDegrees {
+        if trackingMode == .followHeading, let heading = currentHeading {
             let currentRot = Double(mapView.rotationDegree)
             needsHeadingRotate = LiveMapCameraController.headingDeltaDegrees(
                 from: currentRot,
@@ -586,7 +674,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             coordinator.applyFollowCamera(
                 on: mapView,
                 coordinate: targetCoord,
-                userHeadingDegrees: userHeadingDegrees,
+                userHeadingDegrees: currentHeading,
                 is3DEnabled: is3DEnabled,
                 trackingMode: trackingMode,
                 animated: true,
@@ -596,6 +684,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: MAMapView, coordinator: Coordinator) {
+        coordinator.detachHeadingTracker()
         coordinator.mapView = nil
         coordinator.userAnnotationView = nil
         coordinator.userAnnotation = nil
@@ -608,6 +697,8 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         weak var mapView: MAMapView?
         var onUserDidInteract: () -> Void
         var trackingMode: MapTrackingMode = .followLocation
+        var is3DEnabled: Bool = false
+        var latestUserDisplayCoordinate: CLLocationCoordinate2D?
         var latestHeadingDegrees: Double?
         var isScreenLocked: Bool = false
         var isUserInteracting: Bool = false
@@ -620,10 +711,64 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         private var lastRenderedRouteVersion: Int = -1
         private var lastAppliedAnchorY: CGFloat = 0.5
         private var programmaticDeadline: Date?
+        private weak var headingTracker: CompassHeadingTracker?
+        private var headingListenerToken: UUID?
 
         init(onUserDidInteract: @escaping () -> Void) {
             self.onUserDidInteract = onUserDidInteract
             super.init()
+        }
+
+        func attachHeadingTracker(_ tracker: CompassHeadingTracker) {
+            if headingTracker === tracker, headingListenerToken != nil {
+                return
+            }
+            detachHeadingTracker()
+            headingTracker = tracker
+            latestHeadingDegrees = tracker.latestHeadingDegrees
+            headingListenerToken = tracker.addHeadingListener { [weak self] newHeading in
+                self?.handleHeadingUpdate(newHeading)
+            }
+        }
+
+        func detachHeadingTracker() {
+            if let token = headingListenerToken {
+                headingTracker?.removeHeadingListener(token)
+            }
+            headingListenerToken = nil
+            headingTracker = nil
+        }
+
+        private func handleHeadingUpdate(_ newHeading: Double?) {
+            latestHeadingDegrees = newHeading
+            guard let mapView else { return }
+
+            // 10–30Hz 罗盘旋转直接作用在 UIKit 雷达标注视图上，零 SwiftUI body / updateUIView 重建
+            updateRadarHeading(on: mapView, userHeadingDegrees: newHeading, animated: true)
+
+            guard trackingMode == .followHeading,
+                  !isUserInteracting,
+                  hasPerformedInitialCenter,
+                  let targetCoord = latestUserDisplayCoordinate,
+                  let heading = newHeading else {
+                return
+            }
+
+            let currentRot = Double(mapView.rotationDegree)
+            if LiveMapCameraController.headingDeltaDegrees(
+                from: currentRot,
+                to: Double(AmapMapConfiguration.normalizedRotationDegree(heading))
+            ) >= 3.0 {
+                applyFollowCamera(
+                    on: mapView,
+                    coordinate: targetCoord,
+                    userHeadingDegrees: heading,
+                    is3DEnabled: is3DEnabled,
+                    trackingMode: trackingMode,
+                    animated: true,
+                    forceDefaultZoom: false
+                )
+            }
         }
 
         func updateScreenAnchor(on mapView: MAMapView, viewportHeight: CGFloat, bottomInset: CGFloat) {
@@ -906,8 +1051,8 @@ struct LiveRideMapView: View {
     #if !canImport(MAMapKit)
     @State private var cameraPosition: MapCameraPosition
     @State private var cameraController: LiveMapCameraController
-    @State private var lastMapCamera: MapCamera?
-    @State private var continuousRelativeHeading: Double?
+    @State private var cameraHeadingModel = SimulatorMapCameraHeadingModel()
+    @State private var headingListenerToken: UUID?
     #endif
 
     init(
@@ -972,14 +1117,6 @@ struct LiveRideMapView: View {
         routeBuffer.smoothedCoordinates
     }
 
-    private var effectiveGpsAccuracy: Double? {
-        liveState.gpsHorizontalAccuracy ?? standbyHorizontalAccuracy
-    }
-
-    private var isGpsReady: Bool {
-        ForegroundStandbyLocationPolicy.isStandbyGpsReady(horizontalAccuracy: effectiveGpsAccuracy)
-    }
-
     /// 当前最新已知的用户真实位置（已统一经 WGS-84 → GCJ-02 纠偏，与轨迹折线和高德底图完全对齐）。
     private var latestDisplayCoordinate: CLLocationCoordinate2D? {
         if let lastPoint = liveState.trackPoints.last {
@@ -995,23 +1132,13 @@ struct LiveRideMapView: View {
             // 顶部状态栏防撞车极轻柔渐隐遮罩（约 64pt，不拦截交互）
             topStatusBarScrim
 
-            // 左上角极简浮层：骑行中为低调防误触锁圆按钮；待命态仅在尚未锁星时低调显示“定位中”，就绪后完全隐藏还地图干净
-            VStack {
-                HStack {
-                    if liveState.state.isActiveSession {
-                        topLeftLockButton
-                    } else if !isGpsReady {
-                        standbyGpsPill
-                            .transition(.opacity)
-                    }
-                    Spacer()
-                }
-                .animation(.easeInOut(duration: 0.22), value: isGpsReady)
-                .padding(.leading, 16)
-                .padding(.top, 8)
-
-                Spacer()
-            }
+            // 左上角极简浮层（独立子视图收敛 1Hz gpsHorizontalAccuracy 观测）
+            TopLeftLiveMapOverlayView(
+                liveState: liveState,
+                standbyHorizontalAccuracy: standbyHorizontalAccuracy,
+                isScreenLocked: isScreenLocked,
+                onLockScreen: onLockScreen
+            )
 
             // 右侧边缘竖排 3 枚精致圆形按钮（标准/卫星图层、3D、定位三态），悬浮于底部面板上方
             VStack {
@@ -1027,6 +1154,9 @@ struct LiveRideMapView: View {
             }
         }
         .onAppear {
+            #if !canImport(MAMapKit)
+            installSimulatorHeadingListenerIfNeeded()
+            #endif
             if scenePhase == .active {
                 headingTracker.start()
             }
@@ -1036,6 +1166,9 @@ struct LiveRideMapView: View {
             }
         }
         .onDisappear {
+            #if !canImport(MAMapKit)
+            removeSimulatorHeadingListener()
+            #endif
             headingTracker.stop()
             standbyTracker.stop()
         }
@@ -1080,7 +1213,7 @@ struct LiveRideMapView: View {
                 routeCoordinates: routeCoordinates,
                 routeVersion: routeRenderVersion,
                 userDisplayCoordinate: latestDisplayCoordinate,
-                userHeadingDegrees: headingTracker.headingDegrees,
+                headingTracker: headingTracker,
                 colorScheme: colorScheme,
                 isSatelliteEnabled: isSatelliteEnabled,
                 is3DEnabled: is3DEnabled,
@@ -1113,7 +1246,7 @@ struct LiveRideMapView: View {
                 MapCamera(
                     centerCoordinate: displayCoordinate,
                     distance: LiveMapCameraController.default3DCameraDistance,
-                    heading: trackingMode == .followHeading ? (headingTracker.headingDegrees ?? 0) : 0,
+                    heading: trackingMode == .followHeading ? (headingTracker.latestHeadingDegrees ?? 0) : 0,
                     pitch: LiveMapCameraController.default3DCameraPitch
                 )
             )
@@ -1140,7 +1273,10 @@ struct LiveRideMapView: View {
     private var simulatorFallbackMapLayer: some View {
         Map(position: $cameraPosition) {
             UserAnnotation {
-                UserLocationRadarMarker(relativeHeadingDegrees: continuousRelativeHeading)
+                ObservingUserLocationRadarMarker(
+                    headingTracker: headingTracker,
+                    cameraHeadingModel: cameraHeadingModel
+                )
             }
 
             if routeCoordinates.count >= 2 {
@@ -1168,8 +1304,8 @@ struct LiveRideMapView: View {
                 }
         )
         .onMapCameraChange(frequency: .continuous) { context in
-            lastMapCamera = context.camera
-            updateContinuousRelativeHeading()
+            cameraHeadingModel.lastCamera = context.camera
+            cameraHeadingModel.cameraHeadingDegrees = context.camera.heading
         }
         .onChange(of: cameraPosition) { _, newPosition in
             let followsUser = newPosition.followsUserLocation || newPosition.followsUserHeading
@@ -1182,8 +1318,12 @@ struct LiveRideMapView: View {
                 trackingMode = .free
             }
         }
-        .onChange(of: headingTracker.headingDegrees, initial: true) { _, newHeading in
-            updateContinuousRelativeHeading()
+        .allowsHitTesting(!isScreenLocked)
+    }
+
+    private func installSimulatorHeadingListenerIfNeeded() {
+        guard headingListenerToken == nil else { return }
+        headingListenerToken = headingTracker.addHeadingListener { newHeading in
             guard scenePhase == .active,
                   trackingMode == .followHeading,
                   !cameraController.isUserDragging,
@@ -1191,25 +1331,18 @@ struct LiveRideMapView: View {
                   latestDisplayCoordinate != nil else {
                 return
             }
-            let currentHeading = lastMapCamera?.heading ?? 0
+            let currentHeading = cameraHeadingModel.lastCamera?.heading ?? 0
             if LiveMapCameraController.headingDeltaDegrees(from: currentHeading, to: newHeading) >= 3.0 {
                 recenterToCurrentLocation(animated: true, forceDefaultZoom: false)
             }
         }
-        .allowsHitTesting(!isScreenLocked)
     }
 
-    private func updateContinuousRelativeHeading() {
-        guard let userHeading = headingTracker.headingDegrees else {
-            continuousRelativeHeading = nil
-            return
+    private func removeSimulatorHeadingListener() {
+        if let token = headingListenerToken {
+            headingTracker.removeHeadingListener(token)
+            headingListenerToken = nil
         }
-        let cameraHeading = lastMapCamera?.heading ?? 0
-        let rawRelative = userHeading - cameraHeading
-        continuousRelativeHeading = CompassHeadingTracker.nextContinuousAngle(
-            from: continuousRelativeHeading,
-            target: rawRelative
-        )
     }
     #endif
 
@@ -1234,50 +1367,6 @@ struct LiveRideMapView: View {
             Spacer(minLength: 0)
         }
         .ignoresSafeArea(edges: .top)
-        .allowsHitTesting(false)
-    }
-
-    // MARK: - 左上角低调防误触锁（骑行中）与待命 GPS 胶囊
-
-    private var topLeftLockButton: some View {
-        Button {
-            guard !isScreenLocked else { return }
-            onLockScreen()
-        } label: {
-            Image(systemName: isScreenLocked ? "lock.fill" : "lock.open")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(isScreenLocked ? VeloPalette.cyclingOrange : Color.primary)
-                .frame(width: 40, height: 40)
-                .background(VeloPalette.mapControlFill, in: Circle())
-                .overlay {
-                    Circle()
-                        .strokeBorder(VeloPalette.mapControlHighlightBorder, lineWidth: 0.5)
-                }
-                .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
-        }
-        .buttonStyle(.veloTactilePress)
-        .disabled(isScreenLocked)
-        .accessibilityLabel(isScreenLocked ? "屏幕已锁定" : "锁定防误触")
-    }
-
-    private var standbyGpsPill: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(VeloPalette.statusAmber)
-                .frame(width: 6, height: 6)
-
-            Text("定位中")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.primary)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(VeloPalette.mapControlFill, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(VeloPalette.mapControlHighlightBorder, lineWidth: 0.5)
-        }
-        .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
         .allowsHitTesting(false)
     }
 
@@ -1369,12 +1458,13 @@ struct LiveRideMapView: View {
         }
 
         if let displayCoord = latestDisplayCoordinate {
+            let lastCamera = cameraHeadingModel.lastCamera
             let targetDistance = LiveMapCameraController.resolvedFollowDistance(
-                existingDistance: lastMapCamera?.distance,
+                existingDistance: lastCamera?.distance,
                 is3DEnabled: is3DEnabled,
                 useDefaultZoom: forceDefaultZoom
             )
-            let targetHeading = followsHeading ? (headingTracker.headingDegrees ?? lastMapCamera?.heading ?? 0) : 0
+            let targetHeading = followsHeading ? (headingTracker.latestHeadingDegrees ?? lastCamera?.heading ?? 0) : 0
             let targetPitch = LiveMapCameraController.defaultCameraPitch(is3DEnabled: is3DEnabled)
             let snappedCamera = MapCamera(
                 centerCoordinate: displayCoord,
@@ -1408,7 +1498,7 @@ struct LiveRideMapView: View {
         #if canImport(MAMapKit)
         issueCameraCommand(.toggle3D(enabled: is3DEnabled))
         #else
-        if trackingMode == .free, let camera = lastMapCamera {
+        if trackingMode == .free, let camera = cameraHeadingModel.lastCamera {
             cameraController.beginProgrammaticUpdate(at: Date())
             withAnimation(.easeInOut(duration: 0.3)) {
                 let updatedCamera = MapCamera(
@@ -1445,7 +1535,7 @@ struct LiveRideMapView: View {
         case .free:
             #if !canImport(MAMapKit)
             withAnimation(.easeInOut(duration: 0.28)) {
-                if let camera = lastMapCamera {
+                if let camera = cameraHeadingModel.lastCamera {
                     cameraPosition = .camera(camera)
                 } else {
                     cameraPosition = fallbackCameraPosition
@@ -1500,7 +1590,7 @@ struct LiveRideMapView: View {
             #else
             if LiveMapCameraController.shouldForceSnapRecenter(
                 trackingMode: trackingMode,
-                cameraCenter: lastMapCamera?.centerCoordinate,
+                cameraCenter: cameraHeadingModel.lastCamera?.centerCoordinate,
                 targetDisplayCoordinate: displayCoord,
                 driftThresholdMeters: LiveMapCameraController.realtimeFollowThresholdMeters
             ) {
@@ -1508,6 +1598,80 @@ struct LiveRideMapView: View {
             }
             #endif
         }
+    }
+}
+
+/// 左上角极简浮层子视图：收敛 `liveState.gpsHorizontalAccuracy` 的观测范围，避免待命 GPS 精度抖动重建整张实时地图。
+private struct TopLeftLiveMapOverlayView: View {
+    let liveState: LiveRideState
+    let standbyHorizontalAccuracy: Double?
+    let isScreenLocked: Bool
+    let onLockScreen: () -> Void
+
+    private var isGpsReady: Bool {
+        let effectiveAccuracy = liveState.gpsHorizontalAccuracy ?? standbyHorizontalAccuracy
+        return ForegroundStandbyLocationPolicy.isStandbyGpsReady(horizontalAccuracy: effectiveAccuracy)
+    }
+
+    var body: some View {
+        VStack {
+            HStack {
+                if liveState.state.isActiveSession {
+                    topLeftLockButton
+                } else if !isGpsReady {
+                    standbyGpsPill
+                        .transition(.opacity)
+                }
+                Spacer()
+            }
+            .animation(.easeInOut(duration: 0.22), value: isGpsReady)
+            .padding(.leading, 16)
+            .padding(.top, 8)
+
+            Spacer()
+        }
+    }
+
+    private var topLeftLockButton: some View {
+        Button {
+            guard !isScreenLocked else { return }
+            onLockScreen()
+        } label: {
+            Image(systemName: isScreenLocked ? "lock.fill" : "lock.open")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(isScreenLocked ? VeloPalette.cyclingOrange : Color.primary)
+                .frame(width: 40, height: 40)
+                .background(VeloPalette.mapControlFill, in: Circle())
+                .overlay {
+                    Circle()
+                        .strokeBorder(VeloPalette.mapControlHighlightBorder, lineWidth: 0.5)
+                }
+                .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
+        }
+        .buttonStyle(.veloTactilePress)
+        .disabled(isScreenLocked)
+        .accessibilityLabel(isScreenLocked ? "屏幕已锁定" : "锁定防误触")
+    }
+
+    private var standbyGpsPill: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(VeloPalette.statusAmber)
+                .frame(width: 6, height: 6)
+
+            Text("定位中")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(VeloPalette.mapControlFill, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(VeloPalette.mapControlHighlightBorder, lineWidth: 0.5)
+        }
+        .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
+        .allowsHitTesting(false)
     }
 }
 

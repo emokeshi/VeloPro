@@ -153,44 +153,24 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
 }
 #endif
 
-/// Strava 风格骑行结束保存结算页：
-/// 顶部高德可视化轨迹预览图 + 标题输入 + 大留白无网格核心成果展示 + 底部通栏骑行橙“保存活动”按钮。
-struct RideFinishSheetView: View {
-    @Environment(CyclingSessionManager.self) private var sessionManager
-    @Environment(\.modelContext) private var modelContext
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dismiss) private var dismiss
+/// 骑行结束结算页轨迹预览纯逻辑预计算器（抽稀至上限 + `WGS-84 → GCJ-02` 纠偏 + 3 点平滑，便于单测）。
+nonisolated enum RideFinishRoutePreviewBuilder: Sendable {
+    static let defaultMaxRenderedPoints = 2_000
 
-    @State private var rideTitle: String = ""
-    @State private var isSaving = false
-    @State private var isDiscardConfirmPresented = false
-    @State private var saveErrorMessage: String?
-    @FocusState private var isTitleFocused: Bool
-
-    #if !canImport(MAMapKit)
-    @State private var cameraPosition: MapCameraPosition = .automatic
-    #endif
-
-    private var liveState: LiveRideState {
-        sessionManager.liveState
-    }
-
-    private var defaultRideTitle: String {
-        RideTitleGenerator.defaultTitle(for: liveState.startDate ?? Date())
-    }
-
-    private var routeCoordinates: [CLLocationCoordinate2D] {
-        let points = liveState.trackPoints
+    static func buildDisplayCoordinates(
+        from points: [TrackPoint],
+        maxRenderedPoints: Int = defaultMaxRenderedPoints
+    ) -> [CLLocationCoordinate2D] {
         guard !points.isEmpty else { return [] }
 
-        let maxRenderedPoints = 2_000
+        let limit = max(2, maxRenderedPoints)
         let coords: [CLLocationCoordinate2D]
-        if points.count <= maxRenderedPoints {
+        if points.count <= limit {
             coords = points.map { ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate) }
         } else {
-            let step = max(1, points.count / maxRenderedPoints)
+            let step = max(1, points.count / limit)
             var sampled: [CLLocationCoordinate2D] = []
-            sampled.reserveCapacity(maxRenderedPoints + 2)
+            sampled.reserveCapacity(limit + 2)
             var index = 0
             while index < points.count {
                 sampled.append(ChinaCoordinateConverter.wgs84ToGcj02(points[index].coordinate))
@@ -207,16 +187,15 @@ struct RideFinishSheetView: View {
         return RouteSmoothing.smooth(coords)
     }
 
-    #if !canImport(MAMapKit)
-    private var fittedRegion: MKCoordinateRegion? {
-        guard !routeCoordinates.isEmpty else { return nil }
+    static func fittedRegion(for displayCoordinates: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
+        guard !displayCoordinates.isEmpty else { return nil }
 
         var minLat = Double.infinity
         var maxLat = -Double.infinity
         var minLon = Double.infinity
         var maxLon = -Double.infinity
 
-        for coord in routeCoordinates {
+        for coord in displayCoordinates {
             if coord.latitude.isFinite, coord.longitude.isFinite {
                 minLat = min(minLat, coord.latitude)
                 maxLat = max(maxLat, coord.latitude)
@@ -240,7 +219,56 @@ struct RideFinishSheetView: View {
             span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan)
         )
     }
+}
+
+/// Strava 风格骑行结束保存结算页：
+/// 顶部高德可视化轨迹预览图 + 标题输入 + 大留白无网格核心成果展示 + 底部通栏骑行橙“保存活动”按钮。
+struct RideFinishSheetView: View {
+    @Environment(CyclingSessionManager.self) private var sessionManager
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var rideTitle: String = ""
+    @State private var isSaving = false
+    @State private var isDiscardConfirmPresented = false
+    @State private var saveErrorMessage: String?
+    @State private var cachedRouteCoordinates: [CLLocationCoordinate2D]
+    @State private var hasPreparedRouteCoordinates: Bool
+    @FocusState private var isTitleFocused: Bool
+
+    #if !canImport(MAMapKit)
+    @State private var cameraPosition: MapCameraPosition
     #endif
+
+    init(initialTrackPoints: [TrackPoint]? = nil) {
+        if let initialTrackPoints {
+            let prepared = RideFinishRoutePreviewBuilder.buildDisplayCoordinates(from: initialTrackPoints)
+            self._cachedRouteCoordinates = State(initialValue: prepared)
+            self._hasPreparedRouteCoordinates = State(initialValue: true)
+            #if !canImport(MAMapKit)
+            if let region = RideFinishRoutePreviewBuilder.fittedRegion(for: prepared) {
+                self._cameraPosition = State(initialValue: .region(region))
+            } else {
+                self._cameraPosition = State(initialValue: .automatic)
+            }
+            #endif
+        } else {
+            self._cachedRouteCoordinates = State(initialValue: [])
+            self._hasPreparedRouteCoordinates = State(initialValue: false)
+            #if !canImport(MAMapKit)
+            self._cameraPosition = State(initialValue: .automatic)
+            #endif
+        }
+    }
+
+    private var liveState: LiveRideState {
+        sessionManager.liveState
+    }
+
+    private var defaultRideTitle: String {
+        RideTitleGenerator.defaultTitle(for: liveState.startDate ?? Date())
+    }
 
     private var formattedStartMetadata: String {
         let date = liveState.startDate ?? Date()
@@ -324,14 +352,19 @@ struct RideFinishSheetView: View {
             }
             .interactiveDismissDisabled(isSaving)
             .onAppear {
+                if !hasPreparedRouteCoordinates {
+                    let prepared = RideFinishRoutePreviewBuilder.buildDisplayCoordinates(from: liveState.trackPoints)
+                    cachedRouteCoordinates = prepared
+                    hasPreparedRouteCoordinates = true
+                    #if !canImport(MAMapKit)
+                    if let region = RideFinishRoutePreviewBuilder.fittedRegion(for: prepared) {
+                        cameraPosition = .region(region)
+                    }
+                    #endif
+                }
                 if rideTitle.isEmpty {
                     rideTitle = defaultRideTitle
                 }
-                #if !canImport(MAMapKit)
-                if let region = fittedRegion {
-                    cameraPosition = .region(region)
-                }
-                #endif
             }
             .confirmationDialog(
                 "舍弃本次骑行记录？",
@@ -353,9 +386,10 @@ struct RideFinishSheetView: View {
 
     private var routePreviewSection: some View {
         let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let displayCoordinates = cachedRouteCoordinates
 
         return Group {
-            if routeCoordinates.isEmpty {
+            if displayCoordinates.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "map")
                         .font(.system(size: 26, weight: .light))
@@ -371,14 +405,14 @@ struct RideFinishSheetView: View {
             } else {
                 #if canImport(MAMapKit)
                 AmapRideFinishMapRepresentable(
-                    coordinates: routeCoordinates,
+                    coordinates: displayCoordinates,
                     colorScheme: colorScheme
                 )
                 .frame(height: 196)
                 #else
                 Map(position: $cameraPosition, interactionModes: []) {
-                    if routeCoordinates.count >= 2 {
-                        MapPolyline(coordinates: routeCoordinates)
+                    if displayCoordinates.count >= 2 {
+                        MapPolyline(coordinates: displayCoordinates)
                             .stroke(
                                 VeloPalette.cyclingOrange,
                                 style: StrokeStyle(
@@ -389,14 +423,14 @@ struct RideFinishSheetView: View {
                             )
                     }
 
-                    if let start = routeCoordinates.first {
+                    if let start = displayCoordinates.first {
                         Annotation("起点", coordinate: start, anchor: .center) {
                             Image(uiImage: VeloAmapMarkerImages.cropStartDot)
                         }
                         .annotationTitles(.hidden)
                     }
 
-                    if routeCoordinates.count >= 2, let end = routeCoordinates.last {
+                    if displayCoordinates.count >= 2, let end = displayCoordinates.last {
                         Annotation("终点", coordinate: end, anchor: .center) {
                             Image(uiImage: VeloAmapMarkerImages.finishPreviewEndDot)
                         }
