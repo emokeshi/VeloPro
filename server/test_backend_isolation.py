@@ -229,11 +229,27 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             200,
         )
 
-        # X-API-Key header works
+        # Client VELOPRO_API_KEY MUST be rejected on /api/admin/* endpoints
         self.assertEqual(
             self.client.get("/api/admin/users", headers={"X-API-Key": self.API_KEY}).status_code,
+            401,
+        )
+        sess_with_api_key = self.client.get("/api/admin/session", headers={"X-API-Key": self.API_KEY})
+        self.assertEqual(sess_with_api_key.status_code, 200)
+        self.assertFalse(sess_with_api_key.json()["authenticated"])
+        self.assertEqual(
+            self.client.post("/api/admin/login", json={"password": self.API_KEY}).status_code,
+            401,
+        )
+
+        # Ordinary client sync endpoint with VELOPRO_API_KEY still works normally
+        self.assertEqual(
+            self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).status_code,
             200,
         )
+
+        # Reset login failure bucket before testing exact rate-limit threshold
+        server_main._admin_login_failures.clear()
 
         # Brute-force rate limit triggers 429 after 10 failures
         for _ in range(server_main.ADMIN_LOGIN_MAX_FAILURES):
@@ -242,11 +258,124 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         r_blocked = self.client.post("/api/admin/login", json={"password": self.ADMIN_PW})
         self.assertEqual(r_blocked.status_code, 429)
 
-    def test_admin_password_fallback_to_api_key(self) -> None:
-        os.environ.pop("ADMIN_PASSWORD", None)
-        r = self.client.post("/api/admin/login", json={"password": self.API_KEY})
-        self.assertEqual(r.status_code, 200)
-        self.assertTrue(r.json()["authenticated"])
+    def test_admin_auth_fail_closed_without_admin_password_and_decoupled_from_api_key(self) -> None:
+        # 1. Mint a valid token while ADMIN_PASSWORD is set, then unset ADMIN_PASSWORD
+        login_data = self._login_admin()
+        token = login_data["token"]
+        self.assertEqual(self.client.get("/api/admin/users").status_code, 200)
+
+        for unset_value in (None, "   "):
+            if unset_value is None:
+                os.environ.pop("ADMIN_PASSWORD", None)
+            else:
+                os.environ["ADMIN_PASSWORD"] = unset_value
+
+            # Fail-closed: login with VELOPRO_API_KEY or any password MUST return 503 (never fallback)
+            r_login_api_key = self.client.post("/api/admin/login", json={"password": self.API_KEY})
+            self.assertEqual(r_login_api_key.status_code, 503)
+
+            # Protected admin routes fail closed with 503 regardless of X-API-Key, cookie, or X-Admin-Token
+            self.assertEqual(
+                self.client.get("/api/admin/users", headers={"X-API-Key": self.API_KEY}).status_code,
+                503,
+            )
+            self.assertEqual(
+                self.client.get("/api/admin/users", headers={"X-Admin-Token": token}).status_code,
+                503,
+            )
+            self.assertFalse(
+                self.client.get("/api/admin/session", headers={"X-API-Key": self.API_KEY}).json()["authenticated"]
+            )
+
+            # Ordinary client sync endpoint remains completely unaffected
+            self.assertEqual(
+                self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).status_code,
+                200,
+            )
+
+        # 2. With ADMIN_PASSWORD set and ADMIN_SESSION_SECRET unset, session signing derives only from ADMIN_PASSWORD
+        os.environ["ADMIN_PASSWORD"] = self.ADMIN_PW
+        os.environ.pop("ADMIN_SESSION_SECRET", None)
+        login_res = self._login_admin()
+        derived_token = login_res["token"]
+        self.client.cookies.clear()
+
+        # Rotating VELOPRO_API_KEY must not break admin session verification
+        os.environ["VELOPRO_API_KEY"] = "rotated-different-client-sync-key"
+        self.assertEqual(
+            self.client.get("/api/admin/users", headers={"X-Admin-Token": derived_token}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get("/api/admin/users", headers={"X-API-Key": os.environ["VELOPRO_API_KEY"]}).status_code,
+            401,
+        )
+
+    def test_upsert_empty_track_points_preserves_existing_server_tracks(self) -> None:
+        base_t = datetime(2026, 11, 25, 3, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_t, count=40, step_seconds=5, speed_mps=8.0)
+        payload = _make_ride_payload(title="原始完整骑行", start_dt=base_t, track_points=pts)
+        ride_id = self._upload_ride(self.USER_A, payload)
+
+        # Confirm initial 40 points stored
+        initial_tracks = self.client.get(
+            f"/api/rides/{ride_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(initial_tracks.status_code, 200)
+        self.assertEqual(len(initial_tracks.json()), 40)
+
+        # Re-upsert same ride with trackPoints: [] (simulating client missing local track file)
+        empty_tracks_payload = dict(payload)
+        empty_tracks_payload["title"] = "二次补传不应清空轨迹"
+        empty_tracks_payload["updatedAt"] = _iso(base_t + timedelta(hours=1))
+        empty_tracks_payload["trackPoints"] = []
+        res_empty = self.client.post(
+            "/api/rides",
+            json=empty_tracks_payload,
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(res_empty.status_code, 200, res_empty.text)
+
+        # Server MUST preserve original 40 points and trackPointCount == 40
+        rides_after = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()
+        self.assertEqual(len(rides_after), 1)
+        self.assertEqual(rides_after[0]["title"], "二次补传不应清空轨迹")
+        self.assertEqual(rides_after[0]["trackPointCount"], 40)
+
+        preserved_tracks = self.client.get(
+            f"/api/rides/{ride_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        ).json()
+        self.assertEqual(len(preserved_tracks), 40)
+        self.assertAlmostEqual(preserved_tracks[0]["latitude"], pts[0]["latitude"], places=5)
+        self.assertAlmostEqual(preserved_tracks[-1]["distanceFromStart"], pts[-1]["distanceFromStart"], places=1)
+
+        # Re-upsert omitting trackPoints key completely also preserves existing tracks
+        omitted_tracks_payload = dict(empty_tracks_payload)
+        omitted_tracks_payload.pop("trackPoints", None)
+        omitted_tracks_payload["updatedAt"] = _iso(base_t + timedelta(hours=2))
+        res_omitted = self.client.post(
+            "/api/rides",
+            json=omitted_tracks_payload,
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(res_omitted.status_code, 200, res_omitted.text)
+        tracks_after_omitted = self.client.get(
+            f"/api/rides/{ride_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        ).json()
+        self.assertEqual(len(tracks_after_omitted), 40)
+
+        # Brand-new genuinely trackless ride with trackPoints: [] still works cleanly
+        trackless_payload = _make_ride_payload(title="无轨迹室内骑行", start_dt=base_t + timedelta(hours=3), track_points=[])
+        trackless_id = self._upload_ride(self.USER_A, trackless_payload)
+        trackless_tracks = self.client.get(
+            f"/api/rides/{trackless_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(trackless_tracks.status_code, 200)
+        self.assertEqual(trackless_tracks.json(), [])
 
     def test_path_traversal_and_invalid_params_blocked(self) -> None:
         self._login_admin()

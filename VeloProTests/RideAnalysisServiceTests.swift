@@ -140,6 +140,7 @@ private nonisolated final class AnalysisStubSyncService: RideSyncServiceProtocol
     private struct State: Sendable {
         var shouldSucceedUpload: Bool
         var uploadedRideIDs: [UUID] = []
+        var uploadedTrackPointCounts: [Int] = []
     }
 
     private let state: Mutex<State>
@@ -152,6 +153,10 @@ private nonisolated final class AnalysisStubSyncService: RideSyncServiceProtocol
         state.withLock { $0.uploadedRideIDs }
     }
 
+    var uploadedTrackPointCounts: [Int] {
+        state.withLock { $0.uploadedTrackPointCounts }
+    }
+
     func checkHealth(settings: RideSettings) async -> RideSyncHealthStatus { .healthy }
 
     func uploadRide(_ payload: RideUploadPayload, settings: RideSettings) async throws -> RideSyncReceipt {
@@ -162,6 +167,7 @@ private nonisolated final class AnalysisStubSyncService: RideSyncServiceProtocol
     func upload(ride: RideRecord, trackPoints: [TrackPoint], settings: RideSettings) async -> Bool {
         let shouldSucceed = state.withLock { current -> Bool in
             current.uploadedRideIDs.append(ride.id)
+            current.uploadedTrackPointCounts.append(trackPoints.count)
             return current.shouldSucceedUpload
         }
         if shouldSucceed {
@@ -797,6 +803,28 @@ struct RideAnalysisServiceTests {
         let rideID = UUID()
         let updatedAt = Date(timeIntervalSince1970: 1_795_530_000)
         let ride = makeSampleRide(id: rideID, updatedAt: updatedAt, syncStatus: .pendingUpload)
+        let trackStore = AnalysisStubTrackStore()
+        _ = try await trackStore.saveTrackPoints(
+            [
+                TrackPoint(
+                    timestamp: ride.startDate,
+                    latitude: 31.2304,
+                    longitude: 121.4737,
+                    altitude: 12.0,
+                    horizontalAccuracy: 4.0,
+                    speed: 7.5
+                ),
+                TrackPoint(
+                    timestamp: ride.startDate.addingTimeInterval(5),
+                    latitude: 31.2308,
+                    longitude: 121.4737,
+                    altitude: 12.4,
+                    horizontalAccuracy: 4.0,
+                    speed: 7.8
+                ),
+            ],
+            for: rideID
+        )
         let stubSync = AnalysisStubSyncService(shouldSucceedUpload: true)
         let responseData = try makeReportV3JSONData(rideID: rideID, rideUpdatedAt: updatedAt)
 
@@ -810,11 +838,118 @@ struct RideAnalysisServiceTests {
             return (response, responseData)
         }
 
-        let service = makeService(cacheDir: tempDir, syncService: stubSync)
+        let service = makeService(cacheDir: tempDir, syncService: stubSync, trackStore: trackStore)
         let report = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
         #expect(report.rideID == rideID)
         #expect(stubSync.uploadedRideIDs == [rideID])
+        #expect(stubSync.uploadedTrackPointCounts == [2])
         #expect(ride.syncStatus == .synced)
+    }
+
+    @Test("trackPointCount > 0 但本地轨迹缺失或为空时，AI 前置补传绝不以空轨迹数组覆写云端")
+    @MainActor
+    func neverUploadsEmptyTrackPointsWhenExpectedLocalTrackIsMissing() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        // 1. pendingUpload 且 trackPointCount > 0，本地轨迹文件缺失，但云端已有该记录 -> 跳过破坏性补传直接拉取分析成功
+        let existingRemoteRideID = UUID()
+        let updatedAt = Date(timeIntervalSince1970: 1_795_540_000)
+        let pendingMissingTrackRide = makeSampleRide(
+            id: existingRemoteRideID,
+            updatedAt: updatedAt,
+            syncStatus: .pendingUpload
+        )
+        pendingMissingTrackRide.trackPointCount = 48
+        let stubSync1 = AnalysisStubSyncService(shouldSucceedUpload: true)
+        let reportData = try makeReportV3JSONData(rideID: existingRemoteRideID, rideUpdatedAt: updatedAt)
+
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, reportData)
+        }
+
+        let service1 = makeService(cacheDir: tempDir, syncService: stubSync1, trackStore: AnalysisStubTrackStore())
+        let report = try await service1.fetchAnalysis(
+            for: pendingMissingTrackRide,
+            settings: baseSettings,
+            forceRefresh: false
+        )
+        #expect(report.rideID == existingRemoteRideID)
+        #expect(stubSync1.uploadedRideIDs.isEmpty)
+
+        // 2. pendingUpload 且 trackPointCount > 0，本地轨迹为空数组且远端返回 404 -> 抛明确错误且绝不上传 []
+        let remoteMissingRideID = UUID()
+        let emptyFileTrackStore = AnalysisStubTrackStore()
+        _ = try await emptyFileTrackStore.saveTrackPoints([], for: remoteMissingRideID)
+        let emptyFileRide = makeSampleRide(
+            id: remoteMissingRideID,
+            updatedAt: updatedAt,
+            syncStatus: .pendingUpload
+        )
+        emptyFileRide.trackPointCount = 30
+        let stubSync2 = AnalysisStubSyncService(shouldSucceedUpload: true)
+
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 404,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (response, Data(#"{"detail":"Ride not found"}"#.utf8))
+        }
+
+        let service2 = makeService(cacheDir: tempDir, syncService: stubSync2, trackStore: emptyFileTrackStore)
+        await #expect(throws: RideAnalysisError.uploadRequiredFailed) {
+            _ = try await service2.fetchAnalysis(for: emptyFileRide, settings: baseSettings, forceRefresh: false)
+        }
+        #expect(stubSync2.uploadedRideIDs.isEmpty)
+
+        // 3. synced 记录遭遇 404 且本地轨迹缺失 -> 绝不以空轨迹数组兜底上传
+        let syncedMissingRide = makeSampleRide(updatedAt: updatedAt, syncStatus: .synced)
+        syncedMissingRide.trackPointCount = 60
+        let stubSync3 = AnalysisStubSyncService(shouldSucceedUpload: true)
+        let service3 = makeService(cacheDir: tempDir, syncService: stubSync3, trackStore: AnalysisStubTrackStore())
+        await #expect(throws: RideAnalysisError.rideNotFound) {
+            _ = try await service3.fetchAnalysis(for: syncedMissingRide, settings: baseSettings, forceRefresh: false)
+        }
+        #expect(stubSync3.uploadedRideIDs.isEmpty)
+
+        // 4. 本就无轨迹（trackPointCount == 0）的待上传记录仍允许正常上传空轨迹并拉取分析
+        let tracklessRideID = UUID()
+        let tracklessRide = makeSampleRide(id: tracklessRideID, updatedAt: updatedAt, syncStatus: .pendingUpload)
+        tracklessRide.trackPointCount = 0
+        let stubSync4 = AnalysisStubSyncService(shouldSucceedUpload: true)
+        let tracklessReportData = try makeReportV3JSONData(rideID: tracklessRideID, rideUpdatedAt: updatedAt)
+
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, tracklessReportData)
+        }
+
+        let service4 = makeService(cacheDir: tempDir, syncService: stubSync4, trackStore: AnalysisStubTrackStore())
+        let tracklessReport = try await service4.fetchAnalysis(
+            for: tracklessRide,
+            settings: baseSettings,
+            forceRefresh: false
+        )
+        #expect(tracklessReport.rideID == tracklessRideID)
+        #expect(stubSync4.uploadedRideIDs == [tracklessRideID])
+        #expect(stubSync4.uploadedTrackPointCounts == [0])
     }
 
     @Test("正确映射 401/404/503/502 服务端错误与网络异常")

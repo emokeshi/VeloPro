@@ -209,12 +209,19 @@ final class ForegroundStandbyLocationTracker: NSObject, CLLocationManagerDelegat
 
 /// 基于 CoreLocation 与 CLBackgroundActivitySession 的高精度定位追踪服务。
 /// 最大化利用 iPhone 北斗 + GPS 多星双频融合定位能力，支持后台与锁屏持续记录。
+/// 仅负责无状态坐标合法性校验与原始 `LocationTelemetrySample` 转换；全部有状态滤波、卡尔曼平滑、
+/// 跳点拦截与暂停恢复重锚由 `CyclingSessionManager` 唯一 `LocationTelemetryProcessor` 统一执行。
 actor CoreLocationTrackingService: LocationTrackingServiceProtocol {
-    private let filterConfiguration: LocationFilterConfiguration
     private var driver: CoreLocationDriver?
 
-    init(filterConfiguration: LocationFilterConfiguration = .default) {
-        self.filterConfiguration = filterConfiguration
+    init() {}
+
+    /// 无状态原始定位样本基础合法性校验（仅过滤 NaN/无穷大或越界经纬度）。
+    nonisolated static func isValidRawSample(_ sample: LocationTelemetrySample) -> Bool {
+        sample.latitude.isFinite
+            && sample.longitude.isFinite
+            && abs(sample.latitude) <= 90.0
+            && abs(sample.longitude) <= 180.0
     }
 
     func requestAuthorization() async -> Bool {
@@ -237,7 +244,7 @@ actor CoreLocationTrackingService: LocationTrackingServiceProtocol {
             return driver
         }
         let created = await MainActor.run {
-            CoreLocationDriver(filterConfiguration: filterConfiguration)
+            CoreLocationDriver()
         }
         driver = created
         return created
@@ -248,16 +255,14 @@ actor CoreLocationTrackingService: LocationTrackingServiceProtocol {
 @MainActor
 private final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
     private let manager: CLLocationManager
-    private var filter: LocationTelemetryProcessor
     private var backgroundActivitySession: CLBackgroundActivitySession?
 
     private var authorizationContinuations: [CheckedContinuation<Bool, Never>] = []
     private var activeStreamContinuation: AsyncStream<LocationTelemetrySample>.Continuation?
     private var activeSessionID: UUID?
 
-    init(filterConfiguration: LocationFilterConfiguration) {
+    override init() {
         self.manager = CLLocationManager()
-        self.filter = LocationTelemetryProcessor(configuration: filterConfiguration)
         super.init()
 
         manager.delegate = self
@@ -306,7 +311,6 @@ private final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
 
         stopTrackingInternal()
         configureHighPrecisionCyclingSettings()
-        filter.reset()
 
         let sessionID = UUID()
         activeSessionID = sessionID
@@ -387,7 +391,6 @@ private final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
         _ manager: CLLocationManager,
         didUpdateLocations locations: [CLLocation]
     ) {
-        let receivedAt = Date()
         let rawSamples = locations.map { location in
             LocationTelemetrySample(
                 timestamp: location.timestamp,
@@ -402,7 +405,7 @@ private final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
         }
 
         MainActor.assumeIsolated {
-            handleIncomingSamples(rawSamples, receivedAt: receivedAt)
+            handleIncomingSamples(rawSamples)
         }
     }
 
@@ -434,16 +437,12 @@ private final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
     }
 
     private func handleIncomingSamples(
-        _ samples: [LocationTelemetrySample],
-        receivedAt: Date
+        _ samples: [LocationTelemetrySample]
     ) {
         guard let continuation = activeStreamContinuation else { return }
 
-        for sample in samples {
-            let result = filter.process(sample, receivedAt: receivedAt)
-            if result.accepted {
-                continuation.yield(result.sample)
-            }
+        for sample in samples where CoreLocationTrackingService.isValidRawSample(sample) {
+            continuation.yield(sample)
         }
     }
 

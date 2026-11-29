@@ -39,18 +39,24 @@ sudo firewall-cmd --permanent --add-port=8765/tcp && sudo firewall-cmd --reload
 
 ---
 
-## 3. 配置 `VELOPRO_API_KEY`
+## 3. 配置同步密钥与独立管理员密码
 
-在 `/opt/velopro-server/.env` 中写入强密钥（建议 32 位以上随机字符串）：
+在 `/opt/velopro-server/.env` 中写入相互独立的强密钥（建议 32 位以上随机字符串）：
 
 ```bash
 cat <<'EOF' > /opt/velopro-server/.env
-VELOPRO_API_KEY=请替换为你的随机强密钥
+VELOPRO_API_KEY=请替换为客户端同步随机强密钥
+ADMIN_PASSWORD=请替换为独立的管理后台强密码
+# 可选：自定义管理后台会话签名密钥（未设置时仅基于 ADMIN_PASSWORD 派生，绝不复用 VELOPRO_API_KEY）
+ADMIN_SESSION_SECRET=请替换为随机签名密钥
 EOF
 chmod 600 /opt/velopro-server/.env
 ```
 
-可用 `openssl rand -hex 24` 生成随机密钥。
+说明：
+- `VELOPRO_API_KEY` 仅用于 iOS 客户端普通同步与分析接口（`/api/rides`、`/api/health` 等），**无法访问 `/api/admin/*`**。
+- `ADMIN_PASSWORD` 为管理后台 `/admin` 与 `/api/admin/*` 专属凭证；若未配置或留空，所有 `/api/admin/*` 接口将按 Fail-closed 原则返回 `503`，绝不回退到 `VELOPRO_API_KEY`。
+- 可用 `openssl rand -hex 24` 分别生成随机密钥。
 
 ---
 

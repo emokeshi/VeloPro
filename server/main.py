@@ -414,6 +414,11 @@ async def lifespan(_app: FastAPI):
     else:
         logger.info("VeloPro multi-user sync server initialized. Users directory: %s", get_users_dir())
 
+    if not get_admin_password():
+        logger.warning(
+            "ADMIN_PASSWORD is NOT set! All /api/admin/* endpoints will fail closed with 503 until ADMIN_PASSWORD is configured."
+        )
+
     await _analysis_scheduler.start(asyncio.get_running_loop())
     try:
         yield
@@ -630,6 +635,20 @@ def track_file_path(paths: UserStoragePaths, ride_id: str) -> Path:
     return paths.tracks_dir / f"{ride_id}.json.gz"
 
 
+def _count_existing_track_points(paths: UserStoragePaths, ride_id: str) -> int:
+    target = track_file_path(paths, ride_id)
+    if not target.exists():
+        return 0
+    try:
+        raw = gzip.decompress(target.read_bytes())
+        parsed = json.loads(raw.decode("utf-8"))
+        if isinstance(parsed, list):
+            return len(parsed)
+    except Exception:
+        logger.warning("Failed to inspect existing track file %s", target)
+    return 0
+
+
 def write_tracks_gzip_atomic(
     paths: UserStoragePaths,
     ride_id: str,
@@ -695,16 +714,38 @@ def upsert_ride(
     end_date_str = format_iso8601_utc(payload.endDate)
     updated_at_str = format_iso8601_utc(payload.updatedAt)
     zones_json = json.dumps(normalize_hr_zone_seconds(payload.heartRateZoneSeconds), ensure_ascii=False)
-    track_count = len(payload.trackPoints)
+    incoming_track_count = len(payload.trackPoints)
     hk_uuid_str = (
         normalize_ride_id(payload.healthKitWorkoutUUID)
         if payload.healthKitWorkoutUUID is not None
         else None
     )
 
-    write_tracks_gzip_atomic(paths, ride_id, payload.trackPoints)
-
     with get_user_db(paths) as conn:
+        existing_row = conn.execute(
+            "SELECT track_point_count FROM rides WHERE id = ?;",
+            (ride_id,),
+        ).fetchone()
+        existing_db_count = int(existing_row["track_point_count"] or 0) if existing_row is not None else 0
+
+        if incoming_track_count > 0:
+            write_tracks_gzip_atomic(paths, ride_id, payload.trackPoints)
+            effective_track_count = incoming_track_count
+        else:
+            existing_file_count = _count_existing_track_points(paths, ride_id)
+            preserved_track_count = existing_file_count if existing_file_count > 0 else existing_db_count
+            if preserved_track_count > 0:
+                effective_track_count = preserved_track_count
+                logger.warning(
+                    "Preserved existing %d track point(s) for user=%s ride=%s; ignored empty trackPoints overwrite",
+                    preserved_track_count,
+                    user_id,
+                    ride_id,
+                )
+            else:
+                write_tracks_gzip_atomic(paths, ride_id, payload.trackPoints)
+                effective_track_count = 0
+
         conn.execute(
             """
             INSERT INTO rides (
@@ -736,7 +777,10 @@ def upsert_ride(
                 normalized_power_watts = excluded.normalized_power_watts,
                 active_calories = excluded.active_calories,
                 heart_rate_zone_seconds = excluded.heart_rate_zone_seconds,
-                track_point_count = excluded.track_point_count,
+                track_point_count = CASE
+                    WHEN excluded.track_point_count > 0 THEN excluded.track_point_count
+                    ELSE rides.track_point_count
+                END,
                 healthkit_workout_uuid = COALESCE(excluded.healthkit_workout_uuid, rides.healthkit_workout_uuid),
                 location_name = COALESCE(excluded.location_name, rides.location_name),
                 updated_at = excluded.updated_at,
@@ -761,7 +805,7 @@ def upsert_ride(
                 payload.normalizedPowerWatts,
                 payload.activeCalories,
                 zones_json,
-                track_count,
+                effective_track_count,
                 hk_uuid_str,
                 payload.locationName,
                 updated_at_str,
@@ -3330,20 +3374,21 @@ _admin_meta_lock = threading.Lock()
 
 
 def get_admin_password() -> str:
-    pw = os.environ.get("ADMIN_PASSWORD", "").strip()
-    if pw:
-        return pw
-    return os.environ.get("VELOPRO_API_KEY", "").strip()
+    return os.environ.get("ADMIN_PASSWORD", "").strip()
+
+
+def is_admin_auth_configured() -> bool:
+    return bool(get_admin_password())
 
 
 def get_admin_session_secret() -> bytes:
+    admin_password = get_admin_password()
+    if not admin_password:
+        return b""
     raw_secret = os.environ.get("ADMIN_SESSION_SECRET", "").strip()
     if raw_secret:
         return raw_secret.encode("utf-8")
-    seed = os.environ.get("VELOPRO_API_KEY", "").strip() or get_admin_password()
-    if not seed:
-        return b""
-    return hashlib.sha256(f"velopro-admin-session-v1:{seed}".encode("utf-8")).digest()
+    return hashlib.sha256(f"velopro-admin-session-v1:{admin_password}".encode("utf-8")).digest()
 
 
 def _get_admin_login_fail_delay() -> float:
@@ -3423,9 +3468,11 @@ def verify_admin_session_token(token: str | None) -> dict[str, Any] | None:
 def _resolve_admin_auth_context(
     cookie_token: str | None,
     x_admin_token: str | None,
-    x_api_key: str | None,
 ) -> tuple[bool, str | None, str | None]:
-    """Return (authenticated, auth_method, expires_at_iso)."""
+    """Return (authenticated, auth_method, expires_at_iso). Never accepts client VELOPRO_API_KEY."""
+    if not is_admin_auth_configured():
+        return False, None, None
+
     if cookie_token:
         payload = verify_admin_session_token(cookie_token)
         if payload is not None:
@@ -3438,19 +3485,19 @@ def _resolve_admin_auth_context(
             exp_iso = format_iso8601_utc(datetime.fromtimestamp(payload["exp"], tz=timezone.utc))
             return True, "token", exp_iso
 
-    expected_api_key = os.environ.get("VELOPRO_API_KEY", "").strip()
-    if expected_api_key and x_api_key and hmac.compare_digest(x_api_key.strip(), expected_api_key):
-        return True, "api_key", None
-
     return False, None, None
 
 
 def verify_admin_auth(
     admin_session: Annotated[str | None, Cookie(alias=ADMIN_SESSION_COOKIE_NAME)] = None,
     x_admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
-    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
 ) -> str:
-    authenticated, method, _ = _resolve_admin_auth_context(admin_session, x_admin_token, x_api_key)
+    if not is_admin_auth_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin authentication is not configured",
+        )
+    authenticated, method, _ = _resolve_admin_auth_context(admin_session, x_admin_token)
     if not authenticated or method is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -5080,12 +5127,18 @@ async def admin_login(
     request: Request,
     response: Response,
 ) -> AdminLoginResponse:
+    expected_password = get_admin_password()
+    if not expected_password:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin authentication is not configured",
+        )
+
     client_ip = _get_client_ip(request)
     _check_admin_login_rate_limit(client_ip)
 
-    expected_password = get_admin_password()
     candidate = body.password.strip() if isinstance(body.password, str) else ""
-    if not expected_password or not candidate or not hmac.compare_digest(candidate, expected_password):
+    if not candidate or not hmac.compare_digest(candidate, expected_password):
         _record_admin_login_failure(client_ip)
         delay = _get_admin_login_fail_delay()
         if delay > 0.0:
@@ -5117,9 +5170,8 @@ def admin_logout(
     response: Response,
     admin_session: Annotated[str | None, Cookie(alias=ADMIN_SESSION_COOKIE_NAME)] = None,
     x_admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
-    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
 ) -> dict[str, Any]:
-    authenticated, _, _ = _resolve_admin_auth_context(admin_session, x_admin_token, x_api_key)
+    authenticated, _, _ = _resolve_admin_auth_context(admin_session, x_admin_token)
     response.delete_cookie(key=ADMIN_SESSION_COOKIE_NAME, path="/")
     if authenticated:
         append_admin_audit_log("logout")
@@ -5130,9 +5182,8 @@ def admin_logout(
 def admin_session_status(
     admin_session: Annotated[str | None, Cookie(alias=ADMIN_SESSION_COOKIE_NAME)] = None,
     x_admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
-    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
 ) -> AdminSessionResponse:
-    authenticated, method, expires_at = _resolve_admin_auth_context(admin_session, x_admin_token, x_api_key)
+    authenticated, method, expires_at = _resolve_admin_auth_context(admin_session, x_admin_token)
     return AdminSessionResponse(
         authenticated=authenticated,
         expiresAt=expires_at,

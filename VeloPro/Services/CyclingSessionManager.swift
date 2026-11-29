@@ -843,7 +843,7 @@ final class CyclingSessionManager {
         guard liveState.state.isActiveSession else { return }
         guard liveState.state != .manualPaused else { return }
 
-        let result = locationProcessor.process(sample, receivedAt: nil)
+        let result = locationProcessor.process(sample, receivedAt: nowProvider())
         guard result.accepted else { return }
 
         latestAcceptedLocationSample = result.sample

@@ -893,4 +893,104 @@ struct CyclingSessionManagerTests {
         manager.stepTick(at: nextT)
         #expect(abs(manager.liveState.totalDistance - (distanceBeforePause + 7.0)) < 0.5)
     }
+
+    @Test("骑行中暂停并发生超过 500 米位移后恢复：单一权威滤波器立即接收恢复首点且不把瞬移距离计入总里程")
+    @MainActor
+    func manualPauseResumeAfterLargeDisplacementAcceptsFirstPointWithoutTeleportDistance() async throws {
+        let startDate = Date(timeIntervalSince1970: 1_700_130_000)
+        let clock = MutableTestClock(startDate)
+
+        let locationMock = MockLocationService()
+        let altimeterMock = MockAltimeterService(isRelativeAltitudeAvailable: false)
+        let workoutMock = MockWorkoutService()
+        let voiceMock = MockVoiceService()
+        let trackStoreMock = MockTrackFileStore()
+
+        let settings = RideSettings(
+            riderWeightKg: 70.0,
+            bikeWeightKg: 9.0,
+            bikeType: .road,
+            isAutoPauseEnabled: false,
+            enableAutoSync: false
+        )
+
+        let manager = CyclingSessionManager(
+            locationService: locationMock,
+            altimeterService: altimeterMock,
+            workoutService: workoutMock,
+            voiceService: voiceMock,
+            trackStore: trackStoreMock,
+            syncService: StubRideSyncService(),
+            nowProvider: { clock.currentDate },
+            autoStartTickLoop: false
+        )
+
+        await manager.startRide(settings: settings)
+        await locationMock.emit(northLocation(at: startDate, northMeters: 0, gpsAltitude: 12.0, dopplerSpeed: 8.0))
+        await yieldUntilStreamProcessed()
+
+        // 1. 正常骑行 5 秒，前进 40 米
+        for sec in 1...5 {
+            let t = clock.advance(by: 1.0)
+            await locationMock.emit(
+                northLocation(at: t, northMeters: Double(sec) * 8.0, gpsAltitude: 12.0, dopplerSpeed: 8.0)
+            )
+            await yieldUntilStreamProcessed()
+            manager.stepTick(at: t)
+        }
+        let distanceBeforePause = manager.liveState.totalDistance
+        let trackCountBeforePause = manager.liveState.trackPoints.count
+        #expect(abs(distanceBeforePause - 40.0) < 1.0)
+
+        // 2. 手动暂停，期间 10 秒发生 600 米大位移（60 m/s > maxValidSpeed 35 m/s）
+        manager.manualPause()
+        #expect(manager.liveState.state == .manualPaused)
+
+        let duringPauseT = clock.advance(by: 5.0)
+        await locationMock.emit(
+            northLocation(at: duringPauseT, northMeters: 340.0, gpsAltitude: 12.0, dopplerSpeed: 10.0)
+        )
+        await yieldUntilStreamProcessed()
+        manager.stepTick(at: duringPauseT)
+        #expect(abs(manager.liveState.totalDistance - distanceBeforePause) < 0.01)
+
+        // 3. 恢复骑行：在距暂停点 600 米外（northMeters = 640m）发送恢复后的第一个有效 GPS 点
+        _ = clock.advance(by: 5.0)
+        manager.manualResume()
+        #expect(manager.liveState.state == .riding)
+
+        let firstResumeT = clock.advance(by: 1.0)
+        let firstResumeSample = northLocation(at: firstResumeT, northMeters: 640.0, gpsAltitude: 15.0, dopplerSpeed: 7.5)
+        await locationMock.emit(firstResumeSample)
+        await yieldUntilStreamProcessed()
+        manager.stepTick(at: firstResumeT)
+
+        // 恢复首点必须被立即接收（不因 >500m 瞬移被误判丢弃），且绝不将 600m 位移计入总里程
+        #expect(manager.liveState.currentSpeed > 6.5)
+        #expect(manager.liveState.trackPoints.count == trackCountBeforePause + 1)
+        let recordedFirstResumePoint = try #require(manager.liveState.trackPoints.last)
+        #expect(abs(recordedFirstResumePoint.latitude - firstResumeSample.latitude) < 1e-6)
+        #expect(abs(manager.liveState.totalDistance - distanceBeforePause) < 0.01)
+
+        // 4. 恢复后第二秒前进 7.5 米（640 -> 647.5m）：精准累加 7.5 米
+        let secondResumeT = clock.advance(by: 1.0)
+        await locationMock.emit(
+            northLocation(at: secondResumeT, northMeters: 647.5, gpsAltitude: 15.0, dopplerSpeed: 7.5)
+        )
+        await yieldUntilStreamProcessed()
+        manager.stepTick(at: secondResumeT)
+        #expect(abs(manager.liveState.totalDistance - (distanceBeforePause + 7.5)) < 0.5)
+
+        // 5. 同时校验 CoreLocationTrackingService 仅做无状态坐标合法性校验，不做有状态滤波
+        #expect(CoreLocationTrackingService.isValidRawSample(firstResumeSample))
+        let invalidSample = LocationTelemetrySample(
+            timestamp: secondResumeT,
+            latitude: .nan,
+            longitude: 121.4737,
+            gpsAltitude: 10.0,
+            horizontalAccuracy: 5.0,
+            dopplerSpeed: 5.0
+        )
+        #expect(!CoreLocationTrackingService.isValidRawSample(invalidSample))
+    }
 }

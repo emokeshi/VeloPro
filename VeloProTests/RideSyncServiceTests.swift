@@ -1421,4 +1421,174 @@ struct RideSyncServiceTests {
 
         MockHTTPStubStore.shared.clear()
     }
+
+    @Test("远端裁剪或修改后增量同步完整合并时间/距离/海拔/点数/指标，保留本地健康字段并失效旧本地轨迹以触发懒拉取")
+    @MainActor
+    func syncAllMergesAllCroppedFieldsPreservesLocalFieldsAndInvalidatesStaleTrackFile() async throws {
+        let trackStore = InMemorySyncTrackStore()
+        let identityStore = StubUserIdentityStore(userID: "u_cropsync001")
+        let service = makeMockedService(trackStore: trackStore, identityStore: identityStore)
+        let context = try makeInMemoryModelContext()
+
+        let rideID = UUID()
+        let hkUUID = UUID()
+        let originalStart = Date(timeIntervalSince1970: 1_764_000_000)
+        let originalEnd = originalStart.addingTimeInterval(3600)
+        let localUpdatedAt = originalEnd
+        let croppedStart = originalStart.addingTimeInterval(600)
+        let croppedEnd = originalStart.addingTimeInterval(2400)
+        let remoteUpdatedAt = originalEnd.addingTimeInterval(900)
+        let remoteSyncedAt = remoteUpdatedAt.addingTimeInterval(15)
+
+        let oldPoints = makeSampleTrackPoints(start: originalStart)
+        let oldTrackPath = try await trackStore.saveTrackPoints(oldPoints, for: rideID)
+        #expect(await trackStore.containsTrack(for: rideID) == true)
+
+        let localRide = RideRecord(
+            id: rideID,
+            title: "裁剪前整段骑行",
+            startDate: originalStart,
+            endDate: originalEnd,
+            totalDistance: 28_000,
+            movingTime: 3_400,
+            elapsedTime: 3_600,
+            totalElevationGain: 210,
+            totalElevationLoss: 195,
+            averageMovingSpeed: 8.23,
+            maxSpeed: 13.8,
+            averageHeartRate: 150,
+            maxHeartRate: 178,
+            averagePower: 190,
+            maxPower: 380,
+            normalizedPowerWatts: 204,
+            activeCalories: 640,
+            heartRateZoneSeconds: ["Z1": 200, "Z2": 1800, "Z3": 1100, "Z4": 300, "Z5": 0],
+            trackFileRelativePath: oldTrackPath,
+            trackPointCount: 120,
+            healthKitWorkoutUUID: hkUUID,
+            importAlgorithmVersion: 3,
+            syncStatus: .synced,
+            serverId: rideID.uuidString,
+            updatedAt: localUpdatedAt,
+            syncedAt: localUpdatedAt,
+            locationName: "旧地名"
+        )
+        context.insert(localRide)
+        try context.save()
+
+        let isoFormatter = ISO8601DateFormatter()
+        let croppedRemoteJSON: [[String: Any]] = [
+            [
+                "id": rideID.uuidString,
+                "serverId": rideID.uuidString,
+                "title": "裁剪后核心路段",
+                "locationName": "滨江绿道",
+                "startDate": isoFormatter.string(from: croppedStart),
+                "endDate": isoFormatter.string(from: croppedEnd),
+                "totalDistance": 14_250.0,
+                "movingTime": 1_720.0,
+                "elapsedTime": 1_800.0,
+                "totalElevationGain": 92.5,
+                "totalElevationLoss": 84.0,
+                "averageMovingSpeed": 8.28,
+                "maxSpeed": 12.6,
+                "averageHeartRate": 154,
+                "maxHeartRate": 173,
+                "averagePower": 202.5,
+                "maxPower": 355.0,
+                "normalizedPowerWatts": 211.0,
+                "activeCalories": 345.0,
+                "heartRateZoneSeconds": ["Z1": 80.0, "Z2": 720.0, "Z3": 740.0, "Z4": 180.0, "Z5": 0.0],
+                "trackPointCount": 42,
+                "healthKitWorkoutUUID": NSNull(),
+                "updatedAt": isoFormatter.string(from: remoteUpdatedAt),
+                "syncedAt": isoFormatter.string(from: remoteSyncedAt),
+            ]
+        ]
+        let remoteListData = try JSONSerialization.data(withJSONObject: croppedRemoteJSON)
+
+        let freshTracksJSON = """
+        [
+            {
+                "timestamp": "\(isoFormatter.string(from: croppedStart))",
+                "latitude": 31.2350,
+                "longitude": 121.4800,
+                "altitude": 15.0,
+                "horizontalAccuracy": 4.0,
+                "speed": 8.2,
+                "heartRate": 153,
+                "estimatedPower": 200.0,
+                "grade": 0.4,
+                "distanceFromStart": 0.0
+            },
+            {
+                "timestamp": "\(isoFormatter.string(from: croppedStart.addingTimeInterval(5)))",
+                "latitude": 31.2354,
+                "longitude": 121.4802,
+                "altitude": 15.6,
+                "horizontalAccuracy": 4.0,
+                "speed": 8.4,
+                "heartRate": 155,
+                "estimatedPower": 205.0,
+                "grade": 0.5,
+                "distanceFromStart": 41.0
+            }
+        ]
+        """
+
+        MockHTTPStubStore.shared.reset { request, _ in
+            let path = request.url?.path ?? ""
+            if path == "/api/ignored-healthkit" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"uuids":[]}"#.utf8))
+            }
+            if path == "/api/rides" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), remoteListData)
+            }
+            if path == "/api/rides/\(rideID.uuidString)/tracks" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(freshTracksJSON.utf8))
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        _ = try await service.syncAll(modelContext: context, settings: baseSettings)
+
+        // 全部远端汇总字段完整合并
+        #expect(localRide.title == "裁剪后核心路段")
+        #expect(localRide.locationName == "滨江绿道")
+        #expect(abs(localRide.startDate.timeIntervalSince(croppedStart)) < 1.0)
+        #expect(abs(localRide.endDate.timeIntervalSince(croppedEnd)) < 1.0)
+        #expect(localRide.totalDistance == 14_250.0)
+        #expect(localRide.movingTime == 1_720.0)
+        #expect(localRide.elapsedTime == 1_800.0)
+        #expect(localRide.totalElevationGain == 92.5)
+        #expect(localRide.totalElevationLoss == 84.0)
+        #expect(localRide.averageMovingSpeed == 8.28)
+        #expect(localRide.maxSpeed == 12.6)
+        #expect(localRide.averageHeartRate == 154)
+        #expect(localRide.maxHeartRate == 173)
+        #expect(localRide.averagePower == 202.5)
+        #expect(localRide.maxPower == 355.0)
+        #expect(localRide.normalizedPowerWatts == 211.0)
+        #expect(localRide.activeCalories == 345.0)
+        #expect(localRide.heartRateZoneSeconds["Z2"] == 720.0)
+        #expect(localRide.heartRateZoneSeconds["Z3"] == 740.0)
+        #expect(localRide.trackPointCount == 42)
+        #expect(abs(localRide.updatedAt.timeIntervalSince(remoteUpdatedAt)) < 1.0)
+        #expect(abs((localRide.syncedAt ?? .distantPast).timeIntervalSince(remoteSyncedAt)) < 1.0)
+
+        // 仅存在于本地的字段受到保护，不被远端误清空
+        #expect(localRide.healthKitWorkoutUUID == hkUUID)
+        #expect(localRide.importAlgorithmVersion == 3)
+
+        // 旧本地轨迹文件已被彻底失效清理
+        #expect(await trackStore.containsTrack(for: rideID) == false)
+
+        // 后续懒加载自动从远端拉取最新裁剪后轨迹并重新落盘
+        let fetchedTracks = try await service.fetchTracksIfNeeded(for: localRide, settings: baseSettings)
+        #expect(fetchedTracks.count == 2)
+        #expect(abs(fetchedTracks[0].latitude - 31.2350) < 1e-6)
+        #expect(await trackStore.containsTrack(for: rideID) == true)
+
+        MockHTTPStubStore.shared.clear()
+    }
 }

@@ -363,13 +363,19 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
             movingTime: ride.movingTime
         )
 
-        // 2. 若有效记录尚未同步至云端（.pendingUpload / .failed），先无感上传再拉取分析
+        // 2. 若有效记录尚未同步至云端（.pendingUpload / .failed），先无感上传再拉取分析；
+        //    若记录预期有轨迹（trackPointCount > 0）但本地文件缺失/为空且无法只读拉取恢复，严禁以空轨迹数组 [] 覆写云端。
         var didAttemptUpload = false
+        var skippedDestructiveUpload = false
         if !isTooShort, ride.syncStatus == .pendingUpload || ride.syncStatus == .failed {
             didAttemptUpload = true
-            let uploaded = await uploadRideBeforeAnalysis(ride: ride, settings: settings)
-            if !uploaded {
+            switch await uploadRideBeforeAnalysis(ride: ride, settings: settings) {
+            case .uploaded:
+                break
+            case .failed:
                 throw RideAnalysisError.uploadRequiredFailed
+            case .skippedMissingExpectedTrack:
+                skippedDestructiveUpload = true
             }
         }
 
@@ -384,20 +390,27 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
             )
             await persistIfUserStillActive(report, expectedUserID: requestUserID)
             return report
-        } catch RideAnalysisError.rideNotFound where !didAttemptUpload && !isTooShort && ride.syncStatus != .localOnly {
-            let uploaded = await uploadRideBeforeAnalysis(ride: ride, settings: settings)
-            guard uploaded else {
+        } catch RideAnalysisError.rideNotFound {
+            if skippedDestructiveUpload {
+                throw RideAnalysisError.uploadRequiredFailed
+            }
+            guard !didAttemptUpload, !isTooShort, ride.syncStatus != .localOnly else {
                 throw RideAnalysisError.rideNotFound
             }
-            let report = try await requestRemoteAnalysis(
-                rideID: ride.id,
-                userID: requestUserID,
-                forceRefresh: forceRefresh,
-                settings: settings,
-                postWorkoutRecovery: postWorkoutRecovery
-            )
-            await persistIfUserStillActive(report, expectedUserID: requestUserID)
-            return report
+            switch await uploadRideBeforeAnalysis(ride: ride, settings: settings) {
+            case .uploaded:
+                let report = try await requestRemoteAnalysis(
+                    rideID: ride.id,
+                    userID: requestUserID,
+                    forceRefresh: forceRefresh,
+                    settings: settings,
+                    postWorkoutRecovery: postWorkoutRecovery
+                )
+                await persistIfUserStillActive(report, expectedUserID: requestUserID)
+                return report
+            case .failed, .skippedMissingExpectedTrack:
+                throw RideAnalysisError.rideNotFound
+            }
         }
     }
 
@@ -487,18 +500,32 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         try? await cacheStore.save(owned, for: expectedUserID)
     }
 
+    private enum PreAnalysisUploadOutcome: Sendable, Equatable {
+        case uploaded
+        case failed
+        case skippedMissingExpectedTrack
+    }
+
     @MainActor
     private func uploadRideBeforeAnalysis(
         ride: RideRecord,
         settings: RideSettings
-    ) async -> Bool {
+    ) async -> PreAnalysisUploadOutcome {
         let points: [TrackPoint]
-        if let loaded = try? await trackStore.loadTrackPoints(relativePath: ride.trackFileRelativePath) {
+        if let loaded = try? await trackStore.loadTrackPoints(relativePath: ride.trackFileRelativePath),
+           (!loaded.isEmpty || ride.trackPointCount == 0) {
             points = loaded
-        } else {
+        } else if ride.trackPointCount == 0 {
             points = []
+        } else if let recovered = try? await syncService.fetchTracksIfNeeded(for: ride, settings: settings),
+                  !recovered.isEmpty {
+            points = recovered
+        } else {
+            return .skippedMissingExpectedTrack
         }
-        return await syncService.upload(ride: ride, trackPoints: points, settings: settings)
+
+        let succeeded = await syncService.upload(ride: ride, trackPoints: points, settings: settings)
+        return succeeded ? .uploaded : .failed
     }
 
     private func requestRemoteAnalysis(

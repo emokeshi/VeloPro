@@ -202,7 +202,13 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         for ride in pendingRides {
             let points: [TrackPoint]
             do {
-                points = try await trackStore.loadTrackPoints(relativePath: ride.trackFileRelativePath)
+                let loadedPoints = try await trackStore.loadTrackPoints(relativePath: ride.trackFileRelativePath)
+                if ride.trackPointCount > 0, loadedPoints.isEmpty {
+                    ride.syncStatus = .failed
+                    failedCount += 1
+                    continue
+                }
+                points = loadedPoints
             } catch {
                 if ride.trackPointCount == 0 {
                     points = []
@@ -261,6 +267,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         var localByID = Dictionary(uniqueKeysWithValues: localRides.map { ($0.id, $0) })
         var downloadedCount = 0
         var updatedRideIDs: [UUID] = []
+        var staleTrackInvalidations: [(rideID: UUID, previousPath: String, canonicalPath: String)] = []
 
         for remote in remoteRides {
             if tombstoneStore.pendingDeleteRideIDs.contains(remote.id) {
@@ -268,29 +275,37 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             }
             if let existing = localByID[remote.id] {
                 if existing.syncStatus == .synced, remote.updatedAt > existing.updatedAt {
+                    let previousTrackPath = existing.trackFileRelativePath
+                    let canonicalTrackPath = trackStore.relativePath(for: remote.id)
+
                     existing.title = remote.title
                     existing.locationName = remote.locationName ?? existing.locationName
+                    existing.startDate = remote.startDate
+                    existing.endDate = remote.endDate
+                    existing.totalDistance = remote.totalDistance
+                    existing.movingTime = remote.movingTime
+                    existing.elapsedTime = remote.elapsedTime
+                    existing.totalElevationGain = remote.totalElevationGain
+                    existing.totalElevationLoss = remote.totalElevationLoss
                     existing.averageMovingSpeed = remote.averageMovingSpeed
                     existing.maxSpeed = remote.maxSpeed
                     existing.averagePower = remote.averagePower
                     existing.maxPower = remote.maxPower
                     existing.normalizedPowerWatts = remote.normalizedPowerWatts
                     existing.activeCalories = remote.activeCalories
-                    if let remoteAvgHR = remote.averageHeartRate, remoteAvgHR > 0 {
-                        existing.averageHeartRate = remoteAvgHR
-                    }
-                    if let remoteMaxHR = remote.maxHeartRate, remoteMaxHR > 0 {
-                        existing.maxHeartRate = remoteMaxHR
-                    }
-                    let remoteZoneTotal = remote.heartRateZoneSeconds.values.reduce(0.0) { $0 + ($1.isFinite ? max(0, $1) : 0) }
-                    if remoteZoneTotal > 0 {
-                        existing.heartRateZoneSeconds = remote.heartRateZoneSeconds
-                    }
+                    existing.averageHeartRate = remote.averageHeartRate.flatMap { $0 > 0 ? $0 : nil }
+                    existing.maxHeartRate = remote.maxHeartRate.flatMap { $0 > 0 ? $0 : nil }
+                    existing.heartRateZoneSeconds = HeartRateZoneCodec.normalize(remote.heartRateZoneSeconds)
+                    existing.trackPointCount = max(0, remote.trackPointCount)
+                    existing.trackFileRelativePath = canonicalTrackPath
                     existing.healthKitWorkoutUUID = remote.healthKitWorkoutUUID ?? existing.healthKitWorkoutUUID
                     existing.updatedAt = remote.updatedAt
                     existing.syncedAt = remote.syncedAt
                     existing.serverId = remote.serverId
                     updatedRideIDs.append(remote.id)
+                    staleTrackInvalidations.append(
+                        (rideID: remote.id, previousPath: previousTrackPath, canonicalPath: canonicalTrackPath)
+                    )
                 }
             } else {
                 let restored = RideRecord(
@@ -328,6 +343,16 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         }
 
         try modelContext.save()
+
+        for item in staleTrackInvalidations {
+            if !item.previousPath.isEmpty {
+                try? await trackStore.deleteTrackFile(relativePath: item.previousPath)
+            }
+            if item.canonicalPath != item.previousPath, !item.canonicalPath.isEmpty {
+                try? await trackStore.deleteTrackFile(relativePath: item.canonicalPath)
+            }
+            await RideRouteSnapshotStore.shared.removeSnapshots(for: item.rideID)
+        }
 
         let activeUserID = identityStore.currentUserID()
         if forceFullSync {

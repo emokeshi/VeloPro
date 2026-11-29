@@ -194,6 +194,8 @@ async function handleLoginSubmit(e) {
   } catch (err) {
     if (err.status === 429) {
       errEl.textContent = "失败次数过多，请 15 分钟后再试";
+    } else if (err.status === 503) {
+      errEl.textContent = "管理后台未启用，请先在服务端配置独立管理员密码";
     } else {
       errEl.textContent = err.status === 401 ? "密码错误，请核对后重试" : err.message;
     }
