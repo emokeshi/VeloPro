@@ -1424,6 +1424,8 @@ def _sanitize_track_points(raw_points: list[dict[str, Any]]) -> list[dict[str, A
         grade = _safe_float(pt.get("grade"))
         safe_grade = grade if grade is not None else 0.0
         safe_cadence = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
+        if safe_cadence == 0:
+            safe_power = 0.0
 
         cleaned.append(
             {
@@ -4444,15 +4446,19 @@ def _estimate_track_powers_martin1998(
             smoothed_accel = 0.0
 
         mid_speed = 0.5 * (prev_speed + speed) if prev_speed is not None else speed
-        raw_p = _martin_instantaneous_power(
-            speed_mps=speed,
-            grade_pct=float(pt.get("grade") or 0.0),
-            altitude_m=float(pt.get("altitude") or 0.0),
-            crr=crr,
-            cda=cda,
-            accel_mps2=smoothed_accel,
-            kinetic_ref_speed=mid_speed,
-        )
+        cadence_val = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
+        if cadence_val == 0:
+            raw_p = 0.0
+        else:
+            raw_p = _martin_instantaneous_power(
+                speed_mps=speed,
+                grade_pct=float(pt.get("grade") or 0.0),
+                altitude_m=float(pt.get("altitude") or 0.0),
+                crr=crr,
+                cda=cda,
+                accel_mps2=smoothed_accel,
+                kinetic_ref_speed=mid_speed,
+            )
         if smoothed_power is None or dt <= 0.0:
             smoothed_power = raw_p
         else:
@@ -4484,7 +4490,8 @@ def _compute_mechanical_work(
         dt = (points[idx]["ts"] - points[idx - 1]["ts"]).total_seconds()
         if dt <= 0.0 or dt > max_gap_seconds:
             continue
-        p = max(0.0, powers[idx]) if math.isfinite(powers[idx]) else 0.0
+        cadence_val = _sanitize_cadence_value(points[idx].get("cadence"), allow_zero=True)
+        p = 0.0 if cadence_val == 0 else (max(0.0, powers[idx]) if math.isfinite(powers[idx]) else 0.0)
         joules += p * dt
         if p > 0.0 or float(points[idx].get("speed") or 0.0) >= 0.8:
             active_duration += dt
@@ -4508,7 +4515,8 @@ def _expand_moving_powers_per_second(
         dt = (points[idx]["ts"] - points[idx - 1]["ts"]).total_seconds()
         if dt <= 0.0 or dt > max_gap_seconds:
             continue
-        p = max(0.0, powers[idx]) if math.isfinite(powers[idx]) else 0.0
+        cadence_val = _sanitize_cadence_value(points[idx].get("cadence"), allow_zero=True)
+        p = 0.0 if cadence_val == 0 else (max(0.0, powers[idx]) if math.isfinite(powers[idx]) else 0.0)
         if not (p > 0.0 or float(points[idx].get("speed") or 0.0) >= 0.8):
             continue
         secs = min(60, max(1, int(round(dt))))
@@ -4563,13 +4571,13 @@ def _normalize_raw_track_for_recompute(raw_points: list[dict[str, Any]]) -> list
         safe_spd = max(0.0, min(35.0, spd)) if spd is not None else 0.0
         raw_hr = _safe_float(pt.get("heartRate"))
         safe_hr = int(round(raw_hr)) if (raw_hr is not None and 30.0 <= raw_hr <= 240.0) else None
+        safe_cadence = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
         pwr = _safe_float(pt.get("estimatedPower"))
-        safe_pwr = max(0.0, min(2000.0, pwr)) if pwr is not None else 0.0
+        safe_pwr = 0.0 if safe_cadence == 0 else (max(0.0, min(2000.0, pwr)) if pwr is not None else 0.0)
         grade = _safe_float(pt.get("grade"))
         safe_grade = max(-30.0, min(30.0, grade)) if grade is not None else 0.0
         dist = _safe_float(pt.get("distanceFromStart"))
         safe_dist = max(0.0, dist) if dist is not None else 0.0
-        safe_cadence = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
         normalized.append(
             {
                 "orig_idx": idx,
@@ -4747,7 +4755,10 @@ def _recompute_ride_metrics(
         max_heart_rate = None
 
     # 5. Power & Calories (despiked + mechanical work + 3s sustained peak + Coggan 30s NP + invariants)
-    raw_powers = [pt["power"] for pt in points]
+    raw_powers = [
+        0.0 if _sanitize_cadence_value(pt.get("cadence"), allow_zero=True) == 0 else pt["power"]
+        for pt in points
+    ]
     despiked_powers = _despike_series(
         raw_powers,
         timestamps,
@@ -4755,6 +4766,9 @@ def _recompute_ride_metrics(
         gap_threshold_seconds=60.0,
         segment_breaks=breaks,
     )
+    for idx, pt in enumerate(points):
+        if _sanitize_cadence_value(pt.get("cadence"), allow_zero=True) == 0:
+            despiked_powers[idx] = 0.0
     work_joules, active_power_duration = _compute_mechanical_work(
         points,
         despiked_powers,
@@ -4797,12 +4811,19 @@ def _recompute_ride_metrics(
     # Calories calculation
     if original_active_calories is not None and math.isfinite(original_active_calories) and original_active_calories > 0.0 and original_points_for_crop:
         orig_ts = [pt["ts"] for pt in original_points_for_crop]
+        orig_raw_powers = [
+            0.0 if _sanitize_cadence_value(pt.get("cadence"), allow_zero=True) == 0 else pt["power"]
+            for pt in original_points_for_crop
+        ]
         orig_despiked = _despike_series(
-            [pt["power"] for pt in original_points_for_crop],
+            orig_raw_powers,
             orig_ts,
             max_reasonable=1500.0,
             gap_threshold_seconds=60.0,
         )
+        for idx, pt in enumerate(original_points_for_crop):
+            if _sanitize_cadence_value(pt.get("cadence"), allow_zero=True) == 0:
+                orig_despiked[idx] = 0.0
         orig_joules, _ = _compute_mechanical_work(original_points_for_crop, orig_despiked)
         if orig_joules > 0.0:
             ratio = min(1.0, max(0.0, work_joules / orig_joules))
@@ -4826,6 +4847,8 @@ def _recompute_ride_metrics(
         est_joules, _ = _compute_mechanical_work(points, est_powers, segment_breaks=breaks)
         if est_joules > 0.0:
             active_calories = est_joules / 1000.0
+        elif any(_sanitize_cadence_value(pt.get("cadence"), allow_zero=True) == 0 for pt in points):
+            active_calories = 0.0
         else:
             active_calories = max(0.0, (total_distance / 1000.0) * 28.0)
 

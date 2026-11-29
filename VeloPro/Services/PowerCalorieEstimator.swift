@@ -549,12 +549,14 @@ nonisolated struct PowerCalorieEstimator: Sendable {
     }
 
     /// 在 `.riding` 状态下推进一次物理功率与千卡计算。
+    /// - Parameter cadence: 当前踏频传感器实时读数（RPM）；`nil` 表示未连接或无读数（完整沿用 Martin 1998 物理估算），`0` 表示确认停脚滑行（机械输出门控为 `0 W`）。
     @discardableResult
     mutating func updateRiding(
         speedMetersPerSecond: Double,
         gradePercent: Double,
         altitudeMeters: Double,
         headwindMetersPerSecond: Double = 0,
+        cadence: Int? = nil,
         dt: TimeInterval
     ) -> PowerCalorieSnapshot {
         let safeSpeed = speedMetersPerSecond.isFinite ? max(0, speedMetersPerSecond) : 0
@@ -609,19 +611,26 @@ nonisolated struct PowerCalorieEstimator: Sendable {
         previousSpeedMetersPerSecond = safeSpeed
 
         // 按动能定理 ΔE_k = 1/2 m (v2² - v1²) = m * a * ((v1 + v2)/2) * dt 使用时间步中值速度，避免稀疏 GPS 加速过估
-        let stepMidSpeed = previousSpeedSnapshot.map { 0.5 * ($0 + safeSpeed) } ?? safeSpeed
-        let computedRaw = min(
-            Self.maxLiveEstimatedPowerWatts,
-            Self.instantaneousPower(
-                speedMetersPerSecond: safeSpeed,
-                gradePercent: gradePercent,
-                altitudeMeters: altitudeMeters,
-                configuration: configuration,
-                headwindMetersPerSecond: headwindMetersPerSecond,
-                accelerationMetersPerSecondSquared: smoothedAcceleration,
-                kineticReferenceSpeedMetersPerSecond: stepMidSpeed
+        // 当踏频器在线且明确上报 0 RPM 停脚滑行时（严格区分 nil），本步机械功率门控为 0 W，杜绝下坡/顺风假功率与假卡路里
+        let isCoastingZeroCadence = (cadence == 0)
+        let computedRaw: Double
+        if isCoastingZeroCadence {
+            computedRaw = 0
+        } else {
+            let stepMidSpeed = previousSpeedSnapshot.map { 0.5 * ($0 + safeSpeed) } ?? safeSpeed
+            computedRaw = min(
+                Self.maxLiveEstimatedPowerWatts,
+                Self.instantaneousPower(
+                    speedMetersPerSecond: safeSpeed,
+                    gradePercent: gradePercent,
+                    altitudeMeters: altitudeMeters,
+                    configuration: configuration,
+                    headwindMetersPerSecond: headwindMetersPerSecond,
+                    accelerationMetersPerSecondSquared: smoothedAcceleration,
+                    kineticReferenceSpeedMetersPerSecond: stepMidSpeed
+                )
             )
-        )
+        }
         rawPower = computedRaw
 
         if !hasSmoothedPowerSample {
@@ -638,14 +647,15 @@ nonisolated struct PowerCalorieEstimator: Sendable {
 
         hasActivePowerData = true
 
+        let peakSamplePower = isCoastingZeroCadence ? 0 : currentPower
         if dt.isFinite && dt > 0 {
             ridingElapsedClock += dt
             activePowerDuration += dt
-            let workDeltaJoules = currentPower * dt
+            let workDeltaJoules = isCoastingZeroCadence ? 0 : (currentPower * dt)
             totalMechanicalWorkJoules += workDeltaJoules
             powerEstimatedCalories = totalMechanicalWorkJoules / 1000.0
 
-            peakPowerTracker.record(power: currentPower, at: ridingElapsedClock)
+            peakPowerTracker.record(power: peakSamplePower, at: ridingElapsedClock)
 
             if !isUsingHealthKitCalories {
                 if lastHealthKitUpdateClock != nil {
@@ -657,7 +667,7 @@ nonisolated struct PowerCalorieEstimator: Sendable {
                 }
             }
         } else {
-            peakPowerTracker.record(power: currentPower, at: ridingElapsedClock)
+            peakPowerTracker.record(power: peakSamplePower, at: ridingElapsedClock)
         }
 
         // 使用 3 秒持续平均峰值功率替代单点瞬时最大值，并严格保持 maxPower >= averagePower
@@ -803,6 +813,6 @@ nonisolated enum NormalizedPowerCalculator: Sendable {
     /// 基于轨迹点序列计算标准化功率（W）。
     static func calculate(from trackPoints: [TrackPoint]) -> Double? {
         guard !trackPoints.isEmpty else { return nil }
-        return calculate(from: trackPoints.map(\.estimatedPower))
+        return calculate(from: trackPoints.map { $0.cadence == 0 ? 0 : $0.estimatedPower })
     }
 }

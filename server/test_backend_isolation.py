@@ -1458,6 +1458,64 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         finally:
             server_main.generate_ride_analysis_with_llm = original_llm_fn
 
+    def test_offline_power_recompute_gates_zero_cadence_and_preserves_nil_cadence(self) -> None:
+        base_t = datetime(2026, 11, 28, 2, 0, 0, tzinfo=timezone.utc)
+
+        def _build_norm_points(cadence_fn, raw_power: float = 0.0) -> list[dict[str, Any]]:
+            pts: list[dict[str, Any]] = []
+            for sec in range(20):
+                pts.append(
+                    {
+                        "orig_idx": sec,
+                        "ts": base_t + timedelta(seconds=sec),
+                        "lat": 31.23 + (sec * 10.0) / 111_320.0,
+                        "lon": 121.47,
+                        "altitude": 10.0,
+                        "horizontalAccuracy": 4.0,
+                        "speed": 10.0,
+                        "heartRate": 145,
+                        "power": raw_power,
+                        "grade": 0.0,
+                        "distance": float(sec * 10.0),
+                        "cadence": cadence_fn(sec),
+                    }
+                )
+            return pts
+
+        # 1. Martin (1998) 离线估算：cadence=None 正常输出物理功率，cadence=0 全程门控为 0 W
+        nil_pts = _build_norm_points(lambda _: None, raw_power=0.0)
+        zero_pts = _build_norm_points(lambda _: 0, raw_power=0.0)
+        est_nil = server_main._estimate_track_powers_martin1998(nil_pts, bike_type="road")
+        est_zero = server_main._estimate_track_powers_martin1998(zero_pts, bike_type="road")
+        self.assertGreater(min(est_nil), 200.0)
+        self.assertTrue(all(p == 0.0 for p in est_zero))
+
+        # 2. 离线全指标重算：全程 0 RPM 滑行（即便原始点携带假功率）功率为 None 且兜底千卡为 0
+        zero_with_fake_pwr = _build_norm_points(lambda _: 0, raw_power=240.0)
+        zero_metrics = server_main._recompute_ride_metrics(zero_with_fake_pwr, bike_type="road")
+        self.assertIsNone(zero_metrics["average_power"])
+        self.assertIsNone(zero_metrics["max_power"])
+        self.assertIsNone(zero_metrics["normalized_power_watts"])
+        self.assertEqual(zero_metrics["active_calories"], 0.0)
+
+        # 3. cadence=None 老记录保留原有 240 W 功率与千卡，且满足 avg <= NP <= max
+        nil_with_pwr = _build_norm_points(lambda _: None, raw_power=240.0)
+        nil_metrics = server_main._recompute_ride_metrics(nil_with_pwr, bike_type="road")
+        self.assertAlmostEqual(nil_metrics["average_power"], 240.0, delta=1.0)
+        self.assertAlmostEqual(nil_metrics["normalized_power_watts"], 240.0, delta=1.0)
+        self.assertAlmostEqual(nil_metrics["max_power"], 240.0, delta=1.0)
+        self.assertGreater(nil_metrics["active_calories"], 4.0)
+
+        # 4. 前 10 秒踩踏（88 RPM）+ 后 10 秒滑行（0 RPM）：滑行段功率门控为 0 W，均功下降且满足 avg <= NP <= max
+        mixed_pts = _build_norm_points(lambda s: 88 if s < 10 else 0, raw_power=240.0)
+        mixed_metrics = server_main._recompute_ride_metrics(mixed_pts, bike_type="road")
+        self.assertIsNotNone(mixed_metrics["average_power"])
+        self.assertLess(mixed_metrics["average_power"], 150.0)
+        self.assertLessEqual(mixed_metrics["average_power"], mixed_metrics["normalized_power_watts"])
+        self.assertLessEqual(mixed_metrics["normalized_power_watts"], mixed_metrics["max_power"])
+        # 仅前 9 个有效踩踏区间做功（9 * 240 / 1000 = 2.16 kcal）
+        self.assertLess(mixed_metrics["active_calories"], 2.5)
+
 
 if __name__ == "__main__":
     unittest.main()

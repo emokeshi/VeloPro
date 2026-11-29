@@ -606,4 +606,151 @@ struct PowerCalorieEstimatorTests {
         )
         #expect(abs(afterGap.rawPower - expectedSteadyAt8) < 0.05)
     }
+
+    @Test("高速滑行下 cadence == nil 维持 Martin 物理功率，cadence == 0 机械功率精准归零且兜底千卡不增长")
+    func cadenceZeroGatesPowerAndFallbackCaloriesWhileNilPreservesMartinModel() throws {
+        let settings = RideSettings(riderWeightKg: 70.0, bikeWeightKg: 9.0, bikeType: .road)
+        let config = PowerCalorieConfiguration(settings: settings)
+        let expectedAt10 = PowerCalorieEstimator.instantaneousPower(
+            speedMetersPerSecond: 10.0,
+            gradePercent: 0.0,
+            altitudeMeters: 10.0,
+            configuration: config
+        )
+        #expect(expectedAt10 > 200.0)
+
+        // 1. cadence == nil（无踏频器）：100% 保持 Martin (1998) 物理功率估算与千卡积分
+        var nilCadenceEstimator = PowerCalorieEstimator(configuration: config)
+        var nilSamples: [Double] = []
+        for _ in 0..<15 {
+            let snap = nilCadenceEstimator.updateRiding(
+                speedMetersPerSecond: 10.0,
+                gradePercent: 0.0,
+                altitudeMeters: 10.0,
+                cadence: nil,
+                dt: 1.0
+            )
+            nilSamples.append(snap.currentPower)
+        }
+        let nilFinal = nilCadenceEstimator.snapshot()
+        let nilNP = try #require(NormalizedPowerCalculator.calculate(from: nilSamples))
+        let nilEnforced = PeakPowerTracker.enforceInvariants(
+            averagePower: nilFinal.averagePower,
+            normalizedPower: nilNP,
+            maxPower: nilFinal.maxPower
+        )
+        #expect(abs(nilFinal.rawPower - expectedAt10) < 0.05)
+        #expect(abs(nilFinal.currentPower - expectedAt10) < 0.5)
+        #expect(nilFinal.powerEstimatedCalories > 3.0)
+        #expect(nilFinal.activeCalories == nilFinal.powerEstimatedCalories)
+        #expect((nilEnforced.averagePower ?? -1) <= (nilEnforced.normalizedPower ?? -1) + 1e-6)
+        #expect((nilEnforced.normalizedPower ?? -1) <= (nilEnforced.maxPower ?? -1) + 1e-6)
+
+        // 2. 全程 cadence == 0（踏频器在线且确认停脚滑行）：10 m/s 高速下功率与兜底千卡严格为 0
+        var zeroCadenceEstimator = PowerCalorieEstimator(configuration: config)
+        var zeroSamples: [Double] = []
+        for _ in 0..<15 {
+            let snap = zeroCadenceEstimator.updateRiding(
+                speedMetersPerSecond: 10.0,
+                gradePercent: 0.0,
+                altitudeMeters: 10.0,
+                cadence: 0,
+                dt: 1.0
+            )
+            #expect(snap.rawPower == 0)
+            #expect(snap.currentPower == 0)
+            #expect(snap.powerEstimatedCalories == 0)
+            #expect(snap.activeCalories == 0)
+            zeroSamples.append(snap.currentPower)
+        }
+        let zeroFinal = zeroCadenceEstimator.snapshot()
+        let zeroNP = try #require(NormalizedPowerCalculator.calculate(from: zeroSamples))
+        let zeroEnforced = PeakPowerTracker.enforceInvariants(
+            averagePower: zeroFinal.averagePower,
+            normalizedPower: zeroNP,
+            maxPower: zeroFinal.maxPower
+        )
+        #expect(zeroFinal.averagePower == 0)
+        #expect(zeroFinal.maxPower == 0)
+        #expect(zeroNP == 0)
+        #expect((zeroEnforced.averagePower ?? -1) <= (zeroEnforced.normalizedPower ?? -1) + 1e-6)
+        #expect((zeroEnforced.normalizedPower ?? -1) <= (zeroEnforced.maxPower ?? -1) + 1e-6)
+
+        // 3. 踩踏后切入 0 RPM 高速滑行：原始功率归零、3s EMA 自然衰减至 0、兜底千卡不增长、峰值不被拉高且满足 avg <= NP <= max
+        var mixedEstimator = PowerCalorieEstimator(configuration: config)
+        var mixedTrackPoints: [TrackPoint] = []
+        let baseDate = Date(timeIntervalSince1970: 1_761_200_000)
+
+        for sec in 0..<15 {
+            let snap = mixedEstimator.updateRiding(
+                speedMetersPerSecond: 10.0,
+                gradePercent: 0.0,
+                altitudeMeters: 10.0,
+                cadence: 88,
+                dt: 1.0
+            )
+            mixedTrackPoints.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.23 + Double(sec) * 0.0001,
+                    longitude: 121.47,
+                    altitude: 10.0,
+                    horizontalAccuracy: 4.0,
+                    speed: 10.0,
+                    estimatedPower: snap.currentPower,
+                    distanceFromStart: Double(sec) * 10.0,
+                    cadence: 88
+                )
+            )
+        }
+        let beforeCoast = mixedEstimator.snapshot()
+        #expect(beforeCoast.currentPower > 200.0)
+        #expect(beforeCoast.activeCalories > 0)
+
+        var previousSmoothedPower = beforeCoast.currentPower
+        for sec in 15..<35 {
+            let snap = mixedEstimator.updateRiding(
+                speedMetersPerSecond: 10.0,
+                gradePercent: 0.0,
+                altitudeMeters: 10.0,
+                cadence: 0,
+                dt: 1.0
+            )
+            #expect(snap.rawPower == 0)
+            #expect(snap.currentPower <= previousSmoothedPower + 1e-9)
+            #expect(snap.powerEstimatedCalories == beforeCoast.powerEstimatedCalories)
+            #expect(snap.activeCalories == beforeCoast.activeCalories)
+            #expect(snap.maxPower == beforeCoast.maxPower)
+            previousSmoothedPower = snap.currentPower
+
+            mixedTrackPoints.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.23 + Double(sec) * 0.0001,
+                    longitude: 121.47,
+                    altitude: 10.0,
+                    horizontalAccuracy: 4.0,
+                    speed: 10.0,
+                    estimatedPower: snap.currentPower,
+                    distanceFromStart: Double(sec) * 10.0,
+                    cadence: 0
+                )
+            )
+        }
+
+        let afterCoast = mixedEstimator.snapshot()
+        #expect(afterCoast.currentPower < 1.0)
+        #expect(afterCoast.averagePower < beforeCoast.averagePower)
+        let mixedNP = try #require(NormalizedPowerCalculator.calculate(from: mixedTrackPoints))
+        let mixedEnforced = PeakPowerTracker.enforceInvariants(
+            averagePower: afterCoast.averagePower,
+            normalizedPower: mixedNP,
+            maxPower: afterCoast.maxPower
+        )
+        let enforcedAvg = try #require(mixedEnforced.averagePower)
+        let enforcedNP = try #require(mixedEnforced.normalizedPower)
+        let enforcedMax = try #require(mixedEnforced.maxPower)
+        #expect(enforcedAvg <= enforcedNP + 1e-6)
+        #expect(enforcedNP <= enforcedMax + 1e-6)
+    }
 }

@@ -1160,17 +1160,21 @@ final class CyclingSessionManager {
 
         if liveState.state == .riding {
             // 1Hz 踏频滑行超时推进：停脚超过 3 秒归零为 0 RPM，同时保护非零均值与峰值
-            if isCadenceMonitoringActive {
+            if isCadenceMonitoringActive && hasReceivedRawCrankPacket {
                 let cadenceSnapshot = cadenceProcessor.tick(at: tickDate)
                 applyCadenceSnapshot(cadenceSnapshot)
             }
 
             // 自动恢复首拍限制时间步，避免暂停期间大时间间隔带入虚假机械功与加速动能脉冲
             let effectivePowerDt = didAutoResumeThisTick ? min(dt, 1.0) : dt
+            let activeCadenceForPower: Int? = (isCadenceMonitoringActive && liveState.cadenceConnectionState == .connected)
+                ? liveState.currentCadence
+                : nil
             let powerSnapshot = powerEstimator.updateRiding(
                 speedMetersPerSecond: liveState.currentSpeed,
                 gradePercent: liveState.currentGrade,
                 altitudeMeters: liveState.currentAltitude,
+                cadence: activeCadenceForPower,
                 dt: effectivePowerDt
             )
             applyPowerSnapshot(powerSnapshot)

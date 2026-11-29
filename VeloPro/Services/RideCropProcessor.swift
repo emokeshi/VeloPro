@@ -256,17 +256,33 @@ nonisolated enum RideCropProcessor: Sendable {
         return (snapshot.averageHeartRate, snapshot.maxHeartRate, zoneSeconds)
     }
 
+    private static func effectiveEstimatedPower(for point: TrackPoint) -> Double {
+        if point.cadence == 0 {
+            return 0
+        }
+        return point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
+    }
+
+    private static func despikedEffectivePowers(for points: [TrackPoint]) -> [Double] {
+        let gated = points.map(effectiveEstimatedPower(for:))
+        var despiked = PeakPowerTracker.despikePowerSeries(
+            gated,
+            timestamps: points.map(\.timestamp),
+            gapThresholdSeconds: maxPowerIntegrationGapSeconds
+        )
+        for idx in points.indices where points[idx].cadence == 0 {
+            despiked[idx] = 0
+        }
+        return despiked
+    }
+
     private static func computePowerAndCalories(
         croppedPoints: [TrackPoint],
         originalPoints: [TrackPoint],
         croppedElapsedTime: TimeInterval,
         originalActiveCalories: Double?
     ) -> (averagePower: Double?, maxPower: Double?, normalizedPowerWatts: Double?, activeCalories: Double) {
-        let despikedCroppedPowers = PeakPowerTracker.despikePowerSeries(
-            croppedPoints.map(\.estimatedPower),
-            timestamps: croppedPoints.map(\.timestamp),
-            gapThresholdSeconds: maxPowerIntegrationGapSeconds
-        )
+        let despikedCroppedPowers = despikedEffectivePowers(for: croppedPoints)
         let croppedWork = computeMechanicalWork(from: croppedPoints, powers: despikedCroppedPowers)
         let hasPowerData = despikedCroppedPowers.contains { $0.isFinite && $0 > 0 }
 
@@ -316,11 +332,7 @@ nonisolated enum RideCropProcessor: Sendable {
 
         let activeCalories: Double
         if let origCalories = originalActiveCalories, origCalories.isFinite, origCalories > 0 {
-            let despikedOriginalPowers = PeakPowerTracker.despikePowerSeries(
-                originalPoints.map(\.estimatedPower),
-                timestamps: originalPoints.map(\.timestamp),
-                gapThresholdSeconds: maxPowerIntegrationGapSeconds
-            )
+            let despikedOriginalPowers = despikedEffectivePowers(for: originalPoints)
             let originalWork = computeMechanicalWork(from: originalPoints, powers: despikedOriginalPowers)
             if originalWork.joules > 0 {
                 let ratio = min(1.0, max(0.0, croppedWork.joules / originalWork.joules))

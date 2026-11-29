@@ -521,4 +521,89 @@ struct RideCropProcessorTests {
         #expect(coastOnly.averageCadence == nil)
         #expect(coastOnly.maxCadence == nil)
     }
+
+    @Test("路线裁剪与离线分析对显式 cadence == 0 点执行 0 W 门控，且不改变 cadence == nil 老记录功率")
+    func cropAndAnalyticsGatePowerToZeroOnZeroCadenceWhilePreservingNilCadence() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_761_300_000)
+
+        func buildTrack(cadenceForSecond: (Int) -> Int?) -> [TrackPoint] {
+            var list: [TrackPoint] = []
+            var dist = 0.0
+            for sec in 0..<20 {
+                if sec > 0 { dist += 10.0 }
+                let cad = cadenceForSecond(sec)
+                // 刻意给所有点写入 240 W，验证 cadence == 0 门控归零、cadence == nil 保持 240 W
+                list.append(
+                    TrackPoint(
+                        timestamp: baseDate.addingTimeInterval(Double(sec)),
+                        latitude: 31.2300 + dist / 111_320.0,
+                        longitude: 121.4700,
+                        altitude: 15.0,
+                        horizontalAccuracy: 4.0,
+                        speed: 10.0,
+                        heartRate: 145,
+                        estimatedPower: 240.0,
+                        grade: 0.0,
+                        distanceFromStart: dist,
+                        cadence: cad
+                    )
+                )
+            }
+            return list
+        }
+
+        // 1. 前 10 秒踩踏（88 RPM）+ 后 10 秒高速滑行（0 RPM）
+        let mixedPoints = buildTrack { sec in sec < 10 ? 88 : 0 }
+        let coastOnlyCrop = try RideCropProcessor.crop(
+            trackPoints: mixedPoints,
+            startIndex: 10,
+            endIndex: 19,
+            settings: .default
+        )
+        #expect(coastOnlyCrop.averagePower == nil)
+        #expect(coastOnlyCrop.maxPower == nil)
+        #expect(coastOnlyCrop.normalizedPowerWatts == nil)
+        #expect(coastOnlyCrop.activeCalories == 0)
+
+        let fullMixedCrop = try RideCropProcessor.crop(
+            trackPoints: mixedPoints,
+            startIndex: 0,
+            endIndex: 19,
+            settings: .default
+        )
+        let mixedAvg = try #require(fullMixedCrop.averagePower)
+        let mixedNP = try #require(fullMixedCrop.normalizedPowerWatts)
+        let mixedMax = try #require(fullMixedCrop.maxPower)
+        #expect(mixedAvg < 150.0)
+        #expect(mixedAvg <= mixedNP + 1e-6)
+        #expect(mixedNP <= mixedMax + 1e-6)
+
+        // 2. RideAnalyticsSnapshot 与裁剪口径对齐：0 RPM 点功率被清洗为 0 W 且满足不变量
+        let analytics = RideAnalyticsSnapshot.build(from: mixedPoints)
+        let sanitizedCoasting = analytics.trackPoints.filter { $0.cadence == 0 }
+        #expect(!sanitizedCoasting.isEmpty)
+        #expect(sanitizedCoasting.allSatisfy { $0.estimatedPower == 0 })
+        let robustAvg = try #require(analytics.robustAveragePower)
+        let robustNP = try #require(analytics.robustNormalizedPower)
+        let robustMax = try #require(analytics.sustainedMaxPower)
+        #expect(robustAvg < 150.0)
+        #expect(robustAvg <= robustNP + 1e-6)
+        #expect(robustNP <= robustMax + 1e-6)
+
+        // 3. cadence == nil 老记录 100% 保留原有 240 W 功率与千卡
+        let legacyPoints = buildTrack { _ in nil }
+        let legacyCrop = try RideCropProcessor.crop(
+            trackPoints: legacyPoints,
+            startIndex: 10,
+            endIndex: 19,
+            settings: .default
+        )
+        let legacyAvg = try #require(legacyCrop.averagePower)
+        let legacyNP = try #require(legacyCrop.normalizedPowerWatts)
+        let legacyMax = try #require(legacyCrop.maxPower)
+        #expect(abs(legacyAvg - 240.0) < 1.0)
+        #expect(abs(legacyNP - 240.0) < 1.0)
+        #expect(abs(legacyMax - 240.0) < 1.0)
+        #expect(legacyCrop.activeCalories > 2.0)
+    }
 }

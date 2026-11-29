@@ -56,6 +56,9 @@ nonisolated enum RideChartMetric: String, CaseIterable, Identifiable, Sendable, 
         case .heartRate:
             return point.heartRate.map(Double.init)
         case .power:
+            if point.cadence == 0 {
+                return 0
+            }
             return point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
         case .cadence:
             guard let rpm = point.cadence,
@@ -674,8 +677,8 @@ nonisolated enum RideSplitCalculator: Sendable {
             var curHR = p0.heartRate.map(Double.init)
             let endHR = p1.heartRate.map(Double.init)
 
-            var curPower = p0.estimatedPower.isFinite ? max(0, p0.estimatedPower) : 0
-            let endPower = p1.estimatedPower.isFinite ? max(0, p1.estimatedPower) : 0
+            var curPower = p0.cadence == 0 ? 0 : (p0.estimatedPower.isFinite ? max(0, p0.estimatedPower) : 0)
+            let endPower = p1.cadence == 0 ? 0 : (p1.estimatedPower.isFinite ? max(0, p1.estimatedPower) : 0)
 
             let segDist = targetDist - curDist
             let distanceSpeed = rawDt > 0 ? (segDist / rawDt) : 0
@@ -2253,11 +2256,14 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
 
         // 功率去毛刺后统一计算均功、3 秒持续峰值与标准化功率
         let timestamps = sanitizedPoints.map(\.timestamp)
-        let despikedPowers = PeakPowerTracker.despikePowerSeries(
+        var despikedPowers = PeakPowerTracker.despikePowerSeries(
             sanitizedPoints.map(\.estimatedPower),
             timestamps: timestamps,
             gapThresholdSeconds: 15.0
         )
+        for idx in sanitizedPoints.indices where sanitizedPoints[idx].cadence == 0 {
+            despikedPowers[idx] = 0
+        }
         let positivePowers = despikedPowers.filter { $0.isFinite && $0 > 0 }
         let robustAveragePower: Double?
         let sustainedMaxPower: Double?
@@ -2376,8 +2382,19 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             let safeAccuracy = (point.horizontalAccuracy.isFinite && point.horizontalAccuracy >= 0)
                 ? point.horizontalAccuracy
                 : 10.0
+            let safeCadence: Int?
+            if let rpm = point.cadence, rpm >= 0, Double(rpm) <= CadenceMetricsProcessor.maxValidRPM {
+                safeCadence = rpm
+            } else {
+                safeCadence = nil
+            }
             let safeSpeed = (point.speed.isFinite && point.speed >= 0) ? point.speed : 0.0
-            let safePower = (point.estimatedPower.isFinite && point.estimatedPower >= 0) ? point.estimatedPower : 0.0
+            let safePower: Double
+            if safeCadence == 0 {
+                safePower = 0.0
+            } else {
+                safePower = (point.estimatedPower.isFinite && point.estimatedPower >= 0) ? point.estimatedPower : 0.0
+            }
             let safeGrade = point.grade.isFinite ? point.grade : 0.0
             let safeDistance: Double
             if point.distanceFromStart.isFinite && point.distanceFromStart >= 0 {
@@ -2385,13 +2402,6 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             } else {
                 safeDistance = 0.0
                 hasInvalidDistance = true
-            }
-
-            let safeCadence: Int?
-            if let rpm = point.cadence, rpm >= 0, Double(rpm) <= CadenceMetricsProcessor.maxValidRPM {
-                safeCadence = rpm
-            } else {
-                safeCadence = nil
             }
 
             cleaned.append(

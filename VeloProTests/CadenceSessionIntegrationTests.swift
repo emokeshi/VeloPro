@@ -611,4 +611,76 @@ struct CadenceSessionIntegrationTests {
         #expect(modes.contains("processing"))
         #expect(modes.contains("bluetooth-central"))
     }
+
+    @Test("实时骑行中踏频器在线且停脚 0 RPM 门控功率与兜底千卡，断连后自动回退 Martin 物理估算")
+    @MainActor
+    func liveSessionGatesPowerOnZeroCadenceAndFallsBackWhenDisconnected() async throws {
+        let clock = MutableClock(baseDate)
+        let location = StubLocationService()
+        let cadence = StubCadenceSensorService()
+        let trackStore = InMemoryTrackFileStore()
+        let manager = makeManager(clock: clock, location: location, cadence: cadence, trackStore: trackStore)
+        let modelContext = try makeModelContext()
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        settings.pairedCadenceSensor = CadenceSensorBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "XOSS ARENA C5368"
+        )
+
+        await manager.startRide(settings: settings)
+        await waitForMainActorStreamDelivery()
+
+        // 1. 踏频器在线并上报 0 RPM 滑行，同时以 8.5 m/s 高速移动：机械功率与兜底千卡保持为 0
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: baseDate.addingTimeInterval(1),
+                currentCadence: 0,
+                connectionState: .connected
+            )
+        )
+        await waitForMainActorStreamDelivery()
+
+        for sec in 1...4 {
+            let t = baseDate.addingTimeInterval(Double(sec))
+            clock.set(t)
+            await location.emit(makeLocationSample(at: t, latOffset: Double(sec) * 0.00008))
+            await waitForMainActorStreamDelivery()
+            manager.stepTick(at: t)
+        }
+
+        #expect(manager.liveState.currentSpeed > 7.0)
+        #expect(manager.liveState.currentCadence == 0)
+        #expect(manager.liveState.currentPower == 0)
+        #expect(manager.liveState.activeCalories == 0)
+
+        // 2. 踏频器断开连接后：回退 cadence == nil，Martin (1998) 物理功率与兜底千卡恢复正常估算
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: baseDate.addingTimeInterval(5),
+                connectionState: .disconnected
+            )
+        )
+        await waitForMainActorStreamDelivery()
+
+        for sec in 5...7 {
+            let t = baseDate.addingTimeInterval(Double(sec))
+            clock.set(t)
+            await location.emit(makeLocationSample(at: t, latOffset: Double(sec) * 0.00008))
+            await waitForMainActorStreamDelivery()
+            manager.stepTick(at: t)
+        }
+
+        #expect(manager.liveState.currentPower > 100.0)
+        #expect(manager.liveState.activeCalories > 0)
+
+        clock.set(baseDate.addingTimeInterval(8))
+        let record = try await manager.finishRide(modelContext: modelContext)
+        let avgP = try #require(record.averagePower)
+        let np = try #require(record.normalizedPowerWatts)
+        let maxP = try #require(record.maxPower)
+        #expect(avgP <= np + 1e-6)
+        #expect(np <= maxP + 1e-6)
+    }
 }
