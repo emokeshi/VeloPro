@@ -23,7 +23,8 @@ struct RideAnalyticsProcessorTests {
         speed: Double = 8.0,
         heartRate: Int? = 150,
         power: Double = 200.0,
-        grade: Double = 0.0
+        grade: Double = 0.0,
+        cadence: Int? = nil
     ) -> TrackPoint {
         TrackPoint(
             timestamp: baseDate.addingTimeInterval(second),
@@ -35,7 +36,8 @@ struct RideAnalyticsProcessorTests {
             heartRate: heartRate,
             estimatedPower: power,
             grade: grade,
-            distanceFromStart: distanceMeters
+            distanceFromStart: distanceMeters,
+            cadence: cadence
         )
     }
 
@@ -473,7 +475,8 @@ struct RideAnalyticsProcessorTests {
                 speed: 20.0, // 72 km/h（超过旧默认 40 km/h）
                 heartRate: 195, // 超过旧默认 190 bpm
                 power: 520.0, // 超过旧默认 300 W
-                grade: 14.5 // 超过旧默认 10%
+                grade: 14.5, // 超过旧默认 10%
+                cadence: 125 // 超过默认 120 RPM
             )
         }
 
@@ -958,5 +961,103 @@ struct RideAnalyticsProcessorTests {
         #expect(longSustainedPeakPower >= 340.0)
         #expect(longChartPeakPower >= 340.0)
         #expect(abs(longChartPeakPower - longSustainedPeakPower) <= 10.0)
+    }
+
+    @Test("RideAnalyticsProcessor 有踏频时生成平滑降采样踏频曲线与非零统计，无踏频时返回空/nil")
+    func analyticsBuildsSmoothCadenceSeriesAndReturnsEmptyWhenAbsent() throws {
+        // 1. 含踏频的长轨迹：前段 84 RPM 稳态、中段 10 秒 0 RPM 滑行、冲刺段 112 RPM、混入 1 个 260 RPM 异常毛刺
+        var cadencePoints: [TrackPoint] = []
+        var dist = 0.0
+        for sec in 0..<420 {
+            if sec > 0 { dist += 8.0 }
+            let cadence: Int
+            if sec >= 150 && sec < 160 {
+                cadence = 0 // 滑行停脚，不应拉低非零平均踏频
+            } else if sec >= 280 && sec <= 284 {
+                cadence = 112 // 真实冲刺峰值
+            } else if sec == 310 {
+                cadence = 260 // 超出生理上限 (> 220 RPM) 的非法毛刺，应被清洗
+            } else {
+                cadence = 84 + (sec % 3 == 0 ? 1 : 0)
+            }
+            cadencePoints.append(
+                makePoint(
+                    second: Double(sec),
+                    distanceMeters: dist,
+                    altitude: 20.0 + sin(Double(sec) / 40.0) * 5.0,
+                    speed: 8.0,
+                    heartRate: 148,
+                    power: 190.0,
+                    cadence: cadence
+                )
+            )
+        }
+
+        let snapshot = RideAnalyticsSnapshot.build(from: cadencePoints)
+        #expect(snapshot.hasCadenceData)
+
+        let series = try #require(snapshot.cadenceSeries)
+        #expect(series.count >= 2)
+        #expect(series.count <= RideChartSeriesBuilder.defaultSpeedPowerBins)
+
+        // 距离严格单调递增，时间轴与速度曲线范围完全对齐
+        for idx in 1..<series.count {
+            #expect(series[idx].distanceFromStart > series[idx - 1].distanceFromStart)
+        }
+        #expect(abs((series.last?.distanceFromStart ?? 0) - (snapshot.chartPoints(for: .speed).last?.distanceFromStart ?? 0)) < 1.0)
+
+        // 非零均踏频不被 0 RPM 滑行段稀释，峰值保留 112 RPM 且滤除 260 RPM 异常毛刺
+        let avgCad = try #require(snapshot.averageCadence)
+        let maxCad = try #require(snapshot.maxCadence)
+        #expect(avgCad >= 83 && avgCad <= 86)
+        #expect(maxCad == 112)
+        #expect(snapshot.chartPeakCadence == 112)
+
+        let display = snapshot.resolvedDisplayMetrics(
+            persistedAverageSpeed: 8.0,
+            persistedMaxSpeed: 8.5,
+            persistedAverageHeartRate: 148,
+            persistedMaxHeartRate: 155,
+            persistedAveragePower: 190.0,
+            persistedNormalizedPower: 195.0,
+            persistedMaxPower: 220.0,
+            persistedAverageCadence: nil,
+            persistedMaxCadence: nil
+        )
+        #expect(display.averageCadence == avgCad)
+        #expect(display.maxCadence == maxCad)
+
+        // 2. 无踏频历史骑行：踏频序列为空/nil，统计指标为 nil
+        let legacyPoints = (0..<60).map { sec in
+            makePoint(
+                second: Double(sec),
+                distanceMeters: Double(sec) * 7.5,
+                altitude: 15.0 + Double(sec) * 0.1,
+                speed: 7.5,
+                cadence: nil
+            )
+        }
+        let legacySnapshot = RideAnalyticsSnapshot.build(from: legacyPoints)
+        #expect(!legacySnapshot.hasCadenceData)
+        #expect(legacySnapshot.chartPoints(for: .cadence).isEmpty)
+        #expect(legacySnapshot.cadenceSeries == nil)
+        #expect(legacySnapshot.averageCadence == nil)
+        #expect(legacySnapshot.maxCadence == nil)
+        #expect(legacySnapshot.chartPeakCadence == nil)
+
+        // 3. 全 0 RPM（传感器未踩踏）同样判定无有效踏频
+        let zeroCadencePoints = (0..<20).map { sec in
+            makePoint(
+                second: Double(sec),
+                distanceMeters: Double(sec) * 6.0,
+                cadence: 0
+            )
+        }
+        let zeroSnapshot = RideAnalyticsSnapshot.build(from: zeroCadencePoints)
+        #expect(!zeroSnapshot.hasCadenceData)
+        #expect(zeroSnapshot.chartPoints(for: .cadence).isEmpty)
+        #expect(zeroSnapshot.cadenceSeries == nil)
+        #expect(zeroSnapshot.averageCadence == nil)
+        #expect(zeroSnapshot.maxCadence == nil)
     }
 }

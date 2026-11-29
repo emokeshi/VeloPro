@@ -81,7 +81,9 @@ struct RideAnalysisChartView: View {
             persistedMaxHeartRate: ride.maxHeartRate,
             persistedAveragePower: ride.averagePower,
             persistedNormalizedPower: ride.normalizedPowerWatts,
-            persistedMaxPower: ride.maxPower
+            persistedMaxPower: ride.maxPower,
+            persistedAverageCadence: ride.averageCadence,
+            persistedMaxCadence: ride.maxCadence
         )
     }
 
@@ -122,6 +124,20 @@ struct RideAnalysisChartView: View {
             || effectiveMaxPower != nil
     }
 
+    private var effectiveAverageCadence: Int? {
+        displayMetrics.averageCadence
+    }
+
+    private var effectiveMaxCadence: Int? {
+        displayMetrics.maxCadence
+    }
+
+    private var shouldShowCadenceSection: Bool {
+        analytics.hasCadenceData
+            || effectiveAverageCadence != nil
+            || effectiveMaxCadence != nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             if shouldShowHeartRateSection {
@@ -136,6 +152,10 @@ struct RideAnalysisChartView: View {
 
             if shouldShowPowerSection {
                 powerSection
+            }
+
+            if shouldShowCadenceSection {
+                cadenceSection
             }
 
             if analytics.hasValidAltitude {
@@ -317,6 +337,55 @@ struct RideAnalysisChartView: View {
         }
     }
 
+    // MARK: - 卡片 3B：踏频（条件展示，统一圆角卡片 + 实心平滑面积图 + 左标右值行）
+
+    private var cadenceSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            RideDetailSectionHeader("踏频")
+
+            RideDetailCard {
+                VStack(alignment: .leading, spacing: 0) {
+                    if isLoading {
+                        chartLoadingPlaceholder
+                    } else if analytics.hasCadenceData && analytics.chartPoints(for: .cadence).count >= 2 {
+                        StravaSolidAreaChart(
+                            metric: .cadence,
+                            dataVersion: analyticsVersion,
+                            chartPoints: analytics.chartPoints(for: .cadence),
+                            fullTrackPoints: analytics.trackPoints,
+                            fillColor: VeloPalette.semanticCadence,
+                            showElevationSilhouette: analytics.hasMeaningfulElevation,
+                            onSelectPoint: onSelectPoint
+                        )
+                    }
+
+                    let cadenceRows: [(String, String)] = {
+                        var rows: [(String, String)] = []
+                        if let avgCadence = effectiveAverageCadence {
+                            rows.append(("平均踏频", "\(avgCadence) RPM"))
+                        }
+                        if let maxCadence = effectiveMaxCadence {
+                            rows.append(("峰值踏频", "\(maxCadence) RPM"))
+                        }
+                        return rows
+                    }()
+
+                    if !cadenceRows.isEmpty {
+                        VStack(spacing: 14) {
+                            ForEach(Array(cadenceRows.enumerated()), id: \.offset) { idx, row in
+                                if idx > 0 {
+                                    HairlineDivider(axis: .horizontal).opacity(0.32)
+                                }
+                                metricSummaryRow(label: row.0, value: row.1)
+                            }
+                        }
+                        .padding(.top, 18)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - 卡片 4：海拔（统一圆角卡片 + 实心暖灰面积图 + 爬升/最高/最低海拔）
 
     private var elevationSection: some View {
@@ -457,6 +526,9 @@ private struct PreparedSolidAreaChartModel {
         if metric == .heartRate {
             let validHR = base.filter { ($0.heartRate ?? 0) > 0 }
             scrubSourcePoints = validHR.isEmpty ? base : validHR
+        } else if metric == .cadence {
+            let validCadence = base.filter { $0.cadence != nil }
+            scrubSourcePoints = validCadence.isEmpty ? base : validCadence
         } else {
             scrubSourcePoints = base
         }
@@ -808,6 +880,11 @@ private struct StravaSolidAreaChart: View {
             return "\(RideMetricsFormatter.speedKmh(point.speed)) km/h"
         case .power:
             return "\(RideMetricsFormatter.powerWatts(point.estimatedPower)) W"
+        case .cadence:
+            if let rpm = point.cadence, rpm >= 0 {
+                return "\(rpm) RPM"
+            }
+            return "--"
         case .altitude:
             return "\(RideMetricsFormatter.altitudeMeters(point.altitude)) m"
         case .grade:
@@ -819,7 +896,7 @@ private struct StravaSolidAreaChart: View {
         switch metric {
         case .speed:
             return String(format: "%.1f", value)
-        case .heartRate, .power, .altitude:
+        case .heartRate, .power, .cadence, .altitude:
             return String(Int(value.rounded()))
         case .grade:
             let rounded = Int(value.rounded())

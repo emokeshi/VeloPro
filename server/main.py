@@ -66,6 +66,7 @@ BIKE_TYPE_CN_MAP = {
 MAX_BG_PREGEN_QUEUE_PER_USER = 5
 DEFAULT_LLM_MAX_CONCURRENCY = 2
 POST_WORKOUT_RECOVERY_GRACE_SECONDS = 210.0
+MAX_VALID_CADENCE_RPM = 220
 
 _backup_lock = threading.Lock()
 _user_lifecycle_lock = threading.Lock()
@@ -225,6 +226,10 @@ def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
             conn.execute("ALTER TABLE rides ADD COLUMN healthkit_workout_uuid TEXT;")
         if "location_name" not in existing_columns:
             conn.execute("ALTER TABLE rides ADD COLUMN location_name TEXT;")
+        if "average_cadence" not in existing_columns:
+            conn.execute("ALTER TABLE rides ADD COLUMN average_cadence INTEGER;")
+        if "max_cadence" not in existing_columns:
+            conn.execute("ALTER TABLE rides ADD COLUMN max_cadence INTEGER;")
 
         conn.execute(
             """
@@ -453,6 +458,7 @@ class TrackPointModel(BaseModel):
     estimatedPower: float = 0.0
     grade: float = 0.0
     distanceFromStart: float = 0.0
+    cadence: int | None = None
 
 
 def normalize_hr_zone_seconds(raw: Any) -> dict[str, float]:
@@ -510,6 +516,8 @@ class RideUploadPayloadModel(BaseModel):
     updatedAt: datetime
     trackPoints: list[TrackPointModel] = Field(default_factory=list)
     locationName: str | None = None
+    averageCadence: int | None = None
+    maxCadence: int | None = None
 
 
 class RideUploadResponse(BaseModel):
@@ -542,6 +550,8 @@ class RideSummaryResponse(BaseModel):
     updatedAt: str
     syncedAt: str
     locationName: str | None = None
+    averageCadence: int | None = None
+    maxCadence: int | None = None
 
 
 class RideTitleUpdateRequest(BaseModel):
@@ -600,6 +610,61 @@ class RideAnalysisReportResponse(BaseModel):
     contextFingerprint: str | None = None
 
 
+def _sanitize_cadence_value(raw: Any, *, allow_zero: bool = True) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    val = int(round(num))
+    lower = 0 if allow_zero else 1
+    if lower <= val <= MAX_VALID_CADENCE_RPM:
+        return val
+    return None
+
+
+def _summarize_cadence_from_points(
+    points: list[dict[str, Any]],
+    *,
+    segment_breaks: set[int] | None = None,
+) -> tuple[int | None, int | None]:
+    """Mirror iOS CadenceMetricsProcessor.summarize: non-zero pedaling time-weighted avg & max RPM."""
+    breaks = segment_breaks or set()
+    weighted_sum = 0.0
+    active_seconds = 0.0
+    max_rpm: int | None = None
+    prev_ts: datetime | None = None
+
+    for idx, pt in enumerate(points):
+        ts = pt.get("ts")
+        if idx in breaks or prev_ts is None or not isinstance(ts, datetime):
+            dt = 1.0
+        else:
+            raw_delta = (ts - prev_ts).total_seconds()
+            dt = raw_delta if (0.0 < raw_delta <= 5.0) else 1.0
+        if isinstance(ts, datetime):
+            prev_ts = ts
+
+        rpm = _sanitize_cadence_value(pt.get("cadence"), allow_zero=False)
+        if rpm is None:
+            continue
+
+        weighted_sum += float(rpm) * dt
+        active_seconds += dt
+        if max_rpm is None or rpm > max_rpm:
+            max_rpm = rpm
+
+    if active_seconds <= 0.0:
+        return None, None
+    avg_rpm = int(round(weighted_sum / active_seconds))
+    if avg_rpm <= 0:
+        return None, None
+    return avg_rpm, max(max_rpm, avg_rpm) if max_rpm is not None else avg_rpm
+
+
 def row_to_summary(row: sqlite3.Row) -> RideSummaryResponse:
     zone_raw = row["heart_rate_zone_seconds"]
     try:
@@ -609,7 +674,18 @@ def row_to_summary(row: sqlite3.Row) -> RideSummaryResponse:
     zone_dict = normalize_hr_zone_seconds(parsed_zone)
 
     ride_id = row["id"]
-    location_name = row["location_name"] if "location_name" in row.keys() else None
+    row_keys = row.keys()
+    location_name = row["location_name"] if "location_name" in row_keys else None
+    average_cadence = (
+        _sanitize_cadence_value(row["average_cadence"], allow_zero=False)
+        if "average_cadence" in row_keys
+        else None
+    )
+    max_cadence = (
+        _sanitize_cadence_value(row["max_cadence"], allow_zero=False)
+        if "max_cadence" in row_keys
+        else None
+    )
     return RideSummaryResponse(
         id=ride_id,
         serverId=ride_id,
@@ -635,6 +711,8 @@ def row_to_summary(row: sqlite3.Row) -> RideSummaryResponse:
         updatedAt=row["updated_at"],
         syncedAt=row["synced_at"],
         locationName=location_name,
+        averageCadence=average_cadence,
+        maxCadence=max_cadence,
     )
 
 
@@ -664,20 +742,22 @@ def write_tracks_gzip_atomic(
     paths.tracks_dir.mkdir(parents=True, exist_ok=True)
     serialized_points: list[dict[str, Any]] = []
     for pt in points:
-        serialized_points.append(
-            {
-                "timestamp": format_iso8601_utc(pt.timestamp),
-                "latitude": round(pt.latitude, 6),
-                "longitude": round(pt.longitude, 6),
-                "altitude": round(pt.altitude, 1),
-                "horizontalAccuracy": round(pt.horizontalAccuracy, 1),
-                "speed": round(pt.speed, 2),
-                "heartRate": pt.heartRate,
-                "estimatedPower": round(pt.estimatedPower, 2),
-                "grade": round(pt.grade, 2),
-                "distanceFromStart": round(pt.distanceFromStart, 1),
-            }
-        )
+        item: dict[str, Any] = {
+            "timestamp": format_iso8601_utc(pt.timestamp),
+            "latitude": round(pt.latitude, 6),
+            "longitude": round(pt.longitude, 6),
+            "altitude": round(pt.altitude, 1),
+            "horizontalAccuracy": round(pt.horizontalAccuracy, 1),
+            "speed": round(pt.speed, 2),
+            "heartRate": pt.heartRate,
+            "estimatedPower": round(pt.estimatedPower, 2),
+            "grade": round(pt.grade, 2),
+            "distanceFromStart": round(pt.distanceFromStart, 1),
+        }
+        safe_cadence = _sanitize_cadence_value(pt.cadence, allow_zero=True)
+        if safe_cadence is not None:
+            item["cadence"] = safe_cadence
+        serialized_points.append(item)
 
     raw_bytes = json.dumps(serialized_points, separators=(",", ":")).encode("utf-8")
     compressed = gzip.compress(raw_bytes, compresslevel=6)
@@ -728,9 +808,14 @@ def upsert_ride(
         else None
     )
 
+    effective_avg_cadence = _sanitize_cadence_value(payload.averageCadence, allow_zero=False)
+    effective_max_cadence = _sanitize_cadence_value(payload.maxCadence, allow_zero=False)
+    if effective_avg_cadence is not None and effective_max_cadence is not None:
+        effective_max_cadence = max(effective_max_cadence, effective_avg_cadence)
+
     with get_user_db(paths) as conn:
         existing_row = conn.execute(
-            "SELECT track_point_count FROM rides WHERE id = ?;",
+            "SELECT track_point_count, average_cadence, max_cadence FROM rides WHERE id = ?;",
             (ride_id,),
         ).fetchone()
         existing_db_count = int(existing_row["track_point_count"] or 0) if existing_row is not None else 0
@@ -743,6 +828,11 @@ def upsert_ride(
             preserved_track_count = existing_file_count if existing_file_count > 0 else existing_db_count
             if preserved_track_count > 0:
                 effective_track_count = preserved_track_count
+                if existing_row is not None:
+                    if effective_avg_cadence is None:
+                        effective_avg_cadence = existing_row["average_cadence"]
+                    if effective_max_cadence is None:
+                        effective_max_cadence = existing_row["max_cadence"]
                 logger.warning(
                     "Preserved existing %d track point(s) for user=%s ride=%s; ignored empty trackPoints overwrite",
                     preserved_track_count,
@@ -763,9 +853,10 @@ def upsert_ride(
                 average_heart_rate, max_heart_rate,
                 average_power, max_power, normalized_power_watts,
                 active_calories, heart_rate_zone_seconds,
+                average_cadence, max_cadence,
                 track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 start_date = excluded.start_date,
@@ -784,6 +875,8 @@ def upsert_ride(
                 normalized_power_watts = excluded.normalized_power_watts,
                 active_calories = excluded.active_calories,
                 heart_rate_zone_seconds = excluded.heart_rate_zone_seconds,
+                average_cadence = excluded.average_cadence,
+                max_cadence = excluded.max_cadence,
                 track_point_count = CASE
                     WHEN excluded.track_point_count > 0 THEN excluded.track_point_count
                     ELSE rides.track_point_count
@@ -812,6 +905,8 @@ def upsert_ride(
                 payload.normalizedPowerWatts,
                 payload.activeCalories,
                 zones_json,
+                effective_avg_cadence,
+                effective_max_cadence,
                 effective_track_count,
                 hk_uuid_str,
                 payload.locationName,
@@ -1144,6 +1239,7 @@ CYCLING_COACH_SYSTEM_PROMPT = """你是一位懂运动科学、讲话自然克�
 4. 严禁编造缺失指标：
    - 若 `has_heart_rate` 为 false，绝不提心率或有氧/无氧区间；
    - 若 `post_workout_recovery.has_recovery_data` 为 false，绝不提训练后心率回落；若为 true，必须在 `心肺与恢复` 中结合 1 分钟心率回落值（`drop_1m_bpm`）、恢复状态（`recovery_status`）及起终点心率（`start_hr_bpm`、`end_hr_bpm`）客观评价恢复情况；
+   - 若输入 JSON 包含 `cadence` 字段，需结合平均/峰值踏频（单位统一写为 `RPM`）自然点评踩踏效率与齿比节奏；若无 `cadence` 字段，绝不编造或提及具体踏频数值；
    - 若 `has_sufficient_baseline` 为 false，绝不编造近 30 天对比。
 5. 建议必须贴合真实强度：
    - 若本次为轻松或低强度骑行（如 `load_level` 为“轻松”，或均心率低于 130 且均速低于 18 km/h），严禁建议“完全休息 1 到 2 天”或强调严肃恢复，应给出轻松务实的落地建议（如选红绿灯更少的路段拉高巡航连续性、尝试把踏频踩轻稳住均速、或明天想骑随时可以出门）；
@@ -1327,6 +1423,7 @@ def _sanitize_track_points(raw_points: list[dict[str, Any]]) -> list[dict[str, A
 
         grade = _safe_float(pt.get("grade"))
         safe_grade = grade if grade is not None else 0.0
+        safe_cadence = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
 
         cleaned.append(
             {
@@ -1340,6 +1437,7 @@ def _sanitize_track_points(raw_points: list[dict[str, Any]]) -> list[dict[str, A
                 "power": safe_power,
                 "grade": safe_grade,
                 "distance": safe_dist,
+                "cadence": safe_cadence,
             }
         )
 
@@ -2565,6 +2663,46 @@ def compute_ride_analysis_features(
             "rest_days_since_last_ride": history_baseline.get("rest_days_since_last_ride"),
         },
     }
+
+    # 仅在骑行包含有效踏频数据时才注入 cadence 上下文；无踏频数据时 Prompt 载荷 100% 保持原样
+    row_keys = ride_row.keys()
+    avg_cadence_rpm = (
+        _sanitize_cadence_value(ride_row["average_cadence"], allow_zero=False)
+        if "average_cadence" in row_keys
+        else None
+    )
+    max_cadence_rpm = (
+        _sanitize_cadence_value(ride_row["max_cadence"], allow_zero=False)
+        if "max_cadence" in row_keys
+        else None
+    )
+    if (avg_cadence_rpm is None or max_cadence_rpm is None) and sanitized_points:
+        track_avg_cad, track_max_cad = _summarize_cadence_from_points(sanitized_points)
+        if avg_cadence_rpm is None:
+            avg_cadence_rpm = track_avg_cad
+        if max_cadence_rpm is None:
+            max_cadence_rpm = track_max_cad
+
+    if avg_cadence_rpm is not None or max_cadence_rpm is not None:
+        if avg_cadence_rpm is not None and max_cadence_rpm is not None:
+            max_cadence_rpm = max(max_cadence_rpm, avg_cadence_rpm)
+        cadence_efficiency_note: str | None = None
+        if avg_cadence_rpm is not None:
+            if avg_cadence_rpm < 70:
+                cadence_efficiency_note = "偏重齿比低踏频发力，腿部肌群与膝关节负荷相对偏大"
+            elif avg_cadence_rpm <= 85:
+                cadence_efficiency_note = "中等稳健踏频，兼顾巡航耐力与踩踏控制"
+            elif avg_cadence_rpm <= 95:
+                cadence_efficiency_note = "轻快高效踏频，有氧踩踏效率较好"
+            else:
+                cadence_efficiency_note = "高转速轻齿比踩踏，输出节奏偏轻快"
+        llm_features["cadence"] = {
+            "has_cadence": True,
+            "avg_cadence_rpm": avg_cadence_rpm,
+            "max_cadence_rpm": max_cadence_rpm,
+            "cadence_efficiency_note": cadence_efficiency_note,
+        }
+
     return llm_features, visual_payload, tag_tone
 
 
@@ -4396,6 +4534,7 @@ def _dict_points_to_track_models(points: list[dict[str, Any]]) -> list[TrackPoin
                 estimatedPower=float(pt.get("power", pt.get("estimatedPower", 0.0))),
                 grade=float(pt.get("grade", 0.0)),
                 distanceFromStart=float(pt.get("distance", pt.get("distanceFromStart", 0.0))),
+                cadence=_sanitize_cadence_value(pt.get("cadence"), allow_zero=True),
             )
         )
     return models
@@ -4430,6 +4569,7 @@ def _normalize_raw_track_for_recompute(raw_points: list[dict[str, Any]]) -> list
         safe_grade = max(-30.0, min(30.0, grade)) if grade is not None else 0.0
         dist = _safe_float(pt.get("distanceFromStart"))
         safe_dist = max(0.0, dist) if dist is not None else 0.0
+        safe_cadence = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
         normalized.append(
             {
                 "orig_idx": idx,
@@ -4443,6 +4583,7 @@ def _normalize_raw_track_for_recompute(raw_points: list[dict[str, Any]]) -> list
                 "power": safe_pwr,
                 "grade": safe_grade,
                 "distance": safe_dist,
+                "cadence": safe_cadence,
             }
         )
     return normalized
@@ -4688,6 +4829,8 @@ def _recompute_ride_metrics(
         else:
             active_calories = max(0.0, (total_distance / 1000.0) * 28.0)
 
+    avg_cadence, max_cadence = _summarize_cadence_from_points(points, segment_breaks=breaks)
+
     return {
         "start_date": format_iso8601_utc(start_dt),
         "end_date": format_iso8601_utc(end_dt),
@@ -4705,6 +4848,8 @@ def _recompute_ride_metrics(
         "normalized_power_watts": round(normalized_power, 2) if normalized_power is not None else None,
         "active_calories": round(max(0.0, active_calories), 2),
         "heart_rate_zone_seconds": {k: round(v, 2) for k, v in zones.items()},
+        "average_cadence": avg_cadence,
+        "max_cadence": max_cadence,
     }
 
 
@@ -4743,6 +4888,7 @@ def _downsample_track_points_for_preview(
                 "altitude": pt.get("altitude", 0.0),
                 "speed": pt.get("speed", 0.0),
                 "heartRate": pt.get("heartRate"),
+                "cadence": pt.get("cadence"),
                 "estimatedPower": pt.get("estimatedPower", 0.0),
                 "grade": pt.get("grade", 0.0),
                 "distanceFromStart": pt.get("distanceFromStart", 0.0),
@@ -4822,6 +4968,7 @@ def _build_gpx_1_1_xml(
         time_str = format_iso8601_utc(pt["_ts"])
         raw_hr = _safe_float(pt.get("heartRate"))
         hr_int = int(round(raw_hr)) if (raw_hr is not None and 30.0 <= raw_hr <= 240.0) else None
+        cad_int = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
         raw_pwr = _safe_float(pt.get("estimatedPower"))
         power_watts = int(round(max(0.0, raw_pwr))) if raw_pwr is not None else 0
 
@@ -4829,9 +4976,12 @@ def _build_gpx_1_1_xml(
         parts.append(f"        <ele>{ele_str}</ele>\n")
         parts.append(f"        <time>{time_str}</time>\n")
         parts.append("        <extensions>\n")
-        if hr_int is not None and hr_int > 0:
+        if (hr_int is not None and hr_int > 0) or cad_int is not None:
             parts.append("          <gpxtpx:TrackPointExtension>\n")
-            parts.append(f"            <gpxtpx:hr>{hr_int}</gpxtpx:hr>\n")
+            if hr_int is not None and hr_int > 0:
+                parts.append(f"            <gpxtpx:hr>{hr_int}</gpxtpx:hr>\n")
+            if cad_int is not None:
+                parts.append(f"            <gpxtpx:cad>{cad_int}</gpxtpx:cad>\n")
             parts.append("          </gpxtpx:TrackPointExtension>\n")
         parts.append(f"          <power>{power_watts}</power>\n")
         parts.append("        </extensions>\n")
@@ -4913,6 +5063,7 @@ def _parse_gpx_xml_to_points(
         ele_val: float | None = None
         ts_val: datetime | None = None
         hr_val: int | None = None
+        cad_val: int | None = None
         pwr_val: float | None = None
 
         for child in elem:
@@ -4928,6 +5079,10 @@ def _parse_gpx_xml_to_points(
                         num = _safe_float(ext.text.strip())
                         if num is not None and 30.0 <= num <= 240.0:
                             hr_val = int(round(num))
+                    elif ext_tag in {"cad", "cadence"} and ext.text:
+                        cad_parsed = _sanitize_cadence_value(ext.text.strip(), allow_zero=True)
+                        if cad_parsed is not None:
+                            cad_val = cad_parsed
                     elif ext_tag in {"power", "watts", "powerinwatts"} and ext.text:
                         num = _safe_float(ext.text.strip())
                         if num is not None and 0.0 <= num <= 2500.0:
@@ -4951,6 +5106,7 @@ def _parse_gpx_xml_to_points(
                 "horizontalAccuracy": 5.0,
                 "speed": 0.0,
                 "heartRate": hr_val,
+                "cadence": cad_val,
                 "power": pwr_val if pwr_val is not None else 0.0,
                 "grade": 0.0,
                 "distance": 0.0,
@@ -5143,6 +5299,8 @@ class AdminRidePatchRequest(BaseModel):
     maxPower: float | None = None
     normalizedPowerWatts: float | None = None
     activeCalories: float | None = None
+    averageCadence: int | None = None
+    maxCadence: int | None = None
 
 
 class AdminRideCopyRequest(BaseModel):
@@ -5731,6 +5889,16 @@ def admin_patch_ride(
                     )
                 updates[col_name] = int(val) if val is not None else None
 
+        for cad_field, col_name in (("averageCadence", "average_cadence"), ("maxCadence", "max_cadence")):
+            if cad_field in fields:
+                val = getattr(body, cad_field)
+                if val is not None and not (1 <= val <= MAX_VALID_CADENCE_RPM):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"{cad_field} must be null or between 1 and {MAX_VALID_CADENCE_RPM}",
+                    )
+                updates[col_name] = int(val) if val is not None else None
+
         new_updated_at = _bump_updated_at_iso(str(row["updated_at"]))
         new_synced_at = utc_now_iso()
         updates["updated_at"] = new_updated_at
@@ -5954,9 +6122,10 @@ def admin_copy_ride(body: AdminRideCopyRequest) -> AdminRideCopyResponse:
                 average_heart_rate, max_heart_rate,
                 average_power, max_power, normalized_power_watts,
                 active_calories, heart_rate_zone_seconds,
+                average_cadence, max_cadence,
                 track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 new_ride_id,
@@ -5977,6 +6146,8 @@ def admin_copy_ride(body: AdminRideCopyRequest) -> AdminRideCopyResponse:
                 src_data["normalized_power_watts"],
                 recomputed_calories,
                 json.dumps(zone_dict, ensure_ascii=False),
+                src_data.get("average_cadence"),
+                src_data.get("max_cadence"),
                 len(track_models),
                 None,  # healthkit_workout_uuid = NULL
                 src_data.get("location_name"),
@@ -6114,6 +6285,9 @@ def admin_merge_rides(
         p_sum = 0.0
         p_weight = 0.0
         max_p_vals: list[float] = []
+        cad_sum = 0.0
+        cad_weight = 0.0
+        max_cad_vals: list[int] = []
         for item in loaded_rides:
             r = item["row"]
             w = max(1.0, float(r["moving_time"] or 0.0))
@@ -6127,6 +6301,13 @@ def admin_merge_rides(
                 p_weight += w
             if r["max_power"]:
                 max_p_vals.append(float(r["max_power"]))
+            avg_c = _sanitize_cadence_value(r.get("average_cadence"), allow_zero=False)
+            if avg_c is not None:
+                cad_sum += float(avg_c) * w
+                cad_weight += w
+            max_c = _sanitize_cadence_value(r.get("max_cadence"), allow_zero=False)
+            if max_c is not None:
+                max_cad_vals.append(max_c)
             try:
                 z = normalize_hr_zone_seconds(json.loads(r["heart_rate_zone_seconds"] or "{}"))
             except json.JSONDecodeError:
@@ -6136,6 +6317,10 @@ def admin_merge_rides(
         avg_p = (p_sum / p_weight) if p_weight > 0.0 else None
         max_p = max(max_p_vals) if max_p_vals else avg_p
         avg_p, np_p, max_p = _enforce_power_invariants(avg_p, avg_p, max_p)
+        avg_cad_fallback = int(round(cad_sum / cad_weight)) if cad_weight > 0.0 else None
+        max_cad_fallback = max(max_cad_vals) if max_cad_vals else avg_cad_fallback
+        if avg_cad_fallback is not None and max_cad_fallback is not None:
+            max_cad_fallback = max(max_cad_fallback, avg_cad_fallback)
         metrics = {
             "start_date": format_iso8601_utc(start_dt),
             "end_date": format_iso8601_utc(end_dt),
@@ -6153,6 +6338,8 @@ def admin_merge_rides(
             "normalized_power_watts": round(np_p, 2) if np_p is not None else None,
             "active_calories": round(total_cal, 2),
             "heart_rate_zone_seconds": {k: round(v, 2) for k, v in zones_acc.items()},
+            "average_cadence": avg_cad_fallback,
+            "max_cadence": max_cad_fallback,
         }
 
     first_title = str(loaded_rides[0]["row"]["title"]).strip() or "骑行"
@@ -6186,9 +6373,10 @@ def admin_merge_rides(
                 average_heart_rate, max_heart_rate,
                 average_power, max_power, normalized_power_watts,
                 active_calories, heart_rate_zone_seconds,
+                average_cadence, max_cadence,
                 track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 new_ride_id,
@@ -6209,6 +6397,8 @@ def admin_merge_rides(
                 metrics["normalized_power_watts"],
                 metrics["active_calories"],
                 json.dumps(metrics["heart_rate_zone_seconds"], ensure_ascii=False),
+                metrics["average_cadence"],
+                metrics["max_cadence"],
                 len(track_models),
                 None,
                 resolved_location,
@@ -6328,6 +6518,8 @@ def admin_crop_ride(
                 normalized_power_watts = ?,
                 active_calories = ?,
                 heart_rate_zone_seconds = ?,
+                average_cadence = ?,
+                max_cadence = ?,
                 track_point_count = ?,
                 updated_at = ?,
                 synced_at = ?
@@ -6350,6 +6542,8 @@ def admin_crop_ride(
                 metrics["normalized_power_watts"],
                 metrics["active_calories"],
                 json.dumps(metrics["heart_rate_zone_seconds"], ensure_ascii=False),
+                metrics["average_cadence"],
+                metrics["max_cadence"],
                 len(track_models),
                 new_updated_at,
                 new_synced_at,
@@ -6477,9 +6671,10 @@ async def admin_import_gpx(
                 average_heart_rate, max_heart_rate,
                 average_power, max_power, normalized_power_watts,
                 active_calories, heart_rate_zone_seconds,
+                average_cadence, max_cadence,
                 track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 new_ride_id,
@@ -6500,6 +6695,8 @@ async def admin_import_gpx(
                 metrics["normalized_power_watts"],
                 metrics["active_calories"],
                 json.dumps(metrics["heart_rate_zone_seconds"], ensure_ascii=False),
+                metrics["average_cadence"],
+                metrics["max_cadence"],
                 len(track_models),
                 None,
                 resolved_location,

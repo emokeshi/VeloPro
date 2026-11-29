@@ -41,6 +41,8 @@ nonisolated struct RideCropResult: Sendable, Equatable {
     let maxPower: Double?
     let normalizedPowerWatts: Double?
     let activeCalories: Double
+    let averageCadence: Int?
+    let maxCadence: Int?
 }
 
 /// 纯逻辑骑行路线裁剪与全指标重算处理器。
@@ -117,6 +119,8 @@ nonisolated enum RideCropProcessor: Sendable {
             originalActiveCalories: originalActiveCalories
         )
 
+        let cadenceSummary = CadenceMetricsProcessor.summarize(trackPoints: rebasedPoints)
+
         return RideCropResult(
             trackPoints: rebasedPoints,
             startDate: startDate,
@@ -134,7 +138,9 @@ nonisolated enum RideCropProcessor: Sendable {
             averagePower: powerMetrics.averagePower,
             maxPower: powerMetrics.maxPower,
             normalizedPowerWatts: powerMetrics.normalizedPowerWatts,
-            activeCalories: powerMetrics.activeCalories
+            activeCalories: powerMetrics.activeCalories,
+            averageCadence: cadenceSummary.averageCadence,
+            maxCadence: cadenceSummary.maxCadence
         )
     }
 
@@ -400,7 +406,8 @@ private extension TrackPoint {
             heartRate: heartRate,
             estimatedPower: estimatedPower,
             grade: grade,
-            distanceFromStart: newDistance
+            distanceFromStart: newDistance,
+            cadence: cadence
         )
     }
 }

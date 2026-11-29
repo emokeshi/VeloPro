@@ -25,7 +25,8 @@ struct GPXExporterTests {
         longitude: Double = 121.4737012,
         altitude: Double = 42.6,
         heartRate: Int? = 156,
-        power: Double = 214.6
+        power: Double = 214.6,
+        cadence: Int? = nil
     ) -> TrackPoint {
         TrackPoint(
             timestamp: fixedStartDate.addingTimeInterval(offsetSeconds),
@@ -37,7 +38,8 @@ struct GPXExporterTests {
             heartRate: heartRate,
             estimatedPower: power,
             grade: 1.5,
-            distanceFromStart: offsetSeconds * 8.5
+            distanceFromStart: offsetSeconds * 8.5,
+            cadence: cadence
         )
     }
 
@@ -228,6 +230,52 @@ struct GPXExporterTests {
         #expect(parsed.metadataName == payload.title)
         #expect(parsed.trackPoints.count == 2)
     }
+
+    @Test("轨迹点含踏频时标准输出 <gpxtpx:cad>，无踏频或越界踏频时不输出该标签")
+    func writesStandardGpxtpxCadenceExtensionWhenPresentAndOmitsWhenAbsent() throws {
+        let points = [
+            // 同时含心率与踏频
+            makePoint(offsetSeconds: 0, heartRate: 152, power: 210, cadence: 88),
+            // 仅含踏频（无心率）
+            makePoint(offsetSeconds: 1, heartRate: nil, power: 195, cadence: 92),
+            // 含 0 RPM 滑行踏频
+            makePoint(offsetSeconds: 2, heartRate: 140, power: 0, cadence: 0),
+            // 无心率无踏频 -> 不输出 TrackPointExtension
+            makePoint(offsetSeconds: 3, heartRate: nil, power: 180, cadence: nil),
+            // 超出生理上限 (> 220 RPM) 的异常踏频 -> 不输出 <gpxtpx:cad>
+            makePoint(offsetSeconds: 4, heartRate: nil, power: 180, cadence: 260),
+        ]
+
+        let data = try exporter.generateGPXData(title: "踏频标准导出", startDate: fixedStartDate, trackPoints: points)
+        let xmlString = try #require(String(data: data, encoding: .utf8))
+        #expect(xmlString.contains("<gpxtpx:cad>88</gpxtpx:cad>"))
+        #expect(xmlString.contains("<gpxtpx:cad>92</gpxtpx:cad>"))
+        #expect(xmlString.contains("<gpxtpx:cad>0</gpxtpx:cad>"))
+        #expect(!xmlString.contains("<gpxtpx:cad>260</gpxtpx:cad>"))
+
+        let parsed = try GPXTestXMLParser.parse(data: data)
+        #expect(parsed.trackPoints.count == 5)
+
+        #expect(parsed.trackPoints[0].hasTrackPointExtensionContainer)
+        #expect(parsed.trackPoints[0].heartRate == "152")
+        #expect(parsed.trackPoints[0].cadence == "88")
+        #expect(parsed.trackPoints[0].power == "210")
+
+        #expect(parsed.trackPoints[1].hasTrackPointExtensionContainer)
+        #expect(parsed.trackPoints[1].heartRate == nil)
+        #expect(parsed.trackPoints[1].cadence == "92")
+
+        #expect(parsed.trackPoints[2].hasTrackPointExtensionContainer)
+        #expect(parsed.trackPoints[2].heartRate == "140")
+        #expect(parsed.trackPoints[2].cadence == "0")
+
+        #expect(!parsed.trackPoints[3].hasTrackPointExtensionContainer)
+        #expect(parsed.trackPoints[3].heartRate == nil)
+        #expect(parsed.trackPoints[3].cadence == nil)
+
+        #expect(!parsed.trackPoints[4].hasTrackPointExtensionContainer)
+        #expect(parsed.trackPoints[4].cadence == nil)
+    }
 }
 
 // MARK: - XMLParser 测试校验器
@@ -238,6 +286,7 @@ private struct ParsedTrackPoint {
     var ele: String?
     var time: String?
     var heartRate: String?
+    var cadence: String?
     var power: String?
     var hasTrackPointExtensionContainer: Bool = false
 }
@@ -321,6 +370,8 @@ private nonisolated final class GPXTestXMLParser: NSObject, XMLParserDelegate {
                 currentPoint?.time = value
             case "gpxtpx:hr":
                 currentPoint?.heartRate = value
+            case "gpxtpx:cad":
+                currentPoint?.cadence = value
             case "power":
                 currentPoint?.power = value
             case "trkpt":

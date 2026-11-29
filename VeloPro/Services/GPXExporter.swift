@@ -4,7 +4,7 @@
 //
 //  标准 GPX 1.1 轨迹导出服务：
 //  - 声明 GPX 1.1 与 Garmin TrackPointExtension v1 命名空间
-//  - 输出 ISO-8601 UTC 时间戳、WGS-84 经纬度、海拔、心率 (<gpxtpx:hr>) 与功率 (<power>)
+//  - 输出 ISO-8601 UTC 时间戳、WGS-84 经纬度、海拔、心率 (<gpxtpx:hr>)、踏频 (<gpxtpx:cad>) 与功率 (<power>)
 //  - 对 XML 特殊字符及导出文件名中的非法路径字符做安全处理
 //
 
@@ -81,13 +81,31 @@ nonisolated struct GPXExporter: GPXExportServiceProtocol, Sendable {
             let safePower = point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
             let powerWatts = Int(safePower.rounded())
 
+            let validHeartRate: Int? = if let heartRate = point.heartRate, heartRate > 0 {
+                heartRate
+            } else {
+                nil
+            }
+            let validCadence: Int? = if let cadence = point.cadence,
+                cadence >= 0,
+                Double(cadence) <= CadenceMetricsProcessor.maxValidRPM {
+                cadence
+            } else {
+                nil
+            }
+
             xml.append("      <trkpt lat=\"\(latString)\" lon=\"\(lonString)\">\n")
             xml.append("        <ele>\(eleString)</ele>\n")
             xml.append("        <time>\(timeString)</time>\n")
             xml.append("        <extensions>\n")
-            if let heartRate = point.heartRate, heartRate > 0 {
+            if validHeartRate != nil || validCadence != nil {
                 xml.append("          <gpxtpx:TrackPointExtension>\n")
-                xml.append("            <gpxtpx:hr>\(heartRate)</gpxtpx:hr>\n")
+                if let heartRate = validHeartRate {
+                    xml.append("            <gpxtpx:hr>\(heartRate)</gpxtpx:hr>\n")
+                }
+                if let cadence = validCadence {
+                    xml.append("            <gpxtpx:cad>\(cadence)</gpxtpx:cad>\n")
+                }
                 xml.append("          </gpxtpx:TrackPointExtension>\n")
             }
             xml.append("          <power>\(powerWatts)</power>\n")

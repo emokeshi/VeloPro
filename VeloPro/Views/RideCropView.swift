@@ -862,6 +862,8 @@ struct RideCropView: View {
             ride.maxPower = result.maxPower
             ride.normalizedPowerWatts = result.normalizedPowerWatts
             ride.activeCalories = result.activeCalories
+            ride.averageCadence = result.averageCadence
+            ride.maxCadence = result.maxCadence
             ride.trackFileRelativePath = savedPath
             ride.trackPointCount = result.trackPoints.count
             ride.updatedAt = Date()

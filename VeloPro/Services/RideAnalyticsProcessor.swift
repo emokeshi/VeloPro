@@ -19,6 +19,7 @@ nonisolated enum RideChartMetric: String, CaseIterable, Identifiable, Sendable, 
     case speed
     case heartRate
     case power
+    case cadence
     case grade
     case altitude
 
@@ -29,6 +30,7 @@ nonisolated enum RideChartMetric: String, CaseIterable, Identifiable, Sendable, 
         case .speed: "速度"
         case .heartRate: "心率"
         case .power: "功率"
+        case .cadence: "踏频"
         case .grade: "坡度"
         case .altitude: "海拔"
         }
@@ -39,6 +41,7 @@ nonisolated enum RideChartMetric: String, CaseIterable, Identifiable, Sendable, 
         case .speed: "km/h"
         case .heartRate: "bpm"
         case .power: "W"
+        case .cadence: "RPM"
         case .grade: "%"
         case .altitude: "m"
         }
@@ -54,6 +57,13 @@ nonisolated enum RideChartMetric: String, CaseIterable, Identifiable, Sendable, 
             return point.heartRate.map(Double.init)
         case .power:
             return point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
+        case .cadence:
+            guard let rpm = point.cadence,
+                  rpm >= 0,
+                  Double(rpm) <= CadenceMetricsProcessor.maxValidRPM else {
+                return nil
+            }
+            return Double(rpm)
         case .grade:
             return point.grade.isFinite ? point.grade : 0
         case .altitude:
@@ -307,6 +317,7 @@ nonisolated struct ChartElevationScale: Sendable, Equatable {
             case .speed: return 0...40
             case .heartRate: return 60...190
             case .power: return 0...300
+            case .cadence: return 0...120
             case .grade: return -10...10
             case .altitude: return 0...20
             }
@@ -325,6 +336,12 @@ nonisolated struct ChartElevationScale: Sendable, Equatable {
             let lower: Double = minVal >= 0 ? 0.0 : (minVal - 20.0).rounded(.down)
             let upperPad = max(span * 0.20, 30.0)
             let upper = max(maxVal + 20.0, max(lower + 50.0, (maxVal + upperPad).rounded(.up)))
+            return lower...upper
+
+        case .cadence:
+            let lower: Double = minVal >= 0 ? 0.0 : (minVal - 10.0).rounded(.down)
+            let upperPad = max(span * 0.20, 15.0)
+            let upper = max(maxVal + 10.0, max(lower + 40.0, (maxVal + upperPad).rounded(.up)))
             return lower...upper
 
         case .heartRate:
@@ -921,6 +938,11 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 metric: .power,
                 targetBins: min(maxPoints, defaultSpeedPowerBins)
             )
+        case .cadence:
+            return buildSmoothCadenceSeries(
+                from: sanitizedPoints,
+                targetBins: min(maxPoints, defaultSpeedPowerBins)
+            )
         case .heartRate:
             let despiked = despikeHeartRatePoints(sanitizedPoints)
             let deStaircased = HeartRateChartSmoother.deStaircase(despiked)
@@ -969,7 +991,8 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                     heartRate: cleanedHR,
                     estimatedPower: old.estimatedPower,
                     grade: old.grade,
-                    distanceFromStart: old.distanceFromStart
+                    distanceFromStart: old.distanceFromStart,
+                    cadence: old.cadence
                 )
             }
         }
@@ -997,7 +1020,8 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 heartRate: old.heartRate,
                 estimatedPower: old.estimatedPower,
                 grade: old.grade,
-                distanceFromStart: old.distanceFromStart
+                distanceFromStart: old.distanceFromStart,
+                cadence: old.cadence
             )
         }
         return result
@@ -1152,6 +1176,16 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             ? base.heartRate
             : Int((Double(validHRs.reduce(0, +)) / Double(validHRs.count)).rounded())
 
+        let validCadences = slice.compactMap(\.cadence).filter { $0 >= 0 && Double($0) <= CadenceMetricsProcessor.maxValidRPM }
+        let avgCadence: Int?
+        if validCadences.isEmpty {
+            avgCadence = base.cadence
+        } else {
+            let positiveCadences = validCadences.filter { $0 > 0 }
+            let cadenceSource = positiveCadences.isEmpty ? validCadences : positiveCadences
+            avgCadence = Int((Double(cadenceSource.reduce(0, +)) / Double(cadenceSource.count)).rounded())
+        }
+
         return TrackPoint(
             timestamp: base.timestamp,
             latitude: base.latitude,
@@ -1162,7 +1196,8 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             heartRate: avgHR,
             estimatedPower: avgPower,
             grade: avgGrade,
-            distanceFromStart: base.distanceFromStart
+            distanceFromStart: base.distanceFromStart,
+            cadence: avgCadence
         )
     }
 
@@ -1195,7 +1230,8 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                     heartRate: old.heartRate,
                     estimatedPower: newPower,
                     grade: old.grade,
-                    distanceFromStart: old.distanceFromStart
+                    distanceFromStart: old.distanceFromStart,
+                    cadence: old.cadence
                 )
             }
         }
@@ -1247,7 +1283,8 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 heartRate: old.heartRate,
                 estimatedPower: metric == .power ? avg : old.estimatedPower,
                 grade: old.grade,
-                distanceFromStart: old.distanceFromStart
+                distanceFromStart: old.distanceFromStart,
+                cadence: old.cadence
             )
         }
         return result
@@ -1345,7 +1382,8 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                     heartRate: hrCount > 0 ? Int((sumHR / Double(hrCount)).rounded()) : anchor.heartRate,
                     estimatedPower: resolvedPower,
                     grade: sumGrade / Double(count),
-                    distanceFromStart: safeDist
+                    distanceFromStart: safeDist,
+                    cadence: anchor.cadence
                 )
             )
         }
@@ -1406,8 +1444,219 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 heartRate: curr.heartRate,
                 estimatedPower: max(0, smoothedPower),
                 grade: curr.grade,
-                distanceFromStart: curr.distanceFromStart
+                distanceFromStart: curr.distanceFromStart,
+                cadence: curr.cadence
             )
+        }
+        return result
+    }
+
+    // MARK: - 踏频曲线序列降采样与轻度平滑（保留真实全局峰值与滑行 0 RPM 谷值）
+
+    private static func buildSmoothCadenceSeries(
+        from sanitizedPoints: [TrackPoint],
+        targetBins: Int
+    ) -> [TrackPoint] {
+        let hasValidCadence = sanitizedPoints.contains { point in
+            guard let rpm = point.cadence else { return false }
+            return rpm > 0 && Double(rpm) <= CadenceMetricsProcessor.maxValidRPM
+        }
+        guard hasValidCadence else { return [] }
+
+        let deduped = collapseDuplicateDistances(sanitizedPoints, preferMovingSpeed: false)
+        guard deduped.count >= 2 else { return deduped }
+
+        let startDist = deduped[0].distanceFromStart
+        let endDist = deduped[deduped.count - 1].distanceFromStart
+        let totalSpan = endDist - startDist
+
+        let binned: [TrackPoint]
+        if deduped.count > targetBins {
+            if totalSpan > 10.0 {
+                binned = downsampleCadenceByDistanceBins(
+                    deduped,
+                    startDistance: startDist,
+                    endDistance: endDist,
+                    binCount: max(20, targetBins)
+                )
+            } else {
+                binned = ChartDownsampler.downsample(deduped, metric: .cadence, maxPoints: targetBins)
+            }
+        } else {
+            binned = deduped
+        }
+
+        return applyCadenceThreePointSmoothing(to: binned)
+    }
+
+    private static func downsampleCadenceByDistanceBins(
+        _ points: [TrackPoint],
+        startDistance: Double,
+        endDistance: Double,
+        binCount: Int
+    ) -> [TrackPoint] {
+        let span = max(1e-3, endDistance - startDistance)
+        let interiorBins = max(2, binCount - 2)
+        let binWidth = span / Double(interiorBins)
+
+        let globalPeakCadence = points.compactMap(\.cadence)
+            .filter { $0 > 0 && Double($0) <= CadenceMetricsProcessor.maxValidRPM }
+            .max() ?? 0
+
+        var output: [TrackPoint] = []
+        output.reserveCapacity(binCount)
+        output.append(points[0])
+
+        var cursor = 1
+        let lastIndex = points.count - 1
+
+        for bin in 0..<interiorBins {
+            let binEnd = startDistance + Double(bin + 1) * binWidth
+            var sumDist = 0.0
+            var sumSpeed = 0.0
+            var sumPower = 0.0
+            var sumAlt = 0.0
+            var sumGrade = 0.0
+            var sumHR = 0.0
+            var hrCount = 0
+            var sumCadence = 0.0
+            var cadenceCount = 0
+            var count = 0
+            var peakCadenceInBin = -1
+            var peakIndexInBin = cursor
+
+            let binStartCursor = cursor
+            while cursor < lastIndex && points[cursor].distanceFromStart <= binEnd {
+                let pt = points[cursor]
+                sumDist += pt.distanceFromStart
+                sumSpeed += max(0, pt.speed)
+                sumPower += max(0, pt.estimatedPower)
+                sumAlt += pt.altitude
+                sumGrade += pt.grade
+                if let hr = pt.heartRate, hr > 0 {
+                    sumHR += Double(hr)
+                    hrCount += 1
+                }
+                if let rpm = pt.cadence, rpm >= 0, Double(rpm) <= CadenceMetricsProcessor.maxValidRPM {
+                    sumCadence += Double(rpm)
+                    cadenceCount += 1
+                    if rpm > peakCadenceInBin {
+                        peakCadenceInBin = rpm
+                        peakIndexInBin = cursor
+                    }
+                }
+                count += 1
+                cursor += 1
+            }
+
+            guard count > 0 else { continue }
+            let meanCadence: Double? = cadenceCount > 0 ? (sumCadence / Double(cadenceCount)) : nil
+            let containsGlobalPeak = globalPeakCadence > 0 && peakCadenceInBin >= globalPeakCadence
+            let hasProminentPeak: Bool = if let mean = meanCadence, mean > 0 {
+                Double(peakCadenceInBin) > mean * 1.15 && (Double(peakCadenceInBin) - mean) >= 8.0
+            } else {
+                false
+            }
+            let usePeak = cadenceCount > 0 && (containsGlobalPeak || hasProminentPeak)
+
+            let anchor = usePeak ? points[peakIndexInBin] : points[binStartCursor + count / 2]
+            let targetDist = usePeak ? anchor.distanceFromStart : (sumDist / Double(count))
+
+            let prevDist = output.last?.distanceFromStart ?? startDistance
+            let safeDist = max(targetDist, prevDist + 1e-3)
+            if safeDist >= endDistance - 1e-3 {
+                continue
+            }
+
+            let resolvedCadence: Int?
+            if usePeak {
+                resolvedCadence = peakCadenceInBin
+            } else if let mean = meanCadence {
+                resolvedCadence = Int(mean.rounded())
+            } else {
+                resolvedCadence = nil
+            }
+
+            output.append(
+                TrackPoint(
+                    timestamp: anchor.timestamp,
+                    latitude: anchor.latitude,
+                    longitude: anchor.longitude,
+                    altitude: sumAlt / Double(count),
+                    horizontalAccuracy: anchor.horizontalAccuracy,
+                    speed: sumSpeed / Double(count),
+                    heartRate: hrCount > 0 ? Int((sumHR / Double(hrCount)).rounded()) : anchor.heartRate,
+                    estimatedPower: sumPower / Double(count),
+                    grade: sumGrade / Double(count),
+                    distanceFromStart: safeDist,
+                    cadence: resolvedCadence
+                )
+            )
+        }
+
+        if let last = points.last {
+            if let prev = output.last, last.distanceFromStart > prev.distanceFromStart + 1e-4 {
+                output.append(last)
+            } else if output.count == 1 {
+                output.append(last)
+            }
+        }
+        return output
+    }
+
+    private static func applyCadenceThreePointSmoothing(
+        to points: [TrackPoint]
+    ) -> [TrackPoint] {
+        guard points.count >= 3 else { return points }
+
+        let globalPeak = points.compactMap(\.cadence)
+            .filter { $0 > 0 && Double($0) <= CadenceMetricsProcessor.maxValidRPM }
+            .max() ?? 0
+        let maxBridgeGapSeconds: TimeInterval = 15.0
+
+        var result = points
+        for idx in 1..<(points.count - 1) {
+            let prev = points[idx - 1]
+            let curr = points[idx]
+            let next = points[idx + 1]
+
+            guard let prevCad = prev.cadence, prevCad >= 0,
+                  let currCad = curr.cadence, currCad >= 0,
+                  let nextCad = next.cadence, nextCad >= 0 else {
+                continue
+            }
+
+            // 保护全局峰值、显著局部波峰与停脚滑行 0 RPM 谷值不被平滑抹平
+            if currCad == 0 || (globalPeak > 0 && currCad >= globalPeak) {
+                continue
+            }
+            if currCad >= prevCad && currCad >= nextCad && Double(currCad) > Double(max(prevCad, nextCad)) * 1.08 {
+                continue
+            }
+
+            let leftDt = curr.timestamp.timeIntervalSince(prev.timestamp)
+            let rightDt = next.timestamp.timeIntervalSince(curr.timestamp)
+            guard leftDt.isFinite, leftDt >= 0, leftDt <= maxBridgeGapSeconds,
+                  rightDt.isFinite, rightDt >= 0, rightDt <= maxBridgeGapSeconds else {
+                continue
+            }
+
+            let smoothed = Int((Double(prevCad) * 0.25 + Double(currCad) * 0.50 + Double(nextCad) * 0.25).rounded())
+            if smoothed != currCad {
+                result[idx] = TrackPoint(
+                    timestamp: curr.timestamp,
+                    latitude: curr.latitude,
+                    longitude: curr.longitude,
+                    altitude: curr.altitude,
+                    horizontalAccuracy: curr.horizontalAccuracy,
+                    speed: curr.speed,
+                    heartRate: curr.heartRate,
+                    estimatedPower: curr.estimatedPower,
+                    grade: curr.grade,
+                    distanceFromStart: curr.distanceFromStart,
+                    cadence: max(0, smoothed)
+                )
+            }
         }
         return result
     }
@@ -1509,7 +1758,8 @@ nonisolated enum HeartRateChartSmoother: Sendable {
                     heartRate: smoothedHR,
                     estimatedPower: curr.estimatedPower,
                     grade: curr.grade,
-                    distanceFromStart: curr.distanceFromStart
+                    distanceFromStart: curr.distanceFromStart,
+                    cadence: curr.cadence
                 )
             }
         }
@@ -1607,7 +1857,8 @@ nonisolated enum HeartRateChartSmoother: Sendable {
                     heartRate: roundedHR,
                     estimatedPower: point.estimatedPower,
                     grade: point.grade,
-                    distanceFromStart: point.distanceFromStart
+                    distanceFromStart: point.distanceFromStart,
+                    cadence: point.cadence
                 )
             }
         }
@@ -1616,7 +1867,7 @@ nonisolated enum HeartRateChartSmoother: Sendable {
 
 // MARK: - 详情页图表与汇总同源展示指标
 
-/// 详情页四大指标卡片（心率 / 速度 / 功率 / 海拔）与渲染图表严格自洽的最终展示指标。
+/// 详情页指标卡片（心率 / 速度 / 功率 / 踏频 / 海拔）与渲染图表严格自洽的最终展示指标。
 /// 若历史老记录持久化的极值字段存在旧算法单点毛刺污染，自动平滑采用与清洗后轨迹/图表一致的稳健极值，彻底消除图文打架。
 nonisolated struct RideDisplayMetrics: Sendable, Equatable {
     let averageMovingSpeed: Double
@@ -1628,6 +1879,8 @@ nonisolated struct RideDisplayMetrics: Sendable, Equatable {
     let maxPower: Double?
     let minAltitude: Double?
     let maxAltitude: Double?
+    let averageCadence: Int?
+    let maxCadence: Int?
 }
 
 // MARK: - 详情页预计算数据包
@@ -1654,6 +1907,10 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
     let robustAverageHeartRate: Int?
     /// 清洗后轨迹稳健最大心率（bpm，与心率面积图顶点完全同源）。
     let robustMaxHeartRate: Int?
+    /// 清洗后轨迹专业非零平均踏频（RPM，排除 0 RPM 滑行段）；无有效踏频点时为 `nil`。
+    let robustAverageCadence: Int?
+    /// 清洗后轨迹有效峰值踏频（RPM，过滤 > 220 RPM 异常值）；无有效踏频点时为 `nil`。
+    let robustMaxCadence: Int?
 
     static let empty = RideAnalyticsSnapshot(
         trackPoints: [],
@@ -1667,7 +1924,9 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         robustAveragePower: nil,
         robustNormalizedPower: nil,
         robustAverageHeartRate: nil,
-        robustMaxHeartRate: nil
+        robustMaxHeartRate: nil,
+        robustAverageCadence: nil,
+        robustMaxCadence: nil
     )
 
     /// 海拔极差（最高海拔 - 最低海拔，米）。
@@ -1681,7 +1940,7 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         minAltitude != nil && maxAltitude != nil
     }
 
-    /// 海拔极差是否 >= 1 m（决定是否在心率/速度/功率图背后渲染浅灰海拔山影轮廓）。
+    /// 海拔极差是否 >= 1 m（决定是否在心率/速度/功率/踏频图背后渲染浅灰海拔山影轮廓）。
     var hasMeaningfulElevation: Bool {
         guard let span = altitudeSpan else { return false }
         return span.isFinite && span >= 1.0
@@ -1695,6 +1954,11 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
     /// 轨迹是否包含有效功率样本。
     var hasPowerData: Bool {
         trackPoints.contains { $0.estimatedPower.isFinite && $0.estimatedPower > 0 }
+    }
+
+    /// 轨迹是否包含有效踏频样本（存在非零有效踩踏点）。
+    var hasCadenceData: Bool {
+        robustAverageCadence != nil || robustMaxCadence != nil
     }
 
     /// 从清洗后轨迹点计算的平均心率（bpm）。
@@ -1717,6 +1981,22 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         sustainedMaxPower
     }
 
+    /// 从清洗后轨迹点计算的专业非零平均踏频（RPM）。
+    var averageCadence: Int? {
+        robustAverageCadence
+    }
+
+    /// 从清洗后轨迹点计算的有效峰值踏频（RPM）。
+    var maxCadence: Int? {
+        robustMaxCadence
+    }
+
+    /// 可选平滑降采样后的踏频曲线序列；无有效踏频数据时返回 `nil`。
+    var cadenceSeries: [TrackPoint]? {
+        let points = chartPoints(for: .cadence)
+        return points.isEmpty ? nil : points
+    }
+
     /// 速度图表渲染序列的视觉峰值（m/s）。
     var chartPeakSpeed: Double? {
         let values = chartPoints(for: .speed).map(\.speed).filter { $0.isFinite && $0 >= 0 }
@@ -1734,6 +2014,11 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         chartPoints(for: .heartRate).compactMap(\.heartRate).filter { $0 > 0 }.max()
     }
 
+    /// 踏频图表渲染序列的视觉峰值（RPM）。
+    var chartPeakCadence: Int? {
+        chartPoints(for: .cadence).compactMap(\.cadence).filter { $0 > 0 }.max()
+    }
+
     /// 融合持久化记录与清洗后轨迹稳健指标，生成与四张面积图严格同源一致的展示汇总数字：
     /// - 正常新记录直接保留精确持久化值；
     /// - 历史旧记录若存在单点毛刺导致持久化极值明显偏离清洗后轨迹/图表持续峰值，自动平滑采用稳健值；
@@ -1745,7 +2030,9 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         persistedMaxHeartRate: Int?,
         persistedAveragePower: Double?,
         persistedNormalizedPower: Double?,
-        persistedMaxPower: Double?
+        persistedMaxPower: Double?,
+        persistedAverageCadence: Int? = nil,
+        persistedMaxCadence: Int? = nil
     ) -> RideDisplayMetrics {
         let safeAvgSpeed = persistedAverageSpeed.isFinite ? max(0, persistedAverageSpeed) : 0
         let safePersistedMaxSpeed = persistedMaxSpeed.isFinite ? max(0, persistedMaxSpeed) : 0
@@ -1872,6 +2159,31 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             safeMaxAlt = maxAltitude
         }
 
+        // 5. 踏频：保留专业非零均踏频与有效峰值（过滤 <= 0 或 > 220 RPM，并严格保证 avgCadence <= maxCadence）
+        let validPersistedAvgCadence: Int? = if let avg = persistedAverageCadence,
+            avg > 0,
+            Double(avg) <= CadenceMetricsProcessor.maxValidRPM {
+            avg
+        } else {
+            nil
+        }
+        let validPersistedMaxCadence: Int? = if let peak = persistedMaxCadence,
+            peak > 0,
+            Double(peak) <= CadenceMetricsProcessor.maxValidRPM {
+            peak
+        } else {
+            nil
+        }
+
+        let resolvedAverageCadence = validPersistedAvgCadence ?? robustAverageCadence
+        let rawMaxCadence = validPersistedMaxCadence ?? robustMaxCadence ?? chartPeakCadence
+        let resolvedMaxCadence: Int?
+        if let avg = resolvedAverageCadence, let peak = rawMaxCadence {
+            resolvedMaxCadence = max(peak, avg)
+        } else {
+            resolvedMaxCadence = rawMaxCadence ?? resolvedAverageCadence
+        }
+
         return RideDisplayMetrics(
             averageMovingSpeed: safeAvgSpeed,
             maxSpeed: resolvedMaxSpeed,
@@ -1881,7 +2193,9 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             normalizedPower: resolvedNP,
             maxPower: resolvedMaxPower,
             minAltitude: safeMinAlt,
-            maxAltitude: safeMaxAlt
+            maxAltitude: safeMaxAlt,
+            averageCadence: resolvedAverageCadence,
+            maxCadence: resolvedMaxCadence
         )
     }
 
@@ -2012,6 +2326,9 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             robustMaxHeartRate = nil
         }
 
+        // 踏频：沿用与实时引擎和裁剪完全同源的非零踩踏时间加权均值与有效峰值
+        let cadenceSummary = CadenceMetricsProcessor.summarize(trackPoints: sanitizedPoints)
+
         return RideAnalyticsSnapshot(
             trackPoints: sanitizedPoints,
             routeCoordinates: routeCoordinates,
@@ -2024,7 +2341,9 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             robustAveragePower: robustAveragePower,
             robustNormalizedPower: robustNormalizedPower,
             robustAverageHeartRate: robustAverageHeartRate,
-            robustMaxHeartRate: robustMaxHeartRate
+            robustMaxHeartRate: robustMaxHeartRate,
+            robustAverageCadence: cadenceSummary.averageCadence,
+            robustMaxCadence: cadenceSummary.maxCadence
         )
     }
 
@@ -2068,6 +2387,13 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
                 hasInvalidDistance = true
             }
 
+            let safeCadence: Int?
+            if let rpm = point.cadence, rpm >= 0, Double(rpm) <= CadenceMetricsProcessor.maxValidRPM {
+                safeCadence = rpm
+            } else {
+                safeCadence = nil
+            }
+
             cleaned.append(
                 TrackPoint(
                     timestamp: point.timestamp,
@@ -2079,7 +2405,8 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
                     heartRate: point.heartRate,
                     estimatedPower: safePower,
                     grade: safeGrade,
-                    distanceFromStart: safeDistance
+                    distanceFromStart: safeDistance,
+                    cadence: safeCadence
                 )
             )
         }
@@ -2122,7 +2449,8 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
                         heartRate: old.heartRate,
                         estimatedPower: old.estimatedPower,
                         grade: old.grade,
-                        distanceFromStart: coordCumulativeDistances[idx]
+                        distanceFromStart: coordCumulativeDistances[idx],
+                        cadence: old.cadence
                     )
                 }
             }
@@ -2154,7 +2482,8 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
                         heartRate: old.heartRate,
                         estimatedPower: old.estimatedPower,
                         grade: old.grade,
-                        distanceFromStart: old.distanceFromStart
+                        distanceFromStart: old.distanceFromStart,
+                        cadence: old.cadence
                     )
                 }
             }

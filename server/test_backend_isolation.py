@@ -414,7 +414,12 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         hk_uuid = str(uuid.uuid4()).upper()
         ride_id = self._upload_ride(
             self.USER_A,
-            _make_ride_payload(title="清晨滨江", location_name="徐汇滨江", hk_uuid=hk_uuid),
+            _make_ride_payload(
+                title="清晨滨江",
+                location_name="徐汇滨江",
+                start_dt=datetime.now(timezone.utc).replace(microsecond=0),
+                hk_uuid=hk_uuid,
+            ),
         )
         self.client.post(
             "/api/ignored-healthkit",
@@ -1142,6 +1147,314 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             ride_id = self._upload_ride(self.USER_A, fresh_payload)
             self.assertEqual(llm_call_count, 0)
             self.assertNotIn((self.USER_A, ride_id), server_main._analysis_scheduler._bg_queued_keys)
+        finally:
+            server_main.generate_ride_analysis_with_llm = original_llm_fn
+
+    def test_legacy_sqlite_idempotent_cadence_column_migration_preserves_old_data(self) -> None:
+        legacy_user = "u_legacy123456"
+        paths = server_main.get_user_storage_paths(legacy_user)
+        paths.root_dir.mkdir(parents=True, exist_ok=True)
+        paths.tracks_dir.mkdir(parents=True, exist_ok=True)
+        paths.backups_dir.mkdir(parents=True, exist_ok=True)
+
+        legacy_ride_id = str(uuid.uuid4()).upper()
+        now_iso = _iso(datetime(2026, 11, 20, 8, 0, 0, tzinfo=timezone.utc))
+        # 构造缺少 average_cadence / max_cadence 列的老版本 SQLite 数据库与历史数据行
+        with sqlite3.connect(paths.db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE rides (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    start_date TEXT NOT NULL,
+                    end_date TEXT NOT NULL,
+                    total_distance REAL NOT NULL,
+                    moving_time REAL NOT NULL,
+                    elapsed_time REAL NOT NULL,
+                    total_elevation_gain REAL NOT NULL,
+                    total_elevation_loss REAL NOT NULL,
+                    average_moving_speed REAL NOT NULL,
+                    max_speed REAL NOT NULL,
+                    average_heart_rate INTEGER,
+                    max_heart_rate INTEGER,
+                    average_power REAL,
+                    max_power REAL,
+                    normalized_power_watts REAL,
+                    active_calories REAL NOT NULL,
+                    heart_rate_zone_seconds TEXT NOT NULL,
+                    track_point_count INTEGER NOT NULL DEFAULT 0,
+                    healthkit_workout_uuid TEXT,
+                    location_name TEXT,
+                    updated_at TEXT NOT NULL,
+                    synced_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO rides (
+                    id, title, start_date, end_date,
+                    total_distance, moving_time, elapsed_time,
+                    total_elevation_gain, total_elevation_loss,
+                    average_moving_speed, max_speed,
+                    average_heart_rate, max_heart_rate,
+                    average_power, max_power, normalized_power_watts,
+                    active_calories, heart_rate_zone_seconds,
+                    track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    legacy_ride_id,
+                    "老库历史骑行",
+                    now_iso,
+                    now_iso,
+                    12500.0,
+                    1800.0,
+                    1900.0,
+                    85.0,
+                    80.0,
+                    6.94,
+                    11.2,
+                    146,
+                    172,
+                    175.0,
+                    320.0,
+                    182.0,
+                    340.0,
+                    '{"Z1":100,"Z2":1200,"Z3":500,"Z4":0,"Z5":0}',
+                    0,
+                    None,
+                    "上海徐汇",
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            conn.commit()
+
+        # 连续两次执行幂等迁移：安全加列且不报错、不丢历史数据
+        server_main.ensure_user_storage_ready(legacy_user)
+        server_main.ensure_user_storage_ready(legacy_user)
+
+        with sqlite3.connect(paths.db_path) as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(rides);").fetchall()}
+            self.assertIn("average_cadence", cols)
+            self.assertIn("max_cadence", cols)
+            row = conn.execute(
+                "SELECT title, total_distance, average_cadence, max_cadence FROM rides WHERE id = ?;",
+                (legacy_ride_id,),
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row[0], "老库历史骑行")
+            self.assertAlmostEqual(row[1], 12500.0)
+            self.assertIsNone(row[2])
+            self.assertIsNone(row[3])
+
+        # 通过 /api/rides 拉取老数据返回 null 踏频且字段完整
+        res = self.client.get("/api/rides", headers=self._sync_headers(legacy_user))
+        self.assertEqual(res.status_code, 200, res.text)
+        rides = res.json()
+        self.assertEqual(len(rides), 1)
+        self.assertEqual(rides[0]["id"], legacy_ride_id)
+        self.assertEqual(rides[0]["title"], "老库历史骑行")
+        self.assertIsNone(rides[0]["averageCadence"])
+        self.assertIsNone(rides[0]["maxCadence"])
+
+    def test_cadence_upload_query_gzip_roundtrip_and_legacy_compatibility(self) -> None:
+        base_t = datetime(2026, 11, 25, 1, 0, 0, tzinfo=timezone.utc)
+        pts_with_cad = _make_track_points(start_dt=base_t, count=20, step_seconds=2, speed_mps=8.0)
+        for i, pt in enumerate(pts_with_cad):
+            if 8 <= i <= 10:
+                pt["cadence"] = 0  # 停脚滑行
+            elif i == 15:
+                pt["cadence"] = 108  # 峰值
+            else:
+                pt["cadence"] = 86
+
+        cad_payload = _make_ride_payload(title="带踏频公路巡航", start_dt=base_t, track_points=pts_with_cad)
+        cad_payload["averageCadence"] = 87
+        cad_payload["maxCadence"] = 108
+        cad_ride_id = self._upload_ride(self.USER_A, cad_payload)
+
+        # 不含踏频的旧格式载荷（完全不传 averageCadence / maxCadence / trackPoints[].cadence）
+        legacy_t = base_t + timedelta(hours=2)
+        legacy_pts = _make_track_points(start_dt=legacy_t, count=15, step_seconds=3, speed_mps=7.2)
+        legacy_payload = _make_ride_payload(title="老客户端无踏频骑行", start_dt=legacy_t, track_points=legacy_pts)
+        self.assertNotIn("averageCadence", legacy_payload)
+        self.assertNotIn("maxCadence", legacy_payload)
+        legacy_ride_id = self._upload_ride(self.USER_A, legacy_payload)
+
+        # 查询列表验证双记录往返
+        rides = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()
+        by_id = {r["id"]: r for r in rides}
+        self.assertEqual(by_id[cad_ride_id]["averageCadence"], 87)
+        self.assertEqual(by_id[cad_ride_id]["maxCadence"], 108)
+        self.assertIsNone(by_id[legacy_ride_id]["averageCadence"])
+        self.assertIsNone(by_id[legacy_ride_id]["maxCadence"])
+
+        # 验证 .json.gz 轨迹文件完整保留 cadence（含 0 RPM 滑行）且老记录不写入多余 cadence 键
+        cad_tracks = self.client.get(
+            f"/api/rides/{cad_ride_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        ).json()
+        self.assertEqual(len(cad_tracks), 20)
+        self.assertEqual(cad_tracks[0]["cadence"], 86)
+        self.assertEqual(cad_tracks[9]["cadence"], 0)
+        self.assertEqual(cad_tracks[15]["cadence"], 108)
+
+        legacy_tracks = self.client.get(
+            f"/api/rides/{legacy_ride_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        ).json()
+        self.assertEqual(len(legacy_tracks), 15)
+        self.assertTrue(all("cadence" not in pt for pt in legacy_tracks))
+
+    def test_admin_crop_merge_and_gpx_roundtrip_with_cadence(self) -> None:
+        base_t = datetime(2026, 11, 26, 1, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_t, count=35, step_seconds=1, speed_mps=8.0)
+        # 0..4: 开头被裁掉的 118 RPM
+        # 5..14: 10 个 80 RPM
+        # 15..19: 5 个 0 RPM 滑行（非零口径排除）
+        # 20..29: 9 个 90 RPM + 1 个 104 RPM 峰值（索引 25）
+        # 30..34: 结尾被裁掉的 125 RPM
+        for i, pt in enumerate(pts):
+            if i < 5:
+                pt["cadence"] = 118
+            elif i < 15:
+                pt["cadence"] = 80
+            elif i < 20:
+                pt["cadence"] = 0
+            elif i == 25:
+                pt["cadence"] = 104
+            elif i < 30:
+                pt["cadence"] = 90
+            else:
+                pt["cadence"] = 125
+
+        payload = _make_ride_payload(title="踏频裁剪测试", start_dt=base_t, track_points=pts)
+        payload["averageCadence"] = 96
+        payload["maxCadence"] = 125
+        ride_id = self._upload_ride(self.USER_A, payload)
+        self._login_admin()
+
+        # 1. /admin 裁剪保留 5..29 -> 非零均值 = (10*80 + 9*90 + 104) / 20 = 1714 / 20 = 85.7 -> 86 RPM，峰值 = 104 RPM
+        crop_res = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/{ride_id}/crop",
+            json={"startIndex": 5, "endIndex": 29},
+        )
+        self.assertEqual(crop_res.status_code, 200, crop_res.text)
+        cropped = crop_res.json()["ride"]
+        self.assertEqual(cropped["averageCadence"], 86)
+        self.assertEqual(cropped["maxCadence"], 104)
+
+        cropped_tracks = self.client.get(
+            f"/api/rides/{ride_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        ).json()
+        self.assertEqual(len(cropped_tracks), 25)
+        self.assertEqual(cropped_tracks[0]["cadence"], 80)
+        self.assertEqual(cropped_tracks[10]["cadence"], 0)
+        self.assertEqual(cropped_tracks[20]["cadence"], 104)
+
+        # 2. /admin GPX 导出包含 <gpxtpx:cad> 且导入后完整还原非零均踏频与峰值踏频
+        gpx_res = self.client.get(f"/api/admin/users/{self.USER_A}/rides/{ride_id}/gpx")
+        self.assertEqual(gpx_res.status_code, 200)
+        gpx_text = gpx_res.content.decode("utf-8")
+        self.assertIn("<gpxtpx:cad>80</gpxtpx:cad>", gpx_text)
+        self.assertIn("<gpxtpx:cad>0</gpxtpx:cad>", gpx_text)
+        self.assertIn("<gpxtpx:cad>104</gpxtpx:cad>", gpx_text)
+
+        imp_res = self.client.post(
+            f"/api/admin/users/{self.USER_B}/import-gpx",
+            files={"file": ("cadence.gpx", gpx_res.content, "application/gpx+xml")},
+        )
+        self.assertEqual(imp_res.status_code, 200, imp_res.text)
+        imp_ride = imp_res.json()["ride"]
+        self.assertEqual(imp_ride["averageCadence"], 86)
+        self.assertEqual(imp_ride["maxCadence"], 104)
+
+        # 3. /admin 合并两段含踏频骑行，重算非零踏频
+        seg2_t = base_t + timedelta(minutes=30)
+        seg2_pts = _make_track_points(start_dt=seg2_t, count=10, step_seconds=1, speed_mps=9.0)
+        for pt in seg2_pts:
+            pt["cadence"] = 96
+        seg2_payload = _make_ride_payload(title="踏频后段", start_dt=seg2_t, track_points=seg2_pts)
+        seg2_payload["averageCadence"] = 96
+        seg2_payload["maxCadence"] = 96
+        seg2_id = self._upload_ride(self.USER_A, seg2_payload)
+
+        merge_res = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/merge",
+            json={"rideIds": [ride_id, seg2_id], "newTitle": "踏频合并全程", "deleteOriginals": False},
+        )
+        self.assertEqual(merge_res.status_code, 200, merge_res.text)
+        merged = merge_res.json()["ride"]
+        # 20 个踩踏点(总和1714) + 10 个 96 RPM(总和960) => 2674 / 30 = 89.13 -> 89 RPM，峰值 104 RPM
+        self.assertEqual(merged["averageCadence"], 89)
+        self.assertEqual(merged["maxCadence"], 104)
+
+    def test_ai_v3_analysis_injects_cadence_context_only_when_present(self) -> None:
+        base_t = datetime(2026, 11, 27, 2, 0, 0, tzinfo=timezone.utc)
+        cad_pts = _make_track_points(start_dt=base_t, count=30, step_seconds=2, speed_mps=8.5)
+        for i, pt in enumerate(cad_pts):
+            pt["cadence"] = 102 if i == 15 else 88
+        cad_payload = _make_ride_payload(title="含踏频AI测试", start_dt=base_t, track_points=cad_pts)
+        cad_payload["averageCadence"] = 89
+        cad_payload["maxCadence"] = 102
+        cad_ride_id = self._upload_ride(self.USER_A, cad_payload)
+
+        no_cad_t = base_t + timedelta(hours=3)
+        no_cad_pts = _make_track_points(start_dt=no_cad_t, count=30, step_seconds=2, speed_mps=8.5)
+        no_cad_payload = _make_ride_payload(title="无踏频AI测试", start_dt=no_cad_t, track_points=no_cad_pts)
+        no_cad_ride_id = self._upload_ride(self.USER_A, no_cad_payload)
+
+        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+        original_llm_fn = server_main.generate_ride_analysis_with_llm
+        captured_features: dict[str, dict[str, Any]] = {}
+
+        async def _capture_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            captured_features[features["ride"]["title"]] = features
+            return (
+                {
+                    "tag": "平路稳态巡航",
+                    "summary": "本次骑行节奏顺畅，整体均速稳定，踩踏与心肺输出匹配合理。",
+                    "highlights": [
+                        "配速与路况：全程均速稳定，起伏控制得当。",
+                        "心肺与恢复：心率区间平稳，体能余量充足。",
+                        "体能与输出：输出连续稳定，节奏可控。",
+                    ],
+                    "advice": "下次可保持轻快齿比继续拉长巡航距离。",
+                },
+                "glm-4.7-flash",
+            )
+
+        server_main.generate_ride_analysis_with_llm = _capture_llm
+        try:
+            r_cad = self.client.get(
+                f"/api/rides/{cad_ride_id}/analysis",
+                params={"force": "true"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_cad.status_code, 200, r_cad.text)
+            self.assertEqual(r_cad.json()["schemaVersion"], 3)
+
+            r_no_cad = self.client.get(
+                f"/api/rides/{no_cad_ride_id}/analysis",
+                params={"force": "true"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_no_cad.status_code, 200, r_no_cad.text)
+            self.assertEqual(r_no_cad.json()["schemaVersion"], 3)
+
+            cad_feat = captured_features["含踏频AI测试"]
+            self.assertIn("cadence", cad_feat)
+            self.assertTrue(cad_feat["cadence"]["has_cadence"])
+            self.assertEqual(cad_feat["cadence"]["avg_cadence_rpm"], 89)
+            self.assertEqual(cad_feat["cadence"]["max_cadence_rpm"], 102)
+            self.assertIsNotNone(cad_feat["cadence"]["cadence_efficiency_note"])
+
+            no_cad_feat = captured_features["无踏频AI测试"]
+            self.assertNotIn("cadence", no_cad_feat)
         finally:
             server_main.generate_ride_analysis_with_llm = original_llm_fn
 

@@ -262,6 +262,12 @@ enum VeloPalette {
             ? UIColor(red: 255.0 / 255.0, green: 69.0 / 255.0, blue: 58.0 / 255.0, alpha: 1.0)
             : UIColor(red: 214.0 / 255.0, green: 40.0 / 255.0, blue: 40.0 / 255.0, alpha: 1.0)
     })
+    /// 踏频语义色：深色 `#30D158` / 浅色 `#188A44`（与心率红/速度青蓝/功率紫清晰区分，浅色压深保对比）。
+    static let semanticCadence = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 48.0 / 255.0, green: 209.0 / 255.0, blue: 88.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 24.0 / 255.0, green: 138.0 / 255.0, blue: 68.0 / 255.0, alpha: 1.0)
+    })
 
     /// 分段表格自适应文字色：
     /// - 深色模式保留苹果健身原味亮黄时间 / 亮青速度 / 鲜红心率；

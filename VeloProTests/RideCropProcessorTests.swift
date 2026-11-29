@@ -378,4 +378,147 @@ struct RideCropProcessorTests {
         #expect(abs(importedTiming.movingTime - 20.0) < 0.01)
         #expect(abs(splitMovingDuration - 20.0) < 0.01)
     }
+
+    @Test("路线裁剪同步保留轨迹踏频并按专业非零口径重算平均与峰值踏频")
+    func cropPreservesTrackCadenceAndRecalculatesNonZeroCadenceStats() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_761_000_000)
+        var points: [TrackPoint] = []
+        var dist = 0.0
+
+        // 0...4：开头将被裁掉的高踏频热身冲刺（118 RPM）
+        for sec in 0..<5 {
+            if sec > 0 { dist += 9.0 }
+            points.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.2300 + dist / 111_320.0,
+                    longitude: 121.4700,
+                    altitude: 15.0,
+                    horizontalAccuracy: 4.0,
+                    speed: 9.0,
+                    heartRate: 150,
+                    estimatedPower: 220.0,
+                    grade: 0.0,
+                    distanceFromStart: dist,
+                    cadence: 118
+                )
+            )
+        }
+
+        // 5...14：保留段前半（10 秒，80 RPM）
+        for sec in 5..<15 {
+            dist += 8.0
+            points.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.2300 + dist / 111_320.0,
+                    longitude: 121.4700,
+                    altitude: 15.0,
+                    horizontalAccuracy: 4.0,
+                    speed: 8.0,
+                    heartRate: 145,
+                    estimatedPower: 185.0,
+                    grade: 0.0,
+                    distanceFromStart: dist,
+                    cadence: 80
+                )
+            )
+        }
+
+        // 15...19：保留段中间停脚滑行（5 秒，0 RPM，非零均踏频必须忽略）
+        for sec in 15..<20 {
+            dist += 7.0
+            points.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.2300 + dist / 111_320.0,
+                    longitude: 121.4700,
+                    altitude: 15.0,
+                    horizontalAccuracy: 4.0,
+                    speed: 7.0,
+                    heartRate: 140,
+                    estimatedPower: 0.0,
+                    grade: 0.0,
+                    distanceFromStart: dist,
+                    cadence: 0
+                )
+            )
+        }
+
+        // 20...29：保留段后半（10 秒，90 RPM，其中第 25 秒为 104 RPM 峰值，第 26 秒为 240 RPM 毛刺）
+        for sec in 20..<30 {
+            dist += 8.5
+            let cad: Int = if sec == 25 {
+                104
+            } else if sec == 26 {
+                240 // 异常毛刺，应被忽略
+            } else {
+                90
+            }
+            points.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.2300 + dist / 111_320.0,
+                    longitude: 121.4700,
+                    altitude: 15.0,
+                    horizontalAccuracy: 4.0,
+                    speed: 8.5,
+                    heartRate: 152,
+                    estimatedPower: 205.0,
+                    grade: 0.0,
+                    distanceFromStart: dist,
+                    cadence: cad
+                )
+            )
+        }
+
+        // 30...34：结尾将被裁掉的 125 RPM 冲刺段
+        for sec in 30..<35 {
+            dist += 10.0
+            points.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.2300 + dist / 111_320.0,
+                    longitude: 121.4700,
+                    altitude: 15.0,
+                    horizontalAccuracy: 4.0,
+                    speed: 10.0,
+                    heartRate: 165,
+                    estimatedPower: 280.0,
+                    grade: 0.0,
+                    distanceFromStart: dist,
+                    cadence: 125
+                )
+            )
+        }
+
+        // 裁剪保留 5...29
+        let cropped = try RideCropProcessor.crop(
+            trackPoints: points,
+            startIndex: 5,
+            endIndex: 29,
+            settings: .default
+        )
+
+        // 轨迹点必须完整保留原始 cadence 字段
+        #expect(cropped.trackPoints.count == 25)
+        #expect(cropped.trackPoints.first?.cadence == 80)
+        #expect(cropped.trackPoints[10].cadence == 0)
+        #expect(cropped.trackPoints[20].cadence == 104)
+
+        // 10 个 80 RPM + 8 个 90 RPM + 1 个 104 RPM（5 个 0 RPM 滑行与 1 个 240 RPM 毛刺均剔除）
+        // 均值 = (10*80 + 8*90 + 104) / 19 = 1624 / 19 = 85.47 -> 85 RPM；峰值 = 104 RPM
+        #expect(cropped.averageCadence == 85)
+        #expect(cropped.maxCadence == 104)
+
+        // 仅裁剪到 0 RPM 滑行区间（15...19）时，均踏频与峰值踏频均为 nil
+        let coastOnly = try RideCropProcessor.crop(
+            trackPoints: points,
+            startIndex: 15,
+            endIndex: 19,
+            settings: .default
+        )
+        #expect(coastOnly.averageCadence == nil)
+        #expect(coastOnly.maxCadence == nil)
+    }
 }

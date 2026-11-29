@@ -507,7 +507,9 @@ struct RideDetailView: View {
                 persistedMaxHeartRate: ride.maxHeartRate,
                 persistedAveragePower: ride.averagePower,
                 persistedNormalizedPower: ride.normalizedPowerWatts,
-                persistedMaxPower: ride.maxPower
+                persistedMaxPower: ride.maxPower,
+                persistedAverageCadence: ride.averageCadence,
+                persistedMaxCadence: ride.maxCadence
             )
         )
     }
@@ -720,6 +722,8 @@ struct RideDetailView: View {
         let persistedAveragePower = ride.averagePower
         let persistedNormalizedPower = ride.normalizedPowerWatts
         let persistedMaxPower = ride.maxPower
+        let persistedAverageCadence = ride.averageCadence
+        let persistedMaxCadence = ride.maxCadence
 
         var loadedPoints = await Task.detached(priority: .userInitiated) {
             try? await store.loadTrackPoints(relativePath: relativePath)
@@ -754,7 +758,9 @@ struct RideDetailView: View {
                 persistedMaxHeartRate: persistedMaxHeartRate,
                 persistedAveragePower: persistedAveragePower,
                 persistedNormalizedPower: persistedNormalizedPower,
-                persistedMaxPower: persistedMaxPower
+                persistedMaxPower: persistedMaxPower,
+                persistedAverageCadence: persistedAverageCadence,
+                persistedMaxCadence: persistedMaxCadence
             )
             let hasHR = RouteColorizer.hasHeartRateData(in: snapshot.trackPoints)
             return (snapshot, zones, metrics, hasHR)
@@ -1731,6 +1737,42 @@ private struct RideDetailSheetContentView: View {
                     unit: "千卡",
                     valueFontSize: 24
                 )
+            }
+
+            if displayMetrics.averageCadence != nil
+                || displayMetrics.maxCadence != nil
+                || analytics.hasCadenceData {
+                centeredCoreMetricCell(label: "平均踏频") {
+                    if let avgCadence = displayMetrics.averageCadence {
+                        VeloMetricValueText(
+                            value: "\(avgCadence)",
+                            unit: "RPM",
+                            valueFontSize: 24
+                        )
+                    } else {
+                        VeloMetricValueText(
+                            value: "--",
+                            valueFontSize: 24,
+                            valueColor: VeloPalette.secondaryText.opacity(0.55)
+                        )
+                    }
+                }
+
+                centeredCoreMetricCell(label: "峰值踏频") {
+                    if let maxCadence = displayMetrics.maxCadence {
+                        VeloMetricValueText(
+                            value: "\(maxCadence)",
+                            unit: "RPM",
+                            valueFontSize: 24
+                        )
+                    } else {
+                        VeloMetricValueText(
+                            value: "--",
+                            valueFontSize: 24,
+                            valueColor: VeloPalette.secondaryText.opacity(0.55)
+                        )
+                    }
+                }
             }
         }
     }
