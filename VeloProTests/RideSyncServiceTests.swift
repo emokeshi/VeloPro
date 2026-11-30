@@ -2158,4 +2158,63 @@ struct RideSyncServiceTests {
 
         MockHTTPStubStore.shared.clear()
     }
+
+    @Test("上传途中本地 RideRecord 被删除时，回调安全中止写回且不崩溃")
+    @MainActor
+    func uploadSkipsWritebackWhenRideDeletedInFlight() async throws {
+        let context = try makeInMemoryModelContext()
+        let trackStore = InMemorySyncTrackStore()
+        let service = makeMockedService(trackStore: trackStore)
+
+        let rideID = UUID()
+        let start = Date(timeIntervalSince1970: 1_700_050_000)
+        let points = makeSampleTrackPoints(start: start)
+        let relPath = try await trackStore.saveTrackPoints(points, for: rideID)
+
+        let record = RideRecord(
+            id: rideID,
+            title: "将被删除的骑行",
+            startDate: start,
+            endDate: start.addingTimeInterval(600),
+            totalDistance: 4_500,
+            movingTime: 580,
+            elapsedTime: 600,
+            totalElevationGain: 40,
+            totalElevationLoss: 38,
+            averageMovingSpeed: 7.75,
+            maxSpeed: 10.5,
+            averagePower: 180,
+            maxPower: 290,
+            activeCalories: 150,
+            heartRateZoneSeconds: HeartRateZone.zeroRawDistribution,
+            trackFileRelativePath: relPath,
+            trackPointCount: points.count,
+            syncStatus: .pendingUpload,
+            updatedAt: start.addingTimeInterval(600)
+        )
+        context.insert(record)
+        try context.save()
+
+        MockHTTPStubStore.shared.reset { request, _ in
+            Thread.sleep(forTimeInterval: 0.12)
+            let responseJSON = #"{"serverId":"\#(rideID.uuidString)","syncedAt":"2026-11-30T12:00:00Z"}"#
+            return (
+                Self.makeHTTPResponse(url: request.url!, statusCode: 200),
+                Data(responseJSON.utf8)
+            )
+        }
+
+        let deleteTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(30))
+            context.delete(record)
+            try? context.save()
+        }
+
+        let result = await service.upload(ride: record, trackPoints: points, settings: baseSettings)
+        await deleteTask.value
+        #expect(result == false)
+        #expect(try context.fetch(FetchDescriptor<RideRecord>()).isEmpty)
+
+        MockHTTPStubStore.shared.clear()
+    }
 }

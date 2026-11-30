@@ -239,7 +239,8 @@ struct RideAnalysisChartView: View {
     // MARK: - 卡片 2：速度（统一圆角卡片 + 实心平滑面积图 + 左标右值行）
 
     private var speedSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let showsSpeedChart = isLoading || analytics.chartPoints(for: .speed).count >= 2
+        return VStack(alignment: .leading, spacing: 10) {
             RideDetailSectionHeader("速度")
 
             RideDetailCard {
@@ -279,7 +280,7 @@ struct RideAnalysisChartView: View {
                             value: RideMetricsFormatter.detailDuration(ride.elapsedTime)
                         )
                     }
-                    .padding(.top, 18)
+                    .padding(.top, showsSpeedChart ? 18 : 0)
                 }
             }
         }
@@ -288,7 +289,8 @@ struct RideAnalysisChartView: View {
     // MARK: - 卡片 3：功率（统一圆角卡片 + 实心平滑面积图 + 左标右值行）
 
     private var powerSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let showsPowerChart = isLoading || (analytics.hasPowerData && analytics.chartPoints(for: .power).count >= 2)
+        return VStack(alignment: .leading, spacing: 10) {
             RideDetailSectionHeader("功率")
 
             RideDetailCard {
@@ -330,7 +332,7 @@ struct RideAnalysisChartView: View {
                                 metricSummaryRow(label: row.0, value: row.1)
                             }
                         }
-                        .padding(.top, 18)
+                        .padding(.top, showsPowerChart ? 18 : 0)
                     }
                 }
             }
@@ -390,7 +392,8 @@ struct RideAnalysisChartView: View {
     // MARK: - 卡片 4：海拔（统一圆角卡片 + 实心暖灰面积图 + 爬升/最高/最低海拔）
 
     private var elevationSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let showsElevationChart = isLoading || analytics.chartPoints(for: .altitude).count >= 2
+        return VStack(alignment: .leading, spacing: 10) {
             RideDetailSectionHeader("海拔")
 
             RideDetailCard {
@@ -430,7 +433,7 @@ struct RideAnalysisChartView: View {
                             metricSummaryRow(label: row.0, value: row.1)
                         }
                     }
-                    .padding(.top, 18)
+                    .padding(.top, showsElevationChart ? 18 : 0)
                 }
             }
         }
@@ -813,7 +816,7 @@ private struct StravaSolidAreaChart: View {
                 AxisValueLabel {
                     if let num = value.as(Double.self) {
                         if abs(num - domain.lowerBound) < 1e-4 {
-                            Text(metric.unit)
+                            Text(yAxisUnitLabel)
                                 .font(.system(size: 11, weight: .regular))
                                 .foregroundStyle(.secondary)
                         } else if abs(num - domain.upperBound) >= 1e-4 {
@@ -868,6 +871,10 @@ private struct StravaSolidAreaChart: View {
             .padding(.vertical, 5)
             .background(VeloPalette.primaryText, in: Capsule())
             .shadow(color: Color.black.opacity(0.16), radius: 6, x: 0, y: 2)
+    }
+
+    private var yAxisUnitLabel: String {
+        metric == .heartRate ? "次/分" : metric.unit
     }
 
     private func formatScrubValue(for point: TrackPoint) -> String {

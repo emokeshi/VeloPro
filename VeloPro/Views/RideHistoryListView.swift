@@ -33,8 +33,10 @@ private final class RideHistoryDerivedCache {
     private var cachedRhythmSummary: RideRhythmSummary?
     private var cachedMonthSections: [RideMonthSection] = []
 
-    /// 非观察型已尝试逆地理编码集合，避免每行 `.task` 插入时触发整页 `List` 重绘。
+    /// 非观察型已解析/无效坐标集合，避免每行 `.task` 插入时触发整页 `List` 重绘；离线或失败仅记短冷却，允许回网后重试。
     var attemptedLocationRideIDs: Set<UUID> = []
+    var inFlightLocationRideIDs: Set<UUID> = []
+    var locationRetryCooldownUntil: [UUID: Date] = [:]
 
     func derivedData(for rides: [RideRecord]) -> (rhythmSummary: RideRhythmSummary, monthSections: [RideMonthSection]) {
         let calendar = Calendar.current
@@ -499,13 +501,23 @@ struct RideHistoryListView: View {
         guard ride.trackPointCount > 0 else { return }
 
         let rideID = ride.id
-        guard !derivedCache.attemptedLocationRideIDs.contains(rideID) else { return }
+        let now = Date()
+        guard !derivedCache.attemptedLocationRideIDs.contains(rideID),
+              !derivedCache.inFlightLocationRideIDs.contains(rideID),
+              (derivedCache.locationRetryCooldownUntil[rideID] ?? .distantPast) <= now else {
+            return
+        }
 
         // 快速滑动列表时让出 180ms 窗口，滚出屏幕的单元格自动取消，避免同步触发大轨迹 JSON 解码峰值
         try? await Task.sleep(for: .milliseconds(180))
         guard !Task.isCancelled else { return }
-        guard !derivedCache.attemptedLocationRideIDs.contains(rideID) else { return }
-        derivedCache.attemptedLocationRideIDs.insert(rideID)
+        guard !derivedCache.attemptedLocationRideIDs.contains(rideID),
+              !derivedCache.inFlightLocationRideIDs.contains(rideID),
+              (derivedCache.locationRetryCooldownUntil[rideID] ?? .distantPast) <= Date() else {
+            return
+        }
+        derivedCache.inFlightLocationRideIDs.insert(rideID)
+        defer { derivedCache.inFlightLocationRideIDs.remove(rideID) }
 
         let relativePath = ride.trackFileRelativePath
         let store = trackStore
@@ -517,18 +529,32 @@ struct RideHistoryListView: View {
             return (first.latitude, first.longitude)
         }.value
 
-        guard !Task.isCancelled, let (lat, lon) = origin else { return }
+        guard !Task.isCancelled else { return }
+        guard let (lat, lon) = origin else {
+            derivedCache.locationRetryCooldownUntil[rideID] = Date().addingTimeInterval(30)
+            return
+        }
+        guard RideLocationResolver.isValidCoordinate(latitude: lat, longitude: lon) else {
+            derivedCache.attemptedLocationRideIDs.insert(rideID)
+            return
+        }
 
         let resolved = await locationResolver.resolveLocationName(
             latitude: lat,
             longitude: lon
         )
-        guard !Task.isCancelled,
-              let cleaned = resolved?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard !Task.isCancelled else { return }
+        guard let cleaned = resolved?.trimmingCharacters(in: .whitespacesAndNewlines),
               !cleaned.isEmpty else {
+            // 离线或逆地理编码临时失败时仅设 30s 短冷却，回网或刷新后自动重试
+            derivedCache.locationRetryCooldownUntil[rideID] = Date().addingTimeInterval(30)
             return
         }
 
+        derivedCache.attemptedLocationRideIDs.insert(rideID)
+        derivedCache.locationRetryCooldownUntil.removeValue(forKey: rideID)
+
+        guard !ride.isDeleted, ride.modelContext != nil else { return }
         if (ride.locationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty {
             ride.locationName = cleaned
             try? modelContext.save()
@@ -538,6 +564,7 @@ struct RideHistoryListView: View {
     // MARK: - 下拉双向同步与联动删除
 
     private func performPullToRefreshSync() async {
+        derivedCache.locationRetryCooldownUntil.removeAll()
         let settings = settingsStore.settings
         _ = await HealthKitRideImportService.shared.importNewRidesIfAuthorized(
             modelContext: modelContext,
@@ -569,7 +596,7 @@ struct RideHistoryListView: View {
                 await service.prefetchRecentReports(for: recentRides, settings: settings)
             }
         } catch RideSyncError.unauthorized {
-            syncBannerMessage = "同步失败：鉴权异常"
+            syncBannerMessage = "同步失败：同步凭据无效"
         } catch {
             syncBannerMessage = "同步失败：网络未连接"
         }

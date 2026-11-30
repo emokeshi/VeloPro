@@ -157,6 +157,7 @@ struct SettingsView: View {
     @State private var syncTransientStatus: String?
     @State private var syncTransientIsHighlighted = true
     @State private var cloudSyncSheetStatusMessage: String?
+    @State private var cloudSyncSheetStatusTone: CloudSyncSheetStatusTone?
     @State private var currentSyncUserID = ""
     @State private var hasCopiedSyncUserID = false
     @State private var isSwitchUserIDAlertPresented = false
@@ -285,7 +286,7 @@ struct SettingsView: View {
         let isEnabled = settingsStore.settings.isScreenLockEnabled
         return SettingsGridTile(
             title: "屏幕锁定",
-            statusText: isEnabled ? "防误触: 开" : "正常",
+            statusText: isEnabled ? "已开启" : "关闭",
             isStatusHighlighted: isEnabled,
             action: {
                 triggerLightHaptic()
@@ -323,7 +324,7 @@ struct SettingsView: View {
         let isEnabled = settingsStore.settings.isAutoPauseEnabled
         return SettingsGridTile(
             title: "自动暂停",
-            statusText: isEnabled ? "打开: 骑行" : "关闭",
+            statusText: isEnabled ? "已开启" : "关闭",
             isStatusHighlighted: isEnabled,
             action: {
                 triggerLightHaptic()
@@ -504,6 +505,7 @@ struct SettingsView: View {
             action: {
                 triggerLightHaptic()
                 cloudSyncSheetStatusMessage = nil
+                cloudSyncSheetStatusTone = nil
                 hasCopiedSyncUserID = false
                 currentSyncUserID = identityStore.currentUserID()
                 isCloudSyncSheetPresented = true
@@ -523,6 +525,28 @@ struct SettingsView: View {
 
     // MARK: - 6.1 云端同步二级操作面板
 
+    private enum CloudSyncSheetStatusTone {
+        case highlighted
+        case secondary
+        case error
+    }
+
+    private var activeCloudSyncSheetStatusColor: Color {
+        if let tone = cloudSyncSheetStatusTone, cloudSyncSheetStatusMessage != nil {
+            switch tone {
+            case .highlighted:
+                return VeloPalette.cyclingOrange
+            case .secondary:
+                return VeloPalette.secondaryText
+            case .error:
+                return VeloPalette.destructiveRed
+            }
+        }
+        return cloudSyncStatus.highlighted
+            ? VeloPalette.cyclingOrange
+            : VeloPalette.secondaryText
+    }
+
     private var cloudSyncActionSheet: some View {
         let activeStatusText = cloudSyncSheetStatusMessage ?? cloudSyncStatus.text
         let isBusy = isSyncingNow || isReimportingHealthKit || isClearingRemoteData
@@ -541,11 +565,7 @@ struct SettingsView: View {
                     .fontWidth(.condensed)
                     .tracking(0.4)
                     .monospacedDigit()
-                    .foregroundStyle(
-                        cloudSyncStatus.highlighted
-                            ? VeloPalette.cyclingOrange
-                            : VeloPalette.secondaryText
-                    )
+                    .foregroundStyle(activeCloudSyncSheetStatusColor)
             }
             .padding(.horizontal, 4)
 
@@ -780,6 +800,7 @@ struct SettingsView: View {
         triggerLightHaptic()
         isSyncingNow = true
         syncTransientStatus = nil
+        cloudSyncSheetStatusTone = .highlighted
         cloudSyncSheetStatusMessage = "同步中"
 
         let currentSettings = settingsStore.settings
@@ -806,15 +827,18 @@ struct SettingsView: View {
                 if summary.failedCount > 0 {
                     syncTransientIsHighlighted = true
                     syncTransientStatus = "待同步 \(summary.failedCount) 条"
+                    cloudSyncSheetStatusTone = .highlighted
                     cloudSyncSheetStatusMessage = "待同步 \(summary.failedCount) 条"
                 } else {
                     syncTransientIsHighlighted = true
                     syncTransientStatus = "已同步"
+                    cloudSyncSheetStatusTone = .highlighted
                     cloudSyncSheetStatusMessage = "已同步"
                 }
             } catch {
                 syncTransientIsHighlighted = false
                 syncTransientStatus = "同步失败"
+                cloudSyncSheetStatusTone = .error
                 cloudSyncSheetStatusMessage = "同步失败"
             }
             isSyncingNow = false
@@ -825,6 +849,7 @@ struct SettingsView: View {
         guard !isSyncingNow, !isReimportingHealthKit else { return }
         triggerLightHaptic()
         isReimportingHealthKit = true
+        cloudSyncSheetStatusTone = .highlighted
         cloudSyncSheetStatusMessage = "扫描中"
 
         let currentSettings = settingsStore.settings
@@ -849,8 +874,10 @@ struct SettingsView: View {
             if importedCount > 0 {
                 syncTransientIsHighlighted = true
                 syncTransientStatus = currentSettings.hasConfiguredServer ? "已导入 \(importedCount) 条" : "待同步 \(importedCount) 条"
+                cloudSyncSheetStatusTone = .highlighted
                 cloudSyncSheetStatusMessage = "已导入 \(importedCount) 条"
             } else {
+                cloudSyncSheetStatusTone = .highlighted
                 cloudSyncSheetStatusMessage = pendingUploadCount > 0 ? "待同步 \(pendingUploadCount) 条" : "已同步"
             }
             isReimportingHealthKit = false
@@ -871,6 +898,7 @@ struct SettingsView: View {
         let previousUserID = identityStore.currentUserID()
         guard let normalized = RideUserIdentityStore.normalizedValidUserID(from: switchUserIDInput) else {
             syncTransientIsHighlighted = false
+            cloudSyncSheetStatusTone = .error
             cloudSyncSheetStatusMessage = "ID 格式无效"
             return
         }
@@ -878,6 +906,7 @@ struct SettingsView: View {
             Task {
                 await RideAnalysisService.shared.cleanupLegacyFlatCache()
             }
+            cloudSyncSheetStatusTone = .secondary
             cloudSyncSheetStatusMessage = "当前已使用该 ID"
             return
         }
@@ -891,12 +920,14 @@ struct SettingsView: View {
         pendingSwitchUserID = ""
         guard let normalizedTarget = RideUserIdentityStore.normalizedValidUserID(from: targetUserID) else {
             syncTransientIsHighlighted = false
+            cloudSyncSheetStatusTone = .error
             cloudSyncSheetStatusMessage = "ID 格式无效"
             return
         }
 
         isSyncingNow = true
         syncTransientStatus = nil
+        cloudSyncSheetStatusTone = .highlighted
         cloudSyncSheetStatusMessage = "切换同步中"
 
         let activeIdentityStore = identityStore
@@ -915,11 +946,13 @@ struct SettingsView: View {
                 currentSyncUserID = result.newUserID
                 syncTransientIsHighlighted = true
                 syncTransientStatus = result.didSyncRemotely ? "已切换并同步" : "已切换 ID"
+                cloudSyncSheetStatusTone = .highlighted
                 cloudSyncSheetStatusMessage = result.didSyncRemotely ? "已切换并同步" : "已切换 ID"
             } catch {
                 currentSyncUserID = activeIdentityStore.currentUserID()
                 syncTransientIsHighlighted = false
                 syncTransientStatus = "已切换，拉取失败"
+                cloudSyncSheetStatusTone = .error
                 cloudSyncSheetStatusMessage = "已切换，拉取失败"
             }
         }
@@ -928,6 +961,7 @@ struct SettingsView: View {
     private func performClearRemoteUserData() {
         guard !isSyncingNow, !isReimportingHealthKit, !isClearingRemoteData else { return }
         isClearingRemoteData = true
+        cloudSyncSheetStatusTone = .highlighted
         cloudSyncSheetStatusMessage = "清空中"
 
         let currentSettings = settingsStore.settings
@@ -942,10 +976,12 @@ struct SettingsView: View {
                 )
                 syncTransientIsHighlighted = true
                 syncTransientStatus = "云端已清空"
+                cloudSyncSheetStatusTone = .highlighted
                 cloudSyncSheetStatusMessage = "云端已清空"
             } catch {
                 syncTransientIsHighlighted = false
                 syncTransientStatus = "清空失败"
+                cloudSyncSheetStatusTone = .error
                 cloudSyncSheetStatusMessage = "清空失败"
             }
             isClearingRemoteData = false
@@ -1389,7 +1425,7 @@ private struct BodyAndBikeSettingsView: View {
                     }
                     .veloCardChrome(cornerRadius: 20)
 
-                    sectionFooter("自动结合健康档案与骑行实测稳态心率校准区间基准，手动调整后将保持锁定直至恢复自动校准。")
+                    sectionFooter("按健康档案与实测心率自动校准，手动调整后将保持锁定直至恢复自动校准。")
                 }
             }
             .padding(.horizontal, 20)

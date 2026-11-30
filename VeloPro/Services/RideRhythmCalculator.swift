@@ -34,9 +34,9 @@ nonisolated struct RideRhythmDayBucket: Identifiable, Equatable, Sendable {
         distanceMeters / 1000.0
     }
 
-    /// 当日存在有效骑行里程时为 `true`（渲染骑行橙竖条，否则渲染静谧淡灰圆点）。
+    /// 当日存在有效骑行里程（>= 50 m）时为 `true`（渲染骑行橙竖条，否则渲染静谧淡灰圆点）。
     var hasActivity: Bool {
-        distanceMeters > 0
+        distanceMeters >= RideRhythmCalculator.minimumValidDistanceMeters
     }
 
     /// 当日有骑行且属于今天时启用满饱和高亮标识。
@@ -82,8 +82,10 @@ nonisolated struct RideRhythmSummary: Equatable, Sendable {
 /// 近 14 天骑行节奏微条纯逻辑计算器（按自然日向前连续回溯 14 天，含今天共 14 桶）。
 nonisolated enum RideRhythmCalculator: Sendable {
     static let windowDayCount = RideRhythmSummary.windowDayCount
+    /// 过滤极短误触/GPS 抖动记录（与云端同步最小有效里程门槛一致）。
+    static let minimumValidDistanceMeters = 50.0
 
-    /// 基于轻量化样本计算近 14 天节奏桶与全量统计（跨月/跨年安全，支持同一天多趟累加）。
+    /// 基于轻量化样本计算近 14 天节奏桶与全量统计（跨月/跨年安全，支持同一天多趟累加，自动过滤 `< 50 m` 误触记录）。
     static func summarize(
         samples: [RideRhythmSample],
         referenceDate: Date = Date(),
@@ -100,11 +102,17 @@ nonisolated enum RideRhythmCalculator: Sendable {
         var bucketCounts = Array(repeating: 0, count: windowDayCount)
 
         var allTimeDistanceMeters = 0.0
+        var allTimeRideCount = 0
         var recent14DayRideCount = 0
 
         for sample in samples {
             let safeDistance = sample.distanceMeters.isFinite ? max(0.0, sample.distanceMeters) : 0.0
+            guard safeDistance >= Self.minimumValidDistanceMeters else {
+                continue
+            }
+
             allTimeDistanceMeters += safeDistance
+            allTimeRideCount += 1
 
             let sampleDayStart = calendar.startOfDay(for: sample.startDate)
             guard let offset = calendar.dateComponents([.day], from: windowStart, to: sampleDayStart).day,
@@ -120,7 +128,7 @@ nonisolated enum RideRhythmCalculator: Sendable {
 
         let peakDayDistanceMeters = bucketDistances.max() ?? 0.0
         let recent14DayDistanceMeters = bucketDistances.reduce(0.0, +)
-        let recent14DayActiveDays = bucketDistances.filter { $0 > 0 }.count
+        let recent14DayActiveDays = bucketDistances.filter { $0 >= Self.minimumValidDistanceMeters }.count
 
         var days: [RideRhythmDayBucket] = []
         days.reserveCapacity(windowDayCount)
@@ -128,7 +136,7 @@ nonisolated enum RideRhythmCalculator: Sendable {
         for index in 0..<windowDayCount {
             let dayStart = calendar.date(byAdding: .day, value: index, to: windowStart) ?? windowStart
             let distance = bucketDistances[index]
-            let ratio: Double = if distance > 0, peakDayDistanceMeters > 0 {
+            let ratio: Double = if distance >= Self.minimumValidDistanceMeters, peakDayDistanceMeters > 0 {
                 min(1.0, max(0.0, distance / peakDayDistanceMeters))
             } else {
                 0.0
@@ -153,7 +161,7 @@ nonisolated enum RideRhythmCalculator: Sendable {
             recent14DayRideCount: recent14DayRideCount,
             peakDayDistanceMeters: peakDayDistanceMeters,
             allTimeDistanceMeters: allTimeDistanceMeters,
-            allTimeRideCount: samples.count
+            allTimeRideCount: allTimeRideCount
         )
     }
 

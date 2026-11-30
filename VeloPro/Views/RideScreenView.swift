@@ -861,7 +861,7 @@ private struct HeartRateQuickStatusRowView: View {
             }
             return ("已连接", VeloPalette.destructiveRed, VeloPalette.statusGreen)
         case .stale:
-            return ("信号断流", VeloPalette.statusAmber, VeloPalette.statusAmber)
+            return ("心率中断", VeloPalette.statusAmber, VeloPalette.statusAmber)
         case .noSignal:
             return ("未连接", .secondary, .secondary)
         }

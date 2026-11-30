@@ -323,7 +323,7 @@ struct HeartRateMetricsProcessorTests {
         let appleRefSettings = RideSettings(maxHeartRate: 195, restingHeartRate: 72)
         #expect(HeartRateZone.z1.appleFitnessTitle == "区间 1")
         #expect(HeartRateZone.z5.appleFitnessTitle == "区间 5")
-        #expect(HeartRateZone.z1.bpmRangeText(for: appleRefSettings) == "<145 次/分")
+        #expect(HeartRateZone.z1.bpmRangeText(for: appleRefSettings) == "<146 次/分")
         #expect(HeartRateZone.z2.bpmRangeText(for: appleRefSettings) == "146–157 次/分")
         #expect(HeartRateZone.z3.bpmRangeText(for: appleRefSettings) == "158–169 次/分")
         #expect(HeartRateZone.z4.bpmRangeText(for: appleRefSettings) == "170–182 次/分")
@@ -332,7 +332,7 @@ struct HeartRateMetricsProcessorTests {
         // 默认配置 maxHR = 190, restingHR = 60 -> HRR = 130:
         // 60%: 138, 70%: 151, 80%: 164, 90%: 177
         let defaultSettings = RideSettings(maxHeartRate: 190, restingHeartRate: 60)
-        #expect(HeartRateZone.z1.bpmRangeText(for: defaultSettings) == "<137 次/分")
+        #expect(HeartRateZone.z1.bpmRangeText(for: defaultSettings) == "<138 次/分")
         #expect(HeartRateZone.z2.bpmRangeText(for: defaultSettings) == "138–150 次/分")
         #expect(HeartRateZone.z3.bpmRangeText(for: defaultSettings) == "151–163 次/分")
         #expect(HeartRateZone.z4.bpmRangeText(for: defaultSettings) == "164–176 次/分")

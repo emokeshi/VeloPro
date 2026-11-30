@@ -1291,11 +1291,16 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
 
         if !sanitizedLocations.isEmpty,
            currentAuthorizationStatus(for: HKSeriesType.workoutRoute()) == .sharingAuthorized {
-            try await attachRoute(
-                locations: sanitizedLocations,
-                to: workout,
-                in: store
-            )
+            do {
+                try await attachRoute(
+                    locations: sanitizedLocations,
+                    to: workout,
+                    in: store
+                )
+            } catch {
+                // Workout 本体已写入健康库，路线附加失败仅记日志并保住 workout.uuid，避免外部导入重复
+                Self.logger.warning("Failed to attach route to HealthKit workout: \(error.localizedDescription, privacy: .public)")
+            }
         }
 
         schedulePostRideOrphanCleanup()

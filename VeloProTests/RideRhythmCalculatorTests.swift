@@ -229,11 +229,70 @@ struct RideRhythmCalculatorTests {
         ))
         #expect(summary.days[0].distanceMeters == 12_500)
         #expect(summary.days[13].distanceMeters == 0)
-        #expect(summary.days[13].rideCount == 2)
+        #expect(summary.days[13].rideCount == 0)
         #expect(!summary.days[13].hasActivity)
         #expect(!summary.days[13].isTodayHighlighted)
         #expect(!summary.hasRideToday)
         #expect(summary.recent14DayActiveDays == 1)
+        #expect(summary.allTimeRideCount == 1)
         #expect(abs(summary.allTimeDistanceKm - 12.5) < 1e-6)
+    }
+
+    @Test("小于 50 米的误触与 GPS 抖动记录被过滤，不会归一化为满高橙柱")
+    func shortAccidentalRidesUnderFiftyMetersAreFilteredOut() {
+        let calendar = Self.makeCalendar()
+        let reference = Self.makeDate(year: 2026, month: 11, day: 30, hour: 18, minute: 0, calendar: calendar)
+
+        let jitterOnlySamples: [RideRhythmSample] = [
+            RideRhythmSample(
+                startDate: Self.makeDate(year: 2026, month: 11, day: 28, hour: 8, minute: 0, calendar: calendar),
+                distanceMeters: 49.9
+            ),
+            RideRhythmSample(
+                startDate: reference,
+                distanceMeters: 3.0
+            ),
+        ]
+
+        let jitterSummary = RideRhythmCalculator.summarize(
+            samples: jitterOnlySamples,
+            referenceDate: reference,
+            calendar: calendar
+        )
+        #expect(jitterSummary.recent14DayActiveDays == 0)
+        #expect(jitterSummary.recent14DayRideCount == 0)
+        #expect(jitterSummary.peakDayDistanceMeters == 0)
+        #expect(jitterSummary.allTimeRideCount == 0)
+        #expect(!jitterSummary.hasRideToday)
+        #expect(!jitterSummary.days[11].hasActivity)
+        #expect(!jitterSummary.days[13].hasActivity)
+        #expect(jitterSummary.days[13].barHeight() == 0)
+
+        let exactBoundaryBucket = RideRhythmDayBucket(
+            dayIndex: 13,
+            dayStart: calendar.startOfDay(for: reference),
+            distanceMeters: 49.0,
+            rideCount: 1,
+            isToday: true,
+            normalizedHeightRatio: 1.0
+        )
+        #expect(!exactBoundaryBucket.hasActivity)
+        #expect(exactBoundaryBucket.barHeight() == 0)
+
+        let validSamples = jitterOnlySamples + [
+            RideRhythmSample(
+                startDate: reference,
+                distanceMeters: 50.0
+            )
+        ]
+        let validSummary = RideRhythmCalculator.summarize(
+            samples: validSamples,
+            referenceDate: reference,
+            calendar: calendar
+        )
+        #expect(validSummary.recent14DayActiveDays == 1)
+        #expect(validSummary.allTimeRideCount == 1)
+        #expect(validSummary.days[13].hasActivity)
+        #expect(validSummary.days[13].distanceMeters == 50.0)
     }
 }

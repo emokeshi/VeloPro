@@ -142,12 +142,12 @@ nonisolated enum HeartRateZone: String, Codable, CaseIterable, Sendable, Identif
     }
 
     /// 基于给定 `RideSettings`（Karvonen 储备心率法）实时格式化精确心率范围文案，
-    /// 如 `<145 次/分`、`146–157 次/分`、`158–169 次/分`、`170–182 次/分`、`183+ 次/分`。
+    /// 如 `<146 次/分`、`146–157 次/分`、`158–169 次/分`、`170–182 次/分`、`183+ 次/分`。
     func bpmRangeText(for settings: RideSettings) -> String {
         let bounds = settings.heartRateZoneBoundaries()
         switch self {
         case .z1:
-            return "<\(max(1, bounds.z2Lower - 1)) 次/分"
+            return "<\(max(1, bounds.z2Lower)) 次/分"
         case .z2:
             return "\(bounds.z2Lower)–\(max(bounds.z2Lower, bounds.z3Lower - 1)) 次/分"
         case .z3:

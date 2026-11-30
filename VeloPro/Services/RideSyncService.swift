@@ -168,16 +168,25 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         guard settings.hasConfiguredServer else {
             return false
         }
+        guard !ride.isDeleted, ride.modelContext != nil else {
+            return false
+        }
 
         let payload = ride.makeUploadPayload(trackPoints: trackPoints)
         do {
             let receipt = try await uploadRide(payload, settings: settings)
+            guard !ride.isDeleted, ride.modelContext != nil else {
+                return false
+            }
             ride.syncStatus = .synced
             ride.serverId = receipt.serverId
             ride.syncedAt = receipt.syncedAt
             try? ride.modelContext?.save()
             return true
         } catch {
+            guard !ride.isDeleted, ride.modelContext != nil else {
+                return false
+            }
             ride.syncStatus = .failed
             try? ride.modelContext?.save()
             return false
@@ -264,9 +273,15 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         var failedCount = 0
 
         for ride in pendingRides {
+            guard !ride.isDeleted, ride.modelContext != nil else {
+                continue
+            }
             let points: [TrackPoint]
             do {
                 let loadedPoints = try await trackStore.loadTrackPoints(relativePath: ride.trackFileRelativePath)
+                guard !ride.isDeleted, ride.modelContext != nil else {
+                    continue
+                }
                 if ride.trackPointCount > 0, loadedPoints.isEmpty {
                     ride.syncStatus = .failed
                     failedCount += 1
@@ -274,6 +289,9 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 }
                 points = loadedPoints
             } catch {
+                guard !ride.isDeleted, ride.modelContext != nil else {
+                    continue
+                }
                 if ride.trackPointCount == 0 {
                     points = []
                 } else {
@@ -286,16 +304,23 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             let payload = ride.makeUploadPayload(trackPoints: points)
             do {
                 let receipt = try await uploadRide(payload, settings: settings)
+                guard !ride.isDeleted, ride.modelContext != nil else {
+                    continue
+                }
                 ride.syncStatus = .synced
                 ride.serverId = receipt.serverId
                 ride.syncedAt = receipt.syncedAt
                 uploadedCount += 1
             } catch RideSyncError.unauthorized {
-                ride.syncStatus = .failed
-                try? modelContext.save()
+                if !ride.isDeleted, ride.modelContext != nil {
+                    ride.syncStatus = .failed
+                    try? modelContext.save()
+                }
                 throw RideSyncError.unauthorized
             } catch {
-                ride.syncStatus = .failed
+                if !ride.isDeleted, ride.modelContext != nil {
+                    ride.syncStatus = .failed
+                }
                 failedCount += 1
             }
         }
@@ -492,9 +517,11 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
 
         let points = try makeDecoder().decode([TrackPoint].self, from: data)
         let savedPath = try await trackStore.saveTrackPoints(points, for: ride.id)
-        ride.trackFileRelativePath = savedPath
-        ride.trackPointCount = points.count
-        try? ride.modelContext?.save()
+        if !ride.isDeleted, ride.modelContext != nil {
+            ride.trackFileRelativePath = savedPath
+            ride.trackPointCount = points.count
+            try? ride.modelContext?.save()
+        }
         return points
     }
 

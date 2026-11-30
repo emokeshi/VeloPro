@@ -303,6 +303,15 @@ struct RideFinishSheetView: View {
         return RideMetricsFormatter.powerWatts(liveState.averagePower)
     }
 
+    private var validAverageCadence: Int? {
+        guard let avg = liveState.averageCadence,
+              avg > 0,
+              Double(avg) <= CadenceMetricsProcessor.maxValidRPM else {
+            return nil
+        }
+        return avg
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -566,6 +575,19 @@ struct RideFinishSheetView: View {
                     value: RideMetricsFormatter.speedKmh(liveState.maxSpeed),
                     unit: "km/h"
                 )
+            }
+
+            if let avgCadence = validAverageCadence {
+                HStack(alignment: .top, spacing: 20) {
+                    secondaryMetricBlock(
+                        label: "平均踏频",
+                        value: "\(avgCadence)",
+                        unit: "RPM"
+                    )
+
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: 1)
+                }
             }
         }
         .padding(.horizontal, 18)

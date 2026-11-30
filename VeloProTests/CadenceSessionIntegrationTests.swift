@@ -613,7 +613,7 @@ struct CadenceSessionIntegrationTests {
 
         let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
         #expect(modes.contains("location"))
-        #expect(modes.contains("processing"))
+        #expect(!modes.contains("processing"))
         #expect(modes.contains("bluetooth-central"))
     }
 
