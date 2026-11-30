@@ -870,7 +870,8 @@ struct RideCropView: View {
 
             let isTooShort = RideRecord.shouldExcludeFromCloudSync(
                 totalDistance: result.totalDistance,
-                movingTime: result.movingTime
+                movingTime: result.movingTime,
+                trackPointCount: result.trackPoints.count
             )
             ride.syncStatus = isTooShort ? .localOnly : .pendingUpload
 

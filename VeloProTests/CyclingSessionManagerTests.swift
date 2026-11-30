@@ -993,4 +993,254 @@ struct CyclingSessionManagerTests {
         )
         #expect(!CoreLocationTrackingService.isValidRawSample(invalidSample))
     }
+
+    @Test("长隧道丢星 180 秒：超过 5 秒自动衰减速度/坡度、停止追加重复入口点，出洞后不产生 5400 km/h 或 00:01 异常分段")
+    @MainActor
+    func longTunnelGpsBlackoutDecaysMetricsAvoidsDuplicateEntryPointsAndProducesValidSplits() async throws {
+        let startDate = Date(timeIntervalSince1970: 1_700_200_000)
+        let clock = MutableTestClock(startDate)
+
+        let locationMock = MockLocationService()
+        let altimeterMock = MockAltimeterService(isRelativeAltitudeAvailable: true)
+        let workoutMock = MockWorkoutService()
+        let voiceMock = MockVoiceService()
+        let trackStoreMock = MockTrackFileStore()
+
+        // 关闭自动暂停，验证纯 GPS 丢星 180 秒期间不会积分虚假爬坡功率/千卡，也不落重复入口点
+        let settings = RideSettings(
+            riderWeightKg: 70.0,
+            bikeWeightKg: 9.0,
+            bikeType: .road,
+            isAutoPauseEnabled: false,
+            enableAutoSync: false
+        )
+
+        let manager = CyclingSessionManager(
+            locationService: locationMock,
+            altimeterService: altimeterMock,
+            workoutService: workoutMock,
+            voiceService: voiceMock,
+            trackStore: trackStoreMock,
+            syncService: StubRideSyncService(),
+            nowProvider: { clock.currentDate },
+            autoStartTickLoop: false
+        )
+
+        await manager.startRide(settings: settings)
+        await locationMock.emit(northLocation(at: startDate, northMeters: 0, gpsAltitude: 20.0, dopplerSpeed: 8.0))
+        await altimeterMock.emit(AltimeterSample(timestamp: startDate, relativeAltitude: 0, pressureKPa: 101.2))
+        await yieldUntilStreamProcessed()
+
+        // 1. 洞前爬坡 10 秒：8 m/s 沿正北前进 80m，爬坡约 +6%（0.48 m/s 上升）
+        for second in 1...10 {
+            let t = clock.advance(by: 1.0)
+            await locationMock.emit(
+                northLocation(at: t, northMeters: Double(second) * 8.0, gpsAltitude: 20.0 + Double(second) * 0.48, dopplerSpeed: 8.0)
+            )
+            await altimeterMock.emit(
+                AltimeterSample(timestamp: t, relativeAltitude: Double(second) * 0.48, pressureKPa: 101.2)
+            )
+            await yieldUntilStreamProcessed()
+            manager.stepTick(at: t)
+        }
+        #expect(manager.liveState.currentSpeed > 7.0)
+        #expect(manager.liveState.currentGrade > 3.0)
+        #expect(manager.liveState.currentPower > 200.0)
+
+        // 2. 进入 180 秒长隧道（完全无 GPS 样本）：前 5 秒后应衰减归零且停止追加重复入口点
+        var caloriesAfterStaleEntered: Double = 0
+        var trackCountAfterStaleEntered: Int = 0
+        for tunnelSec in 1...180 {
+            let t = clock.advance(by: 1.0)
+            manager.stepTick(at: t)
+            if tunnelSec == 6 {
+                #expect(manager.liveState.currentSpeed == 0)
+                #expect(manager.liveState.currentGrade == 0)
+                #expect(manager.liveState.currentPower == 0)
+                caloriesAfterStaleEntered = manager.liveState.activeCalories
+                trackCountAfterStaleEntered = manager.liveState.trackPoints.count
+            }
+        }
+
+        // 丢星 6s~180s 期间绝不积分虚假爬坡千卡，且绝不追加同坐标入口重复轨迹点
+        #expect(abs(manager.liveState.activeCalories - caloriesAfterStaleEntered) < 1e-9)
+        #expect(manager.liveState.trackPoints.count == trackCountAfterStaleEntered)
+        #expect(manager.liveState.trackPoints.count <= 16)
+
+        // 3. 180 秒后出洞（前方 1440m，8 m/s 匀速继续骑行 30 秒至总距 > 1.7km）
+        for exitSec in 1...30 {
+            let t = clock.advance(by: 1.0)
+            let northDist = 80.0 + 1440.0 + Double(exitSec - 1) * 8.0
+            await locationMock.emit(
+                northLocation(at: t, northMeters: northDist, gpsAltitude: 25.0, dopplerSpeed: 8.0)
+            )
+            await yieldUntilStreamProcessed()
+            manager.stepTick(at: t)
+            if exitSec == 1 {
+                // 出洞首拍坡度重锚归零，且不产生虚假极速或爆表动能功率脉冲
+                #expect(manager.liveState.currentGrade == 0)
+                #expect(manager.liveState.currentPower < 400.0)
+                #expect(manager.liveState.maxSpeed < 12.0)
+            }
+        }
+
+        let splits = RideSplitCalculator.calculateSplits(from: manager.liveState.trackPoints)
+        #expect(!splits.isEmpty)
+        for split in splits {
+            let speedKmh = split.averageSpeed * 3.6
+            #expect(speedKmh >= 20.0 && speedKmh <= 40.0)
+            if !split.isPartial {
+                #expect(split.duration >= 90.0 && split.duration <= 160.0)
+            }
+        }
+    }
+
+    @Test("finishRide 轨迹写盘瞬态失败时保留已结算状态可幂等重试，不报错 sessionNotActive 且不重复写入 HealthKit")
+    @MainActor
+    func finishRideRetriesCleanlyAfterTransientTrackStoreFailure() async throws {
+        enum SimulatedDiskError: Error { case transientIO }
+
+        actor FlakyTrackStore: TrackFileStoreProtocol {
+            var remainingFailures: Int
+            private(set) var saveAttempts = 0
+            private(set) var savedTracks: [UUID: [TrackPoint]] = [:]
+
+            init(failCount: Int) {
+                self.remainingFailures = failCount
+            }
+
+            nonisolated func relativePath(for rideID: UUID) -> String {
+                "VeloPro/Tracks/\(rideID.uuidString).json"
+            }
+
+            nonisolated func resolveFileURL(relativePath: String) throws -> URL {
+                URL(filePath: "/tmp/\(relativePath)")
+            }
+
+            func saveTrackPoints(_ points: [TrackPoint], for rideID: UUID) async throws -> String {
+                saveAttempts += 1
+                if remainingFailures > 0 {
+                    remainingFailures -= 1
+                    throw SimulatedDiskError.transientIO
+                }
+                savedTracks[rideID] = points
+                return relativePath(for: rideID)
+            }
+
+            func loadTrackPoints(relativePath: String) async throws -> [TrackPoint] { [] }
+            func deleteTrackFile(relativePath: String) async throws {}
+        }
+
+        let startDate = Date(timeIntervalSince1970: 1_700_250_000)
+        let clock = MutableTestClock(startDate)
+        let locationMock = MockLocationService()
+        let workoutMock = MockWorkoutService()
+        let flakyStore = FlakyTrackStore(failCount: 1)
+
+        let manager = CyclingSessionManager(
+            locationService: locationMock,
+            altimeterService: MockAltimeterService(isRelativeAltitudeAvailable: false),
+            workoutService: workoutMock,
+            voiceService: MockVoiceService(),
+            trackStore: flakyStore,
+            syncService: StubRideSyncService(),
+            nowProvider: { clock.currentDate },
+            autoStartTickLoop: false
+        )
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        await manager.startRide(settings: settings)
+        await locationMock.emit(northLocation(at: startDate, northMeters: 0, dopplerSpeed: 8.0))
+        await yieldUntilStreamProcessed()
+
+        for sec in 1...10 {
+            let t = clock.advance(by: 1.0)
+            await locationMock.emit(northLocation(at: t, northMeters: Double(sec) * 8.0, dopplerSpeed: 8.0))
+            await yieldUntilStreamProcessed()
+            manager.stepTick(at: t)
+        }
+
+        let context = try makeInMemoryModelContext()
+
+        // 第一次保存模拟磁盘瞬态故障：必须抛错且不能提前置为 .finished
+        var didThrowFirstAttempt = false
+        do {
+            _ = try await manager.finishRide(modelContext: context, customTitle: "首次保存")
+        } catch {
+            didThrowFirstAttempt = true
+        }
+        #expect(didThrowFirstAttempt)
+        #expect(manager.liveState.state != .finished)
+        #expect(manager.hasPendingFinalizedRide == true)
+        #expect(await flakyStore.saveAttempts == 1)
+        #expect(await workoutMock.finishCount == 1)
+
+        // 第二次点击“保存活动”重试：成功落盘且绝不报 sessionNotActive，HealthKit 不重复提交
+        let record = try await manager.finishRide(modelContext: context, customTitle: "重试成功")
+        #expect(record.title == "重试成功")
+        #expect(manager.liveState.state == .finished)
+        #expect(manager.hasPendingFinalizedRide == false)
+        #expect(await flakyStore.saveAttempts == 2)
+        #expect(await workoutMock.finishCount == 1)
+        #expect((await flakyStore.savedTracks[record.id]?.count ?? 0) == record.trackPointCount)
+    }
+
+    @Test("极短误触记录丢弃 HealthKit 垃圾锻炼，且室内无 GPS 误开超 15 秒同样隔离不上传云端")
+    @MainActor
+    func tinyAndIndoorNoGpsAccidentalRidesDiscardHealthKitAndExcludeCloudSync() async throws {
+        // 1. 静态规则校验：室内无 GPS 误开 60 秒（0m, 0 trackPoints）必须排除云端同步
+        #expect(RideRecord.shouldExcludeFromCloudSync(totalDistance: 0, movingTime: 60, trackPointCount: 0))
+        #expect(RideRecord.shouldExcludeFromCloudSync(totalDistance: 30, movingTime: 120, trackPointCount: 0))
+        #expect(!RideRecord.shouldExcludeFromCloudSync(totalDistance: 30, movingTime: 60, trackPointCount: 60))
+        #expect(!RideRecord.shouldExcludeFromCloudSync(totalDistance: 120, movingTime: 10, trackPointCount: 10))
+
+        // 2. 极短误触（< 50m && < 15s）：调用 workoutService.discardWorkout()，不向 Apple 健康写垃圾锻炼
+        let startDate = Date(timeIntervalSince1970: 1_700_260_000)
+        let clock = MutableTestClock(startDate)
+        let workoutMock1 = MockWorkoutService()
+        let manager1 = CyclingSessionManager(
+            locationService: MockLocationService(),
+            altimeterService: MockAltimeterService(isRelativeAltitudeAvailable: false),
+            workoutService: workoutMock1,
+            voiceService: MockVoiceService(),
+            trackStore: MockTrackFileStore(),
+            syncService: StubRideSyncService(),
+            nowProvider: { clock.currentDate },
+            autoStartTickLoop: false
+        )
+        await manager1.startRide(settings: RideSettings(enableAutoSync: false))
+        for _ in 1...5 {
+            manager1.stepTick(at: clock.advance(by: 1.0))
+        }
+        let context1 = try makeInMemoryModelContext()
+        let tinyRecord = try await manager1.finishRide(modelContext: context1, customTitle: "误触5秒")
+        #expect(await workoutMock1.discardCount == 1)
+        #expect(await workoutMock1.finishCount == 0)
+        #expect(tinyRecord.healthKitWorkoutUUID == nil)
+        #expect(tinyRecord.syncStatus == .localOnly)
+
+        // 3. 室内无 GPS 误开 25 秒（0m, 0 trackPoints）：标记 .localOnly 隔离不污染云端
+        let clock2 = MutableTestClock(startDate.addingTimeInterval(600))
+        let manager2 = CyclingSessionManager(
+            locationService: MockLocationService(),
+            altimeterService: MockAltimeterService(isRelativeAltitudeAvailable: false),
+            workoutService: MockWorkoutService(),
+            voiceService: MockVoiceService(),
+            trackStore: MockTrackFileStore(),
+            syncService: StubRideSyncService(),
+            nowProvider: { clock2.currentDate },
+            autoStartTickLoop: false
+        )
+        await manager2.startRide(settings: RideSettings(isAutoPauseEnabled: false, enableAutoSync: false))
+        for _ in 1...25 {
+            manager2.stepTick(at: clock2.advance(by: 1.0))
+        }
+        let context2 = try makeInMemoryModelContext()
+        let indoorRecord = try await manager2.finishRide(modelContext: context2, customTitle: "室内无GPS")
+        #expect(indoorRecord.movingTime >= 25.0)
+        #expect(indoorRecord.totalDistance == 0)
+        #expect(indoorRecord.trackPointCount == 0)
+        #expect(indoorRecord.syncStatus == .localOnly)
+    }
 }

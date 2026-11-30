@@ -406,10 +406,17 @@ nonisolated protocol CadenceSensorServiceProtocol: Sendable {
     func stopScanning() async
     /// 首次配对或主动连接指定已绑定踏频传感器，建立实时踏频遥测流。
     func connect(to sensor: CadenceSensorBinding) async throws -> AsyncStream<CadenceTelemetrySample>
+    /// 使用显式会话令牌发起设置页验证连接，便于离页或取消时精准断开自身而不误杀骑行会话或新扫描。
+    func connect(
+        to sensor: CadenceSensorBinding,
+        sessionToken: UUID
+    ) async throws -> AsyncStream<CadenceTelemetrySample>
     /// 骑行开始时按已保存外设 UUID 静默回连并按需启动踏频遥测流。
     func startSessionMonitoring(for sensor: CadenceSensorBinding) async throws -> AsyncStream<CadenceTelemetrySample>
     /// 骑行结束或主动解绑时强制物理断开 BLE 连接，避免后台待机耗电。
     func disconnect() async
+    /// 仅断开匹配指定令牌的设置页验证会话（若当前已切入 `.rideSession` 或新扫描则完全静默不干扰）。
+    func disconnectSettingsVerification(sessionToken: UUID?) async
     /// 注册电量更新回调（从 Battery Service 0x180F / 0x2A19 读取 0–100 电量时触发）。
     func setBatteryLevelHandler(_ handler: (@Sendable (Int, Date) -> Void)?) async
     /// 主动读取一次当前已连接传感器的标准电池电量（未连接或不支持时返回 nil）。
@@ -418,6 +425,19 @@ nonisolated protocol CadenceSensorServiceProtocol: Sendable {
     func currentConnectionState() async -> CadenceSensorConnectionState
     /// 暂停恢复或断线重连后通知踏频引擎安全重置曲柄时间锚点（保留整场非零均值与峰值）。
     func resetCadenceAnchor() async
+}
+
+nonisolated extension CadenceSensorServiceProtocol {
+    func connect(
+        to sensor: CadenceSensorBinding,
+        sessionToken: UUID
+    ) async throws -> AsyncStream<CadenceTelemetrySample> {
+        try await connect(to: sensor)
+    }
+
+    func disconnectSettingsVerification(sessionToken: UUID?) async {
+        await disconnect()
+    }
 }
 
 /// 高精度定位服务协议（CoreLocation GPS + 北斗多星双频融合）。

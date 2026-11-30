@@ -541,7 +541,8 @@ nonisolated enum RideHeartRateBackfillProcessor: Sendable {
                     heartRate: matchedHR,
                     estimatedPower: point.estimatedPower,
                     grade: point.grade,
-                    distanceFromStart: point.distanceFromStart
+                    distanceFromStart: point.distanceFromStart,
+                    cadence: point.cadence
                 )
             )
         }

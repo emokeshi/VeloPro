@@ -296,14 +296,24 @@ nonisolated enum VeloProSchemaV2: VersionedSchema {
             HeartRateZoneCodec.normalize(heartRateZoneSeconds)[zone.rawValue] ?? 0
         }
 
-        /// 判定单次骑行是否属于无效短测试记录（距离 < 50 米且移动时间 < 15 秒），仅本地保存不自动上传云端。
+        /// 判定单次骑行是否属于无效短测试或室内无 GPS 误触记录：
+        /// - 距离 < 50 米且移动时间 < 15 秒；或
+        /// - 距离 < 50 米且轨迹点数为 0（如室内无 GPS 误开超 15 秒）。
+        /// 命中时仅本地保存，不自动上传云端。
         static func shouldExcludeFromCloudSync(
             totalDistance: Double,
-            movingTime: TimeInterval
+            movingTime: TimeInterval,
+            trackPointCount: Int? = nil
         ) -> Bool {
             let safeDistance = totalDistance.isFinite ? max(0, totalDistance) : 0
             let safeMovingTime = movingTime.isFinite ? max(0, movingTime) : 0
-            return safeDistance < 50.0 && safeMovingTime < 15.0
+            if safeDistance < 50.0 && safeMovingTime < 15.0 {
+                return true
+            }
+            if let trackPointCount, safeDistance < 50.0 && trackPointCount <= 0 {
+                return true
+            }
+            return false
         }
 
         /// 根据当前记录与轨迹点构建个人服务器上传载荷。

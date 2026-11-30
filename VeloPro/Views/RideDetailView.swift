@@ -518,7 +518,8 @@ struct RideDetailView: View {
         guard ride.syncStatus != .localOnly else { return false }
         return !RideRecord.shouldExcludeFromCloudSync(
             totalDistance: ride.totalDistance,
-            movingTime: ride.movingTime
+            movingTime: ride.movingTime,
+            trackPointCount: ride.trackPointCount
         )
     }
 

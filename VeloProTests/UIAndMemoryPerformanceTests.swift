@@ -292,6 +292,54 @@ struct UIAndMemoryPerformanceTests {
         #expect(store.cachedSnapshotIfAvailable(for: id3, updatedAt: now, isDarkMode: false) != nil)
     }
 
+    @Test("待命定位与指南针追踪器惰性初始化底层 CLLocationManager 且无强引用环可安全释放")
+    @MainActor
+    func standbyAndCompassTrackersInitializeLazilyAndDeallocateCleanly() {
+        weak var weakStandby: ForegroundStandbyLocationTracker?
+        weak var weakCompass: CompassHeadingTracker?
+
+        do {
+            let standby = ForegroundStandbyLocationTracker()
+            let compass = CompassHeadingTracker()
+            weakStandby = standby
+            weakCompass = compass
+
+            // 仅构造实例时不提前分配 CLLocationManager，杜绝父视图重绘同步新建丢弃定位器
+            #expect(standby.hasInitializedLocationManager == false)
+            #expect(compass.hasInitializedLocationManager == false)
+
+            standby.stop()
+            compass.stop()
+        }
+
+        #expect(weakStandby == nil)
+        #expect(weakCompass == nil)
+    }
+
+    @Test("RideRouteMapGeometry.clampedEdgePadding 严格将水平与垂直内边距之和夹逼在视口 75% 以内，杜绝小尺寸过渡帧负可视高度")
+    func routeMapEdgePaddingClampsWithinSeventyFivePercentOfBounds() {
+        // 1. 极小过渡帧（40x40），传入大底部 Sheet 遮挡（420pt）
+        let tinyPadding = RideRouteMapGeometry.clampedEdgePadding(
+            for: CGSize(width: 40, height: 40),
+            topInset: 96,
+            bottomInset: 420
+        )
+        #expect(tinyPadding.top + tinyPadding.bottom <= 40.0 * 0.75 + 1e-6)
+        #expect(tinyPadding.left + tinyPadding.right <= 40.0 * 0.75 + 1e-6)
+        #expect(tinyPadding.top >= 0 && tinyPadding.bottom >= 0)
+        #expect(tinyPadding.left >= 0 && tinyPadding.right >= 0)
+
+        // 2. 常规竖屏（390x844），顶部 90pt + 底部三段 Sheet 520pt：总垂直内边距不超 75%
+        let normalPadding = RideRouteMapGeometry.clampedEdgePadding(
+            for: CGSize(width: 390, height: 844),
+            topInset: 90,
+            bottomInset: 520
+        )
+        #expect(normalPadding.top + normalPadding.bottom <= 844.0 * 0.75 + 1e-6)
+        #expect(normalPadding.left + normalPadding.right <= 390.0 * 0.75 + 1e-6)
+        #expect(normalPadding.bottom > normalPadding.top)
+    }
+
     private static func makeTinyTestImage() -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0

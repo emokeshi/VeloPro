@@ -210,7 +210,8 @@ nonisolated struct HealthKitImportedRidePayload: Sendable, Equatable {
     func makeRideRecord(trackFileRelativePath: String) -> RideRecord {
         let isTooShort = RideRecord.shouldExcludeFromCloudSync(
             totalDistance: totalDistance,
-            movingTime: movingTime
+            movingTime: movingTime,
+            trackPointCount: trackPoints.count
         )
         return RideRecord(
             id: recordID,

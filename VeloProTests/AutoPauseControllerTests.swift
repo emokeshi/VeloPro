@@ -166,4 +166,88 @@ struct AutoPauseControllerTests {
             #expect(transition == .none)
         }
     }
+
+    @Test("踏频辅助逻辑：连续 >= 30 RPM 踩踏在隧道丢星期不被误锁 autoPaused，且可在 2 秒内唤醒 autoPaused，但不越权唤醒 manualPaused")
+    func cadenceAssistsTunnelKeepAliveAndAutoResumeWithoutOverridingManualPause() {
+        var controller = AutoPauseController(settings: .default)
+
+        // 1. 隧道 GPS 丢星（速度衰减至 0）但持续 85 RPM 踩踏 6 秒 -> 绝不误触发 autoPause
+        for second in 0...6 {
+            let transition = controller.evaluate(
+                currentState: .riding,
+                smoothedSpeed: 0.0,
+                coordinate: nil,
+                timestamp: date(at: TimeInterval(second)),
+                cadenceRPM: 85
+            )
+            #expect(transition == .none)
+        }
+
+        // 2. 停脚（0 RPM）+ 0 速 3 秒 -> 正常进入 autoPaused
+        var paused = false
+        for second in 7...11 {
+            let transition = controller.evaluate(
+                currentState: .riding,
+                smoothedSpeed: 0.0,
+                coordinate: coord(northMeters: 100),
+                timestamp: date(at: TimeInterval(second)),
+                cadenceRPM: 0
+            )
+            if case .autoPause = transition {
+                paused = true
+                break
+            }
+        }
+        #expect(paused)
+
+        // 3. 在 autoPaused 态下无 GPS 位移与速度，但连续 2 秒有效踩踏（>= 30 RPM）-> 触发 autoResume
+        #expect(
+            controller.evaluate(
+                currentState: .autoPaused,
+                smoothedSpeed: 0.0,
+                coordinate: nil,
+                timestamp: date(at: 12),
+                cadenceRPM: 25 // 低于 30 RPM 门槛，不计入唤醒
+            ) == .none
+        )
+        #expect(
+            controller.evaluate(
+                currentState: .autoPaused,
+                smoothedSpeed: 0.0,
+                coordinate: nil,
+                timestamp: date(at: 13),
+                cadenceRPM: 78
+            ) == .none
+        )
+        #expect(
+            controller.evaluate(
+                currentState: .autoPaused,
+                smoothedSpeed: 0.0,
+                coordinate: nil,
+                timestamp: date(at: 14),
+                cadenceRPM: 82
+            ) == .none
+        )
+        #expect(
+            controller.evaluate(
+                currentState: .autoPaused,
+                smoothedSpeed: 0.0,
+                coordinate: nil,
+                timestamp: date(at: 15),
+                cadenceRPM: 84
+            ) == .autoResume
+        )
+
+        // 4. 手动暂停优先级最高：即使持续 90 RPM 踩踏也绝不自动恢复
+        for second in 16...22 {
+            let transition = controller.evaluate(
+                currentState: .manualPaused,
+                smoothedSpeed: 0.0,
+                coordinate: nil,
+                timestamp: date(at: TimeInterval(second)),
+                cadenceRPM: 90
+            )
+            #expect(transition == .none)
+        }
+    }
 }

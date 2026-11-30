@@ -233,18 +233,24 @@ private nonisolated struct StoredRideCheckpointFile: Decodable {
 
 /// 并发安全的双文件 WAL 断点管理器：
 /// - `ActiveRideCheckpoint.json`：仅保存轻量元数据与累计器快照（~1–2 KB 原子覆盖写）
-/// - `ActiveRideTrack.jsonl`：每行一条 `TrackPoint` 的追加式 NDJSON/JSONL 日志（小数秒 `TrackDateCoding`）
-/// - 读取时兼容旧版内嵌 `trackPoints` 断点，并对崩溃导致的损坏尾行宽容跳过，确保前面有效轨迹 100% 恢复。
+/// - `ActiveRideTrack_<rideID>.jsonl`：按 `rideID` 物理隔离的追加式 NDJSON/JSONL 日志（小数秒 `TrackDateCoding`），向后兼容读取旧版 `ActiveRideTrack.jsonl`
+/// - 读取时兼容旧版内嵌 `trackPoints` 断点，按 `stored.trackPointCount` 对齐/截断，并对崩溃导致的损坏尾行宽容跳过，确保前面有效轨迹 100% 恢复。
 actor RideCheckpointStore: RideCheckpointStoreProtocol {
     static let shared = RideCheckpointStore()
     static let trackLogFileName = "ActiveRideTrack.jsonl"
+    static let trackLogFilePrefix = "ActiveRideTrack_"
+    static let trackLogFileExtension = ".jsonl"
 
     private let customFileURL: URL?
-    /// 当从旧版内嵌断点或含截断尾行的 JSONL 恢复后，记住完整干净轨迹点，以便下次增量追加前先无损重写干净 WAL。
+    /// 当从旧版内嵌断点、旧文件名或含截断/超额尾行的 JSONL 恢复后，记住完整干净轨迹点，以便下次增量追加前先无损重写干净 WAL。
     private var pendingTrackLogRecovery: (rideID: UUID, points: [TrackPoint])?
 
     init(fileURL: URL? = nil) {
         self.customFileURL = fileURL
+    }
+
+    static func trackLogFileName(for rideID: UUID) -> String {
+        "\(trackLogFilePrefix)\(rideID.uuidString)\(trackLogFileExtension)"
     }
 
     func resolveFileURL() throws -> URL {
@@ -262,11 +268,20 @@ actor RideCheckpointStore: RideCheckpointStoreProtocol {
             .appending(path: "ActiveRideCheckpoint.json", directoryHint: .notDirectory)
     }
 
+    /// 返回旧版固定 WAL 轨迹路径 `ActiveRideTrack.jsonl`（用于向后兼容读取与清扫）。
     func resolveTrackLogURL() throws -> URL {
         let metadataURL = try resolveFileURL()
         return metadataURL
             .deletingLastPathComponent()
             .appending(path: Self.trackLogFileName, directoryHint: .notDirectory)
+    }
+
+    /// 返回按 `rideID` 隔离的 WAL 轨迹路径 `ActiveRideTrack_<rideID>.jsonl`。
+    func resolveTrackLogURL(for rideID: UUID) throws -> URL {
+        let metadataURL = try resolveFileURL()
+        return metadataURL
+            .deletingLastPathComponent()
+            .appending(path: Self.trackLogFileName(for: rideID), directoryHint: .notDirectory)
     }
 
     func saveCheckpoint(_ checkpoint: RideCheckpoint) async throws {
@@ -283,7 +298,7 @@ actor RideCheckpointStore: RideCheckpointStoreProtocol {
         resetTrackLog: Bool
     ) async throws {
         let metadataURL = try resolveFileURL()
-        let trackLogURL = try resolveTrackLogURL()
+        let trackLogURL = try resolveTrackLogURL(for: metadata.rideID)
         let directoryURL = metadataURL.deletingLastPathComponent()
 
         try FileManager.default.createDirectory(
@@ -293,17 +308,17 @@ actor RideCheckpointStore: RideCheckpointStoreProtocol {
 
         let encoder = TrackDateCoding.makeEncoder()
 
-        // 1. 先落盘/追加 WAL 轨迹日志（WAL 先写数据再更新元数据，确保崩溃时不丢失已提交增量）
+        // 1. 先落盘/追加按 rideID 隔离的 WAL 轨迹日志（仅在磁盘写入成功后才清空 pendingTrackLogRecovery）
         if resetTrackLog {
-            pendingTrackLogRecovery = nil
             let fullLogData = try Self.encodeJSONLLines(newPoints, encoder: encoder)
             try fullLogData.write(to: trackLogURL, options: [.atomic])
-        } else if let recovery = pendingTrackLogRecovery, recovery.rideID == metadata.rideID {
             pendingTrackLogRecovery = nil
+        } else if let recovery = pendingTrackLogRecovery, recovery.rideID == metadata.rideID {
             var combined = recovery.points
             combined.append(contentsOf: newPoints)
             let repairedLogData = try Self.encodeJSONLLines(combined, encoder: encoder)
             try repairedLogData.write(to: trackLogURL, options: [.atomic])
+            pendingTrackLogRecovery = nil
         } else if !newPoints.isEmpty {
             let chunkData = try Self.encodeJSONLLines(newPoints, encoder: encoder)
             try Self.appendDataToFile(chunkData, at: trackLogURL)
@@ -312,6 +327,11 @@ actor RideCheckpointStore: RideCheckpointStoreProtocol {
         // 2. 原子更新约 1–2 KB 的轻量元数据快照（不内嵌全量轨迹点）
         let metadataData = try encoder.encode(metadata)
         try metadataData.write(to: metadataURL, options: [.atomic])
+
+        // 3. 若本次为新骑行/全量重建，清理其他 rideID 或旧格式遗留的 WAL 文件防止跨骑行残留
+        if resetTrackLog {
+            cleanupObsoleteTrackLogs(in: directoryURL, keepingFileName: trackLogURL.lastPathComponent)
+        }
     }
 
     func loadCheckpoint() async throws -> RideCheckpoint? {
@@ -325,19 +345,29 @@ actor RideCheckpointStore: RideCheckpointStoreProtocol {
         let decoder = TrackDateCoding.makeDecoder()
         let stored = try decoder.decode(StoredRideCheckpointFile.self, from: metadataData)
 
-        let trackLogURL = try resolveTrackLogURL()
-        let trackLogPath = trackLogURL.path(percentEncoded: false)
+        let scopedTrackLogURL = try resolveTrackLogURL(for: stored.rideID)
+        let scopedTrackLogPath = scopedTrackLogURL.path(percentEncoded: false)
+        let legacyTrackLogURL = try resolveTrackLogURL()
+        let legacyTrackLogPath = legacyTrackLogURL.path(percentEncoded: false)
 
         let resolvedPoints: [TrackPoint]
-        if FileManager.default.fileExists(atPath: trackLogPath) {
-            let logData = try Data(contentsOf: trackLogURL)
+        if FileManager.default.fileExists(atPath: scopedTrackLogPath) {
+            let logData = try Data(contentsOf: scopedTrackLogURL)
             let parsed = Self.decodeJSONLLines(from: logData, decoder: decoder)
-            resolvedPoints = parsed.points
-            if parsed.hadCorruptTail || !parsed.endsWithNewline {
-                pendingTrackLogRecovery = (rideID: stored.rideID, points: parsed.points)
+            let aligned = Self.alignParsedPoints(parsed.points, expectedCount: stored.trackPointCount)
+            resolvedPoints = aligned.points
+            if parsed.hadCorruptTail || !parsed.endsWithNewline || aligned.wasTruncated {
+                pendingTrackLogRecovery = (rideID: stored.rideID, points: aligned.points)
             } else {
                 pendingTrackLogRecovery = nil
             }
+        } else if FileManager.default.fileExists(atPath: legacyTrackLogPath) {
+            // 向后兼容旧版固定文件名 ActiveRideTrack.jsonl，并在下次追加前迁移至按 rideID 隔离的新 WAL
+            let logData = try Data(contentsOf: legacyTrackLogURL)
+            let parsed = Self.decodeJSONLLines(from: logData, decoder: decoder)
+            let aligned = Self.alignParsedPoints(parsed.points, expectedCount: stored.trackPointCount)
+            resolvedPoints = aligned.points
+            pendingTrackLogRecovery = (rideID: stored.rideID, points: aligned.points)
         } else if let legacyEmbedded = stored.trackPoints, !legacyEmbedded.isEmpty {
             // 向后兼容旧版内嵌全量 trackPoints 的单文件断点
             resolvedPoints = legacyEmbedded
@@ -355,16 +385,62 @@ actor RideCheckpointStore: RideCheckpointStoreProtocol {
         pendingTrackLogRecovery = nil
 
         let metadataURL = try resolveFileURL()
+        let directoryURL = metadataURL.deletingLastPathComponent()
         let metadataPath = metadataURL.path(percentEncoded: false)
         if FileManager.default.fileExists(atPath: metadataPath) {
             try FileManager.default.removeItem(at: metadataURL)
         }
 
-        let trackLogURL = try resolveTrackLogURL()
-        let trackLogPath = trackLogURL.path(percentEncoded: false)
-        if FileManager.default.fileExists(atPath: trackLogPath) {
-            try FileManager.default.removeItem(at: trackLogURL)
+        let legacyTrackLogURL = try resolveTrackLogURL()
+        let legacyTrackLogPath = legacyTrackLogURL.path(percentEncoded: false)
+        if FileManager.default.fileExists(atPath: legacyTrackLogPath) {
+            try FileManager.default.removeItem(at: legacyTrackLogURL)
         }
+
+        if let contents = try? FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: nil
+        ) {
+            for itemURL in contents {
+                let name = itemURL.lastPathComponent
+                if name.hasPrefix(Self.trackLogFilePrefix) && name.hasSuffix(Self.trackLogFileExtension) {
+                    try FileManager.default.removeItem(at: itemURL)
+                }
+            }
+        }
+    }
+
+    private func cleanupObsoleteTrackLogs(in directoryURL: URL, keepingFileName: String) {
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: nil
+        ) else {
+            return
+        }
+        for itemURL in contents {
+            let name = itemURL.lastPathComponent
+            guard name != keepingFileName else { continue }
+            let isLegacy = (name == Self.trackLogFileName)
+            let isScopedOtherRide = name.hasPrefix(Self.trackLogFilePrefix)
+                && name.hasSuffix(Self.trackLogFileExtension)
+            if isLegacy || isScopedOtherRide {
+                try? FileManager.default.removeItem(at: itemURL)
+            }
+        }
+    }
+
+    /// 按元数据记录的 `expectedCount` 对齐/截断 WAL 解析点，防止 WAL 已追加但元数据未落盘导致的未提交尾点撕裂。
+    private static func alignParsedPoints(
+        _ points: [TrackPoint],
+        expectedCount: Int?
+    ) -> (points: [TrackPoint], wasTruncated: Bool) {
+        guard let expectedCount, expectedCount >= 0 else {
+            return (points, false)
+        }
+        if points.count > expectedCount {
+            return (Array(points.prefix(expectedCount)), true)
+        }
+        return (points, false)
     }
 
     // MARK: - NDJSON / JSONL 编码、追加与崩溃尾行容错解析

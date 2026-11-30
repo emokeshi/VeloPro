@@ -58,6 +58,99 @@ nonisolated enum CadenceDiscoveryFilter: Sendable {
     }
 }
 
+/// BLE 踏频连接重连指数退避与状态竞态守卫纯逻辑（供 `CoreBluetoothCadenceDriver` 与单元测试共用）。
+nonisolated enum CadenceBLEConnectionGuard: Sendable {
+    /// 连续连接失败的指数退避阶梯（秒）：1s -> 2s -> 5s。
+    static let reconnectBackoffScheduleSeconds: [TimeInterval] = [1.0, 2.0, 5.0]
+
+    /// 连接作用域分类（区分设置页验证会话与活跃骑行会话，防止跨作用域误断连）。
+    enum SessionScope: Sendable, Equatable {
+        case none
+        case settingsVerification(token: UUID)
+        case rideSession(token: UUID)
+    }
+
+    /// 蓝牙核心状态变更对应的纯逻辑处置指令。
+    struct CentralStateAction: Sendable, Equatable {
+        let nextConnectionState: CadenceSensorConnectionState?
+        let shouldEmitTelemetry: Bool
+        let shouldFinishUserScan: Bool
+        let shouldCancelPendingReconnect: Bool
+    }
+
+    /// 严格校验 `didDisconnectPeripheral` / `didFailToConnect` 回调是否属于当前活跃外设，
+    /// 绝不让已切换掉的旧外设延迟回调误杀新连接。
+    static func shouldHandlePeripheralEvent(
+        peripheralUUID: UUID,
+        activePeripheralUUID: UUID?
+    ) -> Bool {
+        guard let activePeripheralUUID else { return false }
+        return peripheralUUID == activePeripheralUUID
+    }
+
+    /// 判断设置页清理/任务取消是否应当断开当前连接：
+    /// 仅当当前处于 `.settingsVerification` 且令牌匹配（或未指定令牌）时允许断开；
+    /// 若已切入 `.rideSession` 或 `.none`（例如已开始骑行或已切换扫描），绝不误杀。
+    static func shouldDisconnectSettingsVerification(
+        activeScope: SessionScope,
+        requestedToken: UUID?
+    ) -> Bool {
+        guard case .settingsVerification(let activeToken) = activeScope else {
+            return false
+        }
+        if let requestedToken {
+            return activeToken == requestedToken
+        }
+        return true
+    }
+
+    /// 计算 `didFailToConnect` 连续失败第 `failureCount` 次后的重连退避时长（秒）：`1s -> 2s -> 5s`。
+    static func reconnectBackoffDelay(forFailureCount failureCount: Int) -> TimeInterval {
+        guard failureCount > 0 else { return reconnectBackoffScheduleSeconds[0] }
+        let index = min(failureCount - 1, reconnectBackoffScheduleSeconds.count - 1)
+        return reconnectBackoffScheduleSeconds[index]
+    }
+
+    /// 解析 `CBManagerState` 切换时应广播的遥测状态、是否立刻终止扫描流及是否取消待重连任务。
+    static func actionForCentralState(
+        _ state: CBManagerState,
+        hasTargetConnection: Bool,
+        isUserScanning: Bool
+    ) -> CentralStateAction {
+        switch state {
+        case .poweredOff, .unauthorized, .unsupported:
+            return CentralStateAction(
+                nextConnectionState: .bluetoothUnavailable,
+                shouldEmitTelemetry: hasTargetConnection,
+                shouldFinishUserScan: isUserScanning,
+                shouldCancelPendingReconnect: true
+            )
+        case .resetting:
+            // 系统蓝牙服务重置瞬间必须立即向骑行态广播 `.connecting`，防止 3 秒后被误判为 0 RPM 滑行门控功率
+            return CentralStateAction(
+                nextConnectionState: hasTargetConnection ? .connecting : nil,
+                shouldEmitTelemetry: hasTargetConnection,
+                shouldFinishUserScan: false,
+                shouldCancelPendingReconnect: true
+            )
+        case .poweredOn, .unknown:
+            return CentralStateAction(
+                nextConnectionState: nil,
+                shouldEmitTelemetry: false,
+                shouldFinishUserScan: false,
+                shouldCancelPendingReconnect: false
+            )
+        @unknown default:
+            return CentralStateAction(
+                nextConnectionState: nil,
+                shouldEmitTelemetry: false,
+                shouldFinishUserScan: false,
+                shouldCancelPendingReconnect: false
+            )
+        }
+    }
+}
+
 /// 原生 CoreBluetooth 标准 BLE CSC 踏频与电量服务（单实例惰性驱动）。
 actor CoreBluetoothCadenceService: CadenceSensorServiceProtocol {
     static let shared = CoreBluetoothCadenceService()
@@ -83,6 +176,13 @@ actor CoreBluetoothCadenceService: CadenceSensorServiceProtocol {
     }
 
     func connect(to sensor: CadenceSensorBinding) async throws -> AsyncStream<CadenceTelemetrySample> {
+        try await connect(to: sensor, sessionToken: UUID())
+    }
+
+    func connect(
+        to sensor: CadenceSensorBinding,
+        sessionToken: UUID
+    ) async throws -> AsyncStream<CadenceTelemetrySample> {
         guard let targetUUID = UUID(uuidString: sensor.peripheralUUID) else {
             throw CadenceSensorError.invalidPeripheralUUID
         }
@@ -90,7 +190,8 @@ actor CoreBluetoothCadenceService: CadenceSensorServiceProtocol {
         return driver.startConnection(
             targetUUID: targetUUID,
             binding: sensor,
-            isRideSession: false
+            isRideSession: false,
+            sessionToken: sessionToken
         )
     }
 
@@ -102,13 +203,19 @@ actor CoreBluetoothCadenceService: CadenceSensorServiceProtocol {
         return driver.startConnection(
             targetUUID: targetUUID,
             binding: sensor,
-            isRideSession: true
+            isRideSession: true,
+            sessionToken: UUID()
         )
     }
 
     func disconnect() async {
         guard let driver else { return }
         await driver.disconnect()
+    }
+
+    func disconnectSettingsVerification(sessionToken: UUID?) async {
+        guard let driver else { return }
+        await driver.disconnectSettingsVerification(matching: sessionToken)
     }
 
     func setBatteryLevelHandler(_ handler: (@Sendable (Int, Date) -> Void)?) async {
@@ -157,14 +264,14 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
 
     private enum ConnectionMode {
         case none
-        case settingsVerification(targetUUID: UUID, binding: CadenceSensorBinding)
-        case rideSession(targetUUID: UUID, binding: CadenceSensorBinding)
+        case settingsVerification(targetUUID: UUID, binding: CadenceSensorBinding, sessionToken: UUID)
+        case rideSession(targetUUID: UUID, binding: CadenceSensorBinding, sessionToken: UUID)
 
         var targetUUID: UUID? {
             switch self {
             case .none:
                 nil
-            case .settingsVerification(let uuid, _), .rideSession(let uuid, _):
+            case .settingsVerification(let uuid, _, _), .rideSession(let uuid, _, _):
                 uuid
             }
         }
@@ -174,6 +281,17 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                 return true
             }
             return false
+        }
+
+        var sessionScope: CadenceBLEConnectionGuard.SessionScope {
+            switch self {
+            case .none:
+                .none
+            case .settingsVerification(_, _, let token):
+                .settingsVerification(token: token)
+            case .rideSession(_, _, let token):
+                .rideSession(token: token)
+            }
         }
     }
 
@@ -185,6 +303,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
     private var isUserScanning = false
     private var isTargetReconnectScanning = false
     private var hasConnectedOnceInCurrentSession = false
+    private var consecutiveConnectFailureCount = 0
+    private var pendingReconnectWorkItem: DispatchWorkItem?
 
     private var activePeripheral: CBPeripheral?
     private var cscMeasurementCharacteristic: CBCharacteristic?
@@ -237,9 +357,11 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         bleQueue.async {
             // 非骑行会话下切入主动扫描时，先清理残留的设置页定向验证连接意图与外设，防止旧绑定设备在扫描期间偷偷连上
             if !self.connectionMode.isRideSession {
+                self.cancelPendingReconnectWorkItemLocked()
                 self.connectionMode = .none
                 self.isTargetReconnectScanning = false
                 self.hasConnectedOnceInCurrentSession = false
+                self.consecutiveConnectFailureCount = 0
                 if let existing = self.activePeripheral {
                     self.cancelPeripheralConnectionLocked(existing)
                 }
@@ -250,28 +372,39 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
             }
 
             self.scanContinuation?.finish()
-            self.scanStreamToken = token
-            self.scanContinuation = continuation
             self.discoveredSensors.removeAll()
-            self.isUserScanning = true
 
             switch self.centralManager.state {
             case .poweredOn:
+                self.scanStreamToken = token
+                self.scanContinuation = continuation
+                self.isUserScanning = true
                 self.beginCentralScanLocked(allowDuplicates: true)
                 if self.activePeripheral?.state != .connected && self.activePeripheral?.state != .connecting {
                     self.connectionState = .scanning
                 }
+                continuation.yield([])
             case .poweredOff, .unauthorized, .unsupported:
+                // 蓝牙关闭或未授权时立刻结束扫描流并标记不可用，杜绝未绑定界面无限转圈
+                self.isUserScanning = false
+                self.scanStreamToken = nil
+                self.scanContinuation = nil
                 self.connectionState = .bluetoothUnavailable
+                continuation.finish()
             case .unknown, .resetting:
+                self.scanStreamToken = token
+                self.scanContinuation = continuation
+                self.isUserScanning = true
                 if self.activePeripheral?.state != .connected && self.activePeripheral?.state != .connecting {
                     self.connectionState = .scanning
                 }
+                continuation.yield([])
             @unknown default:
-                break
+                self.isUserScanning = false
+                self.scanStreamToken = nil
+                self.scanContinuation = nil
+                continuation.finish()
             }
-
-            continuation.yield([])
         }
 
         return stream
@@ -286,7 +419,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
     func startConnection(
         targetUUID: UUID,
         binding: CadenceSensorBinding,
-        isRideSession: Bool
+        isRideSession: Bool,
+        sessionToken: UUID
     ) -> AsyncStream<CadenceTelemetrySample> {
         let token = UUID()
         let (stream, continuation) = AsyncStream.makeStream(of: CadenceTelemetrySample.self)
@@ -300,6 +434,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         }
 
         bleQueue.async {
+            self.cancelPendingReconnectWorkItemLocked()
+            self.consecutiveConnectFailureCount = 0
             self.telemetryContinuation?.finish()
             self.telemetryStreamToken = token
             self.telemetryContinuation = continuation
@@ -317,8 +453,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
             }
 
             self.connectionMode = isRideSession
-                ? .rideSession(targetUUID: targetUUID, binding: binding)
-                : .settingsVerification(targetUUID: targetUUID, binding: binding)
+                ? .rideSession(targetUUID: targetUUID, binding: binding, sessionToken: sessionToken)
+                : .settingsVerification(targetUUID: targetUUID, binding: binding, sessionToken: sessionToken)
             self.hasConnectedOnceInCurrentSession = false
             self.cadenceProcessor.reset()
             self.latestBatteryLevel = nil
@@ -333,6 +469,15 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             bleQueue.async {
                 self.performFullPhysicalDisconnectLocked()
+                continuation.resume()
+            }
+        }
+    }
+
+    func disconnectSettingsVerification(matching requestedToken: UUID?) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            bleQueue.async {
+                self.performSettingsVerificationDisconnectLocked(matching: requestedToken)
                 continuation.resume()
             }
         }
@@ -505,6 +650,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
 
         let isReconnect = hasConnectedOnceInCurrentSession
         hasConnectedOnceInCurrentSession = true
+        consecutiveConnectFailureCount = 0
+        cancelPendingReconnectWorkItemLocked()
         connectionState = .connected
         cadenceProcessor.resetAnchorForResumeOrReconnect()
 
@@ -562,12 +709,56 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         }
     }
 
+    private func cancelPendingReconnectWorkItemLocked() {
+        pendingReconnectWorkItem?.cancel()
+        pendingReconnectWorkItem = nil
+    }
+
+    private func performSettingsVerificationDisconnectLocked(matching requestedToken: UUID?) {
+        // 严格作用域与令牌守卫：绝不误杀活跃 .rideSession、其他验证会话或新发起的扫描
+        guard CadenceBLEConnectionGuard.shouldDisconnectSettingsVerification(
+            activeScope: connectionMode.sessionScope,
+            requestedToken: requestedToken
+        ) else {
+            return
+        }
+
+        cancelPendingReconnectWorkItemLocked()
+        connectionMode = .none
+        isTargetReconnectScanning = false
+        hasConnectedOnceInCurrentSession = false
+        consecutiveConnectFailureCount = 0
+        batteryLevelHandler = nil
+
+        if !isUserScanning, centralManager.state == .poweredOn {
+            centralManager.stopScan()
+        }
+
+        if let peripheral = activePeripheral {
+            cancelPeripheralConnectionLocked(peripheral)
+        }
+
+        cscMeasurementCharacteristic = nil
+        batteryLevelCharacteristic = nil
+        latestBatteryLevel = nil
+        cadenceProcessor.reset()
+        connectionState = isUserScanning ? .scanning : .disconnected
+
+        flushBatteryReadWaitersLocked(with: nil)
+
+        telemetryStreamToken = nil
+        telemetryContinuation?.finish()
+        telemetryContinuation = nil
+    }
+
     private func performFullPhysicalDisconnectLocked() {
         // 先清空重连意图，再停扫与物理断连，杜绝 didDisconnect 触发二次重连
+        cancelPendingReconnectWorkItemLocked()
         connectionMode = .none
         isTargetReconnectScanning = false
         isUserScanning = false
         hasConnectedOnceInCurrentSession = false
+        consecutiveConnectFailureCount = 0
         discoveredSensors.removeAll()
 
         if centralManager.state == .poweredOn {
@@ -640,28 +831,67 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                 initiateTargetedConnectionLocked(to: targetUUID)
             }
         case .poweredOff, .unauthorized, .unsupported:
-            isTargetReconnectScanning = false
-            activePeripheral?.delegate = nil
-            activePeripheral = nil
-            cscMeasurementCharacteristic = nil
-            batteryLevelCharacteristic = nil
-            flushBatteryReadWaitersLocked(with: nil)
-            connectionState = .bluetoothUnavailable
-            emitTelemetryLocked(
-                timestamp: Date(),
-                currentCadence: nil,
-                connectionState: .bluetoothUnavailable,
-                batteryLevel: nil
+            let action = CadenceBLEConnectionGuard.actionForCentralState(
+                central.state,
+                hasTargetConnection: connectionMode.targetUUID != nil,
+                isUserScanning: isUserScanning
             )
-        case .resetting:
+            if action.shouldCancelPendingReconnect {
+                cancelPendingReconnectWorkItemLocked()
+            }
+            consecutiveConnectFailureCount = 0
             isTargetReconnectScanning = false
             activePeripheral?.delegate = nil
             activePeripheral = nil
             cscMeasurementCharacteristic = nil
             batteryLevelCharacteristic = nil
             flushBatteryReadWaitersLocked(with: nil)
-            if connectionMode.targetUUID != nil {
-                connectionState = .connecting
+            cadenceProcessor.resetAnchorForResumeOrReconnect()
+            if action.shouldFinishUserScan {
+                isUserScanning = false
+                discoveredSensors.removeAll()
+                scanStreamToken = nil
+                scanContinuation?.finish()
+                scanContinuation = nil
+            }
+            if let nextState = action.nextConnectionState {
+                connectionState = nextState
+            }
+            if action.shouldEmitTelemetry {
+                emitTelemetryLocked(
+                    timestamp: Date(),
+                    currentCadence: nil,
+                    connectionState: .bluetoothUnavailable,
+                    batteryLevel: nil
+                )
+            }
+        case .resetting:
+            let action = CadenceBLEConnectionGuard.actionForCentralState(
+                .resetting,
+                hasTargetConnection: connectionMode.targetUUID != nil,
+                isUserScanning: isUserScanning
+            )
+            if action.shouldCancelPendingReconnect {
+                cancelPendingReconnectWorkItemLocked()
+            }
+            consecutiveConnectFailureCount = 0
+            isTargetReconnectScanning = false
+            activePeripheral?.delegate = nil
+            activePeripheral = nil
+            cscMeasurementCharacteristic = nil
+            batteryLevelCharacteristic = nil
+            flushBatteryReadWaitersLocked(with: nil)
+            cadenceProcessor.resetAnchorForResumeOrReconnect()
+            if let nextState = action.nextConnectionState {
+                connectionState = nextState
+            }
+            if action.shouldEmitTelemetry {
+                emitTelemetryLocked(
+                    timestamp: Date(),
+                    currentCadence: nil,
+                    connectionState: .connecting,
+                    batteryLevel: nil
+                )
             }
         case .unknown:
             break
@@ -732,6 +962,12 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         error: (any Error)?
     ) {
         Self.logger.warning("BLE cadence peripheral failed to connect: \(error?.localizedDescription ?? "unknown", privacy: .public)")
+        guard CadenceBLEConnectionGuard.shouldHandlePeripheralEvent(
+            peripheralUUID: peripheral.identifier,
+            activePeripheralUUID: activePeripheral?.identifier
+        ) else {
+            return
+        }
         guard let targetUUID = connectionMode.targetUUID,
               CadenceDiscoveryFilter.matchesTargetPeripheral(
                   discoveredUUID: peripheral.identifier,
@@ -741,6 +977,10 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         }
 
         if connectionMode.isRideSession, central.state == .poweredOn {
+            consecutiveConnectFailureCount += 1
+            let backoffSeconds = CadenceBLEConnectionGuard.reconnectBackoffDelay(
+                forFailureCount: consecutiveConnectFailureCount
+            )
             connectionState = .connecting
             emitTelemetryLocked(
                 timestamp: Date(),
@@ -748,8 +988,25 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                 connectionState: .connecting,
                 batteryLevel: nil
             )
-            central.connect(peripheral, options: nil)
+
+            // 指数退避重连（1s -> 2s -> 5s），杜绝射频异常时紧循环重连耗电
+            cancelPendingReconnectWorkItemLocked()
+            let expectedScope = connectionMode.sessionScope
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingReconnectWorkItem = nil
+                guard self.connectionMode.sessionScope == expectedScope,
+                      self.connectionMode.targetUUID == targetUUID,
+                      self.centralManager.state == .poweredOn,
+                      self.activePeripheral?.identifier == peripheral.identifier else {
+                    return
+                }
+                self.centralManager.connect(peripheral, options: nil)
+            }
+            pendingReconnectWorkItem = workItem
+            bleQueue.asyncAfter(deadline: .now() + backoffSeconds, execute: workItem)
         } else {
+            activePeripheral = nil
             connectionState = .disconnected
             emitTelemetryLocked(
                 timestamp: Date(),
@@ -765,18 +1022,27 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         didDisconnectPeripheral peripheral: CBPeripheral,
         error: (any Error)?
     ) {
+        // 严格校验断连外设是否为当前活跃外设，绝不让已切换掉的旧外设回调误杀新连接
+        guard CadenceBLEConnectionGuard.shouldHandlePeripheralEvent(
+            peripheralUUID: peripheral.identifier,
+            activePeripheralUUID: activePeripheral?.identifier
+        ) else {
+            return
+        }
+
         cscMeasurementCharacteristic = nil
         batteryLevelCharacteristic = nil
         flushBatteryReadWaitersLocked(with: nil)
 
         // 仅活跃骑行会话内发生意外断连时，针对唯一 boundUUID 自动重连并重锚；
         // 骑行已结束、放弃或设置页验证会话断连后绝不滞留后台重连，保障传感器正常休眠。
-        if case .rideSession(let targetUUID, _) = connectionMode,
+        if case .rideSession(let targetUUID, _, _) = connectionMode,
            CadenceDiscoveryFilter.matchesTargetPeripheral(
                discoveredUUID: peripheral.identifier,
                boundUUID: targetUUID
            ) {
             cadenceProcessor.resetAnchorForResumeOrReconnect()
+            cancelPendingReconnectWorkItemLocked()
             if central.state == .poweredOn {
                 connectionState = .connecting
                 emitTelemetryLocked(
@@ -810,6 +1076,12 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
     // MARK: - CBPeripheralDelegate
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: (any Error)?) {
+        guard CadenceBLEConnectionGuard.shouldHandlePeripheralEvent(
+            peripheralUUID: peripheral.identifier,
+            activePeripheralUUID: activePeripheral?.identifier
+        ) else {
+            return
+        }
         guard error == nil, let services = peripheral.services else { return }
         for service in services {
             if service.uuid == Self.cscServiceUUID {
@@ -825,6 +1097,12 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         didDiscoverCharacteristicsFor service: CBService,
         error: (any Error)?
     ) {
+        guard CadenceBLEConnectionGuard.shouldHandlePeripheralEvent(
+            peripheralUUID: peripheral.identifier,
+            activePeripheralUUID: activePeripheral?.identifier
+        ) else {
+            return
+        }
         guard error == nil, let characteristics = service.characteristics else { return }
         for characteristic in characteristics {
             if characteristic.uuid == Self.cscMeasurementCharacteristicUUID {
@@ -846,6 +1124,12 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         didUpdateValueFor characteristic: CBCharacteristic,
         error: (any Error)?
     ) {
+        guard CadenceBLEConnectionGuard.shouldHandlePeripheralEvent(
+            peripheralUUID: peripheral.identifier,
+            activePeripheralUUID: activePeripheral?.identifier
+        ) else {
+            return
+        }
         guard error == nil, let data = characteristic.value, !data.isEmpty else { return }
         let now = Date()
 

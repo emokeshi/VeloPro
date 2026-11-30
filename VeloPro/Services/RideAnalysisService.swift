@@ -406,7 +406,8 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
 
         let isTooShort = RideRecord.shouldExcludeFromCloudSync(
             totalDistance: ride.totalDistance,
-            movingTime: ride.movingTime
+            movingTime: ride.movingTime,
+            trackPointCount: ride.trackPointCount
         )
 
         // 2. 若有效记录尚未同步至云端（.pendingUpload / .failed），先无感上传再拉取分析；
@@ -478,7 +479,8 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
                 ride.syncStatus == .synced
                     && !RideRecord.shouldExcludeFromCloudSync(
                         totalDistance: ride.totalDistance,
-                        movingTime: ride.movingTime
+                        movingTime: ride.movingTime,
+                        trackPointCount: ride.trackPointCount
                     )
                     && Self.isEligibleForBackgroundPrefetch(endDate: ride.endDate, now: now)
             }

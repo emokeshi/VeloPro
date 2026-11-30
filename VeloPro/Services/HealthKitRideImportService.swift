@@ -252,7 +252,8 @@ final class HealthKitRideImportService {
                 existingRecord.importAlgorithmVersion = HealthKitImportAlgorithm.currentVersion
                 let isTooShort = RideRecord.shouldExcludeFromCloudSync(
                     totalDistance: payload.totalDistance,
-                    movingTime: payload.movingTime
+                    movingTime: payload.movingTime,
+                    trackPointCount: payload.trackPoints.count
                 )
                 existingRecord.syncStatus = isTooShort ? .localOnly : .pendingUpload
                 existingRecord.updatedAt = nowProvider()

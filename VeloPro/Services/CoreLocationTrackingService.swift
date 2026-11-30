@@ -5,6 +5,7 @@
 
 import CoreLocation
 import Foundation
+import Observation
 
 /// 定位服务错误类型。
 nonisolated enum LocationTrackingError: Error, Sendable, Equatable {
@@ -76,41 +77,69 @@ nonisolated struct ForegroundStandbyLocationPolicy: Sendable, Equatable {
     }
 }
 
-/// 前台待命态实时定位监听器（`@MainActor`）：
+/// 前台待命态实时定位监听器（`@MainActor @Observable`）：
+/// - 惰性构造底层 `CLLocationManager`，避免 SwiftUI 视图重建时同步新建丢弃硬件定位器；
 /// - 首帧零延迟读取 `CLLocationManager.location` 最近 5 分钟缓存位置；
 /// - 前台 `.idle` 时以 `kCLLocationAccuracyBest` + `kCLDistanceFilterNone` 实时推送位置，绝不开启后台会话与气压计；
-/// - 退后台或开始骑行时立即调用 `stopUpdatingLocation()` 释放定位硬件。
+/// - 退后台或开始骑行时立即调用 `stopUpdatingLocation()` 释放定位硬件；
+/// - 通过 `@Observable latestSnapshot` 发布位置更新，彻底避免闭包强捕获 `LiveRideMapView` 导致内存泄漏。
 @MainActor
+@Observable
 final class ForegroundStandbyLocationTracker: NSObject, CLLocationManagerDelegate {
-    nonisolated struct Snapshot: Sendable {
+    nonisolated struct Snapshot: Sendable, Equatable {
         let coordinate: CLLocationCoordinate2D
         let horizontalAccuracy: Double
         let timestamp: Date
+
+        static func == (lhs: Snapshot, rhs: Snapshot) -> Bool {
+            lhs.coordinate.latitude == rhs.coordinate.latitude
+                && lhs.coordinate.longitude == rhs.coordinate.longitude
+                && lhs.horizontalAccuracy == rhs.horizontalAccuracy
+                && lhs.timestamp == rhs.timestamp
+        }
     }
 
-    private let manager: CLLocationManager
-    private let policy: ForegroundStandbyLocationPolicy
-    private var isActiveRequested = false
-    private(set) var isUpdating = false
+    private(set) var latestSnapshot: Snapshot?
 
-    var onLocationUpdate: ((Snapshot) -> Void)?
+    @ObservationIgnored private var managerStorage: CLLocationManager?
+    @ObservationIgnored private let policy: ForegroundStandbyLocationPolicy
+    @ObservationIgnored private var isActiveRequested = false
+    @ObservationIgnored private(set) var isUpdating = false
+
+    @ObservationIgnored var onLocationUpdate: ((Snapshot) -> Void)?
+
+    /// 诊断与单测用：确认惰性构造在未触发定位访问前不会分配底层 `CLLocationManager`。
+    var hasInitializedLocationManager: Bool {
+        managerStorage != nil
+    }
 
     init(policy: ForegroundStandbyLocationPolicy = .foregroundRealtime) {
-        self.manager = CLLocationManager()
         self.policy = policy
         super.init()
-        self.manager.delegate = self
-        applyPolicy()
+    }
+
+    private func ensureManager() -> CLLocationManager {
+        if let managerStorage {
+            return managerStorage
+        }
+        let created = CLLocationManager()
+        created.delegate = self
+        managerStorage = created
+        applyPolicy(to: created)
+        return created
     }
 
     var isAuthorized: Bool {
-        let status = manager.authorizationStatus
+        let status = ensureManager().authorizationStatus
         return status == .authorizedWhenInUse || status == .authorizedAlways
     }
 
     /// 同步读取系统最近缓存的有效位置（已授权且时间戳在 5 分钟内），供地图首帧 0 延迟秒出真实位置。
     func cachedRecentLocation(now: Date = Date()) -> Snapshot? {
-        guard isAuthorized, let location = manager.location else {
+        let manager = ensureManager()
+        let status = manager.authorizationStatus
+        guard status == .authorizedWhenInUse || status == .authorizedAlways,
+              let location = manager.location else {
             return nil
         }
         guard ForegroundStandbyLocationPolicy.isUsableCachedLocation(
@@ -129,8 +158,10 @@ final class ForegroundStandbyLocationTracker: NSObject, CLLocationManagerDelegat
 
     func start() {
         isActiveRequested = true
-        guard isAuthorized, !isUpdating else { return }
-        applyPolicy()
+        let manager = ensureManager()
+        let status = manager.authorizationStatus
+        guard status == .authorizedWhenInUse || status == .authorizedAlways, !isUpdating else { return }
+        applyPolicy(to: manager)
         manager.startUpdatingLocation()
         isUpdating = true
     }
@@ -138,11 +169,11 @@ final class ForegroundStandbyLocationTracker: NSObject, CLLocationManagerDelegat
     func stop() {
         isActiveRequested = false
         guard isUpdating else { return }
-        manager.stopUpdatingLocation()
+        managerStorage?.stopUpdatingLocation()
         isUpdating = false
     }
 
-    private func applyPolicy() {
+    private func applyPolicy(to manager: CLLocationManager) {
         manager.desiredAccuracy = policy.desiredAccuracy
         manager.distanceFilter = policy.distanceFilter
         manager.activityType = policy.activityType
@@ -184,15 +215,17 @@ final class ForegroundStandbyLocationTracker: NSObject, CLLocationManagerDelegat
         let authorized = (status == .authorizedWhenInUse || status == .authorizedAlways)
         if authorized, isActiveRequested {
             if let cached = cachedRecentLocation() {
+                latestSnapshot = cached
                 onLocationUpdate?(cached)
             }
             if !isUpdating {
-                applyPolicy()
+                let manager = ensureManager()
+                applyPolicy(to: manager)
                 manager.startUpdatingLocation()
                 isUpdating = true
             }
         } else if !authorized, isUpdating {
-            manager.stopUpdatingLocation()
+            managerStorage?.stopUpdatingLocation()
             isUpdating = false
         }
     }
@@ -203,6 +236,7 @@ final class ForegroundStandbyLocationTracker: NSObject, CLLocationManagerDelegat
               snapshot.horizontalAccuracy > 0 else {
             return
         }
+        latestSnapshot = snapshot
         onLocationUpdate?(snapshot)
     }
 }

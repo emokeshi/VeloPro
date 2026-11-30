@@ -144,7 +144,8 @@ struct RideHistoryListView: View {
             .filter { ride in
                 ride.syncStatus == .synced && !RideRecord.shouldExcludeFromCloudSync(
                     totalDistance: ride.totalDistance,
-                    movingTime: ride.movingTime
+                    movingTime: ride.movingTime,
+                    trackPointCount: ride.trackPointCount
                 )
             }
             .prefix(RideAnalysisService.maxPrefetchCount)

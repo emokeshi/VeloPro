@@ -682,12 +682,22 @@ nonisolated enum RideSplitCalculator: Sendable {
 
             let segDist = targetDist - curDist
             let distanceSpeed = rawDt > 0 ? (segDist / rawDt) : 0
-            // 仅将非暂停间隙（dt <= 10s）且有效移动速度 >= 0.7 m/s 的区间计入分段移动耗时
-            let isMovingInterval = rawDt > 0
+            // 1. 常规连续移动区间（dt <= 10s，且推导速度与末端速度均处于合理骑行范围）
+            // 2. 长隧道 GPS 丢星跨隙恢复区间（dt > 10s，但实际累计距离以合理骑行速度推进 >= 50m）：
+            //    保留真实跨隙耗时 rawDt，杜绝出洞产生 00:00 / 00:01 或 5400 km/h 异常分段；
+            //    而常规停车暂停（dt > 10s 且位移极小，distanceSpeed < 0.7 m/s）仍严格剔除耗时。
+            let maxPlausibleSpeed = LocationFilterConfiguration.default.maxValidSpeed
+            let isContinuousMovingInterval = rawDt > 0
                 && rawDt <= effectiveGapThreshold
                 && distanceSpeed >= movingSpeedThresholdMetersPerSecond
+                && distanceSpeed <= maxPlausibleSpeed
                 && endSpeed >= movingSpeedThresholdMetersPerSecond
-            var remainingDt: TimeInterval = isMovingInterval ? rawDt : 0
+            let isTunnelRecoveryMovingInterval = rawDt > effectiveGapThreshold
+                && segDist >= 50.0
+                && distanceSpeed >= movingSpeedThresholdMetersPerSecond
+                && distanceSpeed <= maxPlausibleSpeed
+                && endSpeed >= movingSpeedThresholdMetersPerSecond
+            var remainingDt: TimeInterval = (isContinuousMovingInterval || isTunnelRecoveryMovingInterval) ? rawDt : 0
 
             if segDist <= distanceEpsilon {
                 // 静止或重复里程点不计入分段移动时长，避免红灯停顿拉低分段均速

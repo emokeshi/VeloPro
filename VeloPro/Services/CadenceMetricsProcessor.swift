@@ -223,6 +223,30 @@ nonisolated struct CadenceMetricsProcessor: Sendable {
         currentCadence = nil
     }
 
+    /// 导出当前最新有效曲柄事件锚点（用于 `.autoPaused` 踏频辅助唤醒回 `.riding` 时无缝交接锚点而不引入暂停期统计）。
+    func currentCrankAnchor() -> (revolutions: UInt16, eventTime: UInt16, timestamp: Date, currentCadence: Int?)? {
+        guard let revs = lastCrankRevolutions,
+              let time = lastCrankEventTime,
+              let ts = lastCrankIncrementTimestamp else {
+            return nil
+        }
+        return (revs, time, ts, currentCadence)
+    }
+
+    /// 仅接管新鲜曲柄锚点与瞬时读数（不修改历史加权均值与峰值统计）。
+    mutating func seedAnchor(
+        revolutions: UInt16,
+        eventTime: UInt16,
+        at timestamp: Date,
+        currentCadence: Int?
+    ) {
+        lastCrankRevolutions = revolutions
+        lastCrankEventTime = eventTime
+        lastCrankIncrementTimestamp = timestamp
+        needsReanchorAfterCoast = false
+        self.currentCadence = currentCadence
+    }
+
     /// 彻底重置全部状态（开始全新骑行时调用）。
     mutating func reset() {
         resetAnchorForResumeOrReconnect()

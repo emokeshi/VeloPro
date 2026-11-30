@@ -11,6 +11,7 @@
 //  - 防串连 UUID 过滤、RSSI 排序、0x2A19 电量字节解析与 Info.plist 蓝牙后台保活配置校验。
 //
 
+import CoreBluetooth
 import CoreLocation
 import Foundation
 import SwiftData
@@ -391,9 +392,11 @@ struct CadenceSessionIntegrationTests {
         manager.stepTick(at: t3)
         #expect(manager.liveState.trackPoints.last?.cadence == 90)
 
-        // 停脚滑行 3.2 秒（无新曲柄包）：stepTick 自动归零为 0 RPM，且非零均踏频保持 90 RPM
+        // 停脚滑行 3.2 秒（无新曲柄包，同时保持道路 GPS 刷新）：stepTick 自动归零为 0 RPM，且非零均踏频保持 90 RPM
         let tCoast = t3.addingTimeInterval(3.2)
         clock.set(tCoast)
+        await location.emit(makeLocationSample(at: tCoast, latOffset: 0.0002))
+        await waitForMainActorStreamDelivery()
         manager.stepTick(at: tCoast)
         #expect(manager.liveState.currentCadence == 0)
         #expect(manager.liveState.averageCadence == 90)
@@ -899,5 +902,183 @@ struct CadenceSessionIntegrationTests {
         )
         #expect(ridingDisconnected == .disconnected)
         #expect(ridingDisconnected.label == "未连接")
+    }
+
+    @Test("隧道丢星期间已连接踏频器持续踩踏不被误锁 autoPaused，且 autoPaused 后连续踩踏 2 秒可自动唤醒")
+    @MainActor
+    func cadenceKeepsTunnelRideAwakeAndResumesAutoPausedSession() async {
+        let clock = MutableClock(baseDate)
+        let location = StubLocationService()
+        let cadence = StubCadenceSensorService()
+        let trackStore = InMemoryTrackFileStore()
+        let manager = makeManager(clock: clock, location: location, cadence: cadence, trackStore: trackStore)
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        settings.isAutoPauseEnabled = true
+        settings.autoPauseDelaySeconds = 3.0
+        settings.pairedCadenceSensor = CadenceSensorBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "XOSS_ARENA_C5368"
+        )
+
+        await manager.startRide(settings: settings)
+        await location.emit(makeLocationSample(at: baseDate, latOffset: 0))
+        await waitForMainActorStreamDelivery()
+
+        // 1. 建立曲柄锚点并持续 90 RPM 踩踏（2 秒 +3 圈 / 2048 ticks）
+        var revs: UInt16 = 100
+        var eventTime: UInt16 = 1_000
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: baseDate,
+                connectionState: .connected,
+                crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: revs, lastCrankEventTime: eventTime)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+
+        // 隧道 GPS 彻底断流 12 秒（第 6 秒起 GPS 过期且速度归零），但每 2 秒持续上报 90 RPM 有效踩踏
+        for sec in 1...12 {
+            let t = baseDate.addingTimeInterval(Double(sec))
+            clock.set(t)
+            if sec % 2 == 0 {
+                revs &+= 3
+                eventTime &+= 2_048
+                await cadence.emitSample(
+                    CadenceTelemetrySample(
+                        timestamp: t,
+                        connectionState: .connected,
+                        crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: revs, lastCrankEventTime: eventTime)
+                    )
+                )
+                await waitForMainActorStreamDelivery()
+            }
+            manager.stepTick(at: t)
+            #expect(manager.liveState.state == .riding)
+        }
+
+        // 2. 停止踩踏 -> 3 秒滑行归零 + 3 秒低速防抖 -> 正常进入 .autoPaused
+        var didAutoPause = false
+        for sec in 13...22 {
+            let t = baseDate.addingTimeInterval(Double(sec))
+            clock.set(t)
+            manager.stepTick(at: t)
+            if manager.liveState.state == .autoPaused {
+                didAutoPause = true
+                break
+            }
+        }
+        #expect(didAutoPause)
+        #expect(manager.liveState.state == .autoPaused)
+
+        // 3. 在隧道内仍无 GPS 信号，重新开始踩踏 90 RPM 连续 2–3 秒 -> 踏频辅助唤醒回到 .riding
+        let resumeBase = clock.now
+        revs &+= 10
+        eventTime &+= 5_000
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: resumeBase.addingTimeInterval(1.0),
+                connectionState: .connected,
+                crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: revs, lastCrankEventTime: eventTime)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+
+        var didCadenceWakeup = false
+        for offset in 2...6 {
+            let t = resumeBase.addingTimeInterval(Double(offset))
+            clock.set(t)
+            if offset % 2 == 0 {
+                revs &+= 3
+                eventTime &+= 2_048
+                await cadence.emitSample(
+                    CadenceTelemetrySample(
+                        timestamp: t,
+                        connectionState: .connected,
+                        crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: revs, lastCrankEventTime: eventTime)
+                    )
+                )
+                await waitForMainActorStreamDelivery()
+            }
+            manager.stepTick(at: t)
+            if manager.liveState.state == .riding {
+                didCadenceWakeup = true
+                break
+            }
+        }
+        #expect(didCadenceWakeup)
+        #expect(manager.liveState.state == .riding)
+
+        await manager.discardRide()
+    }
+
+    @Test("BLE 竞态与退避守卫：旧外设 didDisconnect 不误杀新连接、会话令牌不误杀骑行连接、退避 1s->2s->5s 与 resetting 广播 connecting")
+    func bleConnectionGuardPreventsStaleDisconnectRacesAndEnforcesBackoffAndResettingBroadcast() {
+        let oldPeripheralUUID = UUID()
+        let newPeripheralUUID = UUID()
+
+        // 1. 旧外设 didDisconnect / didFailToConnect 绝不误杀已切换的新活跃外设
+        #expect(!CadenceBLEConnectionGuard.shouldHandlePeripheralEvent(
+            peripheralUUID: oldPeripheralUUID,
+            activePeripheralUUID: newPeripheralUUID
+        ))
+        #expect(!CadenceBLEConnectionGuard.shouldHandlePeripheralEvent(
+            peripheralUUID: oldPeripheralUUID,
+            activePeripheralUUID: nil
+        ))
+        #expect(CadenceBLEConnectionGuard.shouldHandlePeripheralEvent(
+            peripheralUUID: newPeripheralUUID,
+            activePeripheralUUID: newPeripheralUUID
+        ))
+
+        // 2. 设置页清理/旧验证任务取消仅断开匹配的 settingsVerification，绝不误杀 rideSession 或新令牌
+        let tokenA = UUID()
+        let tokenB = UUID()
+        #expect(CadenceBLEConnectionGuard.shouldDisconnectSettingsVerification(
+            activeScope: .settingsVerification(token: tokenA),
+            requestedToken: tokenA
+        ))
+        #expect(!CadenceBLEConnectionGuard.shouldDisconnectSettingsVerification(
+            activeScope: .settingsVerification(token: tokenB),
+            requestedToken: tokenA
+        ))
+        #expect(!CadenceBLEConnectionGuard.shouldDisconnectSettingsVerification(
+            activeScope: .rideSession(token: tokenA),
+            requestedToken: nil
+        ))
+        #expect(!CadenceBLEConnectionGuard.shouldDisconnectSettingsVerification(
+            activeScope: .rideSession(token: tokenA),
+            requestedToken: tokenA
+        ))
+        #expect(!CadenceBLEConnectionGuard.shouldDisconnectSettingsVerification(
+            activeScope: .none,
+            requestedToken: nil
+        ))
+
+        // 3. didFailToConnect 指数退避阶梯：1s -> 2s -> 5s（上限 5s）
+        #expect(CadenceBLEConnectionGuard.reconnectBackoffDelay(forFailureCount: 1) == 1.0)
+        #expect(CadenceBLEConnectionGuard.reconnectBackoffDelay(forFailureCount: 2) == 2.0)
+        #expect(CadenceBLEConnectionGuard.reconnectBackoffDelay(forFailureCount: 3) == 5.0)
+        #expect(CadenceBLEConnectionGuard.reconnectBackoffDelay(forFailureCount: 8) == 5.0)
+
+        // 4. centralManagerDidUpdateState(.resetting) 立即广播 .connecting（防 3 秒后假 0 RPM 门控功率）
+        let resettingAction = CadenceBLEConnectionGuard.actionForCentralState(
+            .resetting,
+            hasTargetConnection: true,
+            isUserScanning: false
+        )
+        #expect(resettingAction.nextConnectionState == .connecting)
+        #expect(resettingAction.shouldEmitTelemetry == true)
+        #expect(resettingAction.shouldCancelPendingReconnect == true)
+
+        // 5. 蓝牙关闭/未授权立即标记不可用并结束扫描流（杜绝无限转圈）
+        let poweredOffScanAction = CadenceBLEConnectionGuard.actionForCentralState(
+            .poweredOff,
+            hasTargetConnection: false,
+            isUserScanning: true
+        )
+        #expect(poweredOffScanAction.nextConnectionState == .bluetoothUnavailable)
+        #expect(poweredOffScanAction.shouldFinishUserScan == true)
     }
 }

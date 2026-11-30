@@ -250,6 +250,43 @@ nonisolated enum RideRouteMapGeometry: Sendable {
         )
     }
 
+    /// 将高德 `setVisibleMapRect` 的四向内边距安全夹逼在视口尺寸的 `<= 75%` 内，杜绝小尺寸过渡帧传入负可视宽高。
+    static func clampedEdgePadding(
+        for boundsSize: CGSize,
+        topInset: CGFloat,
+        bottomInset: CGFloat,
+        horizontalPadding: CGFloat = 28,
+        maxTotalAxisRatio: CGFloat = 0.75
+    ) -> UIEdgeInsets {
+        let safeWidth = boundsSize.width.isFinite ? max(0, boundsSize.width) : 0
+        let safeHeight = boundsSize.height.isFinite ? max(0, boundsSize.height) : 0
+        let safeRatio = min(max(maxTotalAxisRatio.isFinite ? maxTotalAxisRatio : 0.75, 0.1), 0.75)
+
+        let maxTotalVertical = safeHeight * safeRatio
+        let safeTopInput = topInset.isFinite ? max(0, topInset) : 0
+        let safeBottomInput = bottomInset.isFinite ? max(0, bottomInset) : 0
+
+        var top = min(max(safeTopInput + 18, 24), safeHeight * 0.35)
+        var bottom = min(max(safeBottomInput + 18, 24), safeHeight * 0.72)
+        let verticalSum = top + bottom
+        if verticalSum > maxTotalVertical, verticalSum > 0 {
+            let scale = maxTotalVertical / verticalSum
+            top *= scale
+            bottom *= scale
+        }
+
+        let maxTotalHorizontal = safeWidth * safeRatio
+        let safeHorizontalInput = horizontalPadding.isFinite ? max(0, horizontalPadding) : 0
+        let side = min(safeHorizontalInput, maxTotalHorizontal * 0.5)
+
+        return UIEdgeInsets(
+            top: max(0, top),
+            left: max(0, side),
+            bottom: max(0, bottom),
+            right: max(0, side)
+        )
+    }
+
     private static func clampLatitude(_ value: Double) -> Double {
         min(max(value, -85.0), 85.0)
     }
@@ -590,13 +627,10 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
                     return
                 }
                 self.pendingInitialFit = false
-                let maxBottom = max(24, view.bounds.height * 0.72)
-                let maxTop = max(24, view.bounds.height * 0.35)
-                let insets = UIEdgeInsets(
-                    top: min(max(topInset + 18, 24), maxTop),
-                    left: 28,
-                    bottom: min(max(bottomInset + 18, 24), maxBottom),
-                    right: 28
+                let insets = RideRouteMapGeometry.clampedEdgePadding(
+                    for: view.bounds.size,
+                    topInset: topInset,
+                    bottomInset: bottomInset
                 )
                 view.setVisibleMapRect(mapRect, edgePadding: insets, animated: animated)
                 if is3DEnabled {

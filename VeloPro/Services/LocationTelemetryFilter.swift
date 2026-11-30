@@ -455,6 +455,9 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
         )
 
         if isMoving {
+            if dt > configuration.maxSampleAge {
+                peakSpeedTracker.clearWindow()
+            }
             maxSpeed = peakSpeedTracker.record(speed: smoothedSpeed, at: sample.timestamp)
         }
 

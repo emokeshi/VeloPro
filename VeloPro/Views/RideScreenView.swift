@@ -33,6 +33,8 @@ struct RideScreenView: View {
     @State private var isSettingsSheetPresented = false
     @State private var isQuickPanelExpanded = false
     @State private var bottomPanelHeight: CGFloat = 290
+    @State private var headingTracker = CompassHeadingTracker()
+    @State private var standbyTracker = ForegroundStandbyLocationTracker()
 
     private var liveState: LiveRideState {
         sessionManager.liveState
@@ -106,6 +108,8 @@ struct RideScreenView: View {
         ZStack(alignment: .bottom) {
             LiveRideMapView(
                 liveState: liveState,
+                headingTracker: headingTracker,
+                standbyTracker: standbyTracker,
                 isSatelliteEnabled: $isSatelliteMapEnabled,
                 is3DEnabled: $is3DMapEnabled,
                 trackingMode: $mapTrackingMode,

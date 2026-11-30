@@ -116,9 +116,16 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
                     return
                 }
                 self.pendingFit = false
+                let verticalInset = min(24, view.bounds.height * 0.375)
+                let horizontalInset = min(24, view.bounds.width * 0.375)
                 view.setVisibleMapRect(
                     mapRect,
-                    edgePadding: UIEdgeInsets(top: 24, left: 24, bottom: 24, right: 24),
+                    edgePadding: UIEdgeInsets(
+                        top: verticalInset,
+                        left: horizontalInset,
+                        bottom: verticalInset,
+                        right: horizontalInset
+                    ),
                     animated: false
                 )
             }
@@ -338,7 +345,7 @@ struct RideFinishSheetView: View {
                         dismiss()
                     }
                     .foregroundStyle(VeloPalette.secondaryText)
-                    .disabled(isSaving || sessionManager.isSaving)
+                    .disabled(isSaving || sessionManager.isSaving || sessionManager.hasPendingFinalizedRide)
                 }
 
                 ToolbarItemGroup(placement: .keyboard) {
@@ -350,7 +357,7 @@ struct RideFinishSheetView: View {
                     .tint(VeloPalette.cyclingOrange)
                 }
             }
-            .interactiveDismissDisabled(isSaving)
+            .interactiveDismissDisabled(isSaving || sessionManager.hasPendingFinalizedRide)
             .onAppear {
                 if !hasPreparedRouteCoordinates {
                     let prepared = RideFinishRoutePreviewBuilder.buildDisplayCoordinates(from: liveState.trackPoints)

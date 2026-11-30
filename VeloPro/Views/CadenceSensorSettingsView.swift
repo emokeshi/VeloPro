@@ -72,9 +72,11 @@ struct CadenceSensorSettingsView: View {
     private let cadenceService: any CadenceSensorServiceProtocol
 
     @State private var isScanning = false
+    @State private var isScanBluetoothUnavailable = false
     @State private var isReplacementScannerExpanded = false
     @State private var discoveredSensors: [DiscoveredCadenceSensor] = []
     @State private var verificationConnectionState: CadenceSensorConnectionState = .disconnected
+    @State private var activeVerificationToken: UUID?
     @State private var isAwaitingWakeup = false
     @State private var verificationCadence: Int?
     @State private var verificationBatteryLevel: Int?
@@ -346,13 +348,18 @@ struct CadenceSensorSettingsView: View {
                 }
 
                 Button(role: .destructive) {
+                    guard !isRidingSessionActive else { return }
                     HapticFeedback.light()
                     isRemoveAlertPresented = true
                 } label: {
                     HStack {
                         Text("移除设备")
                             .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(VeloPalette.destructiveRed)
+                            .foregroundStyle(
+                                isRidingSessionActive
+                                    ? VeloPalette.secondaryText.opacity(0.45)
+                                    : VeloPalette.destructiveRed
+                            )
 
                         Spacer()
                     }
@@ -361,12 +368,13 @@ struct CadenceSensorSettingsView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
+                .disabled(isRidingSessionActive)
             }
             .veloCardChrome(cornerRadius: 20)
 
             sectionFooter(
                 isRidingSessionActive
-                    ? "骑行结束后可更换设备。"
+                    ? "骑行结束后可更换或移除设备。"
                     : "转动曲柄唤醒，离开页面自动断开。"
             )
         }
@@ -473,6 +481,23 @@ struct CadenceSensorSettingsView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 14)
+                } else if isScanBluetoothUnavailable {
+                    HairlineDivider(axis: .horizontal)
+                        .padding(.leading, 16)
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.circle")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(VeloPalette.statusAmber)
+
+                        Text("请在系统设置中开启蓝牙并允许访问")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(VeloPalette.secondaryText)
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                 }
             }
             .veloCardChrome(cornerRadius: 20)
@@ -519,11 +544,13 @@ struct CadenceSensorSettingsView: View {
     private func startScanning() {
         guard !isRidingSessionActive else { return }
         stopVerificationTasks()
+        activeVerificationToken = nil
         verificationConnectionState = .disconnected
         isAwaitingWakeup = false
         verificationCadence = nil
         hasReceivedVerificationCrankPacket = false
 
+        isScanBluetoothUnavailable = false
         isScanning = true
         discoveredSensors = []
 
@@ -534,9 +561,16 @@ struct CadenceSensorSettingsView: View {
             for await list in stream {
                 guard !Task.isCancelled else { break }
                 discoveredSensors = list
+                if !list.isEmpty {
+                    isScanBluetoothUnavailable = false
+                }
             }
             if !Task.isCancelled {
                 isScanning = false
+                let currentState = await service.currentConnectionState()
+                if currentState == .bluetoothUnavailable {
+                    isScanBluetoothUnavailable = true
+                }
             }
         }
     }
@@ -571,6 +605,8 @@ struct CadenceSensorSettingsView: View {
         guard !isRidingSessionActive else { return }
         stopVerificationTasks()
 
+        let sessionToken = UUID()
+        activeVerificationToken = sessionToken
         verificationConnectionState = .connecting
         isAwaitingWakeup = false
         verificationCadence = nil
@@ -608,12 +644,10 @@ struct CadenceSensorSettingsView: View {
             guard !Task.isCancelled else { return }
 
             do {
-                let stream = try await service.connect(to: sensor)
+                let stream = try await service.connect(to: sensor, sessionToken: sessionToken)
                 if Task.isCancelled {
-                    if !isRidingSessionActive {
-                        await service.setBatteryLevelHandler(nil)
-                        await service.disconnect()
-                    }
+                    // 仅按本次验证令牌精准断开，绝不误杀随后启动的骑行会话、新扫描或新验证连接
+                    await service.disconnectSettingsVerification(sessionToken: sessionToken)
                     return
                 }
                 startCoastingTickTask()
@@ -633,6 +667,8 @@ struct CadenceSensorSettingsView: View {
 
     private func cancelVerificationConnection() {
         guard !isRidingSessionActive else { return }
+        let tokenToDisconnect = activeVerificationToken
+        activeVerificationToken = nil
         stopVerificationTasks()
         verificationConnectionState = .disconnected
         isAwaitingWakeup = false
@@ -642,8 +678,7 @@ struct CadenceSensorSettingsView: View {
 
         let service = cadenceService
         Task {
-            await service.setBatteryLevelHandler(nil)
-            await service.disconnect()
+            await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
         }
     }
 
@@ -731,6 +766,9 @@ struct CadenceSensorSettingsView: View {
     }
 
     private func unbindPairedSensor() {
+        guard !isRidingSessionActive else { return }
+        let tokenToDisconnect = activeVerificationToken
+        activeVerificationToken = nil
         stopScanning()
         stopVerificationTasks()
         isReplacementScannerExpanded = false
@@ -743,8 +781,7 @@ struct CadenceSensorSettingsView: View {
 
         let service = cadenceService
         Task {
-            await service.setBatteryLevelHandler(nil)
-            await service.disconnect()
+            await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
         }
     }
 
@@ -757,11 +794,13 @@ struct CadenceSensorSettingsView: View {
         wakeupTimeoutTask = nil
     }
 
-    /// 离页清理：骑行进行中绝不断开骑行蓝牙连接；非骑行中立即停扫并物理断连。
+    /// 离页清理：仅按设置页验证令牌精准断开自身会话，骑行进行中或新扫描绝不被误杀。
     private func cleanupOnDisappear() {
         isScanning = false
         scanTask?.cancel()
         scanTask = nil
+        let tokenToDisconnect = activeVerificationToken
+        activeVerificationToken = nil
         stopVerificationTasks()
 
         let keepSessionAlive = isRidingSessionActive
@@ -769,8 +808,7 @@ struct CadenceSensorSettingsView: View {
         Task {
             await service.stopScanning()
             if !keepSessionAlive {
-                await service.setBatteryLevelHandler(nil)
-                await service.disconnect()
+                await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
             }
         }
     }

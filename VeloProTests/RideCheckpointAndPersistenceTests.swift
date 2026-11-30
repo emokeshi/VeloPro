@@ -261,7 +261,7 @@ struct RideCheckpointAndPersistenceTests {
         try await store.clearCheckpoint()
         let afterClear = try await store.loadCheckpoint()
         #expect(afterClear == nil)
-        let trackLogURL = try await store.resolveTrackLogURL()
+        let trackLogURL = try await store.resolveTrackLogURL(for: checkpoint.rideID)
         #expect(!FileManager.default.fileExists(atPath: checkpointURL.path(percentEncoded: false)))
         #expect(!FileManager.default.fileExists(atPath: trackLogURL.path(percentEncoded: false)))
     }
@@ -273,9 +273,9 @@ struct RideCheckpointAndPersistenceTests {
 
         let checkpointURL = tempDir.appending(path: "ActiveRideCheckpoint.json", directoryHint: .notDirectory)
         let store = RideCheckpointStore(fileURL: checkpointURL)
-        let trackLogURL = try await store.resolveTrackLogURL()
 
         let rideID = UUID()
+        let trackLogURL = try await store.resolveTrackLogURL(for: rideID)
         let startDate = Date(timeIntervalSince1970: 1_760_600_000.125)
 
         func makePoints(range: Range<Int>) -> [TrackPoint] {
@@ -374,9 +374,9 @@ struct RideCheckpointAndPersistenceTests {
 
         let checkpointURL = tempDir.appending(path: "ActiveRideCheckpoint.json", directoryHint: .notDirectory)
         let store = RideCheckpointStore(fileURL: checkpointURL)
-        let trackLogURL = try await store.resolveTrackLogURL()
 
         let rideID = UUID()
+        let trackLogURL = try await store.resolveTrackLogURL(for: rideID)
         let startDate = Date(timeIntervalSince1970: 1_760_700_000.5)
         let validPoints = (0..<5).map { idx in
             TrackPoint(
@@ -483,9 +483,9 @@ struct RideCheckpointAndPersistenceTests {
 
         let checkpointURL = tempDir.appending(path: "ActiveRideCheckpoint.json", directoryHint: .notDirectory)
         let store = RideCheckpointStore(fileURL: checkpointURL)
-        let trackLogURL = try await store.resolveTrackLogURL()
 
         let rideID = UUID()
+        let trackLogURL = try await store.resolveTrackLogURL(for: rideID)
         let startDate = Date(timeIntervalSince1970: 1_760_800_000)
         let legacyPoints = [
             TrackPoint(
@@ -1124,5 +1124,268 @@ struct RideCheckpointAndPersistenceTests {
         let fetchDescriptor = FetchDescriptor<RideRecord>()
         let storedRecords = try context.fetch(fetchDescriptor)
         #expect(storedRecords.count == 1)
+    }
+
+    @Test("WAL 写盘瞬态失败时绝不静默跳过增量点，下次落盘全量补齐并保持零丢点")
+    @MainActor
+    func checkpointSaveFailureDoesNotAdvanceIndexAndRetriesAllPointsOnNextSave() async throws {
+        enum SimulatedWALError: Error { case diskBusy }
+
+        actor FlakyCheckpointStore: RideCheckpointStoreProtocol {
+            var remainingFailures: Int
+            private(set) var attemptCount = 0
+            private(set) var lastSavedPoints: [TrackPoint] = []
+            private(set) var lastResetFlag: Bool?
+            private(set) var lastMetadata: RideCheckpointMetadata?
+
+            init(failCount: Int) {
+                self.remainingFailures = failCount
+            }
+
+            func saveCheckpoint(_ checkpoint: RideCheckpoint) async throws {
+                try await saveCheckpoint(
+                    metadata: checkpoint.metadata,
+                    appendingTrackPoints: checkpoint.trackPoints,
+                    resetTrackLog: true
+                )
+            }
+
+            func saveCheckpoint(
+                metadata: RideCheckpointMetadata,
+                appendingTrackPoints newPoints: [TrackPoint],
+                resetTrackLog: Bool
+            ) async throws {
+                attemptCount += 1
+                if remainingFailures > 0 {
+                    remainingFailures -= 1
+                    throw SimulatedWALError.diskBusy
+                }
+                lastMetadata = metadata
+                lastResetFlag = resetTrackLog
+                if resetTrackLog {
+                    lastSavedPoints = newPoints
+                } else {
+                    lastSavedPoints.append(contentsOf: newPoints)
+                }
+            }
+
+            func loadCheckpoint() async throws -> RideCheckpoint? { nil }
+            func clearCheckpoint() async throws {}
+        }
+
+        let flakyCheckpoint = FlakyCheckpointStore(failCount: 1)
+        let locationService = TestLocationService()
+        let clock = MutableCheckpointTestClock(Date(timeIntervalSince1970: 1_760_900_000))
+        let manager = CyclingSessionManager(
+            locationService: locationService,
+            altimeterService: TestAltimeterService(),
+            workoutService: TestWorkoutService(),
+            voiceService: TestVoiceService(),
+            liveActivityService: TestLiveActivityService(),
+            trackStore: RideTrackFileStore(baseDirectoryURL: try makeTempDirectory()),
+            checkpointStore: flakyCheckpoint,
+            syncService: TestSyncService(),
+            nowProvider: { clock.currentDate },
+            autoStartTickLoop: false
+        )
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        await manager.startRide(settings: settings)
+
+        // 1. 前 15 秒触发第 1 次周期落盘（模拟磁盘失败）
+        for sec in 1...15 {
+            let t = clock.advance(by: 1)
+            await locationService.emit(
+                LocationTelemetrySample(
+                    timestamp: t,
+                    latitude: 31.2304 + Double(sec) * 0.00008,
+                    longitude: 121.4737,
+                    gpsAltitude: 20,
+                    horizontalAccuracy: 4,
+                    verticalAccuracy: 5,
+                    dopplerSpeed: 7.5
+                )
+            )
+            await Task.yield()
+            manager.stepTick(at: t)
+        }
+        await manager.flushPendingEffects()
+        #expect(await flakyCheckpoint.attemptCount == 1)
+        #expect((await flakyCheckpoint.lastSavedPoints).isEmpty)
+
+        // 2. 再骑 5 秒后手动暂停触发第 2 次落盘（磁盘恢复）：必须全量补齐 1~20 秒全部轨迹点，零丢点
+        for sec in 16...20 {
+            let t = clock.advance(by: 1)
+            await locationService.emit(
+                LocationTelemetrySample(
+                    timestamp: t,
+                    latitude: 31.2304 + Double(sec) * 0.00008,
+                    longitude: 121.4737,
+                    gpsAltitude: 20,
+                    horizontalAccuracy: 4,
+                    verticalAccuracy: 5,
+                    dopplerSpeed: 7.5
+                )
+            )
+            await Task.yield()
+            manager.stepTick(at: t)
+        }
+        manager.manualPause()
+        await manager.flushPendingEffects()
+
+        #expect(await flakyCheckpoint.attemptCount == 2)
+        #expect(await flakyCheckpoint.lastResetFlag == true)
+        #expect((await flakyCheckpoint.lastSavedPoints).count == manager.liveState.trackPoints.count)
+        #expect(manager.liveState.trackPoints.count >= 18)
+
+        await manager.discardRide()
+    }
+
+    @Test("RideCheckpointStore 按 rideID 隔离 WAL、对齐截断超额未提交尾点、兼容旧文件名且 clearCheckpoint 彻底清扫")
+    func checkpointStoreIsolatesWALByRideIDTruncatesExcessPointsAndSweepsLegacyFiles() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let checkpointURL = tempDir.appending(path: "ActiveRideCheckpoint.json", directoryHint: .notDirectory)
+        let store = RideCheckpointStore(fileURL: checkpointURL)
+        let startDate = Date(timeIntervalSince1970: 1_760_950_000)
+
+        let rideA = UUID()
+        let rideB = UUID()
+
+        func makePoint(_ idx: Int, latOffset: Double = 0) -> TrackPoint {
+            TrackPoint(
+                timestamp: startDate.addingTimeInterval(Double(idx)),
+                latitude: 31.2304 + latOffset + Double(idx) * 0.0001,
+                longitude: 121.4737,
+                altitude: 15,
+                horizontalAccuracy: 4,
+                speed: 8.0,
+                distanceFromStart: Double(idx) * 8.0
+            )
+        }
+
+        func makeMeta(rideID: UUID, count: Int) -> RideCheckpointMetadata {
+            RideCheckpointMetadata(
+                rideID: rideID,
+                startDate: startDate,
+                savedAt: startDate.addingTimeInterval(Double(count)),
+                state: .riding,
+                trackPointCount: count,
+                movingTime: Double(count),
+                elapsedTime: Double(count),
+                totalDistance: Double(count) * 8.0,
+                totalElevationGain: 0,
+                totalElevationLoss: 0,
+                currentAltitude: 15,
+                maxSpeed: 8.0,
+                heartRateStats: HeartRateMetricsProcessor().exportCheckpointStats(),
+                powerStats: PowerCalorieEstimator().exportCheckpointStats(),
+                settings: .default
+            )
+        }
+
+        // 1. 写入骑行 A 的 WAL（3 点）
+        try await store.saveCheckpoint(
+            metadata: makeMeta(rideID: rideA, count: 3),
+            appendingTrackPoints: [makePoint(0), makePoint(1), makePoint(2)],
+            resetTrackLog: true
+        )
+        let rideAWAL = try await store.resolveTrackLogURL(for: rideA)
+        #expect(FileManager.default.fileExists(atPath: rideAWAL.path(percentEncoded: false)))
+
+        // 2. 写入骑行 B（resetTrackLog: true）后应仅存骑行 B 的隔离 WAL，自动清扫骑行 A 旧 WAL，绝不跨骑行串档
+        try await store.saveCheckpoint(
+            metadata: makeMeta(rideID: rideB, count: 2),
+            appendingTrackPoints: [makePoint(0, latOffset: 1.0), makePoint(1, latOffset: 1.0)],
+            resetTrackLog: true
+        )
+        let rideBWAL = try await store.resolveTrackLogURL(for: rideB)
+        #expect(FileManager.default.fileExists(atPath: rideBWAL.path(percentEncoded: false)))
+        #expect(!FileManager.default.fileExists(atPath: rideAWAL.path(percentEncoded: false)))
+
+        // 3. 模拟 WAL 已追加第 3~4 个点但元数据尚未更新（trackPointCount 仍为 2）时崩溃 -> loadCheckpoint 必须按 metadata.trackPointCount 对齐截断为 2 点
+        let encoder = TrackDateCoding.makeEncoder()
+        var extraData = Data()
+        for extraIdx in 2...3 {
+            extraData.append(try encoder.encode(makePoint(extraIdx, latOffset: 1.0)))
+            extraData.append(UInt8(ascii: "\n"))
+        }
+        let handle = try FileHandle(forWritingTo: rideBWAL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: extraData)
+        try handle.close()
+
+        let loadedB = try #require(try await store.loadCheckpoint())
+        #expect(loadedB.rideID == rideB)
+        #expect(loadedB.trackPoints.count == 2)
+        #expect(abs(loadedB.trackPoints[0].latitude - 32.2304) < 1e-6)
+
+        // 4. 在目录中放置旧版固定文件名 ActiveRideTrack.jsonl 与额外残留 ActiveRideTrack_<UUID>.jsonl，clearCheckpoint 必须一并清扫
+        let legacyURL = try await store.resolveTrackLogURL()
+        let orphanURL = try await store.resolveTrackLogURL(for: UUID())
+        try Data("orphan\n".utf8).write(to: legacyURL)
+        try Data("orphan\n".utf8).write(to: orphanURL)
+
+        try await store.clearCheckpoint()
+        #expect(!FileManager.default.fileExists(atPath: checkpointURL.path(percentEncoded: false)))
+        #expect(!FileManager.default.fileExists(atPath: rideBWAL.path(percentEncoded: false)))
+        #expect(!FileManager.default.fileExists(atPath: legacyURL.path(percentEncoded: false)))
+        #expect(!FileManager.default.fileExists(atPath: orphanURL.path(percentEncoded: false)))
+    }
+
+    @Test("VeloProModelContainerFactory 遇到损坏 SQLite 主库与 wal/shm 时隔离备份并无损重建全新持久化容器，绝不 fatalError")
+    @MainActor
+    func modelContainerFactoryQuarantinesCorruptedStoreAndRebuildsPersistentContainer() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let storeURL = tempDir.appending(path: "VeloProCorrupted.store", directoryHint: .notDirectory)
+        let walURL = URL(fileURLWithPath: storeURL.path(percentEncoded: false) + "-wal")
+        let shmURL = URL(fileURLWithPath: storeURL.path(percentEncoded: false) + "-shm")
+        let quarantineBase = tempDir.appending(path: "CorruptedStores", directoryHint: .isDirectory)
+
+        // 构造彻底损坏的 SQLite 主库及 -wal / -shm 伴生文件
+        try Data("NOT_A_VALID_SQLITE_DATABASE_HEADER_0000000000".utf8).write(to: storeURL)
+        try Data("CORRUPT_WAL_DATA".utf8).write(to: walURL)
+        try Data("CORRUPT_SHM_DATA".utf8).write(to: shmURL)
+
+        let outcome = VeloProModelContainerFactory.makeContainer(
+            storeURL: storeURL,
+            quarantineBaseDirectory: quarantineBase,
+            recordDiagnostics: false
+        )
+
+        #expect(outcome.didRecoverFromCorruption == true)
+        #expect(outcome.isInMemoryFallback == false)
+
+        let quarantinedDir = try #require(outcome.quarantinedDirectoryURL)
+        let quarantinedFiles = try FileManager.default.contentsOfDirectory(atPath: quarantinedDir.path(percentEncoded: false))
+        #expect(quarantinedFiles.contains("VeloProCorrupted.store"))
+        #expect(quarantinedFiles.contains("VeloProCorrupted.store-wal"))
+        #expect(quarantinedFiles.contains("VeloProCorrupted.store-shm"))
+
+        // 验证重建后的全新持久化容器可正常读写 RideRecord
+        let context = ModelContext(outcome.container)
+        let record = RideRecord(
+            title: "恢复后新记录",
+            startDate: Date(timeIntervalSince1970: 1_761_000_000),
+            endDate: Date(timeIntervalSince1970: 1_761_001_200),
+            totalDistance: 8_500,
+            movingTime: 1_200,
+            elapsedTime: 1_200,
+            totalElevationGain: 45,
+            averageMovingSpeed: 7.08,
+            maxSpeed: 10.2,
+            trackFileRelativePath: "VeloPro/Tracks/test.json",
+            trackPointCount: 1200
+        )
+        context.insert(record)
+        try context.save()
+
+        let fetched = try context.fetch(FetchDescriptor<RideRecord>())
+        #expect(fetched.count == 1)
+        #expect(fetched.first?.title == "恢复后新记录")
     }
 }

@@ -191,7 +191,8 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 }
                 return !RideRecord.shouldExcludeFromCloudSync(
                     totalDistance: ride.totalDistance,
-                    movingTime: ride.movingTime
+                    movingTime: ride.movingTime,
+                    trackPointCount: ride.trackPointCount
                 )
             }
             .sorted { $0.startDate < $1.startDate }

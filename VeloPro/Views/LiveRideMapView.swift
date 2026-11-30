@@ -26,10 +26,15 @@ import UIKit
 final class CompassHeadingTracker: NSObject, CLLocationManagerDelegate {
     private(set) var headingDegrees: Double?
 
-    @ObservationIgnored private let locationManager: CLLocationManager
+    @ObservationIgnored private var locationManagerStorage: CLLocationManager?
     @ObservationIgnored private var isUpdating = false
     @ObservationIgnored private var latestHeadingStorage: Double?
     @ObservationIgnored private var headingListeners: [UUID: @MainActor (Double?) -> Void] = [:]
+
+    /// 诊断与单测用：确认惰性构造在未调用 `start()` 前不会提前分配 `CLLocationManager`。
+    var hasInitializedLocationManager: Bool {
+        locationManagerStorage != nil
+    }
 
     /// 非观察型最新航向角读取（不会建立 SwiftUI Observation 依赖）。
     var latestHeadingDegrees: Double? {
@@ -37,10 +42,18 @@ final class CompassHeadingTracker: NSObject, CLLocationManagerDelegate {
     }
 
     override init() {
-        self.locationManager = CLLocationManager()
         super.init()
-        self.locationManager.delegate = self
-        self.locationManager.headingFilter = 2
+    }
+
+    private func ensureLocationManager() -> CLLocationManager {
+        if let locationManagerStorage {
+            return locationManagerStorage
+        }
+        let manager = CLLocationManager()
+        manager.delegate = self
+        manager.headingFilter = 2
+        locationManagerStorage = manager
+        return manager
     }
 
     @discardableResult
@@ -75,6 +88,7 @@ final class CompassHeadingTracker: NSObject, CLLocationManagerDelegate {
             publishHeading(nil)
             return
         }
+        let locationManager = ensureLocationManager()
         locationManager.headingFilter = 2
         locationManager.startUpdatingHeading()
         if let latest = locationManager.heading, latest.headingAccuracy >= 0 {
@@ -88,7 +102,7 @@ final class CompassHeadingTracker: NSObject, CLLocationManagerDelegate {
 
     func stop() {
         guard isUpdating else { return }
-        locationManager.stopUpdatingHeading()
+        locationManagerStorage?.stopUpdatingHeading()
         isUpdating = false
     }
 
@@ -501,6 +515,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
     let is3DEnabled: Bool
     let trackingMode: MapTrackingMode
     let isScreenLocked: Bool
+    let isBackgrounded: Bool
     let viewportHeight: CGFloat
     let bottomInset: CGFloat
     let cameraCommand: LiveMapCameraCommand?
@@ -570,6 +585,9 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ mapView: MAMapView, context: Context) {
+        // 退后台/锁屏期间彻底跳过高德 GPU 折线、标注与相机刷新，待回到前台时一次性补齐
+        guard !isBackgrounded else { return }
+
         let coordinator = context.coordinator
         coordinator.onUserDidInteract = onUserDidInteract
         coordinator.trackingMode = trackingMode
@@ -1028,6 +1046,8 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
 /// - 地图顶部叠加极轻柔防撞车渐隐遮罩，右侧边缘竖排 3 枚精致圆形按钮（标准/卫星图层、`3D`、定位三态）。
 struct LiveRideMapView: View {
     let liveState: LiveRideState
+    let headingTracker: CompassHeadingTracker
+    let standbyTracker: ForegroundStandbyLocationTracker
     @Binding var isSatelliteEnabled: Bool
     @Binding var is3DEnabled: Bool
     @Binding var trackingMode: MapTrackingMode
@@ -1043,8 +1063,6 @@ struct LiveRideMapView: View {
     @State private var hasCenteredInitially: Bool
     @State private var routeBuffer = IncrementalDisplayRouteBuffer()
     @State private var routeRenderVersion: Int = 0
-    @State private var headingTracker = CompassHeadingTracker()
-    @State private var standbyTracker: ForegroundStandbyLocationTracker
     @State private var cameraCommand: LiveMapCameraCommand?
     @State private var nextCommandID: Int = 1
 
@@ -1057,6 +1075,8 @@ struct LiveRideMapView: View {
 
     init(
         liveState: LiveRideState,
+        headingTracker: CompassHeadingTracker,
+        standbyTracker: ForegroundStandbyLocationTracker,
         isSatelliteEnabled: Binding<Bool> = .constant(false),
         is3DEnabled: Binding<Bool> = .constant(false),
         trackingMode: Binding<MapTrackingMode> = .constant(.followLocation),
@@ -1065,6 +1085,8 @@ struct LiveRideMapView: View {
         onLockScreen: @escaping () -> Void = {}
     ) {
         self.liveState = liveState
+        self.headingTracker = headingTracker
+        self.standbyTracker = standbyTracker
         self._isSatelliteEnabled = isSatelliteEnabled
         self._is3DEnabled = is3DEnabled
         self._trackingMode = trackingMode
@@ -1072,8 +1094,7 @@ struct LiveRideMapView: View {
         self.bottomInset = bottomInset
         self.onLockScreen = onLockScreen
 
-        let tracker = ForegroundStandbyLocationTracker()
-        let cachedSnapshot = tracker.cachedRecentLocation()
+        let cachedSnapshot = standbyTracker.latestSnapshot ?? standbyTracker.cachedRecentLocation()
         let cachedDisplayCoord = cachedSnapshot.map {
             LiveMapCameraController.displayCoordinate(fromWgs84: $0.coordinate)
         }
@@ -1084,7 +1105,6 @@ struct LiveRideMapView: View {
                 cachedDisplayCoord
             }
 
-        self._standbyTracker = State(initialValue: tracker)
         self._standbyDisplayCoordinate = State(initialValue: cachedDisplayCoord)
         self._standbyHorizontalAccuracy = State(initialValue: cachedSnapshot?.horizontalAccuracy)
         self._hasCenteredInitially = State(initialValue: initialDisplayCoord != nil && trackingMode.wrappedValue != .free)
@@ -1159,6 +1179,10 @@ struct LiveRideMapView: View {
             #endif
             if scenePhase == .active {
                 headingTracker.start()
+                if routeBuffer.processedSourceCount != liveState.trackPoints.count {
+                    routeBuffer.update(with: liveState.trackPoints)
+                    routeRenderVersion &+= 1
+                }
             }
             syncStandbyLocationTracking()
             if trackingMode != .free {
@@ -1170,20 +1194,29 @@ struct LiveRideMapView: View {
             removeSimulatorHeadingListener()
             #endif
             headingTracker.stop()
+            standbyTracker.onLocationUpdate = nil
             standbyTracker.stop()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 headingTracker.start()
                 syncStandbyLocationTracking()
+                // 从锁屏或后台回到前台时一次性补齐后台累计轨迹并触发单次 GPU 折线刷新
+                routeBuffer.update(with: liveState.trackPoints)
+                routeRenderVersion &+= 1
                 if trackingMode != .free {
                     recenterToCurrentLocation(animated: false, forceDefaultZoom: !hasCenteredInitially)
                 }
             } else {
                 // 退后台或非活跃时立即停止指南针与前台待命定位，保证后台 0 耗电
                 headingTracker.stop()
+                standbyTracker.onLocationUpdate = nil
                 standbyTracker.stop()
             }
+        }
+        .onChange(of: standbyTracker.latestSnapshot) { _, newSnapshot in
+            guard let newSnapshot else { return }
+            handleStandbyLocationSnapshot(newSnapshot)
         }
         .onChange(of: liveState.state) { _, _ in
             syncStandbyLocationTracking()
@@ -1194,9 +1227,13 @@ struct LiveRideMapView: View {
             }
         }
         .onChange(of: liveState.trackPoints.count, initial: true) { _, _ in
+            // 后台/锁屏态彻底跳过增量轨迹平滑与 GPU 折线版本号递增，避免锁屏 1Hz 刷爆高德 GPU
+            guard scenePhase == .active else {
+                return
+            }
             routeBuffer.update(with: liveState.trackPoints)
             routeRenderVersion &+= 1
-            guard scenePhase == .active, trackingMode != .free, latestDisplayCoordinate != nil else {
+            guard trackingMode != .free, latestDisplayCoordinate != nil else {
                 return
             }
             recenterToCurrentLocation(animated: true, forceDefaultZoom: !hasCenteredInitially)
@@ -1219,6 +1256,7 @@ struct LiveRideMapView: View {
                 is3DEnabled: is3DEnabled,
                 trackingMode: trackingMode,
                 isScreenLocked: isScreenLocked,
+                isBackgrounded: scenePhase == .background,
                 viewportHeight: proxy.size.height,
                 bottomInset: bottomInset,
                 cameraCommand: cameraCommand,
@@ -1550,14 +1588,13 @@ struct LiveRideMapView: View {
     private func syncStandbyLocationTracking() {
         let shouldTrackStandby = (scenePhase == .active && liveState.state == .idle)
         if shouldTrackStandby {
-            standbyTracker.onLocationUpdate = { snapshot in
-                handleStandbyLocationSnapshot(snapshot)
-            }
-            if standbyDisplayCoordinate == nil, let cached = standbyTracker.cachedRecentLocation() {
+            if standbyDisplayCoordinate == nil,
+               let cached = standbyTracker.latestSnapshot ?? standbyTracker.cachedRecentLocation() {
                 handleStandbyLocationSnapshot(cached, isInitialCache: true)
             }
             standbyTracker.start()
         } else {
+            standbyTracker.onLocationUpdate = nil
             standbyTracker.stop()
             if liveState.state != .idle {
                 standbyHorizontalAccuracy = nil
@@ -1688,6 +1725,8 @@ private struct TopLeftLiveMapOverlayView: View {
 
     return LiveRideMapView(
         liveState: state,
+        headingTracker: CompassHeadingTracker(),
+        standbyTracker: ForegroundStandbyLocationTracker(),
         is3DEnabled: .constant(false),
         isScreenLocked: false,
         bottomInset: 260

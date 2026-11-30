@@ -928,4 +928,36 @@ struct WorkoutRouteAndHealthKitServiceTests {
         )
         #expect(deniedRecovered == nil)
     }
+
+    @Test("0 心率终极补捞回填心率时完整保留每个 TrackPoint 的逐秒 cadence（含正值、0 RPM 滑行与 nil）")
+    func heartRateBackfillPreservesTrackPointCadence() {
+        let start = baseDate
+        let end = start.addingTimeInterval(20)
+        let originalPoints: [TrackPoint] = [
+            TrackPoint(timestamp: start.addingTimeInterval(2), latitude: 31.2304, longitude: 121.4737, altitude: 12, horizontalAccuracy: 5, speed: 8.0, heartRate: nil, estimatedPower: 185, grade: 0.5, distanceFromStart: 16, cadence: 88),
+            TrackPoint(timestamp: start.addingTimeInterval(8), latitude: 31.2308, longitude: 121.4737, altitude: 13, horizontalAccuracy: 5, speed: 8.2, heartRate: nil, estimatedPower: 0, grade: -1.0, distanceFromStart: 64, cadence: 0),
+            TrackPoint(timestamp: start.addingTimeInterval(15), latitude: 31.2314, longitude: 121.4737, altitude: 14, horizontalAccuracy: 5, speed: 7.8, heartRate: nil, estimatedPower: 170, grade: 0.0, distanceFromStart: 120, cadence: nil),
+            TrackPoint(timestamp: start.addingTimeInterval(19), latitude: 31.2318, longitude: 121.4737, altitude: 15, horizontalAccuracy: 5, speed: 8.5, heartRate: nil, estimatedPower: 205, grade: 1.0, distanceFromStart: 154, cadence: 94),
+        ]
+
+        let rawHRSamples: [HeartRateRawSample] = [
+            HeartRateRawSample(uuid: UUID(), timestamp: start.addingTimeInterval(2), bpm: 142),
+            HeartRateRawSample(uuid: UUID(), timestamp: start.addingTimeInterval(10), bpm: 154),
+            HeartRateRawSample(uuid: UUID(), timestamp: start.addingTimeInterval(19), bpm: 162),
+        ]
+
+        let result = RideHeartRateBackfillProcessor.applyBackfill(
+            trackPoints: originalPoints,
+            rawSamples: rawHRSamples,
+            startDate: start,
+            endDate: end,
+            settings: RideSettings(maxHeartRate: 190, restingHeartRate: 60)
+        )
+
+        #expect(result.didBackfill == true)
+        #expect(result.filledTrackPointCount == 4)
+        #expect(result.trackPoints.count == 4)
+        #expect(result.trackPoints.allSatisfy { ($0.heartRate ?? 0) >= 140 })
+        #expect(result.trackPoints.map(\.cadence) == [88, 0, nil, 94])
+    }
 }
