@@ -32,6 +32,7 @@
   --chart-hr: #CE3C3C;
   --chart-speed: #2D73C7;
   --chart-power: #7A46D4;
+  --chart-cadence: #1D9A8C;
   --chart-elev: light-dark(#B6B6B3, #7E7E7B);
 
   --zone-recovery: #6EA8D8;
@@ -1270,6 +1271,7 @@ body {
 .swatch-hr { background: var(--chart-hr); }
 .swatch-speed { background: var(--chart-speed); }
 .swatch-power { background: var(--chart-power); }
+.swatch-cadence { background: var(--chart-cadence); }
 .swatch-elev { background: var(--chart-elev); }
 
 .chart-title {

@@ -1944,6 +1944,121 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertAlmostEqual(legacy_put.json()["riderWeightKg"], 72.5)
         self.assertAlmostEqual(legacy_put.json()["bikeWeightKg"], 8.5)
 
+    def test_ai_v3_deep_cadence_features_prompt_and_rule_fallback(self) -> None:
+        base_t = datetime(2026, 11, 29, 8, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_t, count=30, step_seconds=2, speed_mps=8.0)
+        # 0..9: flat pedaling 86 RPM; 10..19: climbing (grade 5.0%) heavy 64 RPM; 20..24: coasting 0 RPM; 25..29: flat 98 RPM
+        for i, pt in enumerate(pts):
+            if i < 10:
+                pt["grade"] = 0.5
+                pt["cadence"] = 86
+            elif i < 20:
+                pt["grade"] = 5.0
+                pt["cadence"] = 64
+            elif i < 25:
+                pt["grade"] = -2.0
+                pt["cadence"] = 0
+            else:
+                pt["grade"] = 0.0
+                pt["cadence"] = 98
+
+        payload = _make_ride_payload(title="深度踏频AI特征测试", start_dt=base_t, track_points=pts)
+        payload["averageCadence"] = 80
+        payload["maxCadence"] = 98
+        ride_id = self._upload_ride(self.USER_A, payload)
+
+        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+        original_llm_fn = server_main.generate_ride_analysis_with_llm
+        captured: dict[str, Any] = {}
+
+        async def _capture(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            captured.update(features)
+            return server_main._build_rule_based_ride_analysis(features), "rule-fallback-test"
+
+        server_main.generate_ride_analysis_with_llm = _capture
+        try:
+            res = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={"force": "true"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            report = res.json()
+        finally:
+            server_main.generate_ride_analysis_with_llm = original_llm_fn
+
+        cad = captured["cadence"]
+        self.assertTrue(cad["has_cadence"])
+        self.assertEqual(cad["avg_cadence_rpm"], 80)
+        self.assertEqual(cad["max_cadence_rpm"], 98)
+        self.assertAlmostEqual(cad["coasting_zero_cadence_pct"], 16.7, places=1)
+        self.assertAlmostEqual(cad["active_pedaling_pct"], 83.3, places=1)
+        self.assertEqual(cad["climb_avg_cadence_rpm"], 64)
+        self.assertEqual(cad["flat_avg_cadence_rpm"], 90)
+        zones = cad["cadence_zones_pct"]
+        self.assertAlmostEqual(zones["low_heavy_lt70"], 40.0, places=1)
+        self.assertAlmostEqual(zones["efficient_70_95"], 40.0, places=1)
+        self.assertAlmostEqual(zones["high_gt95"], 20.0, places=1)
+
+        # System Prompt must explicitly mandate cadence analysis across summary/highlights/advice
+        self.assertIn("climb_avg_cadence_rpm", server_main.CYCLING_COACH_SYSTEM_PROMPT)
+        self.assertIn("coasting_zero_cadence_pct", server_main.CYCLING_COACH_SYSTEM_PROMPT)
+        self.assertIn("护膝", server_main.CYCLING_COACH_SYSTEM_PROMPT)
+
+        # Rule-based fallback must embed real cadence numbers and gearing/knee advice
+        self.assertIn("80 RPM", report["summary"])
+        self.assertTrue(any("64 RPM" in h and "90 RPM" in h for h in report["highlights"]))
+        self.assertIn("膝关节", report["advice"])
+
+    def test_ai_v3_cache_fingerprint_invalidates_on_cadence_change(self) -> None:
+        profile = {"max_hr": 190, "rest_hr": 58}
+        fp_no_cad = server_main._build_analysis_context_fingerprint(profile)
+        fp_cad_82 = server_main._build_analysis_context_fingerprint(profile, average_cadence=82, max_cadence=104)
+        fp_cad_88 = server_main._build_analysis_context_fingerprint(profile, average_cadence=88, max_cadence=104)
+
+        self.assertEqual(fp_no_cad, "mhr=190|rhr=58|rec=none")
+        self.assertEqual(fp_cad_82, "mhr=190|rhr=58|rec=none|cad=a82-m104")
+        self.assertTrue(server_main._analysis_context_fingerprint_matches("", fp_no_cad))
+        self.assertFalse(server_main._analysis_context_fingerprint_matches("", fp_cad_82))
+        self.assertFalse(server_main._analysis_context_fingerprint_matches(fp_no_cad, fp_cad_82))
+        self.assertFalse(server_main._analysis_context_fingerprint_matches(fp_cad_82, fp_cad_88))
+        self.assertTrue(server_main._analysis_context_fingerprint_matches(fp_cad_82, fp_cad_82))
+
+    def test_admin_rides_detail_and_static_assets_expose_cadence(self) -> None:
+        base_t = datetime(2026, 11, 29, 10, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_t, count=12, step_seconds=2, speed_mps=7.5)
+        for i, pt in enumerate(pts):
+            pt["cadence"] = 0 if i == 5 else 85 + (i % 4)
+        payload = _make_ride_payload(title="后台踏频展示校验", start_dt=base_t, track_points=pts)
+        payload["averageCadence"] = 87
+        payload["maxCadence"] = 92
+        ride_id = self._upload_ride(self.USER_A, payload)
+
+        self._login_admin()
+        list_res = self.client.get(f"/api/admin/users/{self.USER_A}/rides")
+        self.assertEqual(list_res.status_code, 200, list_res.text)
+        listed = next(r for r in list_res.json()["rides"] if r["id"] == ride_id)
+        self.assertEqual(listed["averageCadence"], 87)
+        self.assertEqual(listed["maxCadence"], 92)
+
+        detail_res = self.client.get(f"/api/admin/users/{self.USER_A}/rides/{ride_id}")
+        self.assertEqual(detail_res.status_code, 200, detail_res.text)
+        detail = detail_res.json()
+        self.assertEqual(detail["ride"]["averageCadence"], 87)
+        self.assertEqual(detail["ride"]["maxCadence"], 92)
+        preview_cadences = [pt["cadence"] for pt in detail["previewTrackPoints"]]
+        self.assertIn(0, preview_cadences)
+        self.assertTrue(any(c is not None and c > 80 for c in preview_cadences))
+
+        html_res = self.client.get("/admin/index.html")
+        self.assertEqual(html_res.status_code, 200)
+        self.assertIn("chart-canvas-cadence", html_res.text)
+        self.assertIn("edit-avg-cadence", html_res.text)
+
+        charts_res = self.client.get("/admin/js/charts.js")
+        self.assertEqual(charts_res.status_code, 200)
+        self.assertIn('key: "cadence"', charts_res.text)
+
 
 if __name__ == "__main__":
     unittest.main()

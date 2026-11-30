@@ -182,7 +182,7 @@
         <div id="detail-empty" class="empty-state detail-empty-state">
           <div class="empty-mark" aria-hidden="true"></div>
           <h3 class="empty-title">选择一条骑行查看详情</h3>
-          <p class="empty-desc">支持高精度 GCJ-02 路网轨迹预览、四维图表联动、路线裁剪、跨用户复制与 AI 报告重算</p>
+          <p class="empty-desc">支持高精度 GCJ-02 路网轨迹预览、多维图表联动、路线裁剪、跨用户复制与 AI 报告重算</p>
         </div>
 
         <div id="detail-content" class="detail-content" hidden>
@@ -308,6 +308,17 @@
                 <div id="chart-meta-power" class="chart-meta"></div>
               </div>
               <canvas id="chart-canvas-power" class="chart-canvas"></canvas>
+            </article>
+
+            <article id="chart-card-cadence" class="card chart-card" hidden>
+              <div class="chart-card-head">
+                <div class="chart-card-title-wrap">
+                  <span class="chart-swatch swatch-cadence"></span>
+                  <h3 class="chart-title">踏频</h3>
+                </div>
+                <div id="chart-meta-cadence" class="chart-meta"></div>
+              </div>
+              <canvas id="chart-canvas-cadence" class="chart-canvas"></canvas>
             </article>
 
             <article class="card chart-card">
@@ -540,6 +551,17 @@
         <div class="field-group">
           <label class="field-label" for="edit-np-power">标准化功率 NP (W，可空)</label>
           <input id="edit-np-power" type="number" step="1" min="0" class="input-control" placeholder="无">
+        </div>
+      </div>
+
+      <div class="form-grid-2">
+        <div class="field-group">
+          <label class="field-label" for="edit-avg-cadence">平均踏频 (RPM，可空)</label>
+          <input id="edit-avg-cadence" type="number" step="1" min="1" max="250" class="input-control" placeholder="无">
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="edit-max-cadence">峰值踏频 (RPM，可空)</label>
+          <input id="edit-max-cadence" type="number" step="1" min="1" max="250" class="input-control" placeholder="无">
         </div>
       </div>
 

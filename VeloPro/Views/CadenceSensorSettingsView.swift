@@ -752,14 +752,18 @@ struct CadenceSensorSettingsView: View {
         updatedAt: Date,
         expectedUUID: String
     ) {
-        let clamped = min(100, max(0, level))
-        verificationBatteryLevel = clamped
+        guard (0...100).contains(level) else { return }
+        verificationBatteryLevel = level
         guard var current = settingsStore.settings.pairedCadenceSensor,
               current.peripheralUUID == expectedUUID else {
             return
         }
-        if current.lastBatteryLevel != clamped || current.lastBatteryUpdatedAt != updatedAt {
-            current.lastBatteryLevel = clamped
+        let levelChanged = current.lastBatteryLevel != level
+        let cooldownElapsed = current.lastBatteryUpdatedAt.map {
+            updatedAt.timeIntervalSince($0) >= 60
+        } ?? true
+        if levelChanged || cooldownElapsed {
+            current.lastBatteryLevel = level
             current.lastBatteryUpdatedAt = updatedAt
             settingsStore.settings.pairedCadenceSensor = current
         }

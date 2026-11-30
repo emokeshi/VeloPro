@@ -593,6 +593,7 @@ function renderRidesList() {
 
     const metaParts = [formatDateTimeLocal(ride.startDate)];
     if (ride.locationName) metaParts.push(ride.locationName);
+    if (ride.averageCadence) metaParts.push(`均踏频 ${ride.averageCadence} RPM`);
 
     const checkbox = state.mergeMode
       ? el("input", {
@@ -905,6 +906,14 @@ function renderRideDetail(detail) {
       sub: `同步 ${formatDateShort(ride.syncedAt)}`,
     },
   ];
+  if (ride.averageCadence || ride.maxCadence) {
+    metricDefs.push({
+      label: "平均踏频",
+      val: ride.averageCadence ? String(ride.averageCadence) : "--",
+      unit: ride.averageCadence ? "RPM" : "",
+      sub: ride.maxCadence ? `峰值 ${ride.maxCadence} RPM` : "有效踩踏均值",
+    });
+  }
 
   for (const m of metricDefs) {
     metricsGrid.appendChild(
@@ -954,6 +963,9 @@ function handleChartHover(idx) {
   if (pt.heartRate) parts.push(`心率 ${pt.heartRate} bpm`);
   const gatedPower = pt.cadence !== null && pt.cadence !== undefined && Number(pt.cadence) === 0 ? 0 : Number(pt.estimatedPower);
   if (Number.isFinite(gatedPower) && gatedPower > 0) parts.push(`功率 ${Math.round(gatedPower)} W`);
+  if (pt.cadence !== null && pt.cadence !== undefined && Number.isFinite(Number(pt.cadence))) {
+    parts.push(`踏频 ${Math.round(Number(pt.cadence))} RPM`);
+  }
   readoutEl.textContent = parts.join(" · ");
   readoutEl.hidden = false;
 }
@@ -1266,6 +1278,8 @@ function openEditRideDialog() {
   document.getElementById("edit-max-hr").value = r.maxHeartRate ?? "";
   document.getElementById("edit-avg-power").value = r.averagePower !== null && r.averagePower !== undefined ? Math.round(r.averagePower) : "";
   document.getElementById("edit-np-power").value = r.normalizedPowerWatts !== null && r.normalizedPowerWatts !== undefined ? Math.round(r.normalizedPowerWatts) : "";
+  document.getElementById("edit-avg-cadence").value = r.averageCadence ?? "";
+  document.getElementById("edit-max-cadence").value = r.maxCadence ?? "";
 
   document.getElementById("dialog-edit-ride").showModal();
 }
@@ -1347,6 +1361,10 @@ async function handleSubmitEditRide(e) {
   const npPwr = numField("edit-np-power");
   const origNpPwr = orig.normalizedPowerWatts !== null && orig.normalizedPowerWatts !== undefined ? Math.round(orig.normalizedPowerWatts) : null;
   if (npPwr !== origNpPwr) payload.normalizedPowerWatts = npPwr;
+  const avgCad = numField("edit-avg-cadence");
+  if (avgCad !== (orig.averageCadence ?? null)) payload.averageCadence = avgCad === null ? null : Math.round(avgCad);
+  const maxCad = numField("edit-max-cadence");
+  if (maxCad !== (orig.maxCadence ?? null)) payload.maxCadence = maxCad === null ? null : Math.round(maxCad);
 
   if (Object.keys(payload).length === 0) {
     document.getElementById("dialog-edit-ride").close();

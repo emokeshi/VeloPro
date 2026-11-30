@@ -26,17 +26,20 @@ nonisolated protocol RideLiveActivityServiceProtocol: Sendable {
     func end(finalState: RideActivityAttributes.ContentState?) async
 }
 
-/// 底层 ActivityKit 传输抽象（默认使用系统 `Activity<RideActivityAttributes>`，便于单元测试验证节流与清理）。
+/// 底层 ActivityKit 传输抽象（默认使用系统 `Activity<RideActivityAttributes>`，便于单元测试验证节流、staleDate、Coalescing 与清理）。
 nonisolated protocol RideLiveActivityTransportProtocol: Sendable {
     var areActivitiesEnabled: Bool { get }
     func requestActivity(
         attributes: RideActivityAttributes,
-        initialState: RideActivityAttributes.ContentState
+        initialState: RideActivityAttributes.ContentState,
+        staleDate: Date?
     ) async -> String?
+    /// 返回 `false` 表示该活动已被用户手动划掉或系统终止，管理器应清空活跃 ID 停止继续发送 IPC。
     func updateActivity(
         id: String,
-        state: RideActivityAttributes.ContentState
-    ) async
+        state: RideActivityAttributes.ContentState,
+        staleDate: Date?
+    ) async -> Bool
     func endActivity(
         id: String,
         finalState: RideActivityAttributes.ContentState?
@@ -54,10 +57,11 @@ nonisolated struct SystemRideLiveActivityTransport: RideLiveActivityTransportPro
 
     func requestActivity(
         attributes: RideActivityAttributes,
-        initialState: RideActivityAttributes.ContentState
+        initialState: RideActivityAttributes.ContentState,
+        staleDate: Date?
     ) async -> String? {
         guard areActivitiesEnabled else { return nil }
-        let content = ActivityContent(state: initialState, staleDate: nil)
+        let content = ActivityContent(state: initialState, staleDate: staleDate)
         do {
             let activity = try Activity<RideActivityAttributes>.request(
                 attributes: attributes,
@@ -73,13 +77,16 @@ nonisolated struct SystemRideLiveActivityTransport: RideLiveActivityTransportPro
 
     func updateActivity(
         id: String,
-        state: RideActivityAttributes.ContentState
-    ) async {
-        guard let activity = Activity<RideActivityAttributes>.activities.first(where: { $0.id == id }) else {
-            return
+        state: RideActivityAttributes.ContentState,
+        staleDate: Date?
+    ) async -> Bool {
+        guard let activity = Activity<RideActivityAttributes>.activities.first(where: { $0.id == id }),
+              activity.activityState == .active else {
+            return false
         }
-        let content = ActivityContent(state: state, staleDate: nil)
+        let content = ActivityContent(state: state, staleDate: staleDate)
         await activity.update(content)
+        return true
     }
 
     func endActivity(
@@ -103,21 +110,42 @@ nonisolated struct SystemRideLiveActivityTransport: RideLiveActivityTransportPro
     }
 }
 
-/// 骑行锁屏实时活动生命周期与 2 秒节流管理器。
+/// 骑行锁屏实时活动生命周期、单槽 Coalescing、渲染字段去重、节流与 `staleDate` 管理器。
 actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
+    static let defaultThrottleInterval: TimeInterval = 6.0
+    static let activeStaleWindowSeconds: TimeInterval = 120.0
+    static let pausedStaleWindowSeconds: TimeInterval = 600.0
+
+    private struct PendingUpdate {
+        var state: RideActivityAttributes.ContentState
+        var timestamp: Date
+        var force: Bool
+    }
+
     private let transport: any RideLiveActivityTransportProtocol
     private let throttleInterval: TimeInterval
 
     private var activeActivityID: String?
     private var lastPublishedState: RideActivityAttributes.ContentState?
     private var lastUpdateTimestamp: Date?
+    private var pendingUpdate: PendingUpdate?
+    private var isUpdatingTransport: Bool = false
+    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(
         transport: any RideLiveActivityTransportProtocol = SystemRideLiveActivityTransport(),
-        throttleInterval: TimeInterval = 2.0
+        throttleInterval: TimeInterval = RideLiveActivityManager.defaultThrottleInterval
     ) {
         self.transport = transport
         self.throttleInterval = max(0, throttleInterval)
+    }
+
+    nonisolated static func staleDate(
+        for state: RideActivityAttributes.ContentState,
+        at timestamp: Date
+    ) -> Date {
+        let window = state.status.isPaused ? pausedStaleWindowSeconds : activeStaleWindowSeconds
+        return timestamp.addingTimeInterval(window)
     }
 
     func start(
@@ -125,6 +153,9 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
         startDate: Date,
         initialState: RideActivityAttributes.ContentState
     ) async {
+        pendingUpdate = nil
+        await waitForInFlightTransportIfNeeded()
+
         // 先清理任何可能残留的旧卡片，避免锁屏出现重复或僵尸活动
         await transport.endAllActivities(finalState: nil)
         activeActivityID = nil
@@ -134,9 +165,11 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
         guard transport.areActivitiesEnabled else { return }
 
         let attributes = RideActivityAttributes(rideID: rideID, startDate: startDate)
+        let stale = Self.staleDate(for: initialState, at: startDate)
         guard let activityID = await transport.requestActivity(
             attributes: attributes,
-            initialState: initialState
+            initialState: initialState,
+            staleDate: stale
         ) else {
             return
         }
@@ -151,28 +184,24 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
         timestamp: Date,
         force: Bool
     ) async {
-        guard let activityID = activeActivityID else { return }
+        guard activeActivityID != nil else { return }
 
-        let statusChanged = lastPublishedState?.status != state.status
-        let elapsedSinceLastUpdate = lastUpdateTimestamp.map {
-            timestamp.timeIntervalSince($0)
-        } ?? .greatestFiniteMagnitude
-        let intervalReached = elapsedSinceLastUpdate >= throttleInterval
-
-        guard force || statusChanged || intervalReached else {
+        // 单槽 Coalescing：若上一次 activity.update 尚未返回，新状态直接覆盖单槽，绝不堆积挂起任务链
+        if isUpdatingTransport {
+            let mergedForce = (pendingUpdate?.force ?? false) || force
+            pendingUpdate = PendingUpdate(state: state, timestamp: timestamp, force: mergedForce)
             return
         }
 
-        if !force, !statusChanged, lastPublishedState == state {
-            return
-        }
-
-        lastPublishedState = state
-        lastUpdateTimestamp = timestamp
-        await transport.updateActivity(id: activityID, state: state)
+        pendingUpdate = PendingUpdate(state: state, timestamp: timestamp, force: force)
+        await drainPendingUpdates()
     }
 
     func end(finalState: RideActivityAttributes.ContentState?) async {
+        // 立刻丢弃未发送的排队更新，防止 finishRide/discardRide 被历史更新拖慢
+        pendingUpdate = nil
+        await waitForInFlightTransportIfNeeded()
+
         if let activityID = activeActivityID {
             await transport.endActivity(id: activityID, finalState: finalState)
         }
@@ -182,5 +211,64 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
         activeActivityID = nil
         lastPublishedState = nil
         lastUpdateTimestamp = nil
+    }
+
+    private func drainPendingUpdates() async {
+        guard !isUpdatingTransport else { return }
+        isUpdatingTransport = true
+        defer {
+            isUpdatingTransport = false
+            let waiters = drainWaiters
+            drainWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+
+        while let next = pendingUpdate {
+            pendingUpdate = nil
+            guard let activityID = activeActivityID else { break }
+
+            let statusChanged = lastPublishedState?.status != next.state.status
+            let elapsedSinceLastUpdate = lastUpdateTimestamp.map {
+                next.timestamp.timeIntervalSince($0)
+            } ?? .greatestFiniteMagnitude
+            let intervalReached = elapsedSinceLastUpdate >= throttleInterval
+
+            guard next.force || statusChanged || intervalReached else {
+                continue
+            }
+
+            if !next.force, !statusChanged,
+               let lastPublishedState,
+               !next.state.hasVisibleChange(comparedTo: lastPublishedState) {
+                continue
+            }
+
+            let stale = Self.staleDate(for: next.state, at: next.timestamp)
+            lastPublishedState = next.state
+            lastUpdateTimestamp = next.timestamp
+
+            let stillActive = await transport.updateActivity(
+                id: activityID,
+                state: next.state,
+                staleDate: stale
+            )
+            if !stillActive {
+                // 活动已被用户手动划掉或系统终止，清空 ID 并停止继续发送 IPC
+                activeActivityID = nil
+                lastPublishedState = nil
+                lastUpdateTimestamp = nil
+                pendingUpdate = nil
+                break
+            }
+        }
+    }
+
+    private func waitForInFlightTransportIfNeeded() async {
+        guard isUpdatingTransport else { return }
+        await withCheckedContinuation { continuation in
+            drainWaiters.append(continuation)
+        }
     }
 }

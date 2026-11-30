@@ -19,7 +19,7 @@ private enum LiveActivityPalette {
 struct VeloProWidgetLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: RideActivityAttributes.self) { context in
-            RideLockScreenBannerView(state: context.state)
+            RideLockScreenBannerView(state: context.state, isStale: context.isStale)
                 .activityBackgroundTint(LiveActivityPalette.pureBlack)
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
@@ -32,8 +32,12 @@ struct VeloProWidgetLiveActivity: Widget {
 
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(spacing: 8) {
-                        expandedStatusTitle(for: context.state.status)
-                        StravaRideMetricsRow(state: context.state, isCompactCanvas: true)
+                        expandedStatusTitle(for: context.state.status, isStale: context.isStale)
+                        StravaRideMetricsRow(
+                            state: context.state,
+                            isCompactCanvas: true,
+                            isStale: context.isStale
+                        )
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, 8)
@@ -55,7 +59,7 @@ struct VeloProWidgetLiveActivity: Widget {
                     .font(.system(size: 14, weight: .bold, design: .default))
                     .fontWidth(.condensed)
                     .monospacedDigit()
-                    .foregroundStyle(.white)
+                    .foregroundStyle(context.isStale ? LiveActivityPalette.titleGray : .white)
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
                     .allowsTightening(true)
@@ -89,8 +93,13 @@ struct VeloProWidgetLiveActivity: Widget {
     }
 
     @ViewBuilder
-    private func expandedStatusTitle(for status: RideActivityStatus) -> some View {
-        if status.isPaused {
+    private func expandedStatusTitle(for status: RideActivityStatus, isStale: Bool) -> some View {
+        if isStale {
+            Text("等待数据同步")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(LiveActivityPalette.titleGray)
+                .lineLimit(1)
+        } else if status.isPaused {
             Text(status.statusTitle)
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(LiveActivityPalette.stravaYellow)
@@ -132,6 +141,7 @@ private struct StravaPausedBadge: View {
 
 private struct RideLockScreenBannerView: View {
     let state: RideActivityAttributes.ContentState
+    var isStale: Bool = false
 
     var body: some View {
         if state.status.isPaused {
@@ -145,7 +155,7 @@ private struct RideLockScreenBannerView: View {
         VStack(spacing: 0) {
             // 顶部通栏 Strava 亮黄顶条（约 40pt）：居中纯黑 Semibold 文案 + 最右侧纯黑极简单车标
             ZStack {
-                Text(state.status.statusTitle)
+                Text(isStale ? "\(state.status.statusTitle) · 等待同步" : state.status.statusTitle)
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(LiveActivityPalette.pureBlack)
                     .lineLimit(1)
@@ -165,7 +175,7 @@ private struct RideLockScreenBannerView: View {
             .background(LiveActivityPalette.stravaYellow)
 
             // 下半区纯黑底高对比 3 列大字
-            StravaRideMetricsRow(state: state, isCompactCanvas: false)
+            StravaRideMetricsRow(state: state, isCompactCanvas: false, isStale: isStale)
                 .padding(.horizontal, 16)
                 .padding(.top, 16)
                 .padding(.bottom, 18)
@@ -179,7 +189,7 @@ private struct RideLockScreenBannerView: View {
     private var ridingBanner: some View {
         VStack(spacing: 12) {
             ZStack {
-                Text(state.status.statusTitle)
+                Text(isStale ? "等待数据同步" : state.status.statusTitle)
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(LiveActivityPalette.titleGray)
                     .lineLimit(1)
@@ -195,7 +205,7 @@ private struct RideLockScreenBannerView: View {
             }
             .frame(height: 24)
 
-            StravaRideMetricsRow(state: state, isCompactCanvas: false)
+            StravaRideMetricsRow(state: state, isCompactCanvas: false, isStale: isStale)
         }
         .padding(.horizontal, 16)
         .padding(.top, 14)
@@ -210,6 +220,7 @@ private struct RideLockScreenBannerView: View {
 private struct StravaRideMetricsRow: View {
     let state: RideActivityAttributes.ContentState
     var isCompactCanvas: Bool = false
+    var isStale: Bool = false
 
     var body: some View {
         let sideValueSize: CGFloat = isCompactCanvas ? 24 : 26
@@ -219,11 +230,7 @@ private struct StravaRideMetricsRow: View {
 
         VStack(spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                metricValueCell(
-                    state.formattedCompactMovingTime,
-                    size: sideValueSize,
-                    minScale: 0.65
-                )
+                movingTimeCell(size: sideValueSize, minScale: 0.65)
 
                 metricValueCell(
                     state.formattedAverageSpeed,
@@ -246,6 +253,28 @@ private struct StravaRideMetricsRow: View {
             }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func movingTimeCell(size: CGFloat, minScale: CGFloat) -> some View {
+        if !state.status.isPaused, !isStale, let timerStart = state.movingTimerStartDate {
+            Text(timerStart, style: .timer)
+                .font(.system(size: size, weight: .bold, design: .default))
+                .fontWidth(.condensed)
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(1)
+                .minimumScaleFactor(minScale)
+                .allowsTightening(true)
+                .frame(maxWidth: .infinity)
+        } else {
+            metricValueCell(
+                state.formattedCompactMovingTime,
+                size: size,
+                minScale: minScale
+            )
+        }
     }
 
     private func metricValueCell(

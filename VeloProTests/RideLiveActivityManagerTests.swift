@@ -14,30 +14,73 @@ private actor MockLiveActivityTransport: RideLiveActivityTransportProtocol {
 
     private(set) var requestedAttributes: [RideActivityAttributes] = []
     private(set) var publishedStates: [RideActivityAttributes.ContentState] = []
+    private(set) var publishedStaleDates: [Date?] = []
     private(set) var endedIDs: [String] = []
     private(set) var endAllCount: Int = 0
     private var nextID: Int = 1
+    private var simulateDismissed: Bool = false
+    private var updateGate: CheckedContinuation<Void, Never>?
+    private var shouldBlockNextUpdate: Bool = false
+    private var blockedUpdateEnteredContinuation: CheckedContinuation<Void, Never>?
 
     init(areActivitiesEnabled: Bool = true) {
         self.areActivitiesEnabled = areActivitiesEnabled
     }
 
+    func setSimulateDismissed(_ dismissed: Bool) {
+        simulateDismissed = dismissed
+    }
+
+    func armBlockingNextUpdate() {
+        shouldBlockNextUpdate = true
+    }
+
+    func waitUntilBlockedUpdateEntered() async {
+        if updateGate != nil { return }
+        await withCheckedContinuation { continuation in
+            blockedUpdateEnteredContinuation = continuation
+        }
+    }
+
+    func releaseBlockedUpdate() {
+        let gate = updateGate
+        updateGate = nil
+        gate?.resume()
+    }
+
     func requestActivity(
         attributes: RideActivityAttributes,
-        initialState: RideActivityAttributes.ContentState
+        initialState: RideActivityAttributes.ContentState,
+        staleDate: Date?
     ) async -> String? {
         guard areActivitiesEnabled else { return nil }
         requestedAttributes.append(attributes)
         publishedStates.append(initialState)
+        publishedStaleDates.append(staleDate)
         defer { nextID += 1 }
         return "mock-activity-\(nextID)"
     }
 
     func updateActivity(
         id: String,
-        state: RideActivityAttributes.ContentState
-    ) async {
+        state: RideActivityAttributes.ContentState,
+        staleDate: Date?
+    ) async -> Bool {
+        if shouldBlockNextUpdate {
+            shouldBlockNextUpdate = false
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                updateGate = continuation
+                let entered = blockedUpdateEnteredContinuation
+                blockedUpdateEnteredContinuation = nil
+                entered?.resume()
+            }
+        }
+        if simulateDismissed {
+            return false
+        }
         publishedStates.append(state)
+        publishedStaleDates.append(staleDate)
+        return true
     }
 
     func endActivity(
@@ -261,19 +304,21 @@ struct RideLiveActivityManagerTests {
         await manager.flushPendingEffects()
         #expect(await transport.requestedAttributes.count == 1)
 
-        // +1s 节流不推，+2s 推送一次
+        // +1s 节流不推，+2s 在无可见字段变化时（系统原生计时锚点未变）也不触发无效 IPC
         clockBox.now = baseDate.addingTimeInterval(1)
         manager.stepTick(at: clockBox.now)
         clockBox.now = baseDate.addingTimeInterval(2)
         manager.stepTick(at: clockBox.now)
         await manager.flushPendingEffects()
-        #expect(await transport.publishedStates.count == 2)
+        #expect(await transport.publishedStates.count == 1)
+        #expect(await transport.publishedStates.first?.movingTimerStartDate != nil)
 
-        // 手动暂停立即推送
+        // 手动暂停立即推送，且暂停态计时锚点清空为 nil
         clockBox.now = baseDate.addingTimeInterval(2.5)
         manager.manualPause()
         await manager.flushPendingEffects()
         #expect(await transport.publishedStates.last?.status == .manualPaused)
+        #expect(await transport.publishedStates.last?.movingTimerStartDate == nil)
 
         // 舍弃骑行立即终止清理
         await manager.discardRide()
@@ -292,6 +337,139 @@ struct RideLiveActivityManagerTests {
         _ = try await manager.finishRide(modelContext: container.mainContext)
 
         #expect(await transport.endedIDs.count == 2)
+    }
+
+    @Test("按渲染字段去重并正确设置 staleDate（活跃 120s / 暂停 600s），忽略未渲染字段抖动")
+    func renderedFieldDedupeAndStaleDateWindows() async {
+        let transport = MockLiveActivityTransport(areActivitiesEnabled: true)
+        let manager = RideLiveActivityManager(transport: transport, throttleInterval: 6.0)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        await manager.start(
+            rideID: UUID(),
+            startDate: t0,
+            initialState: .init(
+                currentSpeedKmh: 25.0,
+                averageSpeedKmh: 24.0,
+                heartRateBpm: 140,
+                isHeartRateValid: true,
+                distanceKm: 1.00,
+                movingTimeSeconds: 150,
+                estimatedPowerWatts: 180,
+                status: .riding,
+                movingTimerStartDate: t0.addingTimeInterval(-150)
+            )
+        )
+        #expect(await transport.publishedStates.count == 1)
+        #expect(await transport.publishedStaleDates.last == t0.addingTimeInterval(120))
+
+        // +10s 后仅瞬时速度、心率、功率与计时锚点 0.4s 抖动变化，未改变灵动岛任何渲染字段：必须跳过 IPC
+        await manager.update(
+            state: .init(
+                currentSpeedKmh: 31.2,
+                averageSpeedKmh: 24.0,
+                heartRateBpm: 162,
+                isHeartRateValid: true,
+                distanceKm: 1.00,
+                movingTimeSeconds: 160,
+                estimatedPowerWatts: 260,
+                status: .riding,
+                movingTimerStartDate: t0.addingTimeInterval(-149.6)
+            ),
+            timestamp: t0.addingTimeInterval(10),
+            force: false
+        )
+        #expect(await transport.publishedStates.count == 1)
+
+        // +12s 距离可见变化（1.00 -> 1.08）：推送更新并刷新 120s staleDate
+        await manager.update(
+            state: .init(
+                averageSpeedKmh: 24.0,
+                distanceKm: 1.08,
+                movingTimeSeconds: 162,
+                status: .riding,
+                movingTimerStartDate: t0.addingTimeInterval(-150)
+            ),
+            timestamp: t0.addingTimeInterval(12),
+            force: false
+        )
+        #expect(await transport.publishedStates.count == 2)
+        #expect(await transport.publishedStaleDates.last == t0.addingTimeInterval(132))
+
+        // 切入暂停态：0 延迟直通且 staleDate 放宽至 600s
+        await manager.update(
+            state: .init(
+                averageSpeedKmh: 24.0,
+                distanceKm: 1.08,
+                movingTimeSeconds: 162,
+                status: .autoPaused
+            ),
+            timestamp: t0.addingTimeInterval(13),
+            force: false
+        )
+        #expect(await transport.publishedStates.count == 3)
+        #expect(await transport.publishedStaleDates.last == t0.addingTimeInterval(613))
+    }
+
+    @Test("单槽 Coalescing 防止慢 IPC 堆积，且活动被用户划掉后停止继续发送")
+    func singleSlotCoalescingAndDismissedActivityStop() async {
+        let transport = MockLiveActivityTransport(areActivitiesEnabled: true)
+        let manager = RideLiveActivityManager(transport: transport, throttleInterval: 1.0)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        await manager.start(
+            rideID: UUID(),
+            startDate: t0,
+            initialState: .init(averageSpeedKmh: 20.0, distanceKm: 0.0, status: .riding, movingTimerStartDate: t0)
+        )
+
+        // 阻塞第一次 updateActivity，模拟 ActivityKit IPC 挂起
+        await transport.armBlockingNextUpdate()
+        let inFlightTask = Task {
+            await manager.update(
+                state: .init(averageSpeedKmh: 21.0, distanceKm: 0.5, status: .riding, movingTimerStartDate: t0),
+                timestamp: t0.addingTimeInterval(5),
+                force: false
+            )
+        }
+        await transport.waitUntilBlockedUpdateEntered()
+
+        // 在首次 update 尚未返回期间并发涌入 15 次更新，单槽覆盖只应保留最后一次（distanceKm == 15.0）
+        for step in 1...15 {
+            await manager.update(
+                state: .init(
+                    averageSpeedKmh: 21.0 + Double(step) * 0.2,
+                    distanceKm: Double(step),
+                    status: .riding,
+                    movingTimerStartDate: t0
+                ),
+                timestamp: t0.addingTimeInterval(Double(5 + step * 2)),
+                force: false
+            )
+        }
+
+        await transport.releaseBlockedUpdate()
+        await inFlightTask.value
+
+        let states = await transport.publishedStates
+        // 仅应有：start(1) + 阻塞中的那次(1) + Coalesce 合并后的最新一次(1) = 3 次，绝非 17 次
+        #expect(states.count == 3)
+        #expect(states.last?.distanceKm == 15.0)
+
+        // 模拟用户手动划掉锁屏卡片后，后续更新自动静默停止
+        await transport.setSimulateDismissed(true)
+        await manager.update(
+            state: .init(averageSpeedKmh: 26.0, distanceKm: 16.0, status: .riding, movingTimerStartDate: t0),
+            timestamp: t0.addingTimeInterval(100),
+            force: true
+        )
+        await transport.setSimulateDismissed(false)
+        await manager.update(
+            state: .init(averageSpeedKmh: 27.0, distanceKm: 17.0, status: .riding, movingTimerStartDate: t0),
+            timestamp: t0.addingTimeInterval(120),
+            force: true
+        )
+        #expect(await transport.publishedStates.count == 3)
     }
 }
 

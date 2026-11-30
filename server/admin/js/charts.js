@@ -47,6 +47,23 @@ const CHART_CONFIGS = [
     minFloor: 0,
   },
   {
+    key: "cadence",
+    cardId: "chart-card-cadence",
+    canvasId: "chart-canvas-cadence",
+    metaId: "chart-meta-cadence",
+    unit: "RPM",
+    digits: 0,
+    fillLight: "#1D9A8C",
+    fillDark: "#2BB3A4",
+    optional: true,
+    extract: (pt) => {
+      if (pt.cadence === null || pt.cadence === undefined) return null;
+      const v = Number(pt.cadence);
+      return Number.isFinite(v) && v >= 0 ? v : null;
+    },
+    minFloor: 0,
+  },
+  {
     key: "elev",
     canvasId: "chart-canvas-elev",
     metaId: "chart-meta-elev",
@@ -69,6 +86,7 @@ export class TelemetryChartsPanel {
     this.hoverIndex = null;
     this.charts = CHART_CONFIGS.map((cfg) => ({
       cfg,
+      cardEl: cfg.cardId ? document.getElementById(cfg.cardId) : null,
       canvas: document.getElementById(cfg.canvasId),
       metaEl: document.getElementById(cfg.metaId),
       values: [],
@@ -128,11 +146,20 @@ export class TelemetryChartsPanel {
       const vals = this.points.map((pt) => ch.cfg.extract(pt));
       const valid = vals.filter((v) => v !== null && Number.isFinite(v));
       ch.values = vals;
-      ch.hasData = valid.length >= 2 && (ch.cfg.key !== "power" || valid.some((v) => v > 0));
+      ch.hasData =
+        valid.length >= 2 &&
+        ((ch.cfg.key !== "power" && ch.cfg.key !== "cadence") || valid.some((v) => v > 0));
+      if (ch.cardEl && ch.cfg.optional) {
+        ch.cardEl.hidden = !ch.hasData;
+      }
       if (ch.hasData) {
         const rawMin = Math.min(...valid);
         const rawMax = Math.max(...valid);
-        ch.avgVal = valid.reduce((a, b) => a + b, 0) / valid.length;
+        const avgPool =
+          ch.cfg.key === "cadence" ? valid.filter((v) => v > 0) : valid;
+        ch.avgVal = avgPool.length > 0
+          ? avgPool.reduce((a, b) => a + b, 0) / avgPool.length
+          : 0;
         if (ch.cfg.minFloor !== null) {
           ch.minVal = Math.min(ch.cfg.minFloor, rawMin);
         } else {

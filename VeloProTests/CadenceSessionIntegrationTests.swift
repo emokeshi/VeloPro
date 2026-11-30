@@ -601,7 +601,9 @@ struct CadenceSessionIntegrationTests {
         #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([0])) == 0)
         #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([85])) == 85)
         #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([100])) == 100)
-        #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([120])) == 100)
+        #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([101])) == nil)
+        #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([120])) == nil)
+        #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([255])) == nil)
     }
 
     @Test("Info.plist 已配置蓝牙权限说明与 bluetooth-central 后台保活模式")
@@ -1080,5 +1082,70 @@ struct CadenceSessionIntegrationTests {
         )
         #expect(poweredOffScanAction.nextConnectionState == .bluetoothUnavailable)
         #expect(poweredOffScanAction.shouldFinishUserScan == true)
+    }
+
+    @Test("CadenceBatteryLevelSmoother 平滑 CR2032 电压抖动并抑制高频重复落盘")
+    func batterySmootherSuppressesVoltageJitterAndHighFreqWrites() {
+        var smoother = CadenceBatteryLevelSmoother(persistenceCooldownSeconds: 60)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 20 -> 30 -> 10 -> 25 剧烈抖动应被滑窗中位数平稳吸收，绝不骤跌到 10% 或乱跳到 30%
+        let r1 = smoother.ingest(20, at: t0)
+        #expect(r1?.smoothedLevel == 20)
+        #expect(r1?.shouldPersist == true)
+
+        let r2 = smoother.ingest(30, at: t0.addingTimeInterval(2))
+        #expect(r2?.smoothedLevel == 25)
+
+        let r3 = smoother.ingest(10, at: t0.addingTimeInterval(4))
+        #expect(r3?.smoothedLevel == 20)
+
+        let r4 = smoother.ingest(25, at: t0.addingTimeInterval(6))
+        #expect(r4?.smoothedLevel == 23)
+        #expect(r4?.didDetectBatteryReplacement == false)
+
+        // 同值高频 Notify 在 60 秒冷却期内不重复触发落盘
+        let r5 = smoother.ingest(23, at: t0.addingTimeInterval(8))
+        #expect(r5?.smoothedLevel == 23)
+        #expect(r5?.didChangeDisplayLevel == false)
+        #expect(r5?.shouldPersist == false)
+
+        // 超过 60 秒冷却期允许刷新更新时间
+        let r6 = smoother.ingest(23, at: t0.addingTimeInterval(70))
+        #expect(r6?.shouldPersist == true)
+    }
+
+    @Test("CadenceBatteryLevelSmoother 支持正常缓降与换新电池即时放行并过滤越界值")
+    func batterySmootherHandlesGradualDrainAndNewBatteryFastPass() {
+        var smoother = CadenceBatteryLevelSmoother()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 过滤越界值
+        #expect(smoother.ingest(-1, at: t0) == nil)
+        #expect(smoother.ingest(101, at: t0) == nil)
+        #expect(smoother.ingest(255, at: t0) == nil)
+
+        // 正常缓降：80 -> 79 -> 78 -> 77 -> 76 -> 75 保持单调平稳下降
+        let drainInputs = [80, 79, 78, 77, 76, 75]
+        var smoothedSeries: [Int] = []
+        for (idx, level) in drainInputs.enumerated() {
+            if let res = smoother.ingest(level, at: t0.addingTimeInterval(Double(idx) * 30)) {
+                smoothedSeries.append(res.smoothedLevel)
+            }
+        }
+        #expect(smoothedSeries.first == 80)
+        #expect(smoothedSeries.last == 77)
+        for i in 1..<smoothedSeries.count {
+            #expect(smoothedSeries[i] <= smoothedSeries[i - 1])
+        }
+
+        // 换新电池：从低电量 15% 跃升至 98%（+83% 且 >= 70%）立即重置窗口并放行
+        smoother.reset(initialStableLevel: 15)
+        let replaced = smoother.ingest(98, at: t0.addingTimeInterval(300))
+        #expect(replaced?.smoothedLevel == 98)
+        #expect(replaced?.didDetectBatteryReplacement == true)
+        #expect(replaced?.didChangeDisplayLevel == true)
+        #expect(replaced?.shouldPersist == true)
+        #expect(smoother.window == [98])
     }
 }

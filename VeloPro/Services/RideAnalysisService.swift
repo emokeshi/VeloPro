@@ -200,6 +200,8 @@ private nonisolated struct PrefetchRideSnapshot: Sendable {
     let rideID: UUID
     let updatedAt: Date
     let endDate: Date
+    let averageCadence: Int?
+    let maxCadence: Int?
 }
 
 /// 多用户严格隔离的双端缓存骑行分析服务实现。
@@ -309,7 +311,9 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         let activeUserID = identityStore.currentUserID()
         let expectedFingerprint = RideAnalysisContextFingerprint(
             settings: settings,
-            postWorkoutRecovery: postWorkoutRecovery
+            postWorkoutRecovery: postWorkoutRecovery,
+            averageCadence: ride.averageCadence,
+            maxCadence: ride.maxCadence
         )
         if let inMemory = memoryCachedReport(for: ride.id, userID: activeUserID),
            inMemory.isValidCache(
@@ -380,7 +384,9 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         let requestUserID = identityStore.currentUserID()
         let expectedFingerprint = RideAnalysisContextFingerprint(
             settings: settings,
-            postWorkoutRecovery: postWorkoutRecovery
+            postWorkoutRecovery: postWorkoutRecovery,
+            averageCadence: ride.averageCadence,
+            maxCadence: ride.maxCadence
         )
 
         // 1. 优先命中当前用户本地 v3 缓存（严格校验 userID 归属、rideUpdatedAt 新鲜度与生理上下文指纹；离线秒开）
@@ -490,7 +496,15 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
             }
             .sorted { $0.startDate > $1.startDate }
             .prefix(Self.maxPrefetchCount)
-            .map { PrefetchRideSnapshot(rideID: $0.id, updatedAt: $0.updatedAt, endDate: $0.endDate) }
+            .map {
+                PrefetchRideSnapshot(
+                    rideID: $0.id,
+                    updatedAt: $0.updatedAt,
+                    endDate: $0.endDate,
+                    averageCadence: $0.averageCadence,
+                    maxCadence: $0.maxCadence
+                )
+            }
 
         guard !candidates.isEmpty else { return }
 
@@ -519,7 +533,9 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
 
             let expectedFingerprint = RideAnalysisContextFingerprint(
                 settings: settings,
-                postWorkoutRecovery: recovery
+                postWorkoutRecovery: recovery,
+                averageCadence: snapshot.averageCadence,
+                maxCadence: snapshot.maxCadence
             )
 
             if let inMemory = memoryCachedReport(for: snapshot.rideID, userID: userID),

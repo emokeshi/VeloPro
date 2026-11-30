@@ -1397,7 +1397,7 @@ CYCLING_COACH_SYSTEM_PROMPT = """你是一位懂运动科学、讲话自然克�
 4. 严禁编造缺失指标：
    - 若 `has_heart_rate` 为 false，绝不提心率或有氧/无氧区间；
    - 若 `post_workout_recovery.has_recovery_data` 为 false，绝不提训练后心率回落；若为 true，必须在 `心肺与恢复` 中结合 1 分钟心率回落值（`drop_1m_bpm`）、恢复状态（`recovery_status`）及起终点心率（`start_hr_bpm`、`end_hr_bpm`）客观评价恢复情况；
-   - 若输入 JSON 包含 `cadence` 字段，需结合平均/峰值踏频（单位统一写为 `RPM`）自然点评踩踏效率与齿比节奏；若无 `cadence` 字段，绝不编造或提及具体踏频数值；
+   - 若输入 JSON 包含 `cadence` 字段，**必须**在总评、洞察与建议中具体结合真实踏频数值（`avg_cadence_rpm` 均踏频、`max_cadence_rpm` 峰值踏频，以及可用的 `climb_avg_cadence_rpm` 爬坡踏频、`flat_avg_cadence_rpm` 平路踏频、`coasting_zero_cadence_pct` 滑行占比、`cadence_zones_pct` 区间分布，单位统一写为 `RPM`），结合功率/心率客观分析踩踏效率与齿比节奏，并给出针对性齿比或护膝建议（如重齿比低踏频偏多时提示轻齿比拉高转速护膝、滑行占比偏高时结合路况点评）；若无 `cadence` 字段，绝不编造或提及具体踏频数值；
    - 若 `has_sufficient_baseline` 为 false，绝不编造近 30 天对比。
 5. 建议必须贴合真实强度：
    - 若本次为轻松或低强度骑行（如 `load_level` 为“轻松”，或均心率低于 130 且均速低于 18 km/h），严禁建议“完全休息 1 到 2 天”或强调严肃恢复，应给出轻松务实的落地建议（如选红绿灯更少的路段拉高巡航连续性、尝试把踏频踩轻稳住均速、或明天想骑随时可以出门）；
@@ -1405,12 +1405,12 @@ CYCLING_COACH_SYSTEM_PROMPT = """你是一位懂运动科学、讲话自然克�
 6. 零 Emoji、零颜文字、零 Markdown 符号（禁 **、*、#、-、>、反引号）。
 7. 严格遵守黄金篇幅与结构（务必写足字数，不要过短）：
    - `tag`：必须严格为 **4 到 6 个连续汉字** 的简明短标题（如：平路轻松巡航、有氧耐力骑行、节奏拉练、无氧冲刺、轻松恢复骑、爬坡拉练），严禁使用顿号 `、`、逗号、斜杠、空格或任何标点符号拼接多个短语，确保绝不截断，且与实际强度一致。
-   - `summary`（默认展示）：2 到 3 句完整连贯、口语自然的总评，严格控制在 **95 到 125 个汉字**；自然融汇本次里程、均速、心率体感、近 30 天基线对比及前后半程变化，直接给出核心判断，杜绝电报式生硬断句。
+   - `summary`（默认展示）：2 到 3 句完整连贯、口语自然的总评，严格控制在 **95 到 125 个汉字**；自然融汇本次里程、均速、心率体感、近 30 天基线对比及前后半程变化（若输入包含 `cadence`，须自然带出均踏频 RPM 与整体踩踏节奏），直接给出核心判断，杜绝电报式生硬断句。
    - `highlights`（展开展示）：固定 3 条带清晰小标题的干货短评，格式严格为 `小标题：正文`，每条严格控制在 **48 到 65 个汉字**：
-     1) `配速与路况：...`（结合具体最快/最慢公里分段极值、停顿占比与前后半程配速变化写洞察）；
+     1) `配速与路况：...`（结合具体最快/最慢公里分段极值、停顿占比与前后半程配速变化写洞察；若输入包含 `cadence`，须融入真实均踏频/爬坡与平路踏频/滑行占比与齿比发力效率点评）；
      2) `心肺与恢复：...`（结合恢复/有氧/无氧占比、均心率体感，以及训练后 1 分钟心率回落与起终点心率（有则评、无绝不编）写洞察）；
      3) `近期趋势：...`（结合近 30 天均距/均速变化百分比、近 7 天骑行频次与累计里程写洞察；无基线时改写 `体能与输出`）。
-   - `advice`：1 到 2 句具体可落地的实用建议，严格控制在 **48 到 68 个汉字**，紧贴本次真实强度与路况特点，给出下一次骑行节奏、路线或恢复建议。
+   - `advice`：1 到 2 句具体可落地的实用建议，严格控制在 **48 到 68 个汉字**，紧贴本次真实强度与路况特点，给出下一次骑行节奏、路线或恢复建议（若输入包含 `cadence`，须结合本次实际踏频区间或爬坡踏频给出具体齿比调整与护膝建议）。
 8. 必须且仅输出一个合法 JSON 对象，禁止代码块包裹，禁止任何前后说明文字。
 
 输出 JSON 格式：
@@ -2900,22 +2900,77 @@ def compute_ride_analysis_features(
     if avg_cadence_rpm is not None or max_cadence_rpm is not None:
         if avg_cadence_rpm is not None and max_cadence_rpm is not None:
             max_cadence_rpm = max(max_cadence_rpm, avg_cadence_rpm)
-        cadence_efficiency_note: str | None = None
-        if avg_cadence_rpm is not None:
-            if avg_cadence_rpm < 70:
-                cadence_efficiency_note = "偏重齿比低踏频发力，腿部肌群与膝关节负荷相对偏大"
-            elif avg_cadence_rpm <= 85:
-                cadence_efficiency_note = "中等稳健踏频，兼顾巡航耐力与踩踏控制"
-            elif avg_cadence_rpm <= 95:
-                cadence_efficiency_note = "轻快高效踏频，有氧踩踏效率较好"
-            else:
-                cadence_efficiency_note = "高转速轻齿比踩踏，输出节奏偏轻快"
-        llm_features["cadence"] = {
+
+        cadence_payload: dict[str, Any] = {
             "has_cadence": True,
             "avg_cadence_rpm": avg_cadence_rpm,
             "max_cadence_rpm": max_cadence_rpm,
-            "cadence_efficiency_note": cadence_efficiency_note,
         }
+
+        # 从轨迹提取高价值运动科学踏频特征：有效踩踏 vs 0 RPM 滑行、爬坡/平路踏频对比、三档区间分布
+        moving_cadence_pts = [
+            pt
+            for pt in sanitized_points
+            if pt.get("cadence") is not None and float(pt.get("speed") or 0.0) >= OFFLINE_MOVING_SPEED_MPS
+        ]
+        if not moving_cadence_pts:
+            moving_cadence_pts = [pt for pt in sanitized_points if pt.get("cadence") is not None]
+
+        coasting_pct: float | None = None
+        climb_avg_cadence_rpm: int | None = None
+        flat_avg_cadence_rpm: int | None = None
+        low_heavy_pct: float | None = None
+
+        if moving_cadence_pts:
+            total_cad_samples = len(moving_cadence_pts)
+            active_pts = [pt for pt in moving_cadence_pts if int(pt["cadence"]) > 0]
+            active_pedaling_pct = round(100.0 * len(active_pts) / total_cad_samples, 1)
+            coasting_pct = round(max(0.0, 100.0 - active_pedaling_pct), 1)
+            cadence_payload["active_pedaling_pct"] = active_pedaling_pct
+            cadence_payload["coasting_zero_cadence_pct"] = coasting_pct
+
+            if active_pts:
+                n_active = len(active_pts)
+                low_heavy_pct = round(100.0 * sum(1 for pt in active_pts if int(pt["cadence"]) < 70) / n_active, 1)
+                efficient_pct = round(
+                    100.0 * sum(1 for pt in active_pts if 70 <= int(pt["cadence"]) <= 95) / n_active,
+                    1,
+                )
+                high_pct = round(max(0.0, 100.0 - low_heavy_pct - efficient_pct), 1)
+                cadence_payload["cadence_zones_pct"] = {
+                    "low_heavy_lt70": low_heavy_pct,
+                    "efficient_70_95": efficient_pct,
+                    "high_gt95": high_pct,
+                }
+
+                climb_rpms = [int(pt["cadence"]) for pt in active_pts if float(pt.get("grade") or 0.0) >= 3.0]
+                flat_rpms = [int(pt["cadence"]) for pt in active_pts if -1.5 <= float(pt.get("grade") or 0.0) < 3.0]
+                if len(climb_rpms) >= 3:
+                    climb_avg_cadence_rpm = int(round(sum(climb_rpms) / len(climb_rpms)))
+                    cadence_payload["climb_avg_cadence_rpm"] = climb_avg_cadence_rpm
+                if len(flat_rpms) >= 3:
+                    flat_avg_cadence_rpm = int(round(sum(flat_rpms) / len(flat_rpms)))
+                    cadence_payload["flat_avg_cadence_rpm"] = flat_avg_cadence_rpm
+
+        note_parts: list[str] = []
+        if avg_cadence_rpm is not None:
+            if avg_cadence_rpm < 70:
+                note_parts.append("偏重齿比低踏频发力，腿部肌群与膝关节负荷相对偏大")
+            elif avg_cadence_rpm <= 85:
+                note_parts.append("中等稳健踏频，兼顾巡航耐力与踩踏控制")
+            elif avg_cadence_rpm <= 95:
+                note_parts.append("轻快高效踏频，有氧踩踏效率较好")
+            else:
+                note_parts.append("高转速轻齿比踩踏，输出节奏偏轻快")
+        if climb_avg_cadence_rpm is not None and flat_avg_cadence_rpm is not None and flat_avg_cadence_rpm - climb_avg_cadence_rpm >= 8:
+            note_parts.append(f"爬坡踏频降至 {climb_avg_cadence_rpm} RPM（低于平路 {flat_avg_cadence_rpm} RPM），上坡偏重齿比")
+        if coasting_pct is not None and coasting_pct >= 25.0:
+            note_parts.append(f"滑行占比 {coasting_pct:.1f}% 偏高，路口或下坡溜车较多")
+        elif low_heavy_pct is not None and low_heavy_pct >= 35.0 and (avg_cadence_rpm is None or avg_cadence_rpm >= 70):
+            note_parts.append(f"低于 70 RPM 的重齿比踩踏占比 {low_heavy_pct:.1f}%，可适当切轻齿比护膝")
+
+        cadence_payload["cadence_efficiency_note"] = "；".join(note_parts) if note_parts else None
+        llm_features["cadence"] = cadence_payload
 
     return llm_features, visual_payload, tag_tone
 
@@ -3007,6 +3062,116 @@ def _parse_cached_v2_report_json(raw_json: str) -> dict[str, Any]:
         **validated_text,
         "tagTone": tag_tone,
         "visual": visual,
+    }
+
+
+def _build_rule_based_ride_analysis(llm_features: dict[str, Any]) -> dict[str, Any]:
+    """离线/规则兜底骑行分析生成器（严格遵循 Schema v3、零 Emoji、零鸡汤，含踏频深度点评）。"""
+    ride = llm_features.get("ride") or {}
+    hr = llm_features.get("heart_rate") or {}
+    cadence = llm_features.get("cadence")
+    recovery = llm_features.get("post_workout_recovery") or {}
+    baseline = llm_features.get("history_baseline") or {}
+
+    dist_km = float(ride.get("distance_km") or 0.0)
+    avg_speed = float(ride.get("avg_speed_kmh") or 0.0)
+    elev_gain = float(ride.get("elevation_gain_m") or 0.0)
+    pause_pct = float(ride.get("pause_ratio_pct") or 0.0)
+    load_level = str(ride.get("load_level") or "轻松")
+
+    if elev_gain >= 300:
+        tag = "爬坡拉练"
+    elif load_level in {"偏高", "高强度"}:
+        tag = "节奏拉练"
+    elif load_level == "中等":
+        tag = "有氧耐力骑行"
+    else:
+        tag = "平路轻松巡航"
+
+    summary_parts = [
+        f"本次骑行共 {dist_km:.1f} 公里，移动均速 {avg_speed:.1f} km/h，累计爬升 {elev_gain:.0f} 米，整体体感属于{load_level}强度。",
+    ]
+    if isinstance(cadence, dict) and cadence.get("has_cadence"):
+        avg_cad = cadence.get("avg_cadence_rpm")
+        coast_pct = cadence.get("coasting_zero_cadence_pct")
+        if avg_cad is not None and coast_pct is not None:
+            summary_parts.append(f"全程平均踏频 {avg_cad} RPM，滑行占比 {coast_pct:.1f}%，踩踏节奏清晰可追踪。")
+        elif avg_cad is not None:
+            summary_parts.append(f"全程平均踏频 {avg_cad} RPM，踩踏节奏保持相对稳定。")
+    if hr.get("has_heart_rate") and hr.get("avg_hr_bpm") is not None:
+        summary_parts.append(f"平均心率 {hr['avg_hr_bpm']} 次/分，心肺输出与当前巡航速度基本匹配。")
+    summary = "".join(summary_parts)
+
+    # Highlight 1: 配速与路况（含踏频深度点评）
+    if isinstance(cadence, dict) and cadence.get("has_cadence"):
+        avg_cad = cadence.get("avg_cadence_rpm")
+        max_cad = cadence.get("max_cadence_rpm")
+        climb_cad = cadence.get("climb_avg_cadence_rpm")
+        flat_cad = cadence.get("flat_avg_cadence_rpm")
+        coast_pct = cadence.get("coasting_zero_cadence_pct")
+        h1_parts = [f"配速与路况：移动均速 {avg_speed:.1f} km/h，停顿占比 {pause_pct:.1f}%"]
+        if avg_cad is not None:
+            cad_seg = f"均踏频 {avg_cad} RPM"
+            if max_cad is not None:
+                cad_seg += f"（峰值 {max_cad} RPM）"
+            h1_parts.append(cad_seg)
+        if climb_cad is not None and flat_cad is not None:
+            h1_parts.append(f"爬坡均踏频 {climb_cad} RPM 对比平路 {flat_cad} RPM")
+        elif coast_pct is not None:
+            h1_parts.append(f"有效踩踏外滑行占 {coast_pct:.1f}%")
+        highlight_1 = "，".join(h1_parts) + "。"
+    else:
+        highlight_1 = f"配速与路况：全程移动均速 {avg_speed:.1f} km/h，停顿占比 {pause_pct:.1f}%，累计爬升 {elev_gain:.0f} 米，整体巡航节奏保持平稳。"
+
+    # Highlight 2: 心肺与恢复
+    if hr.get("has_heart_rate") and hr.get("avg_hr_bpm") is not None:
+        h2 = f"心肺与恢复：平均心率 {hr['avg_hr_bpm']} 次/分，最高 {hr.get('max_hr_bpm') or hr['avg_hr_bpm']} 次/分"
+        if recovery.get("has_recovery_data") and recovery.get("drop_1m_bpm") is not None:
+            h2 += f"，结束 1 分钟心率回落 {recovery['drop_1m_bpm']} 次/分，恢复表现{recovery.get('recovery_status') or '平稳'}。"
+        else:
+            h2 += "，整体心肺负荷可控，体能留有一定余量。"
+    else:
+        h2 = f"心肺与恢复：本次未采集心率数据，按 {dist_km:.1f} 公里与 {avg_speed:.1f} km/h 的巡航负荷判断整体消耗较为可控。"
+
+    # Highlight 3: 近期趋势 / 体能与输出
+    if baseline.get("has_sufficient_baseline") and baseline.get("avg_distance_30d_km") is not None:
+        cnt_7d = int(baseline.get("ride_count_7d") or 0)
+        km_7d = float(baseline.get("total_distance_7d_km") or 0.0)
+        highlight_3 = f"近期趋势：近 7 天累计骑行 {cnt_7d} 次共 {km_7d:.1f} 公里，对比近 30 天平均单次 {baseline['avg_distance_30d_km']:.1f} 公里保持稳定骑行频率。"
+    else:
+        avg_pwr = ride.get("avg_power_w")
+        if avg_pwr is not None:
+            highlight_3 = f"体能与输出：本次估算平均功率 {int(round(float(avg_pwr)))} W，结合里程与爬升表现输出连贯，适合继续积累有氧底子。"
+        else:
+            highlight_3 = f"体能与输出：本次完成 {dist_km:.1f} 公里骑行，节奏控制平稳，后续继续积累记录即可建立近 30 天对比基线。"
+
+    # Advice（结合踏频齿比与护膝建议）
+    if isinstance(cadence, dict) and cadence.get("has_cadence"):
+        avg_cad = cadence.get("avg_cadence_rpm")
+        climb_cad = cadence.get("climb_avg_cadence_rpm")
+        zones = cadence.get("cadence_zones_pct") or {}
+        low_pct = float(zones.get("low_heavy_lt70") or 0.0)
+        if (avg_cad is not None and avg_cad < 72) or (climb_cad is not None and climb_cad < 68) or low_pct >= 35.0:
+            advice = "下次骑行尤其在爬坡或逆风段可提前退一两档轻齿比，把踏频稳在 78 到 88 RPM，减轻膝关节压力并提升后程续航。"
+        elif avg_cad is not None and avg_cad > 95:
+            advice = "当前踩踏转速偏轻快，下次巡航时可尝试稍加重一档齿比稳在 85 到 92 RPM，兼顾巡航速度与心率稳定。"
+        else:
+            advice = "踏频与齿比配合较为合理，下次可选红绿灯更少的路段保持 80 到 90 RPM 连续踩踏，进一步拉高巡航效率。"
+    else:
+        if load_level in {"偏高", "高强度"}:
+            advice = "本次强度偏高，骑后注意及时补水拉伸，接下来 1 天可安排轻松恢复骑或充分休息后再继续拉练。"
+        else:
+            advice = "本次骑行负荷适中，下次可选红绿灯更少的连续路段稳住巡航节奏，状态合适时可随时继续出门骑行。"
+
+    return {
+        "tag": _sanitize_report_tag(tag),
+        "summary": _sanitize_plain_chinese_text(summary),
+        "highlights": [
+            _sanitize_plain_chinese_text(highlight_1),
+            _sanitize_plain_chinese_text(h2),
+            _sanitize_plain_chinese_text(highlight_3),
+        ],
+        "advice": _sanitize_plain_chinese_text(advice),
     }
 
 
@@ -3231,8 +3396,10 @@ def _background_pregen_delay_seconds(
 def _build_analysis_context_fingerprint(
     profile: dict[str, Any] | None,
     post_workout_recovery: dict[str, Any] | None = None,
+    average_cadence: int | None = None,
+    max_cadence: int | None = None,
 ) -> str:
-    """构建与 iOS `RideAnalysisContextFingerprint` 完全对齐的生理上下文指纹。"""
+    """构建与 iOS `RideAnalysisContextFingerprint` 完全对齐的生理与踏频上下文指纹。"""
     raw_max_hr = (profile or {}).get("max_hr")
     raw_rest_hr = (profile or {}).get("rest_hr")
     clean_max, clean_rest, _ = _sanitize_profile_inputs(
@@ -3264,10 +3431,19 @@ def _build_analysis_context_fingerprint(
         rec_token = f"d{drop_part}-s{start_part}-e{end_part}"
     else:
         rec_token = "none"
+
+    clean_avg_cad = _sanitize_cadence_value(average_cadence, allow_zero=False)
+    clean_max_cad = _sanitize_cadence_value(max_cadence, allow_zero=False)
+    if clean_avg_cad is not None and clean_max_cad is not None:
+        clean_max_cad = max(clean_max_cad, clean_avg_cad)
+    if clean_avg_cad is not None or clean_max_cad is not None:
+        avg_part = str(clean_avg_cad) if clean_avg_cad is not None else "na"
+        max_part = str(clean_max_cad) if clean_max_cad is not None else "na"
+        return f"mhr={max_hr}|rhr={rest_hr}|rec={rec_token}|cad=a{avg_part}-m{max_part}"
     return f"mhr={max_hr}|rhr={rest_hr}|rec={rec_token}"
 
 
-def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str] | None:
+def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str, str] | None:
     if not raw:
         return None
     trimmed = raw.strip()
@@ -3285,7 +3461,8 @@ def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str]
         rec = parsed["rec"]
         if not rec:
             return None
-        return mhr, rhr, rec
+        cad = parsed.get("cad") or "none"
+        return mhr, rhr, rec, cad
     except (KeyError, ValueError):
         return None
 
@@ -3299,19 +3476,22 @@ def _analysis_context_fingerprint_matches(
     expected_parsed = _parse_analysis_context_fingerprint(expected_fingerprint)
     if expected_parsed is None:
         return True
-    exp_mhr, exp_rhr, exp_rec = expected_parsed
+    exp_mhr, exp_rhr, exp_rec, exp_cad = expected_parsed
     exp_has_recovery = exp_rec != "none"
+    exp_has_cadence = exp_cad != "none"
 
     cached_trimmed = (cached_fingerprint or "").strip()
     if not cached_trimmed:
-        # 向下兼容未记录指纹的旧 v3 缓存：无恢复心率请求允许命中；恢复心率就绪时自动刷新
-        return not exp_has_recovery
+        # 向下兼容未记录指纹的旧 v3 缓存：无恢复心率且无踏频请求允许命中；恢复心率或踏频就绪时自动刷新
+        return (not exp_has_recovery) and (not exp_has_cadence)
 
     cached_parsed = _parse_analysis_context_fingerprint(cached_trimmed)
     if cached_parsed is None:
         return False
-    c_mhr, c_rhr, c_rec = cached_parsed
+    c_mhr, c_rhr, c_rec, c_cad = cached_parsed
     if c_mhr != exp_mhr or c_rhr != exp_rhr:
+        return False
+    if exp_cad != c_cad:
         return False
     if exp_has_recovery:
         return c_rec == exp_rec
@@ -3680,7 +3860,13 @@ class RideAnalysisScheduler:
             ride_updated_at = str(ride_row["updated_at"])
             # 每次请求顺带把该用户的最新心率/车型写入各自独立的 user_profile 表
             profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
-            expected_fingerprint = _build_analysis_context_fingerprint(profile, post_workout_recovery)
+            row_keys = ride_row.keys()
+            expected_fingerprint = _build_analysis_context_fingerprint(
+                profile,
+                post_workout_recovery,
+                average_cadence=ride_row["average_cadence"] if "average_cadence" in row_keys else None,
+                max_cadence=ride_row["max_cadence"] if "max_cadence" in row_keys else None,
+            )
 
             cached: RideAnalysisReportResponse | None = None
             if not force:
@@ -3730,7 +3916,13 @@ class RideAnalysisScheduler:
                 )
             ride_updated_at = str(ride_row["updated_at"])
             profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
-            expected_fingerprint = _build_analysis_context_fingerprint(profile, post_workout_recovery)
+            row_keys = ride_row.keys()
+            expected_fingerprint = _build_analysis_context_fingerprint(
+                profile,
+                post_workout_recovery,
+                average_cadence=ride_row["average_cadence"] if "average_cadence" in row_keys else None,
+                max_cadence=ride_row["max_cadence"] if "max_cadence" in row_keys else None,
+            )
 
             if not force:
                 cached = _read_cached_v2_analysis(

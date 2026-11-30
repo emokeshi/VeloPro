@@ -140,7 +140,13 @@ final class CyclingSessionManager {
     private var pendingCadenceEffectTask: Task<Void, Never>?
     private var pendingHeartRateWakeupTask: Task<Void, Never>?
     private var pendingVoiceEffectTask: Task<Void, Never>?
-    private var pendingLiveActivityTask: Task<Void, Never>?
+    private enum PendingLiveActivityCommand: Sendable {
+        case start(rideID: UUID, startDate: Date, initialState: RideActivityAttributes.ContentState)
+        case update(state: RideActivityAttributes.ContentState, timestamp: Date, force: Bool)
+    }
+
+    private var liveActivityWorkerTask: Task<Void, Never>?
+    private var pendingLiveActivityCommand: PendingLiveActivityCommand?
     private var pendingCheckpointTask: Task<Void, Never>?
     private var pendingSyncEffectTask: Task<Void, Never>?
 
@@ -256,14 +262,8 @@ final class CyclingSessionManager {
         enqueueVoiceCue(.rideStarted)
 
         let rideID = liveState.rideID
-        let initialActivityState = makeLiveActivityContentState()
-        enqueueLiveActivityEffect { [liveActivityService] in
-            await liveActivityService.start(
-                rideID: rideID,
-                startDate: startDate,
-                initialState: initialActivityState
-            )
-        }
+        let initialActivityState = makeLiveActivityContentState(at: startDate)
+        enqueueLiveActivityStart(rideID: rideID, startDate: startDate, initialState: initialActivityState)
 
         if autoStartTickLoop {
             startTickerTask()
@@ -470,9 +470,10 @@ final class CyclingSessionManager {
         liveState.currentSpeed = 0
         liveState.currentPower = 0
 
-        await pendingLiveActivityTask?.value
-        pendingLiveActivityTask = nil
-        await liveActivityService.end(finalState: makeLiveActivityContentState())
+        pendingLiveActivityCommand = nil
+        await liveActivityWorkerTask?.value
+        liveActivityWorkerTask = nil
+        await liveActivityService.end(finalState: makeLiveActivityContentState(at: endDate))
 
         // 保存前轻量终审：校验轨迹时间戳单调递增、距离一致性与移动均速数学自洽
         let audited = auditBeforeSave(
@@ -691,8 +692,9 @@ final class CyclingSessionManager {
         pendingFinalizedRide = nil
         hasPendingFinalizedRide = false
 
-        let inFlightLiveActivityTask = pendingLiveActivityTask
-        pendingLiveActivityTask = nil
+        pendingLiveActivityCommand = nil
+        let inFlightLiveActivityTask = liveActivityWorkerTask
+        liveActivityWorkerTask = nil
         let inFlightCheckpointTask = pendingCheckpointTask
         pendingCheckpointTask = nil
 
@@ -840,14 +842,12 @@ final class CyclingSessionManager {
         enqueueVoiceCue(.autoResumed)
 
         let rideID = liveState.rideID
-        let initialActivityState = makeLiveActivityContentState()
-        enqueueLiveActivityEffect { [liveActivityService] in
-            await liveActivityService.start(
-                rideID: rideID,
-                startDate: checkpoint.startDate,
-                initialState: initialActivityState
-            )
-        }
+        let initialActivityState = makeLiveActivityContentState(at: resumeNow)
+        enqueueLiveActivityStart(
+            rideID: rideID,
+            startDate: checkpoint.startDate,
+            initialState: initialActivityState
+        )
         enqueueCheckpointSave(at: resumeNow)
 
         if autoStartTickLoop {
@@ -1012,7 +1012,7 @@ final class CyclingSessionManager {
         await pendingCadenceEffectTask?.value
         await pendingHeartRateWakeupTask?.value
         await pendingVoiceEffectTask?.value
-        await pendingLiveActivityTask?.value
+        await liveActivityWorkerTask?.value
         await pendingCheckpointTask?.value
         await pendingSyncEffectTask?.value
     }
@@ -1163,11 +1163,15 @@ final class CyclingSessionManager {
     }
 
     private func handleCadenceBatteryUpdate(level: Int, updatedAt: Date) {
-        let clamped = min(100, max(0, level))
-        liveState.cadenceBatteryLevel = clamped
+        guard (0...100).contains(level) else { return }
+        liveState.cadenceBatteryLevel = level
         guard var sensor = currentSettings.pairedCadenceSensor else { return }
-        if sensor.lastBatteryLevel != clamped || sensor.lastBatteryUpdatedAt != updatedAt {
-            sensor.lastBatteryLevel = clamped
+        let levelChanged = sensor.lastBatteryLevel != level
+        let cooldownElapsed = sensor.lastBatteryUpdatedAt.map {
+            updatedAt.timeIntervalSince($0) >= 60
+        } ?? true
+        if levelChanged || cooldownElapsed {
+            sensor.lastBatteryLevel = level
             sensor.lastBatteryUpdatedAt = updatedAt
             currentSettings.pairedCadenceSensor = sensor
             onSettingsCalibrated?(currentSettings)
@@ -1593,27 +1597,73 @@ final class CyclingSessionManager {
         }
     }
 
-    private func enqueueLiveActivityEffect(_ operation: @escaping @Sendable () async -> Void) {
-        let previous = pendingLiveActivityTask
-        pendingLiveActivityTask = Task {
-            await previous?.value
-            guard !Task.isCancelled else { return }
-            await operation()
-        }
+    private func enqueueLiveActivityStart(
+        rideID: UUID,
+        startDate: Date,
+        initialState: RideActivityAttributes.ContentState
+    ) {
+        pendingLiveActivityCommand = .start(
+            rideID: rideID,
+            startDate: startDate,
+            initialState: initialState
+        )
+        startLiveActivityWorkerIfNeeded()
     }
 
     private func enqueueLiveActivityUpdate(at timestamp: Date, force: Bool) {
-        let contentState = makeLiveActivityContentState()
-        enqueueLiveActivityEffect { [liveActivityService] in
-            await liveActivityService.update(
+        let contentState = makeLiveActivityContentState(at: timestamp)
+        switch pendingLiveActivityCommand {
+        case .start(let rideID, let startDate, _):
+            // 尚未执行的 start 顺带升级为最新态，避免冗余补发
+            pendingLiveActivityCommand = .start(
+                rideID: rideID,
+                startDate: startDate,
+                initialState: contentState
+            )
+        case .update(_, _, let previousForce):
+            // 单槽覆盖：丢弃旧待发快照，保留 force 标记，绝不形成无限挂起任务链
+            pendingLiveActivityCommand = .update(
+                state: contentState,
+                timestamp: timestamp,
+                force: previousForce || force
+            )
+        case .none:
+            pendingLiveActivityCommand = .update(
                 state: contentState,
                 timestamp: timestamp,
                 force: force
             )
         }
+        startLiveActivityWorkerIfNeeded()
     }
 
-    private func makeLiveActivityContentState() -> RideActivityAttributes.ContentState {
+    private func startLiveActivityWorkerIfNeeded() {
+        guard liveActivityWorkerTask == nil else { return }
+        let service = liveActivityService
+        liveActivityWorkerTask = Task { @MainActor [weak self] in
+            defer { self?.liveActivityWorkerTask = nil }
+            while !Task.isCancelled, let self, let command = self.pendingLiveActivityCommand {
+                self.pendingLiveActivityCommand = nil
+                switch command {
+                case .start(let rideID, let startDate, let initialState):
+                    await service.start(
+                        rideID: rideID,
+                        startDate: startDate,
+                        initialState: initialState
+                    )
+                case .update(let state, let timestamp, let force):
+                    await service.update(
+                        state: state,
+                        timestamp: timestamp,
+                        force: force
+                    )
+                }
+            }
+        }
+    }
+
+    private func makeLiveActivityContentState(at referenceDate: Date? = nil) -> RideActivityAttributes.ContentState {
+        let now = referenceDate ?? nowProvider()
         let status: RideActivityStatus
         switch liveState.state {
         case .autoPaused:
@@ -1629,6 +1679,9 @@ final class CyclingSessionManager {
         let zone = validHeartRate.flatMap { bpm in
             RideActivityHeartRateZone(rawValue: currentSettings.heartRateZone(for: bpm).rawValue)
         }
+        let timerStartDate: Date? = status.isPaused
+            ? nil
+            : now.addingTimeInterval(-max(0, liveState.movingTime))
 
         return RideActivityAttributes.ContentState(
             currentSpeedKmh: max(0, liveState.currentSpeed * 3.6),
@@ -1639,7 +1692,8 @@ final class CyclingSessionManager {
             distanceKm: max(0, liveState.totalDistance / 1000.0),
             movingTimeSeconds: max(0, Int(liveState.movingTime.rounded(.down))),
             estimatedPowerWatts: max(0, Int(liveState.currentPower.rounded())),
-            status: status
+            status: status,
+            movingTimerStartDate: timerStartDate
         )
     }
 
@@ -1810,8 +1864,9 @@ final class CyclingSessionManager {
         pendingVoiceEffectTask?.cancel()
         pendingVoiceEffectTask = nil
 
-        pendingLiveActivityTask?.cancel()
-        pendingLiveActivityTask = nil
+        pendingLiveActivityCommand = nil
+        liveActivityWorkerTask?.cancel()
+        liveActivityWorkerTask = nil
 
         pendingCheckpointTask?.cancel()
         pendingCheckpointTask = nil

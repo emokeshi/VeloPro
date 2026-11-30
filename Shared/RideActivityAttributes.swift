@@ -62,6 +62,8 @@ nonisolated struct RideActivityAttributes: ActivityAttributes, Sendable {
         var estimatedPowerWatts: Int
         /// 当前骑行状态（`riding` / `autoPaused` / `manualPaused`）。
         var status: RideActivityStatus
+        /// 骑行活跃态计时锚点（`now - movingTime`）；供系统原生 `Text(_:style:.timer)` 零 IPC 自动跳秒，暂停态为 `nil`。
+        var movingTimerStartDate: Date?
 
         init(
             currentSpeedKmh: Double = 0,
@@ -72,7 +74,8 @@ nonisolated struct RideActivityAttributes: ActivityAttributes, Sendable {
             distanceKm: Double = 0,
             movingTimeSeconds: Int = 0,
             estimatedPowerWatts: Int = 0,
-            status: RideActivityStatus = .riding
+            status: RideActivityStatus = .riding,
+            movingTimerStartDate: Date? = nil
         ) {
             self.currentSpeedKmh = max(0, currentSpeedKmh.isFinite ? currentSpeedKmh : 0)
             self.averageSpeedKmh = max(0, averageSpeedKmh.isFinite ? averageSpeedKmh : 0)
@@ -83,6 +86,35 @@ nonisolated struct RideActivityAttributes: ActivityAttributes, Sendable {
             self.movingTimeSeconds = max(0, movingTimeSeconds)
             self.estimatedPowerWatts = max(0, estimatedPowerWatts)
             self.status = status
+            self.movingTimerStartDate = status.isPaused ? nil : movingTimerStartDate
+        }
+
+        /// 判断当前状态与上一次已发布状态相比，灵动岛与锁屏实际渲染字段是否发生可见变化。
+        /// 忽略未渲染的瞬时速度/心率/功率波动及活跃计时锚点的 1.5 秒内微小抖动，杜绝无效 IPC。
+        func hasVisibleChange(comparedTo previous: ContentState) -> Bool {
+            if status != previous.status {
+                return true
+            }
+            if formattedAverageSpeed != previous.formattedAverageSpeed {
+                return true
+            }
+            if formattedDistance != previous.formattedDistance {
+                return true
+            }
+            if !status.isPaused {
+                switch (movingTimerStartDate, previous.movingTimerStartDate) {
+                case (.some(let lhs), .some(let rhs)):
+                    if abs(lhs.timeIntervalSince(rhs)) > 1.5 {
+                        return true
+                    }
+                    return false
+                case (.none, .none):
+                    return formattedCompactMovingTime != previous.formattedCompactMovingTime
+                default:
+                    return true
+                }
+            }
+            return formattedCompactMovingTime != previous.formattedCompactMovingTime
         }
 
         /// 格式化速度（一位小数，如 `28.4`）。

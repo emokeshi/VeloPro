@@ -124,13 +124,21 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
     let maxHeartRate: Int
     let restingHeartRate: Int
     let recoveryToken: String
+    let cadenceToken: String
 
     var hasRecovery: Bool {
         recoveryToken != "none"
     }
 
+    var hasCadence: Bool {
+        cadenceToken != "none"
+    }
+
     var rawValue: String {
-        "mhr=\(maxHeartRate)|rhr=\(restingHeartRate)|rec=\(recoveryToken)"
+        if hasCadence {
+            return "mhr=\(maxHeartRate)|rhr=\(restingHeartRate)|rec=\(recoveryToken)|cad=\(cadenceToken)"
+        }
+        return "mhr=\(maxHeartRate)|rhr=\(restingHeartRate)|rec=\(recoveryToken)"
     }
 
     static let defaultMaxHeartRate: Int = 190
@@ -140,6 +148,24 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
     static let validRestingHeartRateRange: ClosedRange<Int> = 38...85
     static let validRecoveryDropRange: ClosedRange<Int> = 0...180
     static let validRecoveryHeartRateRange: ClosedRange<Int> = 30...240
+    static let validCadenceRange: ClosedRange<Int> = 1...250
+
+    static func canonicalCadenceToken(
+        averageCadence: Int?,
+        maxCadence: Int?
+    ) -> String {
+        let cleanAvg = averageCadence.flatMap { validCadenceRange.contains($0) ? $0 : nil }
+        var cleanMax = maxCadence.flatMap { validCadenceRange.contains($0) ? $0 : nil }
+        if let avg = cleanAvg, let peak = cleanMax {
+            cleanMax = max(peak, avg)
+        }
+        guard cleanAvg != nil || cleanMax != nil else {
+            return "none"
+        }
+        let avgPart = cleanAvg.map(String.init) ?? "na"
+        let maxPart = cleanMax.map(String.init) ?? "na"
+        return "a\(avgPart)-m\(maxPart)"
+    }
 
     /// 与后端 `_sanitize_profile_inputs` 完全一致的心率生理夹逼口径，避免极端手动心率造成双端指纹失配。
     static func canonicalHeartRateBounds(
@@ -171,7 +197,8 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
     init(
         maxHeartRate: Int,
         restingHeartRate: Int,
-        recoveryToken: String = "none"
+        recoveryToken: String = "none",
+        cadenceToken: String = "none"
     ) {
         let bounds = Self.canonicalHeartRateBounds(
             maxHeartRate: maxHeartRate,
@@ -180,11 +207,14 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         self.maxHeartRate = bounds.maxHeartRate
         self.restingHeartRate = bounds.restingHeartRate
         self.recoveryToken = recoveryToken.isEmpty ? "none" : recoveryToken
+        self.cadenceToken = cadenceToken.isEmpty ? "none" : cadenceToken
     }
 
     init(
         settings: RideSettings,
-        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil,
+        averageCadence: Int? = nil,
+        maxCadence: Int? = nil
     ) {
         let token: String
         if let clean = Self.canonicalRecoveryValues(from: postWorkoutRecovery) {
@@ -195,10 +225,15 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         } else {
             token = "none"
         }
+        let cadToken = Self.canonicalCadenceToken(
+            averageCadence: averageCadence,
+            maxCadence: maxCadence
+        )
         self.init(
             maxHeartRate: settings.maxHeartRate,
             restingHeartRate: settings.restingHeartRate,
-            recoveryToken: token
+            recoveryToken: token,
+            cadenceToken: cadToken
         )
     }
 
@@ -208,6 +243,7 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         var parsedMaxHR: Int?
         var parsedRestHR: Int?
         var parsedRec: String?
+        var parsedCad: String?
         for segment in trimmed.split(separator: "|") {
             let parts = segment.split(separator: "=", maxSplits: 1)
             guard parts.count == 2 else { continue }
@@ -220,6 +256,8 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
                 parsedRestHR = Int(value)
             case "rec":
                 parsedRec = value
+            case "cad":
+                parsedCad = value
             default:
                 continue
             }
@@ -230,24 +268,30 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
               !rec.isEmpty else {
             return nil
         }
-        self.init(maxHeartRate: maxHR, restingHeartRate: restHR, recoveryToken: rec)
+        self.init(
+            maxHeartRate: maxHR,
+            restingHeartRate: restHR,
+            recoveryToken: rec,
+            cadenceToken: parsedCad ?? "none"
+        )
     }
 
-    /// 判断已缓存报告的生理上下文指纹是否满足当前请求的上下文要求。
+    /// 判断已缓存报告的生理与踏频上下文指纹是否满足当前请求的上下文要求。
     static func matches(
         cachedFingerprint: String?,
         expected: RideAnalysisContextFingerprint
     ) -> Bool {
         let trimmed = cachedFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if trimmed.isEmpty {
-            // 向下兼容未记录指纹的旧 v3 缓存：无恢复心率请求允许命中；一旦恢复心率就绪则自动刷新
-            return !expected.hasRecovery
+            // 向下兼容未记录指纹的旧 v3 缓存：无恢复心率且无踏频请求允许命中；一旦恢复心率或踏频就绪则自动刷新
+            return !expected.hasRecovery && !expected.hasCadence
         }
         guard let cached = RideAnalysisContextFingerprint(rawValue: trimmed) else {
             return false
         }
         guard cached.maxHeartRate == expected.maxHeartRate,
-              cached.restingHeartRate == expected.restingHeartRate else {
+              cached.restingHeartRate == expected.restingHeartRate,
+              cached.cadenceToken == expected.cadenceToken else {
             return false
         }
         if expected.hasRecovery {

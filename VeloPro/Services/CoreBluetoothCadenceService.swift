@@ -51,10 +51,122 @@ nonisolated enum CadenceDiscoveryFilter: Sendable {
         }
     }
 
-    /// 解析 Bluetooth SIG Battery Level（0x2A19）单字节标准电量（0–100）。
+    /// 严格按 Bluetooth SIG Battery Level（0x2A19）规范解析首个无符号字节（0...100，过滤 > 100 保留/异常值）。
     static func parseBatteryLevel(_ data: Data) -> Int? {
-        guard let rawByte = data.first else { return nil }
-        return min(100, max(0, Int(rawByte)))
+        guard let rawByte = data.first, rawByte <= 100 else { return nil }
+        return Int(rawByte)
+    }
+}
+
+/// 抗 CR2032 纽扣电池瞬时电压抖动与射频负载回弹的纯逻辑电量平滑器。
+/// - 过滤越界异常值（`< 0` 或 `> 100`）；
+/// - 换新电池即时放行（相比上次稳定值跃升 `>= +20%` 且新读数 `>= 70%` 时立即重置滑动窗并采信）；
+/// - 常规波动采用最近 5 次有效读数的滑动中位数平滑，并限制同值高频 Notify 反复落盘 `UserDefaults`。
+nonisolated struct CadenceBatteryLevelSmoother: Sendable {
+    struct UpdateResult: Sendable, Equatable {
+        let smoothedLevel: Int
+        let didChangeDisplayLevel: Bool
+        let shouldPersist: Bool
+        let didDetectBatteryReplacement: Bool
+    }
+
+    let windowSize: Int
+    let replacementJumpThreshold: Int
+    let replacementMinimumLevel: Int
+    let persistenceCooldownSeconds: TimeInterval
+
+    private(set) var window: [Int] = []
+    private(set) var stableLevel: Int?
+    private(set) var lastPersistedLevel: Int?
+    private(set) var lastPersistedAt: Date?
+
+    init(
+        windowSize: Int = 5,
+        replacementJumpThreshold: Int = 20,
+        replacementMinimumLevel: Int = 70,
+        persistenceCooldownSeconds: TimeInterval = 60,
+        initialStableLevel: Int? = nil
+    ) {
+        self.windowSize = max(1, windowSize)
+        self.replacementJumpThreshold = max(1, replacementJumpThreshold)
+        self.replacementMinimumLevel = min(100, max(0, replacementMinimumLevel))
+        self.persistenceCooldownSeconds = max(0, persistenceCooldownSeconds)
+        if let initialStableLevel, (0...100).contains(initialStableLevel) {
+            self.stableLevel = initialStableLevel
+            self.lastPersistedLevel = initialStableLevel
+        }
+    }
+
+    mutating func reset(initialStableLevel: Int? = nil) {
+        window.removeAll(keepingCapacity: true)
+        if let initialStableLevel, (0...100).contains(initialStableLevel) {
+            stableLevel = initialStableLevel
+            lastPersistedLevel = initialStableLevel
+        } else {
+            stableLevel = nil
+            lastPersistedLevel = nil
+        }
+        lastPersistedAt = nil
+    }
+
+    mutating func ingest(_ rawLevel: Int, at timestamp: Date = Date()) -> UpdateResult? {
+        guard (0...100).contains(rawLevel) else { return nil }
+
+        // 1. 换新电池快速放行：相比上次稳定值大幅跃升且达到满电区间，立刻重置窗口并采信
+        if let previous = stableLevel,
+           rawLevel - previous >= replacementJumpThreshold,
+           rawLevel >= replacementMinimumLevel {
+            window = [rawLevel]
+            stableLevel = rawLevel
+            lastPersistedLevel = rawLevel
+            lastPersistedAt = timestamp
+            return UpdateResult(
+                smoothedLevel: rawLevel,
+                didChangeDisplayLevel: rawLevel != previous,
+                shouldPersist: true,
+                didDetectBatteryReplacement: true
+            )
+        }
+
+        // 2. 常规滑窗中位数平滑（抑制 CR2032 低温/射频瞬时拉低与回弹）
+        window.append(rawLevel)
+        if window.count > windowSize {
+            window.removeFirst(window.count - windowSize)
+        }
+
+        let sorted = window.sorted()
+        let count = sorted.count
+        let median: Int
+        if count % 2 == 1 {
+            median = sorted[count / 2]
+        } else {
+            median = Int((Double(sorted[count / 2 - 1] + sorted[count / 2]) / 2.0).rounded())
+        }
+
+        let previous = stableLevel
+        stableLevel = median
+        let didChangeDisplay = previous != median
+
+        let shouldPersist: Bool
+        if lastPersistedLevel != median {
+            shouldPersist = true
+        } else if let lastAt = lastPersistedAt {
+            shouldPersist = timestamp.timeIntervalSince(lastAt) >= persistenceCooldownSeconds
+        } else {
+            shouldPersist = true
+        }
+
+        if shouldPersist {
+            lastPersistedLevel = median
+            lastPersistedAt = timestamp
+        }
+
+        return UpdateResult(
+            smoothedLevel: median,
+            didChangeDisplayLevel: didChangeDisplay,
+            shouldPersist: shouldPersist,
+            didDetectBatteryReplacement: false
+        )
     }
 }
 
@@ -310,6 +422,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
     private var cscMeasurementCharacteristic: CBCharacteristic?
     private var batteryLevelCharacteristic: CBCharacteristic?
     private var latestBatteryLevel: Int?
+    private var batterySmoother = CadenceBatteryLevelSmoother()
 
     private var cadenceProcessor = CadenceMetricsProcessor()
     private var discoveredSensors: [String: DiscoveredCadenceSensor] = [:]
@@ -458,6 +571,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
             self.hasConnectedOnceInCurrentSession = false
             self.cadenceProcessor.reset()
             self.latestBatteryLevel = nil
+            self.batterySmoother.reset(initialStableLevel: binding.lastBatteryLevel)
 
             self.handlePendingConnectionForCurrentCentralStateLocked()
         }
@@ -741,6 +855,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         cscMeasurementCharacteristic = nil
         batteryLevelCharacteristic = nil
         latestBatteryLevel = nil
+        batterySmoother.reset()
         cadenceProcessor.reset()
         connectionState = isUserScanning ? .scanning : .disconnected
 
@@ -772,6 +887,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         cscMeasurementCharacteristic = nil
         batteryLevelCharacteristic = nil
         latestBatteryLevel = nil
+        batterySmoother.reset()
         cadenceProcessor.reset()
         connectionState = .disconnected
 
@@ -1105,13 +1221,17 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         }
         guard error == nil, let characteristics = service.characteristics else { return }
         for characteristic in characteristics {
-            if characteristic.uuid == Self.cscMeasurementCharacteristicUUID {
+            if service.uuid == Self.cscServiceUUID,
+               characteristic.uuid == Self.cscMeasurementCharacteristicUUID {
                 cscMeasurementCharacteristic = characteristic
                 peripheral.setNotifyValue(true, for: characteristic)
-            } else if characteristic.uuid == Self.batteryLevelCharacteristicUUID {
+            } else if service.uuid == Self.batteryServiceUUID,
+                      characteristic.uuid == Self.batteryLevelCharacteristicUUID {
                 batteryLevelCharacteristic = characteristic
                 // 连上即读 0–100 准确电量；若传感器支持 Notify 则同步开启实时电量通知
-                peripheral.readValue(for: characteristic)
+                if characteristic.properties.contains(.read) {
+                    peripheral.readValue(for: characteristic)
+                }
                 if characteristic.properties.contains(.notify) {
                     peripheral.setNotifyValue(true, for: characteristic)
                 }
@@ -1159,16 +1279,19 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                 break
             }
         } else if characteristic.uuid == Self.batteryLevelCharacteristicUUID {
-            guard let level = CadenceDiscoveryFilter.parseBatteryLevel(data) else { return }
-            latestBatteryLevel = level
-            flushBatteryReadWaitersLocked(with: level)
-            batteryLevelHandler?(level, now)
-            emitTelemetryLocked(
-                timestamp: now,
-                currentCadence: cadenceProcessor.currentCadence,
-                connectionState: connectionState,
-                batteryLevel: level
-            )
+            guard let rawLevel = CadenceDiscoveryFilter.parseBatteryLevel(data),
+                  let smoothed = batterySmoother.ingest(rawLevel, at: now) else { return }
+            latestBatteryLevel = smoothed.smoothedLevel
+            flushBatteryReadWaitersLocked(with: smoothed.smoothedLevel)
+            if smoothed.didChangeDisplayLevel || smoothed.shouldPersist {
+                batteryLevelHandler?(smoothed.smoothedLevel, now)
+                emitTelemetryLocked(
+                    timestamp: now,
+                    currentCadence: cadenceProcessor.currentCadence,
+                    connectionState: connectionState,
+                    batteryLevel: smoothed.smoothedLevel
+                )
+            }
         }
     }
 }
