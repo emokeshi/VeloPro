@@ -457,12 +457,25 @@ final class CyclingSessionManager {
         liveState.maxSpeed = resolvedMaxSpeed
 
         let finalCadenceSnapshot = cadenceProcessor.snapshot
-        let resolvedAvgCadence = finalCadenceSnapshot.averageCadence ?? liveState.averageCadence
-        let resolvedMaxCadence: Int? = if let maxCad = finalCadenceSnapshot.maxCadence ?? liveState.maxCadence,
+        let sanitizeCadence: (Int?) -> Int? = { value in
+            guard let value, value > 0, Double(value) <= CadenceMetricsProcessor.maxValidRPM else { return nil }
+            return value
+        }
+        let fallbackTrackCadence: (averageCadence: Int?, maxCadence: Int?) =
+            (sanitizeCadence(finalCadenceSnapshot.averageCadence) == nil || sanitizeCadence(finalCadenceSnapshot.maxCadence) == nil)
+            ? CadenceMetricsProcessor.summarize(trackPoints: finalTrackPoints)
+            : (nil, nil)
+        let resolvedAvgCadence = sanitizeCadence(finalCadenceSnapshot.averageCadence)
+            ?? sanitizeCadence(liveState.averageCadence)
+            ?? fallbackTrackCadence.averageCadence
+        let rawMaxCadence = sanitizeCadence(finalCadenceSnapshot.maxCadence)
+            ?? sanitizeCadence(liveState.maxCadence)
+            ?? fallbackTrackCadence.maxCadence
+        let resolvedMaxCadence: Int? = if let maxCad = rawMaxCadence,
                                           let avgCad = resolvedAvgCadence {
             max(maxCad, avgCad)
         } else {
-            finalCadenceSnapshot.maxCadence ?? liveState.maxCadence ?? resolvedAvgCadence
+            rawMaxCadence ?? resolvedAvgCadence
         }
         liveState.averageCadence = resolvedAvgCadence
         liveState.maxCadence = resolvedMaxCadence
@@ -987,11 +1000,10 @@ final class CyclingSessionManager {
         }
 
         switch sample.connectionState {
-        case .wrongModeSpeedOnly:
+        case .wrongModeSpeedOnly, .bluetoothUnavailable, .disconnected, .connecting, .scanning:
+            // 任何非在线态均立即重锚并清空瞬时踏频，杜绝断连期间残留旧踏频或误写 0 RPM 污染功率与轨迹
             cadenceProcessor.resetAnchorForResumeOrReconnect()
             liveState.currentCadence = nil
-            return
-        case .bluetoothUnavailable, .disconnected, .connecting, .scanning:
             return
         case .connected:
             break
@@ -1159,8 +1171,10 @@ final class CyclingSessionManager {
         }
 
         if liveState.state == .riding {
-            // 1Hz 踏频滑行超时推进：停脚超过 3 秒归零为 0 RPM，同时保护非零均值与峰值
-            if isCadenceMonitoringActive && hasReceivedRawCrankPacket {
+            // 1Hz 踏频滑行超时推进：仅在传感器在线且已收到曲柄包时触发 3 秒归零，同时保护非零均值与峰值
+            if isCadenceMonitoringActive
+                && liveState.cadenceConnectionState == .connected
+                && hasReceivedRawCrankPacket {
                 let cadenceSnapshot = cadenceProcessor.tick(at: tickDate)
                 applyCadenceSnapshot(cadenceSnapshot)
             }
@@ -1188,10 +1202,10 @@ final class CyclingSessionManager {
                     horizontalAccuracy: location.horizontalAccuracy,
                     speed: liveState.currentSpeed,
                     heartRate: liveState.currentHeartRate,
-                    estimatedPower: liveState.currentPower,
+                    estimatedPower: activeCadenceForPower == 0 ? 0 : liveState.currentPower,
                     grade: liveState.currentGrade,
                     distanceFromStart: liveState.totalDistance,
-                    cadence: liveState.currentCadence
+                    cadence: activeCadenceForPower
                 )
                 liveState.trackPoints.append(point)
             }

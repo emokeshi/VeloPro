@@ -700,4 +700,78 @@ struct CadenceEngineAndSchemaMigrationTests {
         #expect(p2.snapshot.averageCadence == 90)
         #expect(p2.snapshot.maxCadence == 90)
     }
+
+    @Test("低踏频爬坡（40–55 RPM）穿插 1Hz 重复包绝不闪零，且丢包 2–3 秒后多圈均值精确")
+    func lowCadenceDuplicatePacketsNeverFlashZeroAndDroppedPacketsAverageAccurately() throws {
+        var processor = CadenceMetricsProcessor()
+
+        // 45 RPM：每圈 4/3 秒（1365.33 ticks -> 取 1365 ticks，约 45.01 RPM）
+        processor.ingest(
+            BLECSCCrankMeasurement(cumulativeCrankRevolutions: 20, lastCrankEventTime: 10_000),
+            at: baseDate
+        )
+
+        // t+1.33s：第 1 圈完成 -> 45 RPM
+        let rev1 = processor.ingest(
+            BLECSCCrankMeasurement(cumulativeCrankRevolutions: 21, lastCrankEventTime: 11_365),
+            at: baseDate.addingTimeInterval(1.33)
+        )
+        #expect(rev1.currentCadence == 45)
+
+        // t+2.33s：1Hz 重复包（尚未转完下一圈，deltaRevs == 0）；即使异常固件漂移 eventTime，也绝不污染锚点或闪零
+        let dup1 = processor.ingest(
+            BLECSCCrankMeasurement(cumulativeCrankRevolutions: 21, lastCrankEventTime: 12_389),
+            at: baseDate.addingTimeInterval(2.33)
+        )
+        #expect(dup1.currentCadence == 45)
+
+        // t+2.67s：第 2 圈完成（相对原锚点 11_365 经过 1365 ticks）-> 连续平稳 45 RPM
+        let rev2 = processor.ingest(
+            BLECSCCrankMeasurement(cumulativeCrankRevolutions: 22, lastCrankEventTime: 12_730),
+            at: baseDate.addingTimeInterval(2.67)
+        )
+        #expect(rev2.currentCadence == 45)
+
+        // 模拟蓝牙丢包 2.5 秒（跨越 2 圈，按 48 RPM 计算：2 revs / 2.5s = 2560 ticks -> 48 RPM）
+        let droppedRecovery = processor.ingest(
+            BLECSCCrankMeasurement(cumulativeCrankRevolutions: 24, lastCrankEventTime: 15_290),
+            at: baseDate.addingTimeInterval(5.17)
+        )
+        #expect(droppedRecovery.currentCadence == 48)
+        #expect(droppedRecovery.maxCadence == 48)
+
+        // 停脚满 3.05 秒后才归零
+        let stillHolding = processor.tick(at: baseDate.addingTimeInterval(8.0))
+        #expect(stillHolding.currentCadence == 48)
+        let coastZero = processor.tick(at: baseDate.addingTimeInterval(8.22))
+        #expect(coastZero.currentCadence == 0)
+    }
+
+    @Test("跨模块非零均踏频与峰值踏频在 CadenceMetricsProcessor、RideAnalyticsProcessor 与 RideCropProcessor 中 100% 自洽")
+    func crossModuleCadenceSummaryIsConsistentAcrossAnalyticsAndCrop() throws {
+        let points: [TrackPoint] = [
+            TrackPoint(timestamp: baseDate.addingTimeInterval(0), latitude: 31.5700, longitude: 120.2800, altitude: 10, horizontalAccuracy: 5, speed: 8.0, estimatedPower: 180, distanceFromStart: 0, cadence: 80),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(1), latitude: 31.5701, longitude: 120.2800, altitude: 10, horizontalAccuracy: 5, speed: 8.2, estimatedPower: 190, distanceFromStart: 8, cadence: 90),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(2), latitude: 31.5702, longitude: 120.2800, altitude: 10, horizontalAccuracy: 5, speed: 8.5, estimatedPower: 0, distanceFromStart: 16, cadence: 0),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(3), latitude: 31.5703, longitude: 120.2800, altitude: 10, horizontalAccuracy: 5, speed: 8.3, estimatedPower: 185, distanceFromStart: 24, cadence: nil),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(4), latitude: 31.5704, longitude: 120.2800, altitude: 10, horizontalAccuracy: 5, speed: 9.0, estimatedPower: 220, distanceFromStart: 33, cadence: 100),
+        ]
+
+        let direct = CadenceMetricsProcessor.summarize(trackPoints: points)
+        let analytics = RideAnalyticsSnapshot.build(from: points)
+        let cropped = try RideCropProcessor.crop(
+            trackPoints: points,
+            startIndex: 0,
+            endIndex: points.count - 1,
+            settings: .default
+        )
+
+        // 仅统计 80、90、100（排除 0 与 nil）：均值 90，峰值 100
+        #expect(direct.averageCadence == 90)
+        #expect(direct.maxCadence == 100)
+        #expect(analytics.robustAverageCadence == direct.averageCadence)
+        #expect(analytics.robustMaxCadence == direct.maxCadence)
+        #expect(cropped.averageCadence == direct.averageCadence)
+        #expect(cropped.maxCadence == direct.maxCadence)
+    }
 }

@@ -343,7 +343,7 @@ nonisolated enum CadenceSensorConnectionState: String, Codable, Sendable, Equata
         case .scanning: "搜索中"
         case .connecting: "连接中"
         case .connected: "已连接"
-        case .wrongModeSpeedOnly: "当前为速度模式"
+        case .wrongModeSpeedOnly: "模式不符"
         case .bluetoothUnavailable: "蓝牙不可用"
         }
     }

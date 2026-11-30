@@ -235,6 +235,20 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         }
 
         bleQueue.async {
+            // 非骑行会话下切入主动扫描时，先清理残留的设置页定向验证连接意图与外设，防止旧绑定设备在扫描期间偷偷连上
+            if !self.connectionMode.isRideSession {
+                self.connectionMode = .none
+                self.isTargetReconnectScanning = false
+                self.hasConnectedOnceInCurrentSession = false
+                if let existing = self.activePeripheral {
+                    self.cancelPeripheralConnectionLocked(existing)
+                }
+                self.cadenceProcessor.reset()
+                self.telemetryStreamToken = nil
+                self.telemetryContinuation?.finish()
+                self.telemetryContinuation = nil
+            }
+
             self.scanContinuation?.finish()
             self.scanStreamToken = token
             self.scanContinuation = continuation
@@ -294,9 +308,11 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
             if self.isUserScanning {
                 self.stopUserScanLocked()
             }
+            self.isTargetReconnectScanning = false
 
-            // 若已有其他外设连接，先物理断开
-            if let existing = self.activePeripheral, existing.identifier != targetUUID {
+            // 若已有其他外设连接，或同目标外设正卡在 pending connecting，先取消以便发起干净的新连接
+            if let existing = self.activePeripheral,
+               existing.identifier != targetUUID || existing.state == .connecting {
                 self.cancelPeripheralConnectionLocked(existing)
             }
 
@@ -397,7 +413,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
     private func initiateTargetedConnectionLocked(to targetUUID: UUID) {
         guard centralManager.state == .poweredOn else { return }
 
-        // 若已经连接至同一个目标外设，直接复用并重锚、重读电量
+        // 若已经连接至同一个目标外设，直接复用并重锚、确保踏频订阅有效且强制重读电量
         if let existing = activePeripheral,
            existing.identifier == targetUUID,
            existing.state == .connected {
@@ -408,8 +424,11 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                 timestamp: Date(),
                 currentCadence: nil,
                 connectionState: .connected,
-                batteryLevel: latestBatteryLevel
+                batteryLevel: nil
             )
+            if let cscChar = cscMeasurementCharacteristic, !cscChar.isNotifying {
+                existing.setNotifyValue(true, for: cscChar)
+            }
             if let batteryChar = batteryLevelCharacteristic {
                 existing.readValue(for: batteryChar)
             } else {
@@ -423,7 +442,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
             timestamp: Date(),
             currentCadence: nil,
             connectionState: .connecting,
-            batteryLevel: latestBatteryLevel
+            batteryLevel: nil
         )
 
         // 策略 1：优先使用系统缓存精确 UUID 定向检索，零盲扫、支持锁屏后台唤醒即连
@@ -493,7 +512,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
             timestamp: Date(),
             currentCadence: nil,
             connectionState: .connected,
-            batteryLevel: latestBatteryLevel,
+            batteryLevel: nil,
             didReconnect: isReconnect
         )
 
@@ -727,7 +746,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                 timestamp: Date(),
                 currentCadence: nil,
                 connectionState: .connecting,
-                batteryLevel: latestBatteryLevel
+                batteryLevel: nil
             )
             central.connect(peripheral, options: nil)
         } else {
@@ -736,7 +755,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                 timestamp: Date(),
                 currentCadence: nil,
                 connectionState: .disconnected,
-                batteryLevel: latestBatteryLevel
+                batteryLevel: nil
             )
         }
     }
@@ -764,7 +783,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                     timestamp: Date(),
                     currentCadence: nil,
                     connectionState: .connecting,
-                    batteryLevel: latestBatteryLevel
+                    batteryLevel: nil
                 )
                 central.connect(peripheral, options: nil)
             } else {
@@ -783,7 +802,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                 timestamp: Date(),
                 currentCadence: nil,
                 connectionState: .disconnected,
-                batteryLevel: latestBatteryLevel
+                batteryLevel: nil
             )
         }
     }
@@ -841,7 +860,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                     timestamp: now,
                     currentCadence: snapshot.currentCadence,
                     connectionState: .connected,
-                    batteryLevel: latestBatteryLevel,
+                    batteryLevel: nil,
                     crankMeasurement: measurement
                 )
             case .speedModeOnly:
@@ -850,7 +869,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                     timestamp: now,
                     currentCadence: nil,
                     connectionState: .wrongModeSpeedOnly,
-                    batteryLevel: latestBatteryLevel
+                    batteryLevel: nil
                 )
             case .malformed:
                 break

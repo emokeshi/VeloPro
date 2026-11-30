@@ -78,7 +78,8 @@ nonisolated struct GPXExporter: GPXExportServiceProtocol, Sendable {
             let safeAltitude = point.altitude.isFinite ? point.altitude : 0
             let eleString = String(format: "%.1f", locale: posixLocale, safeAltitude)
             let timeString = isoFormatter.string(from: point.timestamp)
-            let safePower = point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
+            let rawPower = point.cadence == 0 ? 0 : point.estimatedPower
+            let safePower = rawPower.isFinite ? max(0, rawPower) : 0
             let powerWatts = Int(safePower.rounded())
 
             let validHeartRate: Int? = if let heartRate = point.heartRate, heartRate > 0 {

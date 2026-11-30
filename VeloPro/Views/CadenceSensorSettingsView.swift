@@ -2,34 +2,90 @@
 //  CadenceSensorSettingsView.swift
 //  VeloPro
 //
-//  标准 BLE CSC 踏频传感器配对、精准电量（0–100%）与实时踏频校验页面：
-//  - 遵循 VeloPro 石膏纸白 / 哑光碳黑 + 唯一品牌橙 #FC4C02 精密仪器美学；
-//  - 严禁 Emoji、紫色星星、霓虹渐变、卡片内嵌灰盒与营销废话；
-//  - 扫描列表按信号强度由近到远排序，绝不自动绑定，必须手动点选；
-//  - 离开页面时若当前不在活跃骑行，立即停止扫描并强制物理断开 BLE 连接，保障传感器休眠。
+//  标准 BLE CSC 踏频传感器配对、电量与实时踏频验证页：
+//  - 严格遵循 VeloPro 石膏纸白 / 哑光碳黑 + 唯一品牌橙 #FC4C02 极简克制美学；
+//  - 已绑定态仅在顶部右侧展示唯一状态标签，休眠超时 8 秒自动转为「待唤醒」杜绝无限双菊花；
+//  - 已绑定态默认收起附近扫描，仅保留轻量「更换传感器」入口；
+//  - 离开页面时：骑行进行中绝不断开骑行蓝牙连接，非骑行中立即停扫并物理断连。
 //
 
 import Foundation
 import SwiftUI
-import UIKit
+
+/// 设置页踏频传感器顶部状态标签解析器（纯逻辑，便于单元测试验证去双菊花与休眠待唤醒转换）。
+nonisolated enum CadenceSettingsBadgeState: Equatable, Sendable {
+    case connected
+    case connecting
+    case awaitingWakeup
+    case disconnected
+    case wrongModeSpeedOnly
+    case bluetoothUnavailable
+    case scanning
+
+    var label: String {
+        switch self {
+        case .connected: "已连接"
+        case .connecting: "连接中"
+        case .awaitingWakeup: "待唤醒"
+        case .disconnected: "未连接"
+        case .wrongModeSpeedOnly: "模式不符"
+        case .bluetoothUnavailable: "蓝牙不可用"
+        case .scanning: "搜索中"
+        }
+    }
+
+    var showsSpinner: Bool {
+        self == .connecting || self == .scanning
+    }
+
+    static func resolve(
+        connectionState: CadenceSensorConnectionState,
+        isAwaitingWakeup: Bool,
+        isRidingSessionActive: Bool
+    ) -> CadenceSettingsBadgeState {
+        switch connectionState {
+        case .connected:
+            return .connected
+        case .connecting:
+            if !isRidingSessionActive && isAwaitingWakeup {
+                return .awaitingWakeup
+            }
+            return .connecting
+        case .scanning:
+            return .scanning
+        case .wrongModeSpeedOnly:
+            return .wrongModeSpeedOnly
+        case .bluetoothUnavailable:
+            return .bluetoothUnavailable
+        case .disconnected:
+            return isRidingSessionActive ? .disconnected : .awaitingWakeup
+        }
+    }
+}
 
 struct CadenceSensorSettingsView: View {
+    private static let wakeupTimeoutSeconds: Duration = .seconds(8)
+
     @Environment(RideSettingsStore.self) private var settingsStore
     @Environment(CyclingSessionManager.self) private var sessionManager
 
     private let cadenceService: any CadenceSensorServiceProtocol
 
     @State private var isScanning = false
+    @State private var isReplacementScannerExpanded = false
     @State private var discoveredSensors: [DiscoveredCadenceSensor] = []
     @State private var verificationConnectionState: CadenceSensorConnectionState = .disconnected
+    @State private var isAwaitingWakeup = false
     @State private var verificationCadence: Int?
     @State private var verificationBatteryLevel: Int?
     @State private var verificationProcessor = CadenceMetricsProcessor()
-    @State private var isUnbindAlertPresented = false
+    @State private var hasReceivedVerificationCrankPacket = false
+    @State private var isRemoveAlertPresented = false
 
     @State private var scanTask: Task<Void, Never>?
     @State private var verificationTask: Task<Void, Never>?
     @State private var coastingTickTask: Task<Void, Never>?
+    @State private var wakeupTimeoutTask: Task<Void, Never>?
 
     init(cadenceService: any CadenceSensorServiceProtocol = CoreBluetoothCadenceService.shared) {
         self.cadenceService = cadenceService
@@ -50,6 +106,14 @@ struct CadenceSensorSettingsView: View {
         return verificationConnectionState
     }
 
+    private var badgeState: CadenceSettingsBadgeState {
+        CadenceSettingsBadgeState.resolve(
+            connectionState: activeConnectionState,
+            isAwaitingWakeup: isAwaitingWakeup,
+            isRidingSessionActive: isRidingSessionActive
+        )
+    }
+
     private var displayedCadence: Int? {
         if isRidingSessionActive {
             return sessionManager.liveState.currentCadence
@@ -66,12 +130,20 @@ struct CadenceSensorSettingsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 20) {
                 if let sensor = pairedSensor {
                     pairedSensorSection(sensor)
-                }
 
-                nearbySensorsSection
+                    if !isRidingSessionActive {
+                        if isReplacementScannerExpanded {
+                            scannerSection(title: "更换传感器", allowCollapse: true)
+                        } else {
+                            replaceSensorEntryCard
+                        }
+                    }
+                } else {
+                    scannerSection(title: "附近设备", allowCollapse: false)
+                }
             }
             .padding(.horizontal, 20)
             .padding(.top, 16)
@@ -84,8 +156,6 @@ struct CadenceSensorSettingsView: View {
         .toolbarVisibility(.visible, for: .navigationBar)
         .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
         .task {
-            // 仅当已绑定且当前不在活跃骑行时，进入页面自动做一次定向校验与电量刷新；
-            // 未绑定用户进入本页绝不自动初始化蓝牙，需手动点击扫描。
             if let sensor = pairedSensor, !isRidingSessionActive {
                 startVerificationConnection(to: sensor)
             }
@@ -93,55 +163,50 @@ struct CadenceSensorSettingsView: View {
         .onDisappear {
             cleanupOnDisappear()
         }
-        .alert("解除踏频传感器绑定", isPresented: $isUnbindAlertPresented) {
+        .alert("移除踏频传感器", isPresented: $isRemoveAlertPresented) {
             Button("取消", role: .cancel) {}
-            Button("解除绑定", role: .destructive) {
+            Button("移除", role: .destructive) {
                 unbindPairedSensor()
             }
         } message: {
-            Text("解除后骑行将不再自动连接该踏频传感器，可随时重新扫描配对。")
+            Text("移除后骑行将不再自动连接该设备。")
         }
     }
 
     // MARK: - 已绑定传感器卡片
 
     private func pairedSensorSection(_ sensor: CadenceSensorBinding) -> some View {
-        let status = connectionStatusDisplay(for: activeConnectionState)
+        let currentBadge = badgeState
+        let statusStyle = badgeDisplayStyle(for: currentBadge)
 
         return VStack(alignment: .leading, spacing: 8) {
-            sectionEyebrow("已绑定传感器")
+            sectionEyebrow("已绑定")
 
             VStack(spacing: 0) {
-                // 标题与实时连接态
+                // 顶部：设备名 + 右侧唯一状态标签
                 HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(sensor.name)
-                            .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(VeloPalette.primaryText)
-                            .lineLimit(1)
-
-                        Text(isRidingSessionActive ? "骑行会话监控中" : "定向专属绑定")
-                            .font(.system(size: 12, weight: .medium))
-                            .tracking(0.4)
-                            .foregroundStyle(VeloPalette.secondaryText)
-                    }
+                    Text(sensor.name)
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(VeloPalette.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
                     Spacer(minLength: 8)
 
                     HStack(spacing: 6) {
-                        if activeConnectionState == .connecting {
+                        if currentBadge.showsSpinner {
                             ProgressView()
-                                .scaleEffect(0.8)
+                                .scaleEffect(0.78)
                                 .tint(VeloPalette.cyclingOrange)
                         } else {
                             Circle()
-                                .fill(status.dotColor)
+                                .fill(statusStyle.dotColor)
                                 .frame(width: 7, height: 7)
                         }
 
-                        Text(status.text)
+                        Text(currentBadge.label)
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(status.textColor)
+                            .foregroundStyle(statusStyle.textColor)
                             .lineLimit(1)
                     }
                 }
@@ -152,48 +217,45 @@ struct CadenceSensorSettingsView: View {
                     HairlineDivider(axis: .horizontal)
                         .padding(.leading, 16)
 
-                    HStack(alignment: .top, spacing: 10) {
+                    HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(VeloPalette.statusAmber)
-                            .padding(.top, 1)
 
-                        Text("检测到当前为速度模式，请切换为踏频模式")
-                            .font(.system(size: 14, weight: .medium))
+                        Text("当前为速度模式，请切换为踏频模式")
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(VeloPalette.statusAmber)
                             .fixedSize(horizontal: false, vertical: true)
 
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 13)
+                    .padding(.vertical, 12)
                 } else if activeConnectionState == .bluetoothUnavailable {
                     HairlineDivider(axis: .horizontal)
                         .padding(.leading, 16)
 
-                    HStack(alignment: .top, spacing: 10) {
+                    HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.circle")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(VeloPalette.statusAmber)
-                            .padding(.top, 1)
 
-                        Text("系统蓝牙未开启或未授予蓝牙权限，请在系统设置中开启后重试")
+                        Text("请在系统设置中开启蓝牙")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(VeloPalette.secondaryText)
-                            .fixedSize(horizontal: false, vertical: true)
 
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 13)
+                    .padding(.vertical, 12)
                 }
 
                 HairlineDivider(axis: .horizontal)
 
-                // 核心读数双列：实时踏频校验 ｜ 精准电池电量（0–100%）
-                HStack(spacing: 0) {
+                // 中部双列：踏频 ｜ 电量
+                HStack(alignment: .top, spacing: 0) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("实时踏频")
+                        Text("踏频")
                             .font(.system(size: 12, weight: .medium))
                             .tracking(0.6)
                             .foregroundStyle(VeloPalette.secondaryText)
@@ -210,11 +272,6 @@ struct CadenceSensorSettingsView: View {
                                 : VeloPalette.primaryText,
                             unitSpacing: 3
                         )
-
-                        Text("手转曲柄即时验证")
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundStyle(VeloPalette.secondaryText)
-                            .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -224,7 +281,7 @@ struct CadenceSensorSettingsView: View {
                         .padding(.vertical, 14)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("电池电量")
+                        Text("电量")
                             .font(.system(size: 12, weight: .medium))
                             .tracking(0.6)
                             .foregroundStyle(VeloPalette.secondaryText)
@@ -240,10 +297,13 @@ struct CadenceSensorSettingsView: View {
                             unitSpacing: 2
                         )
 
-                        Text(batteryUpdatedText(for: sensor.lastBatteryUpdatedAt))
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundStyle(VeloPalette.secondaryText)
-                            .lineLimit(1)
+                        if let updatedLabel = batteryUpdatedText(for: sensor.lastBatteryUpdatedAt) {
+                            Text(updatedLabel)
+                                .font(.system(size: 11, weight: .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(VeloPalette.secondaryText)
+                                .lineLimit(1)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -252,30 +312,34 @@ struct CadenceSensorSettingsView: View {
 
                 HairlineDivider(axis: .horizontal)
 
-                // 操作行：重新连接 / 解除绑定
+                // 底部操作行：非连接中显示「重新连接」，连接中显示「取消连接」（绝不重复第二处转圈）
                 if !isRidingSessionActive {
+                    let isActivelyConnecting = (currentBadge == .connecting)
+
                     Button {
                         HapticFeedback.light()
-                        startVerificationConnection(to: sensor)
+                        if isActivelyConnecting {
+                            cancelVerificationConnection()
+                        } else {
+                            startVerificationConnection(to: sensor)
+                        }
                     } label: {
                         HStack {
-                            Text(activeConnectionState == .connecting ? "正在连接" : "重新连接")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(VeloPalette.cyclingOrange)
+                            Text(isActivelyConnecting ? "取消连接" : "重新连接")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(
+                                    isActivelyConnecting
+                                        ? VeloPalette.secondaryText
+                                        : VeloPalette.cyclingOrange
+                                )
 
                             Spacer()
-
-                            if activeConnectionState == .connecting {
-                                ProgressView()
-                                    .tint(VeloPalette.cyclingOrange)
-                            }
                         }
                         .padding(.horizontal, 16)
                         .frame(minHeight: 50)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
-                    .disabled(activeConnectionState == .connecting)
 
                     HairlineDivider(axis: .horizontal)
                         .padding(.leading, 16)
@@ -283,10 +347,10 @@ struct CadenceSensorSettingsView: View {
 
                 Button(role: .destructive) {
                     HapticFeedback.light()
-                    isUnbindAlertPresented = true
+                    isRemoveAlertPresented = true
                 } label: {
                     HStack {
-                        Text("解除绑定")
+                        Text("移除设备")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(VeloPalette.destructiveRed)
 
@@ -300,15 +364,66 @@ struct CadenceSensorSettingsView: View {
             }
             .veloCardChrome(cornerRadius: 20)
 
-            sectionFooter("转动曲柄即可实时核验踏频与精准电量；离开此页面后将自动断开蓝牙连接，保障传感器正常休眠。")
+            sectionFooter(
+                isRidingSessionActive
+                    ? "骑行结束后可更换设备。"
+                    : "转动曲柄唤醒，离开页面自动断开。"
+            )
         }
     }
 
-    // MARK: - 扫描附近踏频传感器卡片
+    // MARK: - 已绑定态轻量「更换传感器」入口
 
-    private var nearbySensorsSection: some View {
+    private var replaceSensorEntryCard: some View {
+        Button {
+            HapticFeedback.light()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isReplacementScannerExpanded = true
+            }
+            startScanning()
+        } label: {
+            HStack {
+                Text("更换传感器")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(VeloPalette.primaryText)
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 52)
+            .veloCardChrome(cornerRadius: 20)
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
+        .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.92))
+    }
+
+    // MARK: - 扫描设备卡片（未绑定直接展示；已绑定仅在点击「更换传感器」后展开）
+
+    private func scannerSection(title: String, allowCollapse: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            sectionEyebrow("附近踏频传感器")
+            HStack {
+                sectionEyebrow(title)
+                Spacer()
+                if allowCollapse {
+                    Button {
+                        HapticFeedback.light()
+                        stopScanning()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isReplacementScannerExpanded = false
+                        }
+                    } label: {
+                        Text("收起")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(VeloPalette.secondaryText)
+                            .padding(.horizontal, 4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
 
             VStack(spacing: 0) {
                 Button {
@@ -320,24 +435,20 @@ struct CadenceSensorSettingsView: View {
                     }
                 } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: isScanning ? "stop.circle" : "dot.radiowaves.left.and.right")
-                            .font(.system(size: 17, weight: .medium))
+                        Text(isScanning ? "停止扫描" : "扫描设备")
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(VeloPalette.cyclingOrange)
-                            .frame(width: 24)
-
-                        Text(isScanning ? "停止扫描" : "扫描附近传感器")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(VeloPalette.primaryText)
 
                         Spacer()
 
                         if isScanning {
                             ProgressView()
+                                .scaleEffect(0.82)
                                 .tint(VeloPalette.cyclingOrange)
                         }
                     }
                     .padding(.horizontal, 16)
-                    .frame(minHeight: 54)
+                    .frame(minHeight: 52)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
@@ -350,48 +461,40 @@ struct CadenceSensorSettingsView: View {
 
                         discoveredSensorRow(sensor)
                     }
-                } else {
+                } else if isScanning {
                     HairlineDivider(axis: .horizontal)
                         .padding(.leading, 16)
 
                     HStack {
-                        Text(scanPlaceholderText)
+                        Text("正在搜索附近设备…")
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(VeloPalette.secondaryText)
-                            .lineSpacing(3)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 16)
+                    .padding(.vertical, 14)
                 }
             }
             .veloCardChrome(cornerRadius: 20)
 
-            sectionFooter("仅列出广播标准 BLE 踏频服务（0x1816）的设备并按距离从近到远排序；必须手动点击才会绑定，骑行时绝不误连他人传感器。")
+            sectionFooter("转动曲柄后选择设备绑定。")
         }
     }
 
     private func discoveredSensorRow(_ sensor: DiscoveredCadenceSensor) -> some View {
         let isAlreadyBound = pairedSensor?.peripheralUUID == sensor.peripheralUUID
-        let signal = signalStrengthDescription(for: sensor.rssi)
+        let signalBars = signalStrengthBars(for: sensor.rssi)
 
         return Button {
             HapticFeedback.medium()
             pairAndConnect(sensor)
         } label: {
             HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(sensor.name)
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(VeloPalette.primaryText)
-                        .lineLimit(1)
-
-                    Text("\(signal.label) · \(sensor.rssi) dBm")
-                        .font(.system(size: 12, weight: .medium))
-                        .fontWidth(.condensed)
-                        .monospacedDigit()
-                        .foregroundStyle(VeloPalette.secondaryText)
-                }
+                Text(sensor.name)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
                 Spacer(minLength: 8)
 
@@ -400,25 +503,15 @@ struct CadenceSensorSettingsView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(VeloPalette.cyclingOrange)
                 } else {
-                    SignalBarsIndicator(level: signal.bars)
+                    SignalBarsIndicator(level: signalBars)
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .frame(minHeight: 52)
             .contentShape(Rectangle())
         }
         .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
         .disabled(isRidingSessionActive)
-    }
-
-    private var scanPlaceholderText: String {
-        if isRidingSessionActive {
-            return "骑行进行中暂不支持更换踏频传感器，请结束当前骑行后操作。"
-        }
-        if isScanning {
-            return "正在搜索附近踏频传感器，请先转动曲柄唤醒设备。"
-        }
-        return "点击上方按钮搜索附近踏频传感器，按信号强弱自动排序。"
     }
 
     // MARK: - 业务动作与省电生命周期管理
@@ -426,6 +519,11 @@ struct CadenceSensorSettingsView: View {
     private func startScanning() {
         guard !isRidingSessionActive else { return }
         stopVerificationTasks()
+        verificationConnectionState = .disconnected
+        isAwaitingWakeup = false
+        verificationCadence = nil
+        hasReceivedVerificationCrankPacket = false
+
         isScanning = true
         discoveredSensors = []
 
@@ -456,6 +554,7 @@ struct CadenceSensorSettingsView: View {
     private func pairAndConnect(_ discovered: DiscoveredCadenceSensor) {
         guard !isRidingSessionActive else { return }
         stopScanning()
+        isReplacementScannerExpanded = false
 
         let existing = settingsStore.settings.pairedCadenceSensor
         let newBinding = CadenceSensorBinding(
@@ -473,14 +572,24 @@ struct CadenceSensorSettingsView: View {
         stopVerificationTasks()
 
         verificationConnectionState = .connecting
+        isAwaitingWakeup = false
         verificationCadence = nil
         verificationBatteryLevel = sensor.lastBatteryLevel
         verificationProcessor.reset()
+        hasReceivedVerificationCrankPacket = false
+        scheduleWakeupTimeout()
 
         let service = cadenceService
         let store = settingsStore
         let expectedUUID = sensor.peripheralUUID
         verificationTask = Task { @MainActor in
+            defer {
+                coastingTickTask?.cancel()
+                coastingTickTask = nil
+                wakeupTimeoutTask?.cancel()
+                wakeupTimeoutTask = nil
+            }
+
             await service.setBatteryLevelHandler { level, updatedAt in
                 let clamped = min(100, max(0, level))
                 Task { @MainActor in
@@ -496,8 +605,17 @@ struct CadenceSensorSettingsView: View {
                 }
             }
 
+            guard !Task.isCancelled else { return }
+
             do {
                 let stream = try await service.connect(to: sensor)
+                if Task.isCancelled {
+                    if !isRidingSessionActive {
+                        await service.setBatteryLevelHandler(nil)
+                        await service.disconnect()
+                    }
+                    return
+                }
                 startCoastingTickTask()
                 for await sample in stream {
                     guard !Task.isCancelled else { break }
@@ -506,7 +624,36 @@ struct CadenceSensorSettingsView: View {
             } catch {
                 if !Task.isCancelled {
                     verificationConnectionState = .disconnected
+                    isAwaitingWakeup = false
+                    verificationCadence = nil
                 }
+            }
+        }
+    }
+
+    private func cancelVerificationConnection() {
+        guard !isRidingSessionActive else { return }
+        stopVerificationTasks()
+        verificationConnectionState = .disconnected
+        isAwaitingWakeup = false
+        verificationCadence = nil
+        verificationProcessor.reset()
+        hasReceivedVerificationCrankPacket = false
+
+        let service = cadenceService
+        Task {
+            await service.setBatteryLevelHandler(nil)
+            await service.disconnect()
+        }
+    }
+
+    private func scheduleWakeupTimeout() {
+        wakeupTimeoutTask?.cancel()
+        wakeupTimeoutTask = Task { @MainActor in
+            try? await Task.sleep(for: Self.wakeupTimeoutSeconds)
+            guard !Task.isCancelled else { return }
+            if verificationConnectionState == .connecting {
+                isAwaitingWakeup = true
             }
         }
     }
@@ -520,16 +667,31 @@ struct CadenceSensorSettingsView: View {
             persistBatteryLevel(battery, updatedAt: sample.timestamp, expectedUUID: expectedUUID)
         }
 
-        if sample.connectionState == .wrongModeSpeedOnly {
+        switch sample.connectionState {
+        case .connected:
+            isAwaitingWakeup = false
+            wakeupTimeoutTask?.cancel()
+            wakeupTimeoutTask = nil
+        case .connecting:
             verificationProcessor.resetAnchorForResumeOrReconnect()
             verificationCadence = nil
+            hasReceivedVerificationCrankPacket = false
+            return
+        case .wrongModeSpeedOnly, .bluetoothUnavailable, .disconnected, .scanning:
+            isAwaitingWakeup = false
+            wakeupTimeoutTask?.cancel()
+            wakeupTimeoutTask = nil
+            verificationProcessor.resetAnchorForResumeOrReconnect()
+            verificationCadence = nil
+            hasReceivedVerificationCrankPacket = false
             return
         }
 
         if let crank = sample.crankMeasurement {
+            hasReceivedVerificationCrankPacket = true
             let snapshot = verificationProcessor.ingest(crank, at: sample.timestamp)
             verificationCadence = snapshot.currentCadence
-        } else if let rpm = sample.currentCadence {
+        } else if !hasReceivedVerificationCrankPacket, let rpm = sample.currentCadence {
             verificationCadence = rpm
         }
     }
@@ -540,6 +702,10 @@ struct CadenceSensorSettingsView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled else { break }
+                guard verificationConnectionState == .connected,
+                      hasReceivedVerificationCrankPacket else {
+                    continue
+                }
                 let snapshot = verificationProcessor.tick(at: Date())
                 verificationCadence = snapshot.currentCadence
             }
@@ -567,9 +733,12 @@ struct CadenceSensorSettingsView: View {
     private func unbindPairedSensor() {
         stopScanning()
         stopVerificationTasks()
+        isReplacementScannerExpanded = false
         verificationConnectionState = .disconnected
+        isAwaitingWakeup = false
         verificationCadence = nil
         verificationBatteryLevel = nil
+        hasReceivedVerificationCrankPacket = false
         settingsStore.settings.pairedCadenceSensor = nil
 
         let service = cadenceService
@@ -584,9 +753,11 @@ struct CadenceSensorSettingsView: View {
         verificationTask = nil
         coastingTickTask?.cancel()
         coastingTickTask = nil
+        wakeupTimeoutTask?.cancel()
+        wakeupTimeoutTask = nil
     }
 
-    /// 休眠保护铁律：离开页面时立即停扫；若当前未在活跃骑行，强制物理断开 BLE 连接，绝不后台挂链阻碍休眠。
+    /// 离页清理：骑行进行中绝不断开骑行蓝牙连接；非骑行中立即停扫并物理断连。
     private func cleanupOnDisappear() {
         isScanning = false
         scanTask?.cancel()
@@ -604,7 +775,7 @@ struct CadenceSensorSettingsView: View {
         }
     }
 
-    // MARK: - 文案与视觉辅助
+    // MARK: - 视觉辅助
 
     private func sectionEyebrow(_ title: String) -> some View {
         Text(title)
@@ -623,22 +794,18 @@ struct CadenceSensorSettingsView: View {
             .padding(.top, 2)
     }
 
-    private func connectionStatusDisplay(
-        for state: CadenceSensorConnectionState
-    ) -> (text: String, dotColor: Color, textColor: Color) {
-        switch state {
+    private func badgeDisplayStyle(
+        for badge: CadenceSettingsBadgeState
+    ) -> (dotColor: Color, textColor: Color) {
+        switch badge {
         case .connected:
-            return ("已连接", VeloPalette.statusGreen, VeloPalette.statusGreen)
-        case .connecting:
-            return ("连接中", VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
-        case .scanning:
-            return ("搜索中", VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
-        case .wrongModeSpeedOnly:
-            return ("速度模式", VeloPalette.statusAmber, VeloPalette.statusAmber)
-        case .bluetoothUnavailable:
-            return ("蓝牙不可用", VeloPalette.statusAmber, VeloPalette.statusAmber)
-        case .disconnected:
-            return ("未连接", VeloPalette.secondaryText.opacity(0.45), VeloPalette.secondaryText)
+            return (VeloPalette.statusGreen, VeloPalette.statusGreen)
+        case .connecting, .scanning:
+            return (VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
+        case .wrongModeSpeedOnly, .bluetoothUnavailable:
+            return (VeloPalette.statusAmber, VeloPalette.statusAmber)
+        case .awaitingWakeup, .disconnected:
+            return (VeloPalette.secondaryText.opacity(0.45), VeloPalette.secondaryText)
         }
     }
 
@@ -655,28 +822,28 @@ struct CadenceSensorSettingsView: View {
         return VeloPalette.primaryText
     }
 
-    private func batteryUpdatedText(for updatedAt: Date?) -> String {
-        guard let updatedAt else { return "连接后读取电量" }
+    private func batteryUpdatedText(for updatedAt: Date?) -> String? {
+        guard let updatedAt else { return nil }
         let elapsed = Date().timeIntervalSince(updatedAt)
         if elapsed >= -5 && elapsed < 60 {
-            return "刚刚更新"
+            return "刚刚"
         }
-        return "更新于 \(RideMetricsFormatter.relativeRideDate(updatedAt))"
+        return RideMetricsFormatter.relativeRideDate(updatedAt)
     }
 
-    private func signalStrengthDescription(for rssi: Int) -> (label: String, bars: Int) {
+    private func signalStrengthBars(for rssi: Int) -> Int {
         let normalized = CadenceDiscoveryFilter.normalizedRSSI(rssi)
         if normalized >= -65 {
-            return ("信号强", 3)
+            return 3
         }
         if normalized >= -82 {
-            return ("信号中", 2)
+            return 2
         }
-        return ("信号弱", 1)
+        return 1
     }
 }
 
-/// 极简三格信号强度指示条（无花哨特效）。
+/// 极简三格信号强度指示条。
 private struct SignalBarsIndicator: View {
     let level: Int
 

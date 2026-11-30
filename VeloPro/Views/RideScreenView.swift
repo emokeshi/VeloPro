@@ -896,7 +896,7 @@ private struct LiveCadenceCompactStripView: View {
     private var trailingStatus: (text: String, color: Color) {
         switch liveState.cadenceConnectionState {
         case .wrongModeSpeedOnly:
-            return ("速度模式 · 请切换", VeloPalette.statusAmber)
+            return ("模式不符", VeloPalette.statusAmber)
         case .bluetoothUnavailable:
             return ("蓝牙不可用", VeloPalette.statusAmber)
         case .connecting where liveState.currentCadence == nil:
@@ -951,7 +951,7 @@ private struct CadenceQuickStatusRowView: View {
     private var statusDisplay: (text: String, iconTint: Color, textTint: Color) {
         switch liveState.cadenceConnectionState {
         case .wrongModeSpeedOnly:
-            return ("速度模式 · 请切换", VeloPalette.statusAmber, VeloPalette.statusAmber)
+            return ("模式不符", VeloPalette.statusAmber, VeloPalette.statusAmber)
         case .bluetoothUnavailable:
             return ("蓝牙不可用", VeloPalette.statusAmber, VeloPalette.statusAmber)
         case .connected:

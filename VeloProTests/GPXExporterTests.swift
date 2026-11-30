@@ -238,8 +238,8 @@ struct GPXExporterTests {
             makePoint(offsetSeconds: 0, heartRate: 152, power: 210, cadence: 88),
             // 仅含踏频（无心率）
             makePoint(offsetSeconds: 1, heartRate: nil, power: 195, cadence: 92),
-            // 含 0 RPM 滑行踏频
-            makePoint(offsetSeconds: 2, heartRate: 140, power: 0, cadence: 0),
+            // 含 0 RPM 滑行踏频（即使轨迹点带残留 EMA 功率，导出也严格门控为 0 W）
+            makePoint(offsetSeconds: 2, heartRate: 140, power: 142, cadence: 0),
             // 无心率无踏频 -> 不输出 TrackPointExtension
             makePoint(offsetSeconds: 3, heartRate: nil, power: 180, cadence: nil),
             // 超出生理上限 (> 220 RPM) 的异常踏频 -> 不输出 <gpxtpx:cad>
@@ -268,10 +268,12 @@ struct GPXExporterTests {
         #expect(parsed.trackPoints[2].hasTrackPointExtensionContainer)
         #expect(parsed.trackPoints[2].heartRate == "140")
         #expect(parsed.trackPoints[2].cadence == "0")
+        #expect(parsed.trackPoints[2].power == "0")
 
         #expect(!parsed.trackPoints[3].hasTrackPointExtensionContainer)
         #expect(parsed.trackPoints[3].heartRate == nil)
         #expect(parsed.trackPoints[3].cadence == nil)
+        #expect(parsed.trackPoints[3].power == "180")
 
         #expect(!parsed.trackPoints[4].hasTrackPointExtensionContainer)
         #expect(parsed.trackPoints[4].cadence == nil)

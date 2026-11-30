@@ -683,4 +683,221 @@ struct CadenceSessionIntegrationTests {
         #expect(avgP <= np + 1e-6)
         #expect(np <= maxP + 1e-6)
     }
+
+    @Test("断点恢复 resumeFromCheckpoint 完整回填前半程非零踏频统计并与后半程实时踩踏无缝合并")
+    @MainActor
+    func resumeFromCheckpointPreservesFirstHalfCadenceAndCombinesWithSecondHalf() async throws {
+        let clock = MutableClock(baseDate.addingTimeInterval(10))
+        let location = StubLocationService()
+        let cadence = StubCadenceSensorService()
+        let trackStore = InMemoryTrackFileStore()
+        let manager = makeManager(clock: clock, location: location, cadence: cadence, trackStore: trackStore)
+        let modelContext = try makeModelContext()
+
+        // 前半程：4 秒 @ 80 RPM + 2 秒 0 RPM 滑行（应排除滑行，恢复出 activeSeconds=4s, avg=80, max=80）
+        let firstHalfPoints: [TrackPoint] = [
+            TrackPoint(timestamp: baseDate.addingTimeInterval(1), latitude: 31.5700, longitude: 120.2800, altitude: 10, horizontalAccuracy: 5, speed: 8.0, estimatedPower: 180, distanceFromStart: 8, cadence: 80),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(2), latitude: 31.5701, longitude: 120.2800, altitude: 10, horizontalAccuracy: 5, speed: 8.0, estimatedPower: 180, distanceFromStart: 16, cadence: 80),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(3), latitude: 31.5702, longitude: 120.2800, altitude: 10, horizontalAccuracy: 5, speed: 8.0, estimatedPower: 180, distanceFromStart: 24, cadence: 80),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(4), latitude: 31.5703, longitude: 120.2800, altitude: 10, horizontalAccuracy: 5, speed: 8.0, estimatedPower: 180, distanceFromStart: 32, cadence: 80),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(5), latitude: 31.5704, longitude: 120.2800, altitude: 10, horizontalAccuracy: 5, speed: 7.5, estimatedPower: 0, distanceFromStart: 40, cadence: 0),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(6), latitude: 31.5705, longitude: 120.2800, altitude: 10, horizontalAccuracy: 5, speed: 7.5, estimatedPower: 0, distanceFromStart: 48, cadence: 0),
+        ]
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        settings.pairedCadenceSensor = CadenceSensorBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "XOSS_ARENA_C5368"
+        )
+
+        let checkpoint = RideCheckpoint(
+            rideID: UUID(),
+            startDate: baseDate,
+            savedAt: baseDate.addingTimeInterval(6),
+            state: .riding,
+            trackPoints: firstHalfPoints,
+            movingTime: 6,
+            elapsedTime: 6,
+            totalDistance: 48,
+            totalElevationGain: 0,
+            totalElevationLoss: 0,
+            currentAltitude: 10,
+            maxSpeed: 8,
+            heartRateStats: HeartRateMetricsProcessor().exportCheckpointStats(),
+            powerStats: PowerCalorieEstimator().exportCheckpointStats(),
+            settings: settings
+        )
+
+        await manager.resumeFromCheckpoint(checkpoint)
+        #expect(manager.liveState.averageCadence == 80)
+        #expect(manager.liveState.maxCadence == 80)
+        #expect(manager.liveState.currentCadence == nil)
+
+        // 后半程：首包重锚，第二包 4.0 秒（4096 ticks）内踩 6.6667 -> 用 4.0s @ 100 RPM? 6 revs / 3.6s (3686.4 -> 3686) 或 2.0s @ 120 RPM (4 revs / 2048 ticks)
+        // 用 4.0 秒 @ 120 RPM（8 revs / 4096 ticks）=> 合并均踏频 = (80*4 + 120*4) / 8 = 100 RPM，峰值 120 RPM
+        let tAnchor = baseDate.addingTimeInterval(11)
+        clock.set(tAnchor)
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: tAnchor,
+                connectionState: .connected,
+                crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: 500, lastCrankEventTime: 2_000)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+        #expect(manager.liveState.currentCadence == nil)
+
+        let tPedal = baseDate.addingTimeInterval(15)
+        clock.set(tPedal)
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: tPedal,
+                connectionState: .connected,
+                crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: 508, lastCrankEventTime: 6_096)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+        #expect(manager.liveState.currentCadence == 120)
+        #expect(manager.liveState.averageCadence == 100)
+        #expect(manager.liveState.maxCadence == 120)
+
+        let record = try await manager.finishRide(modelContext: modelContext)
+        #expect(record.averageCadence == 100)
+        #expect(record.maxCadence == 120)
+    }
+
+    @Test("骑行中途踏频器断连时立刻清空瞬时踏频，绝不写入假 0 RPM 污染轨迹功率与 NP，重连后正常恢复")
+    @MainActor
+    func midRideDisconnectClearsCurrentCadenceAndNeverWritesFakeZeroToTrackPoints() async throws {
+        let clock = MutableClock(baseDate)
+        let location = StubLocationService()
+        let cadence = StubCadenceSensorService()
+        let trackStore = InMemoryTrackFileStore()
+        let manager = makeManager(clock: clock, location: location, cadence: cadence, trackStore: trackStore)
+        let modelContext = try makeModelContext()
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        settings.pairedCadenceSensor = CadenceSensorBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "XOSS_ARENA_C5368"
+        )
+
+        await manager.startRide(settings: settings)
+        await location.emit(makeLocationSample(at: baseDate.addingTimeInterval(0.5)))
+        await waitForMainActorStreamDelivery()
+
+        // 建立锚点并踩踏 90 RPM（3 revs / 2048 ticks = 2.0s）
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: baseDate.addingTimeInterval(1),
+                connectionState: .connected,
+                crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: 10, lastCrankEventTime: 1_000)
+            )
+        )
+        let t3 = baseDate.addingTimeInterval(3)
+        clock.set(t3)
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: t3,
+                connectionState: .connected,
+                crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: 13, lastCrankEventTime: 3_048)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+        #expect(manager.liveState.currentCadence == 90)
+        manager.stepTick(at: t3)
+        #expect(manager.liveState.trackPoints.last?.cadence == 90)
+
+        // 中途发生蓝牙断连并进入重连中（.connecting）
+        let tDisconnect = baseDate.addingTimeInterval(4)
+        clock.set(tDisconnect)
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: tDisconnect,
+                connectionState: .connecting
+            )
+        )
+        await waitForMainActorStreamDelivery()
+        #expect(manager.liveState.currentCadence == nil)
+
+        // 断连持续超过 5 秒：必须保持 currentCadence == nil，轨迹点 cadence == nil（绝不能误写 0 RPM），且功率走 Martin 正常估算
+        for sec in 4...9 {
+            let t = baseDate.addingTimeInterval(Double(sec))
+            clock.set(t)
+            await location.emit(makeLocationSample(at: t, latOffset: Double(sec) * 0.00008))
+            await waitForMainActorStreamDelivery()
+            manager.stepTick(at: t)
+            #expect(manager.liveState.currentCadence == nil)
+            #expect(manager.liveState.trackPoints.last?.cadence == nil)
+            #expect(manager.liveState.currentPower > 100.0)
+        }
+
+        // 重连恢复（即使未标记 didReconnect），首包仅重锚不产生跳变且不误传 0 RPM
+        let tReconn1 = baseDate.addingTimeInterval(10)
+        clock.set(tReconn1)
+        await cadence.emitSample(
+            CadenceTelemetrySample(
+                timestamp: tReconn1,
+                connectionState: .connected,
+                crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: 25, lastCrankEventTime: 10_000)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+        #expect(manager.liveState.currentCadence == nil)
+
+        let record = try await manager.finishRide(modelContext: modelContext)
+        #expect(record.averageCadence == 90)
+        #expect(record.maxCadence == 90)
+        let saved = await trackStore.savedTracks[record.id] ?? []
+        #expect(!saved.contains(where: { $0.cadence == 0 }))
+    }
+
+    @Test("设置页状态解析器正确区分连接中、待唤醒与模式不符，杜绝休眠无限转圈")
+    func cadenceSettingsBadgeResolverTransitionsCleanlyToAwaitingWakeup() {
+        let connecting = CadenceSettingsBadgeState.resolve(
+            connectionState: .connecting,
+            isAwaitingWakeup: false,
+            isRidingSessionActive: false
+        )
+        #expect(connecting == .connecting)
+        #expect(connecting.label == "连接中")
+        #expect(connecting.showsSpinner == true)
+
+        let wakeup = CadenceSettingsBadgeState.resolve(
+            connectionState: .connecting,
+            isAwaitingWakeup: true,
+            isRidingSessionActive: false
+        )
+        #expect(wakeup == .awaitingWakeup)
+        #expect(wakeup.label == "待唤醒")
+        #expect(wakeup.showsSpinner == false)
+
+        let connected = CadenceSettingsBadgeState.resolve(
+            connectionState: .connected,
+            isAwaitingWakeup: true,
+            isRidingSessionActive: false
+        )
+        #expect(connected == .connected)
+        #expect(connected.label == "已连接")
+        #expect(connected.showsSpinner == false)
+
+        let wrongMode = CadenceSettingsBadgeState.resolve(
+            connectionState: .wrongModeSpeedOnly,
+            isAwaitingWakeup: false,
+            isRidingSessionActive: false
+        )
+        #expect(wrongMode == .wrongModeSpeedOnly)
+        #expect(wrongMode.label == "模式不符")
+        #expect(wrongMode.showsSpinner == false)
+
+        let ridingDisconnected = CadenceSettingsBadgeState.resolve(
+            connectionState: .disconnected,
+            isAwaitingWakeup: false,
+            isRidingSessionActive: true
+        )
+        #expect(ridingDisconnected == .disconnected)
+        #expect(ridingDisconnected.label == "未连接")
+    }
 }

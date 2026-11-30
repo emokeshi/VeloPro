@@ -753,4 +753,55 @@ struct PowerCalorieEstimatorTests {
         #expect(enforcedAvg <= enforcedNP + 1e-6)
         #expect(enforcedNP <= enforcedMax + 1e-6)
     }
+
+    @Test("极端场景（整场 60 秒中仅 2 秒踩踏、其余 58 秒全 0 RPM 滑行）仍严格满足 avgPower <= normalizedPower <= maxPower")
+    func extremeMostlyCoastingStillMaintainsPowerInvariants() throws {
+        let config = PowerCalorieConfiguration(
+            totalMassKg: 78.0,
+            rollingResistanceCoefficient: 0.006,
+            dragAreaCdA: 0.42
+        )
+        var estimator = PowerCalorieEstimator(configuration: config)
+        var trackPoints: [TrackPoint] = []
+        let baseDate = Date(timeIntervalSince1970: 1_761_300_000)
+
+        for sec in 0..<60 {
+            let cadence = sec < 2 ? 90 : 0
+            let snap = estimator.updateRiding(
+                speedMetersPerSecond: 10.0,
+                gradePercent: 0.0,
+                altitudeMeters: 10.0,
+                cadence: cadence,
+                dt: 1.0
+            )
+            trackPoints.append(
+                TrackPoint(
+                    timestamp: baseDate.addingTimeInterval(Double(sec)),
+                    latitude: 31.23 + Double(sec) * 0.0001,
+                    longitude: 121.47,
+                    altitude: 10.0,
+                    horizontalAccuracy: 4.0,
+                    speed: 10.0,
+                    estimatedPower: cadence == 0 ? 0 : snap.currentPower,
+                    distanceFromStart: Double(sec) * 10.0,
+                    cadence: cadence
+                )
+            )
+        }
+
+        let finalSnap = estimator.snapshot()
+        let rawNP = try #require(NormalizedPowerCalculator.calculate(from: trackPoints))
+        let enforced = PeakPowerTracker.enforceInvariants(
+            averagePower: finalSnap.averagePower,
+            normalizedPower: rawNP,
+            maxPower: finalSnap.maxPower
+        )
+
+        let avgP = try #require(enforced.averagePower)
+        let np = try #require(enforced.normalizedPower)
+        let maxP = try #require(enforced.maxPower)
+        #expect(avgP > 0)
+        #expect(avgP <= np + 1e-6)
+        #expect(np <= maxP + 1e-6)
+    }
 }

@@ -146,11 +146,8 @@ nonisolated struct CadenceMetricsProcessor: Sendable {
         let deltaRevs = measurement.cumulativeCrankRevolutions &- previousRevs
         let deltaTimeTicks = measurement.lastCrankEventTime &- previousTime
 
-        // 无新增曲柄转数：保持锚点并检查是否达到 3 秒滑行归零阈值。
+        // 无新增曲柄转数：保持原曲柄事件锚点不变并检查是否达到 3 秒滑行归零阈值。
         if deltaRevs == 0 {
-            if deltaTimeTicks > 0 {
-                lastCrankEventTime = measurement.lastCrankEventTime
-            }
             applyCoastingTimeoutIfNeeded(at: timestamp)
             return snapshot
         }

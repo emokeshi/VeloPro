@@ -345,6 +345,7 @@ struct RideAnalysisChartView: View {
 
             RideDetailCard {
                 VStack(alignment: .leading, spacing: 0) {
+                    let showsCadenceChart = isLoading || (analytics.hasCadenceData && analytics.chartPoints(for: .cadence).count >= 2)
                     if isLoading {
                         chartLoadingPlaceholder
                     } else if analytics.hasCadenceData && analytics.chartPoints(for: .cadence).count >= 2 {
@@ -379,7 +380,7 @@ struct RideAnalysisChartView: View {
                                 metricSummaryRow(label: row.0, value: row.1)
                             }
                         }
-                        .padding(.top, 18)
+                        .padding(.top, showsCadenceChart ? 18 : 0)
                     }
                 }
             }

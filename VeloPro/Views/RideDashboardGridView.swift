@@ -341,7 +341,7 @@ struct RideDashboardGridView: View {
         let isSpeedModeError = liveState.cadenceConnectionState == .wrongModeSpeedOnly
         let labelText: String = switch liveState.cadenceConnectionState {
         case .wrongModeSpeedOnly:
-            "速度模式 · 请切换"
+            "模式不符"
         case .bluetoothUnavailable:
             "踏频 · 蓝牙不可用"
         case .connecting where cadenceValue == nil:
