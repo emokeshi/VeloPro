@@ -597,6 +597,7 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
     let healthKitWorkoutUUID: UUID?
     let updatedAt: Date
     let syncedAt: Date
+    let serverCursor: Date?
     let locationName: String?
     let averageCadence: Int?
     let maxCadence: Int?
@@ -625,6 +626,7 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         healthKitWorkoutUUID: UUID? = nil,
         updatedAt: Date,
         syncedAt: Date,
+        serverCursor: Date? = nil,
         locationName: String? = nil,
         averageCadence: Int? = nil,
         maxCadence: Int? = nil
@@ -652,6 +654,7 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         self.healthKitWorkoutUUID = healthKitWorkoutUUID
         self.updatedAt = updatedAt
         self.syncedAt = syncedAt
+        self.serverCursor = serverCursor
         self.locationName = locationName
         self.averageCadence = averageCadence
         self.maxCadence = maxCadence
@@ -665,7 +668,7 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         case averageHeartRate, maxHeartRate
         case averagePower, maxPower, normalizedPowerWatts
         case activeCalories, heartRateZoneSeconds
-        case trackPointCount, healthKitWorkoutUUID, updatedAt, syncedAt, locationName
+        case trackPointCount, healthKitWorkoutUUID, updatedAt, syncedAt, serverCursor, locationName
         case averageCadence, maxCadence
     }
 
@@ -694,10 +697,21 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         healthKitWorkoutUUID = try container.decodeIfPresent(UUID.self, forKey: .healthKitWorkoutUUID)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
         syncedAt = try container.decode(Date.self, forKey: .syncedAt)
+        serverCursor = try container.decodeIfPresent(Date.self, forKey: .serverCursor)
         locationName = try container.decodeIfPresent(String.self, forKey: .locationName)
         averageCadence = try container.decodeIfPresent(Int.self, forKey: .averageCadence)
         maxCadence = try container.decodeIfPresent(Int.self, forKey: .maxCadence)
     }
+}
+
+/// 服务端返回的用户生理与车辆档案快照（用于切换账号时同步恢复）。
+nonisolated struct RemoteUserProfile: Codable, Sendable, Equatable {
+    let maxHr: Int?
+    let restHr: Int?
+    let bikeType: String?
+    let riderWeightKg: Double?
+    let bikeWeightKg: Double?
+    let hasCustomHr: Bool?
 }
 
 /// 离线优先个人服务器云端同步服务协议。
@@ -724,6 +738,8 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
     func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool
     func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool
     func syncUserProfile(settings: RideSettings) async -> Bool
+    func fetchUserProfile(settings: RideSettings) async -> RemoteUserProfile?
+    func needsUserProfileSync(settings: RideSettings) -> Bool
     func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings) async -> Bool
     func clearRemoteIgnoredHealthKitWorkoutUUIDs(settings: RideSettings) async -> Bool
     func clearRemoteUserData(settings: RideSettings) async throws
@@ -748,6 +764,14 @@ extension RideSyncServiceProtocol {
 
     nonisolated func syncUserProfile(settings: RideSettings) async -> Bool {
         true
+    }
+
+    nonisolated func fetchUserProfile(settings: RideSettings) async -> RemoteUserProfile? {
+        nil
+    }
+
+    nonisolated func needsUserProfileSync(settings: RideSettings) -> Bool {
+        false
     }
 
     nonisolated func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings) async -> Bool {

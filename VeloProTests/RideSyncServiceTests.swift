@@ -201,7 +201,7 @@ struct RideSyncServiceTests {
         return RideSyncService(
             session: session,
             trackStore: trackStore,
-            tombstoneStore: RideSyncTombstoneStore(userDefaults: defaults),
+            tombstoneStore: RideSyncTombstoneStore(userDefaults: defaults, identityStore: identityStore),
             identityStore: identityStore,
             analysisCacheStore: analysisCacheStore,
             userDefaults: defaults
@@ -1588,6 +1588,573 @@ struct RideSyncServiceTests {
         #expect(fetchedTracks.count == 2)
         #expect(abs(fetchedTracks[0].latitude - 31.2350) < 1e-6)
         #expect(await trackStore.containsTrack(for: rideID) == true)
+
+        MockHTTPStubStore.shared.clear()
+    }
+
+    // MARK: - Batch B 回归测试
+
+    @Test("RideSyncTombstoneStore 按 X-User-Id 严格隔离，且仅向首个账号一次性迁移旧版全局墓碑")
+    func tombstoneStoreIsolatesByAccountAndMigratesLegacyKeysOnce() {
+        let suiteName = "VeloProTests.TombstoneIsolation.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let legacyIgnoredUUID = UUID()
+        let legacyPendingDeleteID = UUID()
+        defaults.set([legacyIgnoredUUID.uuidString], forKey: "VeloPro.RideSync.IgnoredHealthKitWorkoutUUIDs")
+        defaults.set([legacyPendingDeleteID.uuidString], forKey: "VeloPro.RideSync.PendingDeleteRideIDs")
+
+        let identity = StubUserIdentityStore(userID: "u_accountaaaa1")
+        let store = RideSyncTombstoneStore(userDefaults: defaults, identityStore: identity)
+
+        // 账号 A 首次读取自动兼容迁移旧全局键
+        #expect(store.isHealthKitWorkoutIgnored(legacyIgnoredUUID))
+        #expect(store.pendingDeleteRideIDs.contains(legacyPendingDeleteID))
+        // 旧全局键迁移后已被清理
+        #expect(defaults.object(forKey: "VeloPro.RideSync.IgnoredHealthKitWorkoutUUIDs") == nil)
+        #expect(defaults.object(forKey: "VeloPro.RideSync.PendingDeleteRideIDs") == nil)
+
+        // 账号 A 新增本地忽略 UUID，同时进入待推送队列
+        let accountAIgnored = UUID()
+        store.addIgnoredHealthKitWorkoutUUID(accountAIgnored)
+        #expect(store.pendingIgnoredHealthKitWorkoutUUIDs.contains(accountAIgnored.uuidString.uppercased()))
+
+        // 切换至账号 B：完全看不到账号 A 的忽略名单与待删队列
+        #expect(identity.importUserID("u_accountbbbb2"))
+        #expect(store.ignoredHealthKitWorkoutUUIDs.isEmpty)
+        #expect(store.pendingDeleteRideIDs.isEmpty)
+        #expect(store.pendingIgnoredHealthKitWorkoutUUIDs.isEmpty)
+
+        // 账号 B 独立写入自己的墓碑
+        let accountBDelete = UUID()
+        store.addPendingDeleteRideID(accountBDelete)
+        #expect(store.pendingDeleteRideIDs == Set([accountBDelete]))
+
+        // 切回账号 A：账号 A 原有数据完整保留，且不包含账号 B 的数据
+        #expect(identity.importUserID("u_accountaaaa1"))
+        #expect(store.isHealthKitWorkoutIgnored(legacyIgnoredUUID))
+        #expect(store.isHealthKitWorkoutIgnored(accountAIgnored))
+        #expect(store.pendingDeleteRideIDs == Set([legacyPendingDeleteID]))
+        #expect(!store.pendingDeleteRideIDs.contains(accountBDelete))
+    }
+
+    @Test("syncAll 优先采信服务端 X-Server-Cursor 推进按账号隔离游标，且远端 nil 可清空本地旧踏频")
+    @MainActor
+    func syncAllAdvancesAccountScopedCursorFromServerCursorHeaderAndClearsStaleCadenceOnRemoteNil() async throws {
+        let suiteName = "VeloProTests.ServerCursorAndCadence.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let identity = StubUserIdentityStore(userID: "u_cursoruser01")
+        let trackStore = InMemorySyncTrackStore()
+        let tombstoneStore = RideSyncTombstoneStore(userDefaults: defaults, identityStore: identity)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let service = RideSyncService(
+            session: URLSession(configuration: config),
+            trackStore: trackStore,
+            tombstoneStore: tombstoneStore,
+            identityStore: identity,
+            userDefaults: defaults
+        )
+
+        let context = try makeInMemoryModelContext()
+        let rideID = UUID()
+        let baseDate = Date(timeIntervalSince1970: 1_700_500_000)
+        let localRide = RideRecord(
+            id: rideID,
+            title: "旧含踏频骑行",
+            startDate: baseDate,
+            endDate: baseDate.addingTimeInterval(1800),
+            totalDistance: 12_000,
+            movingTime: 1800,
+            elapsedTime: 1800,
+            totalElevationGain: 60,
+            averageMovingSpeed: 6.67,
+            maxSpeed: 10.0,
+            trackFileRelativePath: trackStore.relativePath(for: rideID),
+            trackPointCount: 2,
+            syncStatus: .synced,
+            serverId: rideID.uuidString,
+            updatedAt: baseDate.addingTimeInterval(1800),
+            syncedAt: baseDate.addingTimeInterval(1800),
+            averageCadence: 86,
+            maxCadence: 108
+        )
+        context.insert(localRide)
+        try context.save()
+
+        let remoteUpdatedAt = baseDate.addingTimeInterval(3600)
+        let remoteSyncedAt = baseDate.addingTimeInterval(7200)
+        let serverCursorDate = baseDate.addingTimeInterval(9000)
+        let serverCursorString = serverCursorDate.ISO8601Format(Date.ISO8601FormatStyle(includingFractionalSeconds: false))
+
+        let remoteSummary = RemoteRideSummary(
+            id: rideID,
+            serverId: rideID.uuidString,
+            title: "裁剪后无踏频骑行",
+            startDate: baseDate,
+            endDate: baseDate.addingTimeInterval(1200),
+            totalDistance: 8_000,
+            movingTime: 1200,
+            elapsedTime: 1200,
+            totalElevationGain: 40,
+            totalElevationLoss: 35,
+            averageMovingSpeed: 6.67,
+            maxSpeed: 9.5,
+            averageHeartRate: 144,
+            maxHeartRate: 162,
+            averagePower: 170,
+            maxPower: 260,
+            normalizedPowerWatts: 175,
+            activeCalories: 240,
+            heartRateZoneSeconds: HeartRateZone.zeroRawDistribution,
+            trackPointCount: 2,
+            healthKitWorkoutUUID: nil,
+            updatedAt: remoteUpdatedAt,
+            syncedAt: remoteSyncedAt,
+            averageCadence: nil,
+            maxCadence: nil
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let listData = try encoder.encode([remoteSummary])
+
+        MockHTTPStubStore.shared.reset { request, _ in
+            let path = request.url?.path ?? ""
+            if path == "/api/ignored-healthkit" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"uuids":[]}"#.utf8))
+            }
+            if path == "/api/user/profile" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"status":"ok"}"#.utf8))
+            }
+            if path == "/api/rides" {
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/json",
+                        "X-Server-Cursor": serverCursorString,
+                    ]
+                )!
+                return (response, listData)
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        _ = try await service.syncAll(modelContext: context, settings: baseSettings)
+
+        // 1. 远端 nil 允许覆盖清空本地旧踏频
+        #expect(localRide.title == "裁剪后无踏频骑行")
+        #expect(localRide.averageCadence == nil)
+        #expect(localRide.maxCadence == nil)
+
+        // 2. 增量游标优先采信服务端 X-Server-Cursor
+        #expect(service.lastIncrementalSyncAt != nil)
+        #expect(abs((service.lastIncrementalSyncAt ?? .distantPast).timeIntervalSince(serverCursorDate)) < 0.5)
+
+        // 3. 切换至新账号 B 后，增量游标完全隔离（为 nil），绝不沿用账号 A 的游标
+        #expect(identity.importUserID("u_cursoruser02"))
+        #expect(service.lastIncrementalSyncAt == nil)
+
+        MockHTTPStubStore.shared.clear()
+    }
+
+    @Test("RideSyncService 上传与拉回轨迹保留毫秒精度，消除同秒双点时间戳塌缩")
+    @MainActor
+    func uploadRidePreservesMillisecondPrecisionInTrackPoints() async throws {
+        let trackStore = InMemorySyncTrackStore()
+        let service = makeMockedService(trackStore: trackStore)
+        let rideID = UUID()
+        let t0 = Date(timeIntervalSince1970: 1_700_600_000.000)
+        let t1 = Date(timeIntervalSince1970: 1_700_600_000.250)
+        let t2 = Date(timeIntervalSince1970: 1_700_600_000.750)
+
+        let points = [
+            TrackPoint(timestamp: t0, latitude: 31.2304, longitude: 121.4737, altitude: 10, horizontalAccuracy: 4, speed: 8.0, distanceFromStart: 0),
+            TrackPoint(timestamp: t1, latitude: 31.23042, longitude: 121.4737, altitude: 10.1, horizontalAccuracy: 4, speed: 8.1, distanceFromStart: 2),
+            TrackPoint(timestamp: t2, latitude: 31.23046, longitude: 121.4737, altitude: 10.2, horizontalAccuracy: 4, speed: 8.2, distanceFromStart: 6),
+        ]
+
+        let ride = RideRecord(
+            id: rideID,
+            title: "高频毫秒轨迹",
+            startDate: t0,
+            endDate: t2,
+            totalDistance: 6,
+            movingTime: 0.75,
+            elapsedTime: 0.75,
+            totalElevationGain: 0.2,
+            averageMovingSpeed: 8.0,
+            maxSpeed: 8.2,
+            trackFileRelativePath: trackStore.relativePath(for: rideID),
+            trackPointCount: 3,
+            syncStatus: .pendingUpload,
+            updatedAt: t2
+        )
+
+        let capturedTracksMutex = Mutex<Data?>(nil)
+        MockHTTPStubStore.shared.reset { request, body in
+            let method = request.httpMethod ?? ""
+            let path = request.url?.path ?? ""
+            if method == "POST", path == "/api/rides" {
+                if let body,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let trackPoints = json["trackPoints"],
+                   let trackData = try? JSONSerialization.data(withJSONObject: trackPoints) {
+                    capturedTracksMutex.withLock { $0 = trackData }
+                }
+                let receipt = #"{"serverId":"\#(rideID.uuidString)","syncedAt":"2023-11-21T20:53:21Z"}"#
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(receipt.utf8))
+            }
+            if method == "GET", path == "/api/rides/\(rideID.uuidString)/tracks" {
+                let stored = capturedTracksMutex.withLock { $0 } ?? Data("[]".utf8)
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), stored)
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        let payload = ride.makeUploadPayload(trackPoints: points)
+        _ = try await service.uploadRide(payload, settings: baseSettings)
+
+        // 校验上传 JSON 保留 .250Z 与 .750Z 毫秒精度
+        let uploadedTrackData = try #require(capturedTracksMutex.withLock { $0 })
+        let uploadedTrackJSON = String(decoding: uploadedTrackData, as: UTF8.self)
+        #expect(uploadedTrackJSON.contains(".250Z") || uploadedTrackJSON.contains(".25Z"))
+        #expect(uploadedTrackJSON.contains(".750Z") || uploadedTrackJSON.contains(".75Z"))
+
+        // 拉回后三个点时间戳仍互不相同，无 dt == 0 冲突
+        let roundtripped = try await service.fetchTracksIfNeeded(for: ride, settings: baseSettings)
+        #expect(roundtripped.count == 3)
+        #expect(abs(roundtripped[1].timestamp.timeIntervalSince(roundtripped[0].timestamp) - 0.25) < 0.005)
+        #expect(abs(roundtripped[2].timestamp.timeIntervalSince(roundtripped[1].timestamp) - 0.50) < 0.005)
+        #expect(Set(roundtripped.map(\.id)).count == 3)
+
+        MockHTTPStubStore.shared.clear()
+    }
+
+    @Test("syncAll 补推离线本地 HealthKit 忽略名单并重试未同步的用户档案（含体重车重）")
+    @MainActor
+    func syncAllPushesOfflineIgnoredHealthKitUUIDsAndRetriesUnsyncedUserProfile() async throws {
+        let suiteName = "VeloProTests.OfflinePush.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let identity = StubUserIdentityStore(userID: "u_offlinepush1")
+        let tombstoneStore = RideSyncTombstoneStore(userDefaults: defaults, identityStore: identity)
+        let offlineIgnored = UUID()
+        tombstoneStore.addIgnoredHealthKitWorkoutUUID(offlineIgnored)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let service = RideSyncService(
+            session: URLSession(configuration: config),
+            trackStore: InMemorySyncTrackStore(),
+            tombstoneStore: tombstoneStore,
+            identityStore: identity,
+            userDefaults: defaults
+        )
+
+        var customSettings = baseSettings
+        customSettings.riderWeightKg = 72.5
+        customSettings.bikeWeightKg = 8.5
+        #expect(service.needsUserProfileSync(settings: customSettings))
+
+        let pushedIgnoredMutex = Mutex<[String]>([])
+        let pushedProfileBodyMutex = Mutex<Data?>(nil)
+
+        MockHTTPStubStore.shared.reset { request, body in
+            let method = request.httpMethod ?? ""
+            let path = request.url?.path ?? ""
+            if method == "GET", path == "/api/ignored-healthkit" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"uuids":[]}"#.utf8))
+            }
+            if method == "POST", path == "/api/ignored-healthkit" {
+                if let body,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let uuids = json["uuids"] as? [String] {
+                    pushedIgnoredMutex.withLock { $0 = uuids }
+                }
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"uuids":["\#(offlineIgnored.uuidString.uppercased())"]}"#.utf8))
+            }
+            if method == "PUT", path == "/api/user/profile" {
+                pushedProfileBodyMutex.withLock { $0 = body }
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"status":"ok"}"#.utf8))
+            }
+            if method == "GET", path == "/api/rides" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data("[]".utf8))
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        let context = try makeInMemoryModelContext()
+        _ = try await service.syncAll(modelContext: context, settings: customSettings)
+
+        #expect(pushedIgnoredMutex.withLock { $0 } == [offlineIgnored.uuidString.uppercased()])
+        #expect(tombstoneStore.pendingIgnoredHealthKitWorkoutUUIDs.isEmpty)
+        #expect(!service.needsUserProfileSync(settings: customSettings))
+
+        let profileData = try #require(pushedProfileBodyMutex.withLock { $0 })
+        let profileJSON = try #require(try JSONSerialization.jsonObject(with: profileData) as? [String: Any])
+        #expect((profileJSON["riderWeightKg"] as? Double) == 72.5)
+        #expect((profileJSON["bikeWeightKg"] as? Double) == 8.5)
+
+        MockHTTPStubStore.shared.clear()
+    }
+
+    @Test("重装空库首启严格先完成云端全量拉取再导入 HealthKit，且回前台带 30 秒冷却自动重传待同步任务")
+    @MainActor
+    func startupCoordinatorRestoresCloudBeforeHealthKitImportAndAutoRetriesWithCooldown() async throws {
+        final class OrderRecordingSyncService: RideSyncServiceProtocol, @unchecked Sendable {
+            var events: [String] = []
+            var forceFullFlags: [Bool] = []
+            var profileNeedsSync = false
+
+            func checkHealth(settings: RideSettings) async -> RideSyncHealthStatus { .healthy }
+            func uploadRide(_ payload: RideUploadPayload, settings: RideSettings) async throws -> RideSyncReceipt {
+                RideSyncReceipt(serverId: payload.id.uuidString, syncedAt: Date())
+            }
+            @MainActor func upload(ride: RideRecord, trackPoints: [TrackPoint], settings: RideSettings) async -> Bool { true }
+            @MainActor func syncAll(modelContext: ModelContext, settings: RideSettings) async throws -> RideSyncSummary {
+                try await syncAll(modelContext: modelContext, settings: settings, forceFullSync: false)
+            }
+            @MainActor func syncAll(modelContext: ModelContext, settings: RideSettings, forceFullSync: Bool) async throws -> RideSyncSummary {
+                events.append("syncAll(full:\(forceFullSync))")
+                forceFullFlags.append(forceFullSync)
+                return RideSyncSummary(uploadedCount: 0, downloadedCount: 0, failedCount: 0)
+            }
+            @MainActor func fetchTracksIfNeeded(for ride: RideRecord, settings: RideSettings) async throws -> [TrackPoint] { [] }
+            func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool { true }
+            func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool { true }
+            func needsUserProfileSync(settings: RideSettings) -> Bool { profileNeedsSync }
+        }
+
+        let context = try makeInMemoryModelContext()
+        let spySync = OrderRecordingSyncService()
+
+        // 1. 空库启动：必须先 syncAll(forceFullSync: true)，再执行 HealthKit 导入
+        let didRestore = await RideStartupSyncCoordinator.runStartupCloudRestoreThenHealthKitImport(
+            modelContext: context,
+            settings: baseSettings,
+            syncService: spySync
+        ) {
+            spySync.events.append("healthKitImport")
+        }
+        #expect(didRestore == true)
+        #expect(spySync.events == ["syncAll(full:true)", "healthKitImport"])
+
+        // 2. 回前台自动重传：有离线待删墓碑时触发一次，30s 冷却内不重复触发，超过 30s 后再次允许触发
+        let suiteName = "VeloProTests.AutoRetry.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let identity = StubUserIdentityStore(userID: "u_retryuser001")
+        let tombstoneStore = RideSyncTombstoneStore(userDefaults: defaults, identityStore: identity)
+        tombstoneStore.addPendingDeleteRideID(UUID())
+
+        var lastAttempt: Date?
+        let t0 = Date(timeIntervalSince1970: 1_700_700_000)
+        let firstAttempt = await RideStartupSyncCoordinator.triggerPendingAutoRetrySyncIfNeeded(
+            modelContext: context,
+            settings: baseSettings,
+            isIdle: true,
+            lastAttemptDate: lastAttempt,
+            now: t0,
+            syncService: spySync,
+            tombstoneStore: tombstoneStore
+        )
+        #expect(firstAttempt == t0)
+        lastAttempt = firstAttempt
+
+        let withinCooldownAttempt = await RideStartupSyncCoordinator.triggerPendingAutoRetrySyncIfNeeded(
+            modelContext: context,
+            settings: baseSettings,
+            isIdle: true,
+            lastAttemptDate: lastAttempt,
+            now: t0.addingTimeInterval(10),
+            syncService: spySync,
+            tombstoneStore: tombstoneStore
+        )
+        #expect(withinCooldownAttempt == nil)
+
+        let afterCooldownAttempt = await RideStartupSyncCoordinator.triggerPendingAutoRetrySyncIfNeeded(
+            modelContext: context,
+            settings: baseSettings,
+            isIdle: true,
+            lastAttemptDate: lastAttempt,
+            now: t0.addingTimeInterval(35),
+            syncService: spySync,
+            tombstoneStore: tombstoneStore
+        )
+        #expect(afterCooldownAttempt == t0.addingTimeInterval(35))
+        #expect(spySync.events.filter { $0 == "syncAll(full:false)" }.count == 2)
+    }
+
+    @Test("切换同步 ID 彻底清空旧账号本地记录、轨迹文件与 AI 缓存，并全量拉取新账号数据与档案")
+    @MainActor
+    func accountSwitchCoordinatorWipesOldLocalDataTracksAICacheAndPullsNewAccount() async throws {
+        let suiteName = "VeloProTests.AccountSwitch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "VeloProSwitchTest-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let oldUserID = "u_oldaccount01"
+        let newUserID = "u_newaccount02"
+        let identity = StubUserIdentityStore(userID: oldUserID)
+        let trackStore = InMemorySyncTrackStore()
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempDir)
+        let tombstoneStore = RideSyncTombstoneStore(userDefaults: defaults, identityStore: identity)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let syncService = RideSyncService(
+            session: URLSession(configuration: config),
+            trackStore: trackStore,
+            tombstoneStore: tombstoneStore,
+            identityStore: identity,
+            analysisCacheStore: cacheStore,
+            userDefaults: defaults
+        )
+        let analysisService = RideAnalysisService(
+            session: URLSession(configuration: config),
+            cacheStore: cacheStore,
+            trackStore: trackStore,
+            syncService: syncService,
+            identityStore: identity
+        )
+
+        let context = try makeInMemoryModelContext()
+        let oldRideID = UUID()
+        let newRideID = UUID()
+        let t0 = Date(timeIntervalSince1970: 1_700_800_000)
+
+        let oldTrackPath = try await trackStore.saveTrackPoints(makeSampleTrackPoints(start: t0), for: oldRideID)
+        let oldRide = RideRecord(
+            id: oldRideID,
+            title: "旧账号骑行",
+            startDate: t0,
+            endDate: t0.addingTimeInterval(1800),
+            totalDistance: 10_000,
+            movingTime: 1800,
+            elapsedTime: 1800,
+            totalElevationGain: 50,
+            averageMovingSpeed: 5.5,
+            maxSpeed: 9.0,
+            trackFileRelativePath: oldTrackPath,
+            trackPointCount: 2,
+            syncStatus: .synced,
+            updatedAt: t0
+        )
+        context.insert(oldRide)
+        try context.save()
+
+        // 预置旧账号 AI 分析缓存
+        let oldReport = RideAnalysisReport(
+            rideID: oldRideID,
+            userID: oldUserID,
+            schemaVersion: RideAnalysisReport.currentSchemaVersion,
+            tag: "旧账号报告",
+            summary: "旧账号分析摘要。",
+            highlights: ["要点一", "要点二", "要点三"],
+            advice: "旧账号建议。",
+            visual: RideAnalysisVisual(),
+            rideUpdatedAt: t0,
+            generatedAt: t0,
+            model: "glm-4.7-flash"
+        )
+        try await cacheStore.save(oldReport, for: oldUserID)
+        #expect(await cacheStore.load(for: oldRideID, userID: oldUserID) != nil)
+
+        let newAccountSummary = RemoteRideSummary(
+            id: newRideID,
+            serverId: newRideID.uuidString,
+            title: "新账号云端骑行",
+            startDate: t0,
+            endDate: t0.addingTimeInterval(2400),
+            totalDistance: 18_000,
+            movingTime: 2400,
+            elapsedTime: 2400,
+            totalElevationGain: 120,
+            totalElevationLoss: 110,
+            averageMovingSpeed: 7.5,
+            maxSpeed: 11.2,
+            averageHeartRate: 150,
+            maxHeartRate: 174,
+            averagePower: 195,
+            maxPower: 310,
+            normalizedPowerWatts: 202,
+            activeCalories: 460,
+            heartRateZoneSeconds: HeartRateZone.zeroRawDistribution,
+            trackPointCount: 10,
+            healthKitWorkoutUUID: nil,
+            updatedAt: t0.addingTimeInterval(2400),
+            syncedAt: t0.addingTimeInterval(2400)
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let newAccountListData = try encoder.encode([newAccountSummary])
+
+        MockHTTPStubStore.shared.reset { request, _ in
+            let method = request.httpMethod ?? ""
+            let path = request.url?.path ?? ""
+            let headerUserID = request.value(forHTTPHeaderField: "X-User-Id")
+            if method == "GET", path == "/api/user/profile", headerUserID == newUserID {
+                let profileJSON = #"{"maxHr":194,"restHr":51,"bikeType":"gravel","riderWeightKg":68.5,"bikeWeightKg":9.5,"hasCustomHr":true}"#
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(profileJSON.utf8))
+            }
+            if method == "PUT", path == "/api/user/profile" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"status":"ok"}"#.utf8))
+            }
+            if method == "GET", path == "/api/ignored-healthkit" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"uuids":[]}"#.utf8))
+            }
+            if method == "GET", path == "/api/rides", headerUserID == newUserID {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), newAccountListData)
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        let settingsStore = RideSettingsStore(userDefaults: defaults)
+        settingsStore.settings = baseSettings
+
+        let result = try await RideAccountSwitchCoordinator.switchAccount(
+            to: newUserID,
+            modelContext: context,
+            settingsStore: settingsStore,
+            identityStore: identity,
+            syncService: syncService,
+            trackStore: trackStore,
+            analysisService: analysisService
+        )
+
+        #expect(result.previousUserID == oldUserID)
+        #expect(result.newUserID == newUserID)
+        #expect(result.clearedLocalRideCount == 1)
+        #expect(result.didSyncRemotely == true)
+        #expect(result.didApplyRemoteProfile == true)
+        #expect(identity.currentUserID() == newUserID)
+
+        // 旧账号本地轨迹与 AI 缓存已彻底清除
+        #expect(await trackStore.containsTrack(for: oldRideID) == false)
+        #expect(await cacheStore.load(for: oldRideID, userID: oldUserID) == nil)
+
+        // 本地 SwiftData 仅剩新账号拉回的记录
+        let remainingRides = try context.fetch(FetchDescriptor<RideRecord>())
+        #expect(remainingRides.count == 1)
+        #expect(remainingRides.first?.id == newRideID)
+        #expect(remainingRides.first?.title == "新账号云端骑行")
+
+        // 新账号远端档案已应用
+        #expect(settingsStore.settings.maxHeartRate == 194)
+        #expect(settingsStore.settings.restingHeartRate == 51)
+        #expect(settingsStore.settings.bikeType == .gravel)
+        #expect(settingsStore.settings.riderWeightKg == 68.5)
+        #expect(settingsStore.settings.bikeWeightKg == 9.5)
 
         MockHTTPStubStore.shared.clear()
     }

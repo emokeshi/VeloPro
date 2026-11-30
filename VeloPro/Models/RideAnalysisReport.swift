@@ -133,13 +133,52 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         "mhr=\(maxHeartRate)|rhr=\(restingHeartRate)|rec=\(recoveryToken)"
     }
 
+    static let defaultMaxHeartRate: Int = 190
+    static let defaultRestingHeartRate: Int = 60
+    static let fallbackRestingHeartRate: Int = 65
+    static let validMaxHeartRateRange: ClosedRange<Int> = 100...230
+    static let validRestingHeartRateRange: ClosedRange<Int> = 38...85
+    static let validRecoveryDropRange: ClosedRange<Int> = 0...180
+    static let validRecoveryHeartRateRange: ClosedRange<Int> = 30...240
+
+    /// 与后端 `_sanitize_profile_inputs` 完全一致的心率生理夹逼口径，避免极端手动心率造成双端指纹失配。
+    static func canonicalHeartRateBounds(
+        maxHeartRate rawMax: Int,
+        restingHeartRate rawRest: Int
+    ) -> (maxHeartRate: Int, restingHeartRate: Int) {
+        let cleanMax = validMaxHeartRateRange.contains(rawMax) ? rawMax : defaultMaxHeartRate
+        var cleanRest = validRestingHeartRateRange.contains(rawRest) ? rawRest : fallbackRestingHeartRate
+        if cleanRest >= cleanMax - 10 {
+            cleanRest = min(fallbackRestingHeartRate, cleanMax - 20)
+        }
+        return (cleanMax, cleanRest)
+    }
+
+    /// 与后端 `_sanitize_post_workout_recovery` 完全一致的恢复心率有效值裁剪口径。
+    static func canonicalRecoveryValues(
+        from recovery: PostWorkoutHeartRateRecovery?
+    ) -> (drop1m: Int?, startHR: Int?, endHR: Int?)? {
+        guard let recovery else { return nil }
+        let cleanDrop = recovery.oneMinuteDropBpm.flatMap { validRecoveryDropRange.contains($0) ? $0 : nil }
+        let cleanStart = validRecoveryHeartRateRange.contains(recovery.startHeartRate) ? recovery.startHeartRate : nil
+        let cleanEnd = validRecoveryHeartRateRange.contains(recovery.endHeartRate) ? recovery.endHeartRate : nil
+        if cleanDrop == nil && cleanStart == nil && cleanEnd == nil {
+            return nil
+        }
+        return (cleanDrop, cleanStart, cleanEnd)
+    }
+
     init(
         maxHeartRate: Int,
         restingHeartRate: Int,
         recoveryToken: String = "none"
     ) {
-        self.maxHeartRate = maxHeartRate
-        self.restingHeartRate = restingHeartRate
+        let bounds = Self.canonicalHeartRateBounds(
+            maxHeartRate: maxHeartRate,
+            restingHeartRate: restingHeartRate
+        )
+        self.maxHeartRate = bounds.maxHeartRate
+        self.restingHeartRate = bounds.restingHeartRate
         self.recoveryToken = recoveryToken.isEmpty ? "none" : recoveryToken
     }
 
@@ -148,9 +187,11 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil
     ) {
         let token: String
-        if let recovery = postWorkoutRecovery {
-            let dropPart = recovery.oneMinuteDropBpm.map(String.init) ?? "na"
-            token = "d\(dropPart)-s\(recovery.startHeartRate)-e\(recovery.endHeartRate)"
+        if let clean = Self.canonicalRecoveryValues(from: postWorkoutRecovery) {
+            let dropPart = clean.drop1m.map(String.init) ?? "na"
+            let startPart = clean.startHR.map(String.init) ?? "na"
+            let endPart = clean.endHR.map(String.init) ?? "na"
+            token = "d\(dropPart)-s\(startPart)-e\(endPart)"
         } else {
             token = "none"
         }

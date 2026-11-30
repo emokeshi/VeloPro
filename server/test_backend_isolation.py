@@ -201,14 +201,17 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         r_wrong = self.client.post("/api/admin/login", json={"password": "wrong-password"})
         self.assertEqual(r_wrong.status_code, 401)
 
-        # Correct password -> 200 + HttpOnly SameSite=Lax cookie + token
+        # Correct password -> 200 + HttpOnly SameSite=Lax cookie (NO plaintext token in JSON body)
         login_res = self.client.post("/api/admin/login", json={"password": self.ADMIN_PW})
         self.assertEqual(login_res.status_code, 200)
         set_cookie_header = login_res.headers.get("set-cookie", "")
         self.assertIn("velopro_admin_session=", set_cookie_header)
         self.assertIn("httponly", set_cookie_header.lower())
         self.assertIn("samesite=lax", set_cookie_header.lower())
-        token = login_res.json()["token"]
+        self.assertNotIn("token", login_res.json())
+        self.assertTrue(login_res.json()["authenticated"])
+        self.assertTrue(login_res.json()["expiresAt"])
+        token = login_res.cookies.get(server_main.ADMIN_SESSION_COOKIE_NAME)
         self.assertTrue(token)
 
         # Cookie auth works
@@ -259,9 +262,10 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(r_blocked.status_code, 429)
 
     def test_admin_auth_fail_closed_without_admin_password_and_decoupled_from_api_key(self) -> None:
-        # 1. Mint a valid token while ADMIN_PASSWORD is set, then unset ADMIN_PASSWORD
-        login_data = self._login_admin()
-        token = login_data["token"]
+        # 1. Mint a valid session while ADMIN_PASSWORD is set, then unset ADMIN_PASSWORD
+        self._login_admin()
+        token = self.client.cookies.get(server_main.ADMIN_SESSION_COOKIE_NAME)
+        self.assertTrue(token)
         self.assertEqual(self.client.get("/api/admin/users").status_code, 200)
 
         for unset_value in (None, "   "):
@@ -296,8 +300,9 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         # 2. With ADMIN_PASSWORD set and ADMIN_SESSION_SECRET unset, session signing derives only from ADMIN_PASSWORD
         os.environ["ADMIN_PASSWORD"] = self.ADMIN_PW
         os.environ.pop("ADMIN_SESSION_SECRET", None)
-        login_res = self._login_admin()
-        derived_token = login_res["token"]
+        self._login_admin()
+        derived_token = self.client.cookies.get(server_main.ADMIN_SESSION_COOKIE_NAME)
+        self.assertTrue(derived_token)
         self.client.cookies.clear()
 
         # Rotating VELOPRO_API_KEY must not break admin session verification
@@ -494,13 +499,14 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(edit_res.json()["title"], "徐汇滨江晚风")
         self.assertGreater(edit_res.json()["updatedAt"], old_updated)
 
-        # Mobile incremental sync sees the updated ride
+        # Mobile incremental sync sees the updated ride via synced_at cursor
         sync_pull = self.client.get(
             "/api/rides",
-            params={"since": edit_res.json()["updatedAt"]},
+            params={"since": edit_res.json()["syncedAt"]},
             headers=self._sync_headers(self.USER_A),
         )
         self.assertEqual(sync_pull.status_code, 200)
+        self.assertTrue(sync_pull.headers.get("x-server-cursor"))
         self.assertEqual(len(sync_pull.json()), 1)
         self.assertEqual(sync_pull.json()[0]["title"], "徐汇滨江晚风")
 
@@ -1515,6 +1521,428 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertLessEqual(mixed_metrics["normalized_power_watts"], mixed_metrics["max_power"])
         # 仅前 9 个有效踩踏区间做功（9 * 240 / 1000 = 2.16 kcal）
         self.assertLess(mixed_metrics["active_calories"], 2.5)
+
+    # 10. Batch B Regression Tests
+    def test_cancel_single_ai_child_task_does_not_kill_background_worker_loop(self) -> None:
+        import asyncio
+
+        async def _run() -> None:
+            scheduler = server_main.RideAnalysisScheduler()
+            loop = asyncio.get_running_loop()
+            await scheduler.start(loop)
+
+            started_first = asyncio.Event()
+            completed_second = asyncio.Event()
+            executed_rides: list[str] = []
+
+            async def _fake_generate(
+                *,
+                user_id: str,
+                ride_id: str,
+                is_foreground: bool,
+                force: bool,
+                max_hr: int | None,
+                rest_hr: int | None,
+                bike_type: str | None,
+                post_workout_recovery: dict[str, Any] | None = None,
+            ) -> Any:
+                executed_rides.append(ride_id)
+                if ride_id == "RIDE_1":
+                    started_first.set()
+                    await asyncio.sleep(30.0)
+                else:
+                    completed_second.set()
+                return None
+
+            scheduler._generate_analysis_core = _fake_generate  # type: ignore[method-assign]
+            try:
+                scheduler._schedule_background_on_loop(self.USER_A, "RIDE_1", 0.0)
+                await asyncio.wait_for(started_first.wait(), timeout=2.0)
+
+                # Cancel the in-flight child task for RIDE_1 via _cancel_ride_on_loop
+                scheduler._cancel_ride_on_loop(self.USER_A, "RIDE_1")
+                await asyncio.sleep(0.05)
+
+                # Global worker loop MUST still be alive!
+                self.assertIsNotNone(scheduler._bg_worker_task)
+                self.assertFalse(scheduler._bg_worker_task.done())
+
+                # Enqueue a subsequent ride and confirm worker continues consuming the queue
+                scheduler._schedule_background_on_loop(self.USER_A, "RIDE_2", 0.0)
+                await asyncio.wait_for(completed_second.wait(), timeout=2.0)
+                self.assertEqual(executed_rides, ["RIDE_1", "RIDE_2"])
+            finally:
+                await scheduler.stop()
+
+        asyncio.run(_run())
+
+    def test_upsert_ride_deduplicates_same_user_healthkit_workout_uuid(self) -> None:
+        base_t = datetime(2026, 11, 28, 3, 0, 0, tzinfo=timezone.utc)
+        hk_uuid = str(uuid.uuid4()).upper()
+        pts = _make_track_points(start_dt=base_t, count=15, step_seconds=5, speed_mps=8.0)
+
+        first_id = str(uuid.uuid4()).upper()
+        first_payload = _make_ride_payload(
+            ride_id=first_id,
+            title="原机导入骑行",
+            start_dt=base_t,
+            track_points=pts,
+            hk_uuid=hk_uuid,
+        )
+        res1 = self.client.post("/api/rides", json=first_payload, headers=self._sync_headers(self.USER_A))
+        self.assertEqual(res1.status_code, 200, res1.text)
+        self.assertEqual(res1.json()["serverId"], first_id)
+
+        # Simulate reinstall assigning a brand-new random ride UUID for the SAME HealthKit workout UUID
+        second_id = str(uuid.uuid4()).upper()
+        self.assertNotEqual(second_id, first_id)
+        second_payload = _make_ride_payload(
+            ride_id=second_id,
+            title="重装后再次导入",
+            start_dt=base_t,
+            track_points=pts,
+            hk_uuid=hk_uuid,
+        )
+        res2 = self.client.post("/api/rides", json=second_payload, headers=self._sync_headers(self.USER_A))
+        self.assertEqual(res2.status_code, 200, res2.text)
+        # Must deduplicate onto canonical first_id
+        self.assertEqual(res2.json()["serverId"], first_id)
+
+        rides = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()
+        self.assertEqual(len(rides), 1)
+        self.assertEqual(rides[0]["id"], first_id)
+        self.assertEqual(rides[0]["healthKitWorkoutUUID"], hk_uuid)
+
+        # Another user can still upload the same HealthKit UUID independently (strict isolation)
+        res_other = self.client.post("/api/rides", json=second_payload, headers=self._sync_headers(self.USER_B))
+        self.assertEqual(res_other.status_code, 200, res_other.text)
+        self.assertEqual(res_other.json()["serverId"], second_id)
+
+    def test_track_millisecond_precision_roundtrip(self) -> None:
+        base_t = datetime(2026, 11, 28, 4, 0, 0, tzinfo=timezone.utc)
+        sub_sec_points = [
+            {
+                "timestamp": "2026-11-28T04:00:00Z",
+                "latitude": 31.2304,
+                "longitude": 121.4737,
+                "altitude": 10.0,
+                "horizontalAccuracy": 4.0,
+                "speed": 8.0,
+                "heartRate": 145,
+                "estimatedPower": 190.0,
+                "grade": 0.0,
+                "distanceFromStart": 0.0,
+            },
+            {
+                "timestamp": "2026-11-28T04:00:00.250Z",
+                "latitude": 31.23042,
+                "longitude": 121.4737,
+                "altitude": 10.1,
+                "horizontalAccuracy": 4.0,
+                "speed": 8.1,
+                "heartRate": 146,
+                "estimatedPower": 192.0,
+                "grade": 0.0,
+                "distanceFromStart": 2.0,
+            },
+            {
+                "timestamp": "2026-11-28T04:00:00.750Z",
+                "latitude": 31.23046,
+                "longitude": 121.4737,
+                "altitude": 10.2,
+                "horizontalAccuracy": 4.0,
+                "speed": 8.2,
+                "heartRate": 147,
+                "estimatedPower": 194.0,
+                "grade": 0.0,
+                "distanceFromStart": 6.0,
+            },
+        ]
+        payload = _make_ride_payload(title="毫秒精度轨迹测试", start_dt=base_t, track_points=sub_sec_points)
+        ride_id = self._upload_ride(self.USER_A, payload)
+
+        fetched = self.client.get(
+            f"/api/rides/{ride_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(fetched.status_code, 200)
+        pts = fetched.json()
+        self.assertEqual(len(pts), 3)
+        self.assertEqual(pts[0]["timestamp"], "2026-11-28T04:00:00Z")
+        self.assertEqual(pts[1]["timestamp"], "2026-11-28T04:00:00.250Z")
+        self.assertEqual(pts[2]["timestamp"], "2026-11-28T04:00:00.750Z")
+
+    def test_incremental_sync_since_uses_synced_at_and_returns_server_cursor(self) -> None:
+        # 1. Establish initial cursor when user has no rides yet
+        first_pull = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(first_pull.status_code, 200)
+        cursor_before_upload = first_pull.headers.get("x-server-cursor")
+        self.assertTrue(cursor_before_upload)
+
+        # 2. Simulate delayed offline upload: ride happened 5 days ago (old updatedAt), uploaded NOW
+        old_start = datetime(2026, 11, 10, 2, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=old_start, count=12, step_seconds=5, speed_mps=7.5)
+        delayed_payload = _make_ride_payload(title="延迟上传离线骑行", start_dt=old_start, track_points=pts)
+        delayed_id = self._upload_ride(self.USER_A, delayed_payload)
+
+        # 3. Incremental pull with cursor_before_upload MUST return the delayed upload (synced_at >= since)
+        inc_pull = self.client.get(
+            "/api/rides",
+            params={"since": cursor_before_upload},
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(inc_pull.status_code, 200, inc_pull.text)
+        self.assertTrue(inc_pull.headers.get("x-server-cursor"))
+        items = inc_pull.json()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], delayed_id)
+        self.assertEqual(items[0]["serverCursor"], inc_pull.headers.get("x-server-cursor"))
+
+        # 4. Legacy DB missing synced_at column gets idempotently migrated and backfilled from updated_at
+        legacy_uid = "u_syncmig12345"
+        lpaths = server_main.get_user_storage_paths(legacy_uid)
+        lpaths.root_dir.mkdir(parents=True, exist_ok=True)
+        lpaths.tracks_dir.mkdir(parents=True, exist_ok=True)
+        lpaths.backups_dir.mkdir(parents=True, exist_ok=True)
+        old_iso = "2026-11-12T08:00:00Z"
+        old_rid = str(uuid.uuid4()).upper()
+        with sqlite3.connect(lpaths.db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE rides (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+                    total_distance REAL NOT NULL, moving_time REAL NOT NULL, elapsed_time REAL NOT NULL,
+                    total_elevation_gain REAL NOT NULL, total_elevation_loss REAL NOT NULL,
+                    average_moving_speed REAL NOT NULL, max_speed REAL NOT NULL,
+                    average_heart_rate INTEGER, max_heart_rate INTEGER,
+                    average_power REAL, max_power REAL, active_calories REAL NOT NULL,
+                    heart_rate_zone_seconds TEXT NOT NULL, track_point_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO rides VALUES (
+                    ?, '无synced_at老库', ?, ?, 5000, 700, 720, 30, 30, 7.1, 10.0,
+                    140, 165, 170, 260, 150, '{}', 0, ?
+                );
+                """,
+                (old_rid, old_iso, old_iso, old_iso),
+            )
+            conn.commit()
+        server_main.ensure_user_storage_ready(legacy_uid)
+        with sqlite3.connect(lpaths.db_path) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(rides);").fetchall()}
+            self.assertIn("synced_at", cols)
+            synced_val = conn.execute("SELECT synced_at FROM rides WHERE id = ?;", (old_rid,)).fetchone()[0]
+            self.assertEqual(synced_val, old_iso)
+
+    def test_admin_detail_and_crop_align_indices_with_dirty_points_and_handle_concurrent_delete(self) -> None:
+        base_t = datetime(2026, 11, 28, 5, 0, 0, tzinfo=timezone.utc)
+        valid_pts = _make_track_points(start_dt=base_t, count=20, step_seconds=5, speed_mps=8.0)
+        ride_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="含脏点轨迹裁剪测试", start_dt=base_t, track_points=valid_pts),
+        )
+        # Inject dirty points directly into stored .json.gz (invalid lat, missing timestamp, non-dict)
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        dirty_raw: list[Any] = [
+            {"timestamp": "not-a-timestamp", "latitude": 31.23, "longitude": 121.47},
+            {"timestamp": _iso(base_t), "latitude": 999.0, "longitude": 121.47},
+            *valid_pts[:10],
+            "corrupted-entry",
+            *valid_pts[10:],
+            {"timestamp": _iso(base_t + timedelta(seconds=120)), "latitude": -95.0, "longitude": 121.47},
+        ]
+        server_main.track_file_path(paths, ride_id).write_bytes(
+            gzip.compress(json.dumps(dirty_raw).encode("utf-8"))
+        )
+        self._login_admin()
+
+        # 1. Detail preview MUST use normalized index space (0..19, count=20, NOT raw 0..23)
+        detail = self.client.get(
+            f"/api/admin/users/{self.USER_A}/rides/{ride_id}",
+            params={"max_points": 50},
+        ).json()
+        self.assertEqual(detail["totalTrackPointCount"], 20)
+        preview = detail["previewTrackPoints"]
+        self.assertEqual(len(preview), 20)
+        self.assertEqual(preview[0]["index"], 0)
+        self.assertEqual(preview[-1]["index"], 19)
+
+        # 2. Crop using preview indices [5..19] succeeds cleanly with exact alignment (no 400 / index shift)
+        crop_res = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/{ride_id}/crop",
+            json={"startIndex": preview[5]["index"], "endIndex": preview[-1]["index"]},
+        )
+        self.assertEqual(crop_res.status_code, 200, crop_res.text)
+        self.assertEqual(crop_res.json()["originalPointCount"], 20)
+        self.assertEqual(crop_res.json()["croppedPointCount"], 15)
+
+        # 3. Concurrent delete between read and DB UPDATE returns 404 (never 500) and leaves no orphan .json.gz
+        original_write = server_main.write_tracks_gzip_atomic
+
+        def _delete_during_write(p: server_main.UserStoragePaths, rid: str, pts_models: Any) -> None:
+            original_write(p, rid, pts_models)
+            with server_main.get_user_db(p) as conn:
+                conn.execute("DELETE FROM rides WHERE id = ?;", (rid,))
+                conn.commit()
+
+        server_main.write_tracks_gzip_atomic = _delete_during_write
+        try:
+            race_res = self.client.post(
+                f"/api/admin/users/{self.USER_A}/rides/{ride_id}/crop",
+                json={"startIndex": 1, "endIndex": 10},
+            )
+            self.assertEqual(race_res.status_code, 404, race_res.text)
+            self.assertFalse(server_main.track_file_path(paths, ride_id).exists())
+        finally:
+            server_main.write_tracks_gzip_atomic = original_write
+
+    def test_admin_merge_trackless_and_tracked_rides_preserves_realistic_speed(self) -> None:
+        base_t = datetime(2026, 11, 28, 6, 0, 0, tzinfo=timezone.utc)
+        # Ride 1: trackless indoor ride (10 km in 1800s -> 5.56 m/s)
+        trackless_payload = _make_ride_payload(
+            title="室内骑行台热身",
+            start_dt=base_t,
+            track_points=[],
+            active_calories=300.0,
+        )
+        trackless_payload["endDate"] = _iso(base_t + timedelta(seconds=1800))
+        trackless_payload["totalDistance"] = 10_000.0
+        trackless_payload["movingTime"] = 1800.0
+        trackless_payload["elapsedTime"] = 1800.0
+        trackless_payload["averageMovingSpeed"] = round(10_000.0 / 1800.0, 3)
+        trackless_payload["maxSpeed"] = 8.0
+        id_trackless = self._upload_ride(self.USER_A, trackless_payload)
+
+        # Ride 2: tracked outdoor ride (1 km in 125s -> 8.0 m/s)
+        seg2_start = base_t + timedelta(seconds=2400)
+        tracked_pts = _make_track_points(start_dt=seg2_start, count=26, step_seconds=5, speed_mps=8.0)
+        id_tracked = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="户外放松", start_dt=seg2_start, track_points=tracked_pts, active_calories=60.0),
+        )
+        self._login_admin()
+
+        merge_res = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/merge",
+            json={"rideIds": [id_trackless, id_tracked], "newTitle": "室内+户外合并", "deleteOriginals": False},
+        )
+        self.assertEqual(merge_res.status_code, 200, merge_res.text)
+        merged = merge_res.json()["ride"]
+        # Distance = 10000 + 1000 = 11000m, movingTime = 1800 + 125 = 1925s => avgSpeed ~ 5.71 m/s (NOT 88 m/s!)
+        self.assertAlmostEqual(merged["totalDistance"], 11_000.0, delta=5.0)
+        self.assertAlmostEqual(merged["movingTime"], 1925.0, delta=2.0)
+        self.assertAlmostEqual(merged["averageMovingSpeed"], 11_000.0 / 1925.0, places=1)
+        self.assertLess(merged["averageMovingSpeed"], 10.0)
+
+    def test_zero_rpm_gating_across_gpx_export_import_and_copy_ride(self) -> None:
+        base_t = datetime(2026, 11, 28, 7, 0, 0, tzinfo=timezone.utc)
+        # First 10s pedaling at 88 RPM, then 10s coasting at 0 RPM (with bogus non-zero power in raw data)
+        pts = _make_track_points(start_dt=base_t, count=20, step_seconds=1, speed_mps=9.0, power_watts=210.0)
+        for i, pt in enumerate(pts):
+            pt["cadence"] = 88 if i < 10 else 0
+
+        ride_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="0RPM门控测试", start_dt=base_t, track_points=pts),
+        )
+        self._login_admin()
+
+        # 1. GPX export must emit <power>0</power> whenever cadence == 0
+        gpx_res = self.client.get(f"/api/admin/users/{self.USER_A}/rides/{ride_id}/gpx")
+        self.assertEqual(gpx_res.status_code, 200)
+        root = ET.fromstring(gpx_res.content)
+        trkpts = [el for el in root.iter() if el.tag.endswith("trkpt")]
+        self.assertEqual(len(trkpts), 20)
+        for idx, trkpt in enumerate(trkpts):
+            pwr_el = next((c for c in trkpt.iter() if server_main._xml_local_name(c.tag) == "power"), None)
+            self.assertIsNotNone(pwr_el)
+            if idx >= 10:
+                self.assertEqual(int(pwr_el.text or "999"), 0)
+
+        # 2. Martin (1998) GPX import estimation must drop immediately to 0 W on 0 RPM (zero 3s EMA tail)
+        no_power_gpx_pts = []
+        for i in range(16):
+            ts = _iso(base_t + timedelta(seconds=i))
+            lat = 31.2304 + (i * 9.0) / 111_320.0
+            cad = 88 if i < 8 else 0
+            no_power_gpx_pts.append(
+                f'<trkpt lat="{lat:.6f}" lon="121.473700"><ele>10.0</ele><time>{ts}</time>'
+                f'<extensions><gpxtpx:TrackPointExtension><gpxtpx:cad>{cad}</gpxtpx:cad></gpxtpx:TrackPointExtension></extensions></trkpt>'
+            )
+        gpx_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1" '
+            'xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">'
+            '<trk><name>无EMA拖尾测试</name><trkseg>' + "".join(no_power_gpx_pts) + "</trkseg></trk></gpx>"
+        ).encode("utf-8")
+        _, parsed_pts, _ = server_main._parse_gpx_xml_to_points(gpx_xml, bike_type="road")
+        self.assertGreater(parsed_pts[7]["power"], 50.0)
+        self.assertEqual(parsed_pts[8]["power"], 0.0)
+        self.assertTrue(all(p["power"] == 0.0 for p in parsed_pts[8:]))
+
+        # 3. admin_copy_ride with clearHeartRate=True on all-0-RPM ride yields 0 kcal (no distance*28 fallback)
+        zero_pts = _make_track_points(start_dt=base_t + timedelta(hours=1), count=15, step_seconds=2, speed_mps=8.0, power_watts=0.0)
+        for pt in zero_pts:
+            pt["cadence"] = 0
+        zero_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="纯0RPM滑行", start_dt=base_t + timedelta(hours=1), track_points=zero_pts, active_calories=120.0),
+        )
+        copy_res = self.client.post(
+            "/api/admin/rides/copy",
+            json={
+                "sourceUserId": self.USER_A,
+                "sourceRideId": zero_id,
+                "targetUserId": self.USER_B,
+                "clearHeartRate": True,
+            },
+        )
+        self.assertEqual(copy_res.status_code, 200, copy_res.text)
+        self.assertEqual(copy_res.json()["ride"]["activeCalories"], 0.0)
+
+    def test_user_profile_weight_sync_and_offline_motion_threshold_parity(self) -> None:
+        self.assertEqual(server_main.OFFLINE_MOVING_SPEED_MPS, 0.7)
+        self.assertEqual(server_main.OFFLINE_PAUSE_GAP_SECONDS, 10.0)
+        self.assertEqual(server_main.DEFAULT_RIDER_TOTAL_MASS_KG, 79.0)
+
+        # GET /api/user/profile returns default weights when unset
+        put_res = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "maxHr": 192,
+                "restHr": 54,
+                "bikeType": "road",
+                "riderWeightKg": 72.5,
+                "bikeWeightKg": 8.5,
+            },
+        )
+        self.assertEqual(put_res.status_code, 200, put_res.text)
+        self.assertAlmostEqual(put_res.json()["riderWeightKg"], 72.5)
+        self.assertAlmostEqual(put_res.json()["bikeWeightKg"], 8.5)
+
+        get_res = self.client.get("/api/user/profile", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(get_res.status_code, 200, get_res.text)
+        body = get_res.json()
+        self.assertEqual(body["maxHr"], 192)
+        self.assertEqual(body["restHr"], 54)
+        self.assertEqual(body["bikeType"], "road")
+        self.assertAlmostEqual(body["riderWeightKg"], 72.5)
+        self.assertAlmostEqual(body["bikeWeightKg"], 8.5)
+
+        # Legacy payload omitting weights remains 100% compatible and preserves stored weights
+        legacy_put = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={"maxHr": 194, "restHr": 53, "bikeType": "gravel"},
+        )
+        self.assertEqual(legacy_put.status_code, 200, legacy_put.text)
+        self.assertAlmostEqual(legacy_put.json()["riderWeightKg"], 72.5)
+        self.assertAlmostEqual(legacy_put.json()["bikeWeightKg"], 8.5)
 
 
 if __name__ == "__main__":

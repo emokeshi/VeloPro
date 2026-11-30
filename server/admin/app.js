@@ -952,7 +952,8 @@ function handleChartHover(idx) {
     `海拔 ${formatNumber(pt.altitude, 0, "0")} m`,
   ];
   if (pt.heartRate) parts.push(`心率 ${pt.heartRate} bpm`);
-  if (pt.estimatedPower > 0) parts.push(`功率 ${Math.round(pt.estimatedPower)} W`);
+  const gatedPower = pt.cadence !== null && pt.cadence !== undefined && Number(pt.cadence) === 0 ? 0 : Number(pt.estimatedPower);
+  if (Number.isFinite(gatedPower) && gatedPower > 0) parts.push(`功率 ${Math.round(gatedPower)} W`);
   readoutEl.textContent = parts.join(" · ");
   readoutEl.hidden = false;
 }
@@ -1496,14 +1497,17 @@ async function loadSystemOpsContent() {
     } else {
       const tbody = el("tbody");
       for (const entry of logs) {
+        const tsVal = entry.timestamp || entry.ts;
+        const userVal = entry.targetUserId || entry.userId;
+        const rideVal = entry.targetRideId || entry.rideId;
         tbody.appendChild(
           el(
             "tr",
             {},
-            el("td", { className: "tabular", text: formatDateTimeLocal(entry.ts) }),
+            el("td", { className: "tabular", text: formatDateTimeLocal(tsVal) }),
             el("td", { className: "mono", text: entry.action || "--" }),
-            el("td", { className: "mono", text: entry.userId || "--" }),
-            el("td", { className: "mono", text: entry.rideId ? String(entry.rideId).slice(0, 8) : "--" }),
+            el("td", { className: "mono", text: userVal || "--" }),
+            el("td", { className: "mono", text: rideVal ? String(rideVal).slice(0, 8) : "--" }),
             el("td", { text: entry.detail || "--" })
           )
         );

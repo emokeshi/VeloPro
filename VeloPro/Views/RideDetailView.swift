@@ -647,6 +647,9 @@ struct RideDetailView: View {
                                 syncService: syncService,
                                 analysisService: analysisService,
                                 titleEditResetTrigger: titleEditResetTrigger,
+                                onRefreshPostWorkoutRecovery: {
+                                    await refreshPostWorkoutHeartRateRecoveryIfMissing()
+                                },
                                 onSelectPoint: { point in
                                     scrubState.selectedPoint = point
                                 }
@@ -801,6 +804,22 @@ struct RideDetailView: View {
         guard !Task.isCancelled else { return }
         postWorkoutRecovery = fetched
         hasResolvedPostWorkoutRecovery = true
+    }
+
+    /// 供骑行分析“重试”或手动刷新在 `postWorkoutRecovery == nil` 时重新查询一次 HealthKit 训练后恢复心率。
+    private func refreshPostWorkoutHeartRateRecoveryIfMissing() async -> PostWorkoutHeartRateRecovery? {
+        if let existing = postWorkoutRecovery {
+            return existing
+        }
+        let fetched = await postWorkoutHeartRateFetcher.fetchPostWorkoutHeartRateRecovery(
+            endDate: ride.endDate
+        )
+        guard !Task.isCancelled else { return nil }
+        if let fetched {
+            postWorkoutRecovery = fetched
+        }
+        hasResolvedPostWorkoutRecovery = true
+        return fetched ?? postWorkoutRecovery
     }
 
     /// 当 `ride.locationName` 尚未缓存时，按骑行起点原始 WGS-84 坐标异步后台逆地理编码并静默回写保存。
@@ -1601,6 +1620,7 @@ private struct RideDetailSheetContentView: View {
     let syncService: any RideSyncServiceProtocol
     let analysisService: any RideAnalysisServiceProtocol
     let titleEditResetTrigger: Int
+    let onRefreshPostWorkoutRecovery: @MainActor () async -> PostWorkoutHeartRateRecovery?
     let onSelectPoint: @MainActor (TrackPoint?) -> Void
 
     private var metaLineText: String {
@@ -1621,7 +1641,8 @@ private struct RideDetailSheetContentView: View {
                     ride: ride,
                     analysisService: analysisService,
                     postWorkoutRecovery: postWorkoutRecovery,
-                    hasResolvedPostWorkoutRecovery: hasResolvedPostWorkoutRecovery
+                    hasResolvedPostWorkoutRecovery: hasResolvedPostWorkoutRecovery,
+                    onRefreshPostWorkoutRecovery: onRefreshPostWorkoutRecovery
                 )
             }
 

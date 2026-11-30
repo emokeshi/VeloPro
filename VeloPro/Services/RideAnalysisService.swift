@@ -199,6 +199,7 @@ nonisolated enum RideAnalysisDateCoding: Sendable {
 private nonisolated struct PrefetchRideSnapshot: Sendable {
     let rideID: UUID
     let updatedAt: Date
+    let endDate: Date
 }
 
 /// 多用户严格隔离的双端缓存骑行分析服务实现。
@@ -217,6 +218,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
     private let trackStore: any TrackFileStoreProtocol
     private let syncService: any RideSyncServiceProtocol
     private let identityStore: any RideUserIdentityStoreProtocol
+    private let postWorkoutHeartRateFetcher: any PostWorkoutHeartRateFetching
     private let nowProvider: @Sendable () -> Date
     private let memoryCache = Mutex<[String: RideAnalysisReport]>([:])
     private let inflightPrefetchKeys = Mutex<Set<String>>([])
@@ -238,6 +240,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
         syncService: any RideSyncServiceProtocol = RideSyncService.shared,
         identityStore: any RideUserIdentityStoreProtocol = RideUserIdentityStore.shared,
+        postWorkoutHeartRateFetcher: any PostWorkoutHeartRateFetching = HealthKitWorkoutService.shared,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.session = session
@@ -245,6 +248,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         self.trackStore = trackStore
         self.syncService = syncService
         self.identityStore = identityStore
+        self.postWorkoutHeartRateFetcher = postWorkoutHeartRateFetcher
         self.nowProvider = nowProvider
     }
 
@@ -486,7 +490,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
             }
             .sorted { $0.startDate > $1.startDate }
             .prefix(Self.maxPrefetchCount)
-            .map { PrefetchRideSnapshot(rideID: $0.id, updatedAt: $0.updatedAt) }
+            .map { PrefetchRideSnapshot(rideID: $0.id, updatedAt: $0.updatedAt, endDate: $0.endDate) }
 
         guard !candidates.isEmpty else { return }
 
@@ -502,13 +506,21 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         userID: String,
         settings: RideSettings
     ) async {
-        let expectedFingerprint = RideAnalysisContextFingerprint(
-            settings: settings,
-            postWorkoutRecovery: nil
-        )
         for snapshot in snapshots {
             guard !Task.isCancelled else { return }
             guard identityStore.currentUserID() == userID else { return }
+
+            // 预热前先查询该条骑行的真实训练后 3 分钟恢复心率，避免以 nil 预热造成详情页指纹失配与二次计费
+            let recovery = await postWorkoutHeartRateFetcher.fetchPostWorkoutHeartRateRecovery(
+                endDate: snapshot.endDate
+            )
+            guard !Task.isCancelled else { return }
+            guard identityStore.currentUserID() == userID else { return }
+
+            let expectedFingerprint = RideAnalysisContextFingerprint(
+                settings: settings,
+                postWorkoutRecovery: recovery
+            )
 
             if let inMemory = memoryCachedReport(for: snapshot.rideID, userID: userID),
                inMemory.isValidCache(
@@ -547,7 +559,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
                     userID: userID,
                     forceRefresh: false,
                     settings: settings,
-                    postWorkoutRecovery: nil,
+                    postWorkoutRecovery: recovery,
                     expectedFingerprint: expectedFingerprint
                 )
                 await persistIfUserStillActive(fetched, expectedUserID: userID)
@@ -669,18 +681,26 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
 
         var targetURL = baseURL.appending(path: "api/rides/\(rideID.uuidString)/analysis")
         if var components = URLComponents(url: targetURL, resolvingAgainstBaseURL: false) {
+            let bounds = RideAnalysisContextFingerprint.canonicalHeartRateBounds(
+                maxHeartRate: settings.maxHeartRate,
+                restingHeartRate: settings.restingHeartRate
+            )
             var items: [URLQueryItem] = [
                 URLQueryItem(name: "force", value: forceRefresh ? "true" : "false"),
-                URLQueryItem(name: "max_hr", value: String(settings.maxHeartRate)),
-                URLQueryItem(name: "rest_hr", value: String(settings.restingHeartRate)),
+                URLQueryItem(name: "max_hr", value: String(bounds.maxHeartRate)),
+                URLQueryItem(name: "rest_hr", value: String(bounds.restingHeartRate)),
                 URLQueryItem(name: "bike_type", value: settings.bikeType.rawValue),
             ]
-            if let recovery = postWorkoutRecovery {
-                if let drop = recovery.oneMinuteDropBpm {
+            if let cleanRecovery = RideAnalysisContextFingerprint.canonicalRecoveryValues(from: postWorkoutRecovery) {
+                if let drop = cleanRecovery.drop1m {
                     items.append(URLQueryItem(name: "recovery_drop_1m", value: String(drop)))
                 }
-                items.append(URLQueryItem(name: "recovery_start_hr", value: String(recovery.startHeartRate)))
-                items.append(URLQueryItem(name: "recovery_end_hr", value: String(recovery.endHeartRate)))
+                if let startHR = cleanRecovery.startHR {
+                    items.append(URLQueryItem(name: "recovery_start_hr", value: String(startHR)))
+                }
+                if let endHR = cleanRecovery.endHR {
+                    items.append(URLQueryItem(name: "recovery_end_hr", value: String(endHR)))
+                }
             }
             components.queryItems = items
             if let composed = components.url {

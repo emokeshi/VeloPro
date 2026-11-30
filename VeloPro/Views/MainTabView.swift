@@ -12,12 +12,117 @@ enum AppTab: Hashable {
     case activities
 }
 
+/// 启动与回前台云端恢复/离线重传协调器（抽离纯协调逻辑便于单元测试覆盖）。
+@MainActor
+enum RideStartupSyncCoordinator {
+    static let foregroundAutoRetryCooldownSeconds: TimeInterval = 30.0
+
+    /// 校验本地 SwiftData 骑行库是否为空（用于识别重装/换机空库首启场景）。
+    static func isLocalRideStoreEmpty(modelContext: ModelContext) -> Bool {
+        let count = (try? modelContext.fetchCount(FetchDescriptor<RideRecord>())) ?? 0
+        return count == 0
+    }
+
+    /// 检查本地是否存在待同步至云端的工作（待上传/失败记录、离线待删队列、离线新增健康忽略墓碑或待同步档案）。
+    static func hasPendingCloudWork(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        syncService: any RideSyncServiceProtocol,
+        tombstoneStore: RideSyncTombstoneStore
+    ) -> Bool {
+        guard settings.hasConfiguredServer else { return false }
+        if !tombstoneStore.pendingDeleteRideIDs.isEmpty {
+            return true
+        }
+        if !tombstoneStore.pendingIgnoredHealthKitWorkoutUUIDs.isEmpty {
+            return true
+        }
+        if syncService.needsUserProfileSync(settings: settings) {
+            return true
+        }
+        let localRides = (try? modelContext.fetch(FetchDescriptor<RideRecord>())) ?? []
+        return localRides.contains { ride in
+            guard ride.syncStatus == .pendingUpload || ride.syncStatus == .failed else {
+                return false
+            }
+            return !RideRecord.shouldExcludeFromCloudSync(
+                totalDistance: ride.totalDistance,
+                movingTime: ride.movingTime,
+                trackPointCount: ride.trackPointCount
+            )
+        }
+    }
+
+    /// 重装/空库首启顺序护栏：若已配置服务器且本地 SwiftData 为空，必须先完成一次云端全量拉取
+    /// （恢复历史骑行与 `ignored_healthkit_uuids` 墓碑），成功或确认离线后再触发 HealthKit 静默导入。
+    @discardableResult
+    static func runStartupCloudRestoreThenHealthKitImport(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        syncService: any RideSyncServiceProtocol,
+        importHealthKit: @MainActor () async -> Void
+    ) async -> Bool {
+        var didRunInitialCloudRestore = false
+        if settings.hasConfiguredServer, isLocalRideStoreEmpty(modelContext: modelContext) {
+            didRunInitialCloudRestore = true
+            _ = try? await syncService.syncAll(
+                modelContext: modelContext,
+                settings: settings,
+                forceFullSync: true
+            )
+        }
+        await importHealthKit()
+        return didRunInitialCloudRestore
+    }
+
+    /// 启动/回前台离线自动重传：带冷却防抖，当存在待上传记录、待删墓碑、待推健康忽略名单或待同步档案时静默触发 `syncAll`。
+    /// - Returns: 若本次触发了重传，返回本次触发时间戳供调用方更新冷却游标；否则返回 `nil`。
+    @discardableResult
+    static func triggerPendingAutoRetrySyncIfNeeded(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        isIdle: Bool,
+        lastAttemptDate: Date?,
+        now: Date = Date(),
+        cooldownSeconds: TimeInterval = foregroundAutoRetryCooldownSeconds,
+        syncService: any RideSyncServiceProtocol,
+        tombstoneStore: RideSyncTombstoneStore,
+        onMarkAttempted: (@MainActor (Date) -> Void)? = nil
+    ) async -> Date? {
+        guard isIdle, settings.hasConfiguredServer, settings.enableAutoSync else {
+            return nil
+        }
+        if let lastAttempt = lastAttemptDate,
+           now.timeIntervalSince(lastAttempt) < cooldownSeconds {
+            return nil
+        }
+        guard hasPendingCloudWork(
+            modelContext: modelContext,
+            settings: settings,
+            syncService: syncService,
+            tombstoneStore: tombstoneStore
+        ) else {
+            return nil
+        }
+        onMarkAttempted?(now)
+        _ = try? await syncService.syncAll(
+            modelContext: modelContext,
+            settings: settings,
+            forceFullSync: false
+        )
+        return now
+    }
+}
+
 /// 应用主导航容器：底部 2 个极简原生 Tab（默认直接进入地图准备开骑），骑行进行中自动隐藏底栏。
 struct MainTabView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
     @Environment(CyclingSessionManager.self) private var sessionManager
     @Environment(RideSettingsStore.self) private var settingsStore
+
+    private let syncService: any RideSyncServiceProtocol
+    private let tombstoneStore: RideSyncTombstoneStore
 
     @State private var selectedTab: AppTab = .ride
     @State private var activityNavigationPath: [UUID] = []
@@ -26,6 +131,15 @@ struct MainTabView: View {
     @State private var isDiscardCheckpointConfirmPresented = false
     @State private var isResolvingCheckpoint = false
     @State private var sceneActiveImportTask: Task<Void, Never>?
+    @State private var lastAutoRetrySyncDate: Date?
+
+    init(
+        syncService: any RideSyncServiceProtocol = RideSyncService.shared,
+        tombstoneStore: RideSyncTombstoneStore = .shared
+    ) {
+        self.syncService = syncService
+        self.tombstoneStore = tombstoneStore
+    }
 
     private var isRiding: Bool {
         sessionManager.liveState.state != .idle
@@ -68,11 +182,13 @@ struct MainTabView: View {
             await checkPendingCheckpointIfNeeded()
             let didRunInitialFlow = await InitialPermissionCoordinator.shared.runIfNeeded {
                 await refreshBodyProfile()
-                await triggerSilentHealthKitImport()
+                await runStartupCloudRestoreAndHealthKitImport()
             }
             if !didRunInitialFlow {
-                await triggerSilentHealthKitImport()
+                await runStartupCloudRestoreAndHealthKitImport()
             }
+            guard !Task.isCancelled else { return }
+            await triggerPendingAutoRetrySyncIfNeeded()
         }
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase == .active else { return }
@@ -81,6 +197,8 @@ struct MainTabView: View {
                 try? await Task.sleep(for: .milliseconds(450))
                 guard !Task.isCancelled else { return }
                 await triggerSilentHealthKitImport()
+                guard !Task.isCancelled else { return }
+                await triggerPendingAutoRetrySyncIfNeeded()
             }
         }
         .alert(
@@ -155,6 +273,33 @@ struct MainTabView: View {
     private func refreshBodyProfile() async {
         let profile = await HealthKitWorkoutService.shared.fetchBodyProfile()
         settingsStore.applyHealthKitBodyProfile(profile)
+    }
+
+    private func runStartupCloudRestoreAndHealthKitImport() async {
+        _ = await RideStartupSyncCoordinator.runStartupCloudRestoreThenHealthKitImport(
+            modelContext: modelContext,
+            settings: settingsStore.settings,
+            syncService: syncService
+        ) {
+            await triggerSilentHealthKitImport()
+        }
+    }
+
+    private func triggerPendingAutoRetrySyncIfNeeded() async {
+        let attemptedAt = await RideStartupSyncCoordinator.triggerPendingAutoRetrySyncIfNeeded(
+            modelContext: modelContext,
+            settings: settingsStore.settings,
+            isIdle: !isRiding,
+            lastAttemptDate: lastAutoRetrySyncDate,
+            syncService: syncService,
+            tombstoneStore: tombstoneStore,
+            onMarkAttempted: { timestamp in
+                lastAutoRetrySyncDate = timestamp
+            }
+        )
+        if let attemptedAt {
+            lastAutoRetrySyncDate = attemptedAt
+        }
     }
 
     private func triggerSilentHealthKitImport() async {

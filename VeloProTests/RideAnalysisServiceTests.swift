@@ -199,6 +199,18 @@ private nonisolated final class AnalysisStubSyncService: RideSyncServiceProtocol
     }
 }
 
+private nonisolated final class StubPostWorkoutHeartRateFetcher: PostWorkoutHeartRateFetching, Sendable {
+    private let handler: @Sendable (Date) -> PostWorkoutHeartRateRecovery?
+
+    init(handler: @escaping @Sendable (Date) -> PostWorkoutHeartRateRecovery? = { _ in nil }) {
+        self.handler = handler
+    }
+
+    func fetchPostWorkoutHeartRateRecovery(endDate: Date) async -> PostWorkoutHeartRateRecovery? {
+        handler(endDate)
+    }
+}
+
 // MARK: - 测试套件
 
 @Suite("骑行分析报告 v2 多用户隔离与预缓存测试", .serialized)
@@ -224,6 +236,7 @@ struct RideAnalysisServiceTests {
         syncService: any RideSyncServiceProtocol = AnalysisStubSyncService(),
         trackStore: any TrackFileStoreProtocol = AnalysisStubTrackStore(),
         identityStore: any RideUserIdentityStoreProtocol = AnalysisStubIdentityStore(),
+        postWorkoutHeartRateFetcher: any PostWorkoutHeartRateFetching = StubPostWorkoutHeartRateFetcher(),
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) -> RideAnalysisService {
         let config = URLSessionConfiguration.ephemeral
@@ -235,6 +248,7 @@ struct RideAnalysisServiceTests {
             trackStore: trackStore,
             syncService: syncService,
             identityStore: identityStore,
+            postWorkoutHeartRateFetcher: postWorkoutHeartRateFetcher,
             nowProvider: nowProvider
         )
     }
@@ -293,11 +307,12 @@ struct RideAnalysisServiceTests {
         ],
         advice: String = "正常补水拉伸即可，明天腿感轻松的话可以安排半小时低心率放松骑，下一次长距离可继续保持这种前稳后顺的分配方式。",
         model: String = "glm-4.7-flash",
-        cached: Bool = false
+        cached: Bool = false,
+        contextFingerprint: String? = nil
     ) throws -> Data {
         let updatedISO = RideAnalysisReport.canonicalSecondStamp(rideUpdatedAt)
         let generatedISO = RideAnalysisReport.canonicalSecondStamp(rideUpdatedAt.addingTimeInterval(30))
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "rideId": rideID.uuidString,
             "userId": userID,
             "schemaVersion": schemaVersion,
@@ -329,6 +344,9 @@ struct RideAnalysisServiceTests {
             "model": model,
             "cached": cached,
         ]
+        if let contextFingerprint {
+            payload["contextFingerprint"] = contextFingerprint
+        }
         return try JSONSerialization.data(withJSONObject: payload)
     }
 
@@ -1227,5 +1245,167 @@ struct RideAnalysisServiceTests {
         #expect(hydrated?.tag == "磁盘待水合报告")
         #expect(freshService.cachedReportIfAvailable(for: ride)?.tag == "磁盘待水合报告")
         #expect(freshService.memoryCachedReportIfAvailable(for: ride)?.tag == "磁盘待水合报告")
+    }
+
+    // MARK: - Batch B 回归测试
+
+    @Test("prefetchRecentReports 预热携带真实恢复心率，进入详情页直接命中缓存零二次 LLM 请求")
+    @MainActor
+    func prefetchRecentReportsAttachesRealPostWorkoutHeartRateRecoveryAndMatchesDetailCache() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let now = Date(timeIntervalSince1970: 1_796_000_000)
+        let rideEnd = now.addingTimeInterval(-600) // 已超过 210s 缓冲期
+        let ride = makeSampleRide(startDate: rideEnd.addingTimeInterval(-3600), updatedAt: rideEnd)
+        let userID = "u_prefetchrec1"
+
+        let realRecovery = PostWorkoutHeartRateRecovery(
+            workoutEndDate: rideEnd,
+            samples: [
+                PostWorkoutHeartRateSample(timestamp: rideEnd, offsetSeconds: 0, bpm: 146),
+                PostWorkoutHeartRateSample(timestamp: rideEnd.addingTimeInterval(60), offsetSeconds: 60, bpm: 120),
+                PostWorkoutHeartRateSample(timestamp: rideEnd.addingTimeInterval(180), offsetSeconds: 180, bpm: 104),
+            ],
+            startHeartRate: 146,
+            endHeartRate: 104,
+            peakHeartRate: 146,
+            oneMinuteDropBpm: 26,
+            isOfficialOneMinuteMetric: true
+        )
+        let expectedFP = RideAnalysisContextFingerprint(
+            settings: baseSettings,
+            postWorkoutRecovery: realRecovery
+        )
+        #expect(expectedFP.rawValue == "mhr=188|rhr=56|rec=d26-s146-e104")
+
+        let fetcher = StubPostWorkoutHeartRateFetcher { queriedEndDate in
+            abs(queriedEndDate.timeIntervalSince(rideEnd)) < 1.0 ? realRecovery : nil
+        }
+
+        let service = makeService(
+            cacheDir: tempDir,
+            identityStore: AnalysisStubIdentityStore(userID: userID),
+            postWorkoutHeartRateFetcher: fetcher,
+            nowProvider: { now }
+        )
+
+        let responseData = try makeReportV3JSONData(
+            rideID: ride.id,
+            userID: userID,
+            rideUpdatedAt: ride.updatedAt,
+            tag: "含恢复心率预热报告",
+            contextFingerprint: expectedFP.rawValue
+        )
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, responseData)
+        }
+
+        await service.prefetchRecentReports(for: [ride], settings: baseSettings)
+
+        let prefetchRequests = AnalysisMockHTTPStore.shared.recordedRequests()
+        #expect(prefetchRequests.count == 1)
+        let queryItems = URLComponents(url: try #require(prefetchRequests.first?.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let queryMap = Dictionary(uniqueKeysWithValues: queryItems.compactMap { item in item.value.map { (item.name, $0) } })
+        #expect(queryMap["recovery_drop_1m"] == "26")
+        #expect(queryMap["recovery_start_hr"] == "146")
+        #expect(queryMap["recovery_end_hr"] == "104")
+
+        // 随后详情页携带同一真实恢复心率拉取：应直接命中本地缓存，不再发任何网络请求
+        let detailReport = try await service.fetchAnalysis(
+            for: ride,
+            settings: baseSettings,
+            forceRefresh: false,
+            postWorkoutRecovery: realRecovery
+        )
+        #expect(detailReport.tag == "含恢复心率预热报告")
+        #expect(AnalysisMockHTTPStore.shared.recordedRequests().count == 1)
+
+        AnalysisMockHTTPStore.shared.clear()
+    }
+
+    @Test("极端手动静息/最大心率与越界恢复心率在双端指纹夹逼口径完全一致，杜绝缓存死循环")
+    @MainActor
+    func contextFingerprintClampsExtremeHeartRatesAndMatchesBackendWithoutCacheLoop() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 极端静息心率（35 < 38 与 103 > 85）均应与后端 _sanitize_profile_inputs 一致夹逼为 65
+        var lowRestSettings = baseSettings
+        lowRestSettings.maxHeartRate = 190
+        lowRestSettings.restingHeartRate = 35
+        #expect(RideAnalysisContextFingerprint(settings: lowRestSettings).rawValue == "mhr=190|rhr=65|rec=none")
+
+        var highRestSettings = baseSettings
+        highRestSettings.maxHeartRate = 190
+        highRestSettings.restingHeartRate = 103
+        #expect(RideAnalysisContextFingerprint(settings: highRestSettings).rawValue == "mhr=190|rhr=65|rec=none")
+
+        // 极端高最大心率（250 > 230）回退至默认 190
+        var extremeMaxSettings = baseSettings
+        extremeMaxSettings.maxHeartRate = 250
+        extremeMaxSettings.restingHeartRate = 55
+        #expect(RideAnalysisContextFingerprint(settings: extremeMaxSettings).rawValue == "mhr=190|rhr=55|rec=none")
+
+        // 恢复心率样本值越出后端有效范围（start=25 < 30, end=245 > 240, drop=nil）-> 归一化为 rec=none
+        let invalidRecovery = PostWorkoutHeartRateRecovery(
+            workoutEndDate: Date(),
+            samples: [],
+            startHeartRate: 25,
+            endHeartRate: 245,
+            peakHeartRate: 245,
+            oneMinuteDropBpm: nil,
+            isOfficialOneMinuteMetric: false
+        )
+        #expect(
+            RideAnalysisContextFingerprint(settings: lowRestSettings, postWorkoutRecovery: invalidRecovery).rawValue
+                == "mhr=190|rhr=65|rec=none"
+        )
+
+        // 端到端验证：后端返回夹逼后的 mhr=190|rhr=65|rec=none 后，二次打开详情页直接命中缓存
+        let userID = "u_clampfp00001"
+        let ride = makeSampleRide()
+        let service = makeService(
+            cacheDir: tempDir,
+            identityStore: AnalysisStubIdentityStore(userID: userID)
+        )
+        let backendData = try makeReportV3JSONData(
+            rideID: ride.id,
+            userID: userID,
+            rideUpdatedAt: ride.updatedAt,
+            tag: "夹逼指纹报告",
+            contextFingerprint: "mhr=190|rhr=65|rec=none"
+        )
+        AnalysisMockHTTPStore.shared.reset { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, backendData)
+        }
+
+        let first = try await service.fetchAnalysis(for: ride, settings: lowRestSettings, forceRefresh: false)
+        #expect(first.tag == "夹逼指纹报告")
+        #expect(AnalysisMockHTTPStore.shared.recordedRequests().count == 1)
+
+        // 验证请求参数也发送规范化后的 rest_hr=65
+        let reqURL = try #require(AnalysisMockHTTPStore.shared.recordedRequests().first?.url)
+        let qItems = URLComponents(url: reqURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(qItems.first(where: { $0.name == "rest_hr" })?.value == "65")
+
+        // 二次请求直接命中缓存（总网络请求仍为 1）
+        let second = try await service.fetchAnalysis(for: ride, settings: lowRestSettings, forceRefresh: false)
+        #expect(second.tag == "夹逼指纹报告")
+        #expect(AnalysisMockHTTPStore.shared.recordedRequests().count == 1)
+
+        AnalysisMockHTTPStore.shared.clear()
     }
 }

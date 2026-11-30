@@ -38,6 +38,9 @@ const CHART_CONFIGS = [
     fillLight: "#7A46D4",
     fillDark: "#8F5CE8",
     extract: (pt) => {
+      if (pt.cadence !== null && pt.cadence !== undefined && Number(pt.cadence) === 0) {
+        return 0;
+      }
       const v = Number(pt.estimatedPower);
       return Number.isFinite(v) && v >= 0 ? v : null;
     },

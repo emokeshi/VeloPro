@@ -19,6 +19,7 @@ import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -67,8 +68,16 @@ MAX_BG_PREGEN_QUEUE_PER_USER = 5
 DEFAULT_LLM_MAX_CONCURRENCY = 2
 POST_WORKOUT_RECOVERY_GRACE_SECONDS = 210.0
 MAX_VALID_CADENCE_RPM = 220
+OFFLINE_MOVING_SPEED_MPS = 0.7
+OFFLINE_PAUSE_GAP_SECONDS = 10.0
+DEFAULT_RIDER_WEIGHT_KG = 70.0
+DEFAULT_BIKE_WEIGHT_KG = 9.0
+DEFAULT_RIDER_TOTAL_MASS_KG = 79.0
 
 _backup_lock = threading.Lock()
+_backup_user_locks: dict[str, threading.Lock] = {}
+_backup_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="velopro-backup")
+_pending_backup_futures: dict[str, Future[Path | None]] = {}
 _user_lifecycle_lock = threading.Lock()
 _last_backup_at_by_user: dict[str, datetime] = {}
 
@@ -140,6 +149,18 @@ def format_iso8601_utc(dt: datetime) -> str:
     else:
         utc_dt = dt.astimezone(timezone.utc)
     return utc_dt.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def format_iso8601_utc_millis(dt: datetime) -> str:
+    """Format a datetime as UTC ISO-8601 preserving millisecond precision when non-zero."""
+    if dt.tzinfo is None:
+        utc_dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        utc_dt = dt.astimezone(timezone.utc)
+    ms = utc_dt.microsecond // 1000
+    if ms > 0:
+        return utc_dt.strftime("%Y-%m-%dT%H:%M:%S") + f".{ms:03d}Z"
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_iso8601_utc(raw: str) -> str:
@@ -230,6 +251,18 @@ def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
             conn.execute("ALTER TABLE rides ADD COLUMN average_cadence INTEGER;")
         if "max_cadence" not in existing_columns:
             conn.execute("ALTER TABLE rides ADD COLUMN max_cadence INTEGER;")
+        if "synced_at" not in existing_columns:
+            conn.execute("ALTER TABLE rides ADD COLUMN synced_at TEXT;")
+            conn.execute(
+                "UPDATE rides SET synced_at = COALESCE(NULLIF(updated_at, ''), ?) WHERE synced_at IS NULL OR synced_at = '';",
+                (utc_now_iso(),),
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rides_synced_at ON rides (synced_at);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rides_hk_uuid ON rides (healthkit_workout_uuid);"
+        )
 
         conn.execute(
             """
@@ -271,10 +304,19 @@ def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
                 max_hr INTEGER,
                 rest_hr INTEGER,
                 bike_type TEXT,
+                rider_weight_kg REAL,
+                bike_weight_kg REAL,
                 updated_at TEXT NOT NULL
             );
             """
         )
+        profile_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(user_profile);").fetchall()
+        }
+        if "rider_weight_kg" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN rider_weight_kg REAL;")
+        if "bike_weight_kg" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN bike_weight_kg REAL;")
         conn.commit()
     return paths
 
@@ -331,14 +373,28 @@ def _cleanup_old_backups(backups_dir: Path, now_utc: datetime) -> None:
             logger.info("Removed expired backup file: %s", backup_file)
 
 
+def _get_user_backup_lock(user_id: str) -> threading.Lock:
+    with _backup_lock:
+        lock = _backup_user_locks.get(user_id)
+        if lock is None:
+            lock = threading.Lock()
+            _backup_user_locks[user_id] = lock
+        return lock
+
+
 def run_rolling_backup_if_needed(paths: UserStoragePaths, force: bool = False) -> Path | None:
     """使用 sqlite3.Connection.backup() 对单用户库执行在线热备份，并清理超过 7 天的旧备份。"""
     if not paths.db_path.exists():
         return None
 
-    with _backup_lock:
+    user_lock = _get_user_backup_lock(paths.user_id)
+    with user_lock:
+        if not paths.db_path.exists():
+            return None
+
         now_utc = datetime.now(timezone.utc)
-        last_backup_at = _last_backup_at_by_user.get(paths.user_id)
+        with _backup_lock:
+            last_backup_at = _last_backup_at_by_user.get(paths.user_id)
         if (
             not force
             and last_backup_at is not None
@@ -357,7 +413,8 @@ def run_rolling_backup_if_needed(paths: UserStoragePaths, force: bool = False) -
                 with sqlite3.connect(tmp_path, check_same_thread=False) as dst_conn:
                     src_conn.backup(dst_conn)
             os.replace(tmp_path, target_path)
-            _last_backup_at_by_user[paths.user_id] = now_utc
+            with _backup_lock:
+                _last_backup_at_by_user[paths.user_id] = now_utc
             _cleanup_old_backups(paths.backups_dir, now_utc)
             logger.info(
                 "Completed online SQLite hot backup for user %s: %s",
@@ -371,6 +428,51 @@ def run_rolling_backup_if_needed(paths: UserStoragePaths, force: bool = False) -
         finally:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
+
+
+def schedule_rolling_backup_if_needed(paths: UserStoragePaths, force: bool = False) -> None:
+    """非阻塞调度单用户 SQLite 在线热备份到后台线程池，避免阻塞在线请求热路径或 asyncio 事件循环。"""
+    if not paths.db_path.exists():
+        return
+    now_utc = datetime.now(timezone.utc)
+    with _backup_lock:
+        if not force:
+            last_backup_at = _last_backup_at_by_user.get(paths.user_id)
+            if (
+                last_backup_at is not None
+                and (now_utc - last_backup_at).total_seconds() < BACKUP_INTERVAL_SECONDS
+            ):
+                return
+        existing = _pending_backup_futures.get(paths.user_id)
+        if existing is not None and not existing.done():
+            return
+
+        def _run_and_clear() -> Path | None:
+            try:
+                return run_rolling_backup_if_needed(paths, force=force)
+            finally:
+                with _backup_lock:
+                    cur = _pending_backup_futures.get(paths.user_id)
+                    if cur is fut:
+                        _pending_backup_futures.pop(paths.user_id, None)
+
+        fut: Future[Path | None] = _backup_executor.submit(_run_and_clear)
+        _pending_backup_futures[paths.user_id] = fut
+
+
+def wait_pending_backups(user_id: str | None = None, timeout: float = 5.0) -> None:
+    """等待已调度的后台热备任务收敛（用于用户清空/删除防竞态或系统状态检查）。"""
+    with _backup_lock:
+        if user_id is not None:
+            fut = _pending_backup_futures.get(user_id)
+            targets = [fut] if fut is not None else []
+        else:
+            targets = list(_pending_backup_futures.values())
+    for fut in targets:
+        try:
+            fut.result(timeout=timeout)
+        except Exception:
+            pass
 
 
 def verify_api_key(
@@ -402,8 +504,7 @@ def list_existing_user_ids() -> list[str]:
     return user_ids
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
+def _startup_storage_maintenance_sync() -> None:
     get_data_dir().mkdir(parents=True, exist_ok=True)
     get_users_dir().mkdir(parents=True, exist_ok=True)
     ensure_admin_meta_db()
@@ -416,6 +517,11 @@ async def lifespan(_app: FastAPI):
             run_rolling_backup_if_needed(paths, force=True)
         except Exception:
             logger.exception("Failed startup maintenance for user %s", user_id)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await asyncio.to_thread(_startup_storage_maintenance_sync)
 
     api_key = os.environ.get("VELOPRO_API_KEY", "").strip()
     if not api_key:
@@ -435,6 +541,7 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         await _analysis_scheduler.stop()
+        await asyncio.to_thread(wait_pending_backups, None, 5.0)
 
 
 app = FastAPI(
@@ -549,6 +656,7 @@ class RideSummaryResponse(BaseModel):
     healthKitWorkoutUUID: str | None = None
     updatedAt: str
     syncedAt: str
+    serverCursor: str | None = None
     locationName: str | None = None
     averageCadence: int | None = None
     maxCadence: int | None = None
@@ -665,7 +773,7 @@ def _summarize_cadence_from_points(
     return avg_rpm, max(max_rpm, avg_rpm) if max_rpm is not None else avg_rpm
 
 
-def row_to_summary(row: sqlite3.Row) -> RideSummaryResponse:
+def row_to_summary(row: sqlite3.Row, *, server_cursor: str | None = None) -> RideSummaryResponse:
     zone_raw = row["heart_rate_zone_seconds"]
     try:
         parsed_zone = json.loads(zone_raw) if zone_raw else {}
@@ -710,6 +818,7 @@ def row_to_summary(row: sqlite3.Row) -> RideSummaryResponse:
         healthKitWorkoutUUID=row["healthkit_workout_uuid"],
         updatedAt=row["updated_at"],
         syncedAt=row["synced_at"],
+        serverCursor=server_cursor,
         locationName=location_name,
         averageCadence=average_cadence,
         maxCadence=max_cadence,
@@ -743,7 +852,7 @@ def write_tracks_gzip_atomic(
     serialized_points: list[dict[str, Any]] = []
     for pt in points:
         item: dict[str, Any] = {
-            "timestamp": format_iso8601_utc(pt.timestamp),
+            "timestamp": format_iso8601_utc_millis(pt.timestamp),
             "latitude": round(pt.latitude, 6),
             "longitude": round(pt.longitude, 6),
             "altitude": round(pt.altitude, 1),
@@ -815,9 +924,23 @@ def upsert_ride(
 
     with get_user_db(paths) as conn:
         existing_row = conn.execute(
-            "SELECT track_point_count, average_cadence, max_cadence FROM rides WHERE id = ?;",
+            "SELECT id, track_point_count, average_cadence, max_cadence FROM rides WHERE id = ?;",
             (ride_id,),
         ).fetchone()
+        if existing_row is None and hk_uuid_str is not None:
+            existing_hk_row = conn.execute(
+                "SELECT id, track_point_count, average_cadence, max_cadence FROM rides WHERE healthkit_workout_uuid = ? ORDER BY start_date ASC LIMIT 1;",
+                (hk_uuid_str,),
+            ).fetchone()
+            if existing_hk_row is not None:
+                ride_id = str(existing_hk_row["id"])
+                existing_row = existing_hk_row
+                logger.info(
+                    "Deduplicated upload for user=%s by healthkit_workout_uuid=%s -> canonical ride=%s",
+                    user_id,
+                    hk_uuid_str,
+                    ride_id,
+                )
         existing_db_count = int(existing_row["track_point_count"] or 0) if existing_row is not None else 0
 
         if incoming_track_count > 0:
@@ -924,7 +1047,7 @@ def upsert_ride(
             (ride_id,),
         ).fetchone()
 
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
 
     is_short_test_ride = payload.totalDistance < 50.0 and payload.movingTime < 15.0
     has_fresh_v2_report = (
@@ -949,6 +1072,7 @@ def upsert_ride(
     dependencies=[Depends(verify_api_key)],
 )
 def list_rides(
+    response: Response,
     user_id: Annotated[str, Depends(resolve_user_id)],
     since: Annotated[str | None, Query(description="ISO-8601 UTC timestamp for incremental sync")] = None,
 ) -> list[RideSummaryResponse]:
@@ -963,17 +1087,23 @@ def list_rides(
                 detail="Invalid since ISO-8601 timestamp",
             ) from exc
 
+    server_cursor = utc_now_iso()
     with get_user_db(paths) as conn:
         if since_iso is not None:
             rows = conn.execute(
-                "SELECT * FROM rides WHERE updated_at >= ? ORDER BY start_date DESC;",
+                "SELECT * FROM rides WHERE synced_at >= ? ORDER BY start_date DESC;",
                 (since_iso,),
             ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT * FROM rides ORDER BY start_date DESC;"
             ).fetchall()
-    return [row_to_summary(row) for row in rows]
+    if rows:
+        max_row_synced = max(str(r["synced_at"]) for r in rows if r["synced_at"])
+        if max_row_synced > server_cursor:
+            server_cursor = max_row_synced
+    response.headers["X-Server-Cursor"] = server_cursor
+    return [row_to_summary(row, server_cursor=server_cursor) for row in rows]
 
 
 @app.get(
@@ -1054,7 +1184,7 @@ def update_ride_title(
             (normalized_id,),
         ).fetchone()
 
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
     return row_to_summary(row)
 
 
@@ -1098,7 +1228,7 @@ def delete_ride(
             detail="Ride not found",
         )
 
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
     return {"status": "deleted", "id": normalized_id}
 
 
@@ -1146,7 +1276,7 @@ def add_ignored_healthkit_uuids(
             "SELECT uuid FROM ignored_healthkit_uuids ORDER BY uuid ASC;"
         ).fetchall()
 
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
     return IgnoredHealthKitListResponse(uuids=[row["uuid"] for row in rows])
 
 
@@ -1161,7 +1291,7 @@ def clear_ignored_healthkit_uuids(
     with get_user_db(paths) as conn:
         conn.execute("DELETE FROM ignored_healthkit_uuids;")
         conn.commit()
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
     return {"status": "cleared"}
 
 
@@ -1169,6 +1299,29 @@ class UserProfileSyncRequest(BaseModel):
     maxHr: int | None = None
     restHr: int | None = None
     bikeType: str | None = None
+    riderWeightKg: float | None = None
+    bikeWeightKg: float | None = None
+
+
+@app.get(
+    "/api/user/profile",
+    dependencies=[Depends(verify_api_key)],
+)
+def get_user_profile(
+    user_id: Annotated[str, Depends(resolve_user_id)],
+) -> dict[str, Any]:
+    """读取当前用户的生理心率、车型与人车重量档案（向后兼容旧库默认 70 + 9 = 79 kg）。"""
+    paths = ensure_user_storage_ready(user_id)
+    with get_user_db(paths) as conn:
+        profile = _load_user_profile(conn)
+    return {
+        "maxHr": profile["max_hr"],
+        "restHr": profile["rest_hr"],
+        "bikeType": profile["bike_type"],
+        "riderWeightKg": profile["rider_weight_kg"],
+        "bikeWeightKg": profile["bike_weight_kg"],
+        "hasCustomHr": profile["has_custom_hr"],
+    }
 
 
 @app.put(
@@ -1179,7 +1332,7 @@ def sync_user_profile(
     body: UserProfileSyncRequest,
     user_id: Annotated[str, Depends(resolve_user_id)],
 ) -> dict[str, Any]:
-    """同步客户端自适应校准后的心率基准与车型参数（内置静息心率 38..85 生理护栏）。"""
+    """同步客户端自适应校准后的心率基准、车型与体重/车重参数（内置静息心率 38..85 生理护栏）。"""
     paths = ensure_user_storage_ready(user_id)
     with get_user_db(paths) as conn:
         profile = _upsert_user_profile(
@@ -1187,13 +1340,17 @@ def sync_user_profile(
             max_hr=body.maxHr,
             rest_hr=body.restHr,
             bike_type=body.bikeType,
+            rider_weight_kg=body.riderWeightKg,
+            bike_weight_kg=body.bikeWeightKg,
         )
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
     return {
         "status": "ok",
         "maxHr": profile["max_hr"],
         "restHr": profile["rest_hr"],
         "bikeType": profile["bike_type"],
+        "riderWeightKg": profile["rider_weight_kg"],
+        "bikeWeightKg": profile["bike_weight_kg"],
     }
 
 
@@ -1206,6 +1363,7 @@ def clear_user_data(
 ) -> dict[str, str]:
     """彻底清空当前用户在独立目录下的 SQLite 数据库、轨迹切片与备份，不影响其他任何用户。"""
     _analysis_scheduler.cancel_user_threadsafe(user_id)
+    wait_pending_backups(user_id=user_id, timeout=5.0)
     paths = get_user_storage_paths(user_id)
     with _user_lifecycle_lock:
         with _backup_lock:
@@ -1552,7 +1710,7 @@ def _compute_3s_peak_speed_kmh(
 
 def _extract_moving_intervals(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
     intervals: list[dict[str, Any]] = []
-    stationary_threshold = 0.8
+    stationary_threshold = OFFLINE_MOVING_SPEED_MPS
 
     for i in range(1, len(points)):
         prev = points[i - 1]
@@ -1564,7 +1722,7 @@ def _extract_moving_intervals(points: list[dict[str, Any]]) -> list[dict[str, An
         ds = max(0.0, curr["distance"] - prev["distance"])
         seg_speed = ds / dt
 
-        if dt > 15.0 and seg_speed < stationary_threshold:
+        if dt > OFFLINE_PAUSE_GAP_SECONDS and seg_speed < stationary_threshold:
             continue
 
         has_movement_speed = (
@@ -2041,6 +2199,18 @@ def _compute_historical_baseline(
     }
 
 
+def _sanitize_weight_value(raw: Any, *, lower: float, upper: float) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or not (lower <= num <= upper):
+        return None
+    return round(num, 1)
+
+
 def _sanitize_profile_inputs(
     max_hr: int | None = None,
     rest_hr: int | None = None,
@@ -2072,11 +2242,22 @@ def _sanitize_profile_inputs(
 
 def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
     row = conn.execute(
-        "SELECT max_hr, rest_hr, bike_type FROM user_profile WHERE id = 1;"
+        "SELECT * FROM user_profile WHERE id = 1;"
     ).fetchone()
+    row_keys = row.keys() if row is not None else ()
     stored_max = int(row["max_hr"]) if row is not None and row["max_hr"] is not None else None
     stored_rest = int(row["rest_hr"]) if row is not None and row["rest_hr"] is not None else None
     stored_bike = str(row["bike_type"]) if row is not None and row["bike_type"] else None
+    stored_rider_wt = (
+        _sanitize_weight_value(row["rider_weight_kg"], lower=30.0, upper=200.0)
+        if row is not None and "rider_weight_kg" in row_keys
+        else None
+    )
+    stored_bike_wt = (
+        _sanitize_weight_value(row["bike_weight_kg"], lower=3.0, upper=50.0)
+        if row is not None and "bike_weight_kg" in row_keys
+        else None
+    )
 
     clean_max, clean_rest, clean_bike = _sanitize_profile_inputs(stored_max, stored_rest, stored_bike)
     effective_max = clean_max if clean_max is not None else DEFAULT_MAX_HR
@@ -2084,10 +2265,16 @@ def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
     if effective_rest >= effective_max - 10:
         effective_rest = min(FALLBACK_REST_HR, effective_max - 20)
 
+    eff_rider_wt = stored_rider_wt if stored_rider_wt is not None else DEFAULT_RIDER_WEIGHT_KG
+    eff_bike_wt = stored_bike_wt if stored_bike_wt is not None else DEFAULT_BIKE_WEIGHT_KG
+
     return {
         "max_hr": effective_max,
         "rest_hr": effective_rest,
         "bike_type": clean_bike,
+        "rider_weight_kg": stored_rider_wt,
+        "bike_weight_kg": stored_bike_wt,
+        "total_mass_kg": round(eff_rider_wt + eff_bike_wt, 1),
         "has_custom_hr": (clean_max is not None or clean_rest is not None),
     }
 
@@ -2097,38 +2284,63 @@ def _upsert_user_profile(
     max_hr: int | None = None,
     rest_hr: int | None = None,
     bike_type: str | None = None,
+    rider_weight_kg: float | None = None,
+    bike_weight_kg: float | None = None,
 ) -> dict[str, Any]:
     clean_max, clean_rest, clean_bike = _sanitize_profile_inputs(max_hr, rest_hr, bike_type)
+    clean_rider_wt = _sanitize_weight_value(rider_weight_kg, lower=30.0, upper=200.0)
+    clean_bike_wt = _sanitize_weight_value(bike_weight_kg, lower=3.0, upper=50.0)
+
     existing = conn.execute(
-        "SELECT max_hr, rest_hr, bike_type FROM user_profile WHERE id = 1;"
+        "SELECT * FROM user_profile WHERE id = 1;"
     ).fetchone()
+    existing_keys = existing.keys() if existing is not None else ()
 
     existing_max = int(existing["max_hr"]) if existing is not None and existing["max_hr"] is not None else None
     existing_rest_raw = int(existing["rest_hr"]) if existing is not None and existing["rest_hr"] is not None else None
     _, existing_rest_clean, _ = _sanitize_profile_inputs(None, existing_rest_raw, None)
     existing_bike = str(existing["bike_type"]) if existing is not None and existing["bike_type"] else None
+    existing_rider_wt = (
+        _sanitize_weight_value(existing["rider_weight_kg"], lower=30.0, upper=200.0)
+        if existing is not None and "rider_weight_kg" in existing_keys
+        else None
+    )
+    existing_bike_wt = (
+        _sanitize_weight_value(existing["bike_weight_kg"], lower=3.0, upper=50.0)
+        if existing is not None and "bike_weight_kg" in existing_keys
+        else None
+    )
 
     merged_max = clean_max if clean_max is not None else existing_max
     merged_rest = clean_rest if clean_rest is not None else existing_rest_clean
     merged_bike = clean_bike if clean_bike is not None else existing_bike
+    merged_rider_wt = clean_rider_wt if clean_rider_wt is not None else existing_rider_wt
+    merged_bike_wt = clean_bike_wt if clean_bike_wt is not None else existing_bike_wt
 
     if merged_max is not None and merged_rest is not None and merged_rest >= merged_max - 10:
         merged_rest = min(FALLBACK_REST_HR, merged_max - 20)
 
-    if clean_max is not None or clean_rest is not None or clean_bike is not None or (
-        existing_rest_raw is not None and existing_rest_raw != existing_rest_clean
+    if (
+        clean_max is not None
+        or clean_rest is not None
+        or clean_bike is not None
+        or clean_rider_wt is not None
+        or clean_bike_wt is not None
+        or (existing_rest_raw is not None and existing_rest_raw != existing_rest_clean)
     ):
         conn.execute(
             """
-            INSERT INTO user_profile (id, max_hr, rest_hr, bike_type, updated_at)
-            VALUES (1, ?, ?, ?, ?)
+            INSERT INTO user_profile (id, max_hr, rest_hr, bike_type, rider_weight_kg, bike_weight_kg, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 max_hr = excluded.max_hr,
                 rest_hr = excluded.rest_hr,
                 bike_type = excluded.bike_type,
+                rider_weight_kg = excluded.rider_weight_kg,
+                bike_weight_kg = excluded.bike_weight_kg,
                 updated_at = excluded.updated_at;
             """,
-            (merged_max, merged_rest, merged_bike, utc_now_iso()),
+            (merged_max, merged_rest, merged_bike, merged_rider_wt, merged_bike_wt, utc_now_iso()),
         )
         conn.commit()
 
@@ -3021,12 +3233,31 @@ def _build_analysis_context_fingerprint(
     post_workout_recovery: dict[str, Any] | None = None,
 ) -> str:
     """构建与 iOS `RideAnalysisContextFingerprint` 完全对齐的生理上下文指纹。"""
-    max_hr = int((profile or {}).get("max_hr") or DEFAULT_MAX_HR)
-    rest_hr = int((profile or {}).get("rest_hr") or DEFAULT_REST_HR)
-    if post_workout_recovery:
-        drop_val = post_workout_recovery.get("drop_1m_bpm")
-        start_val = post_workout_recovery.get("start_hr_bpm")
-        end_val = post_workout_recovery.get("end_hr_bpm")
+    raw_max_hr = (profile or {}).get("max_hr")
+    raw_rest_hr = (profile or {}).get("rest_hr")
+    clean_max, clean_rest, _ = _sanitize_profile_inputs(
+        int(raw_max_hr) if raw_max_hr is not None else None,
+        int(raw_rest_hr) if raw_rest_hr is not None else None,
+        None,
+    )
+    max_hr = clean_max if clean_max is not None else DEFAULT_MAX_HR
+    rest_hr = clean_rest if clean_rest is not None else DEFAULT_REST_HR
+    if rest_hr >= max_hr - 10:
+        rest_hr = min(FALLBACK_REST_HR, max_hr - 20)
+
+    sanitized_recovery = (
+        _sanitize_post_workout_recovery(
+            recovery_drop_1m=post_workout_recovery.get("drop_1m_bpm"),
+            recovery_start_hr=post_workout_recovery.get("start_hr_bpm"),
+            recovery_end_hr=post_workout_recovery.get("end_hr_bpm"),
+        )
+        if post_workout_recovery
+        else None
+    )
+    if sanitized_recovery:
+        drop_val = sanitized_recovery.get("drop_1m_bpm")
+        start_val = sanitized_recovery.get("start_hr_bpm")
+        end_val = sanitized_recovery.get("end_hr_bpm")
         drop_part = str(int(drop_val)) if drop_val is not None else "na"
         start_part = str(int(start_val)) if start_val is not None else "na"
         end_part = str(int(end_val)) if end_val is not None else "na"
@@ -3157,6 +3388,7 @@ class RideAnalysisScheduler:
         self._bg_delayed_handles: dict[tuple[str, str], asyncio.TimerHandle] = {}
         self._inflight: dict[tuple[str, str], asyncio.Task[RideAnalysisReportResponse]] = {}
         self._bg_inflight_keys: set[tuple[str, str]] = set()
+        self._running: bool = False
 
     def get_status_snapshot(self) -> dict[str, Any]:
         gate_status = (
@@ -3192,12 +3424,14 @@ class RideAnalysisScheduler:
 
     async def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
+        self._running = True
         self._slot_gate = _PriorityLLMSlotGate(_get_llm_max_concurrency())
         self._bg_wakeup = asyncio.Event()
         if self._bg_worker_task is None or self._bg_worker_task.done():
             self._bg_worker_task = loop.create_task(self._background_worker_loop())
 
     async def stop(self) -> None:
+        self._running = False
         if self._bg_worker_task is not None and not self._bg_worker_task.done():
             self._bg_worker_task.cancel()
             try:
@@ -3396,7 +3630,19 @@ class RideAnalysisScheduler:
             try:
                 await task
             except asyncio.CancelledError:
-                raise
+                current_task = asyncio.current_task()
+                worker_cancelling = (
+                    current_task is not None
+                    and getattr(current_task, "cancelling", lambda: 0)() > 0
+                )
+                if not self._running or worker_cancelling:
+                    raise
+                logger.info(
+                    "Background pre-generation cancelled for user=%s ride=%s; worker continues",
+                    user_id,
+                    ride_id,
+                )
+                continue
             except Exception as exc:
                 logger.info(
                     "Background pre-generation skipped/failed for user=%s ride=%s: %s",
@@ -3408,6 +3654,152 @@ class RideAnalysisScheduler:
                 if self._inflight.get(key) is task:
                     self._inflight.pop(key, None)
                 self._bg_inflight_keys.discard(key)
+
+    @staticmethod
+    def _lookup_foreground_ride_and_cache_sync(
+        *,
+        user_id: str,
+        ride_id: str,
+        force: bool,
+        max_hr: int | None,
+        rest_hr: int | None,
+        bike_type: str | None,
+        post_workout_recovery: dict[str, Any] | None,
+    ) -> tuple[str, str, RideAnalysisReportResponse | None]:
+        paths = ensure_user_storage_ready(user_id)
+        with get_user_db(paths) as conn:
+            ride_row = conn.execute(
+                "SELECT * FROM rides WHERE id = ?;",
+                (ride_id,),
+            ).fetchone()
+            if ride_row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Ride not found",
+                )
+            ride_updated_at = str(ride_row["updated_at"])
+            # 每次请求顺带把该用户的最新心率/车型写入各自独立的 user_profile 表
+            profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
+            expected_fingerprint = _build_analysis_context_fingerprint(profile, post_workout_recovery)
+
+            cached: RideAnalysisReportResponse | None = None
+            if not force:
+                cached = _read_cached_v2_analysis(
+                    conn,
+                    user_id,
+                    ride_id,
+                    ride_updated_at,
+                    expected_context_fingerprint=expected_fingerprint,
+                )
+            return ride_updated_at, expected_fingerprint, cached
+
+    @staticmethod
+    def _prepare_analysis_payload_sync(
+        *,
+        user_id: str,
+        ride_id: str,
+        is_foreground: bool,
+        force: bool,
+        max_hr: int | None,
+        rest_hr: int | None,
+        bike_type: str | None,
+        post_workout_recovery: dict[str, Any] | None,
+    ) -> tuple[
+        UserStoragePaths,
+        str,
+        str,
+        RideAnalysisReportResponse | None,
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+        str | None,
+    ]:
+        paths = get_user_storage_paths(user_id)
+        if not is_foreground and not paths.db_path.exists():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User storage removed")
+
+        paths = ensure_user_storage_ready(user_id)
+        with get_user_db(paths) as conn:
+            ride_row = conn.execute(
+                "SELECT * FROM rides WHERE id = ?;",
+                (ride_id,),
+            ).fetchone()
+            if ride_row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Ride not found",
+                )
+            ride_updated_at = str(ride_row["updated_at"])
+            profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
+            expected_fingerprint = _build_analysis_context_fingerprint(profile, post_workout_recovery)
+
+            if not force:
+                cached = _read_cached_v2_analysis(
+                    conn,
+                    user_id,
+                    ride_id,
+                    ride_updated_at,
+                    expected_context_fingerprint=expected_fingerprint,
+                )
+                if cached is not None:
+                    return paths, ride_updated_at, expected_fingerprint, cached, None, None, None
+
+            raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
+            llm_features, visual_payload, tag_tone = compute_ride_analysis_features(
+                conn=conn,
+                ride_row=ride_row,
+                raw_track_points=raw_track_points,
+                user_profile=profile,
+                post_workout_recovery=post_workout_recovery,
+            )
+            return paths, ride_updated_at, expected_fingerprint, None, llm_features, visual_payload, tag_tone
+
+    @staticmethod
+    def _persist_analysis_report_sync(
+        *,
+        paths: UserStoragePaths,
+        ride_id: str,
+        ride_updated_at: str,
+        used_model: str,
+        report_json_str: str,
+        generated_at: str,
+        expected_fingerprint: str,
+    ) -> bool:
+        persisted = False
+        with _user_lifecycle_lock:
+            if paths.db_path.exists():
+                with get_user_db(paths) as conn:
+                    still_exists = conn.execute(
+                        "SELECT updated_at FROM rides WHERE id = ?;",
+                        (ride_id,),
+                    ).fetchone()
+                    if still_exists is not None:
+                        conn.execute(
+                            """
+                            INSERT INTO ride_ai_reports (
+                                ride_id, ride_updated_at, model, report_json, generated_at, schema_version, context_fingerprint
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(ride_id) DO UPDATE SET
+                                ride_updated_at = excluded.ride_updated_at,
+                                model = excluded.model,
+                                report_json = excluded.report_json,
+                                generated_at = excluded.generated_at,
+                                schema_version = excluded.schema_version,
+                                context_fingerprint = excluded.context_fingerprint;
+                            """,
+                            (
+                                ride_id,
+                                ride_updated_at,
+                                used_model,
+                                report_json_str,
+                                generated_at,
+                                REPORT_SCHEMA_VERSION,
+                                expected_fingerprint,
+                            ),
+                        )
+                        conn.commit()
+                        persisted = True
+        return persisted
 
     async def request_foreground(
         self,
@@ -3427,32 +3819,18 @@ class RideAnalysisScheduler:
         self._cancel_delayed_handle(user_id, ride_id)
         self._remove_from_bg_queue(user_id, ride_id)
 
-        paths = ensure_user_storage_ready(user_id)
-        with get_user_db(paths) as conn:
-            ride_row = conn.execute(
-                "SELECT * FROM rides WHERE id = ?;",
-                (ride_id,),
-            ).fetchone()
-            if ride_row is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Ride not found",
-                )
-            ride_updated_at = str(ride_row["updated_at"])
-            # 每次请求顺带把该用户的最新心率/车型写入各自独立的 user_profile 表
-            profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
-            expected_fingerprint = _build_analysis_context_fingerprint(profile, post_workout_recovery)
-
-            if not force:
-                cached = _read_cached_v2_analysis(
-                    conn,
-                    user_id,
-                    ride_id,
-                    ride_updated_at,
-                    expected_context_fingerprint=expected_fingerprint,
-                )
-                if cached is not None:
-                    return cached
+        ride_updated_at, expected_fingerprint, cached = await asyncio.to_thread(
+            self._lookup_foreground_ride_and_cache_sync,
+            user_id=user_id,
+            ride_id=ride_id,
+            force=force,
+            max_hr=max_hr,
+            rest_hr=rest_hr,
+            bike_type=bike_type,
+            post_workout_recovery=post_workout_recovery,
+        )
+        if cached is not None:
+            return cached
 
         if not get_llm_api_key():
             raise HTTPException(
@@ -3514,44 +3892,28 @@ class RideAnalysisScheduler:
         assert self._slot_gate is not None
         await self._slot_gate.acquire(is_foreground=is_foreground)
         try:
-            paths = get_user_storage_paths(user_id)
-            if not is_foreground and not paths.db_path.exists():
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User storage removed")
-
-            paths = ensure_user_storage_ready(user_id)
-            with get_user_db(paths) as conn:
-                ride_row = conn.execute(
-                    "SELECT * FROM rides WHERE id = ?;",
-                    (ride_id,),
-                ).fetchone()
-                if ride_row is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        detail="Ride not found",
-                    )
-                ride_updated_at = str(ride_row["updated_at"])
-                profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
-                expected_fingerprint = _build_analysis_context_fingerprint(profile, post_workout_recovery)
-
-                if not force:
-                    cached = _read_cached_v2_analysis(
-                        conn,
-                        user_id,
-                        ride_id,
-                        ride_updated_at,
-                        expected_context_fingerprint=expected_fingerprint,
-                    )
-                    if cached is not None:
-                        return cached
-
-                raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
-                llm_features, visual_payload, tag_tone = compute_ride_analysis_features(
-                    conn=conn,
-                    ride_row=ride_row,
-                    raw_track_points=raw_track_points,
-                    user_profile=profile,
-                    post_workout_recovery=post_workout_recovery,
-                )
+            (
+                paths,
+                ride_updated_at,
+                expected_fingerprint,
+                cached,
+                llm_features,
+                visual_payload,
+                tag_tone,
+            ) = await asyncio.to_thread(
+                self._prepare_analysis_payload_sync,
+                user_id=user_id,
+                ride_id=ride_id,
+                is_foreground=is_foreground,
+                force=force,
+                max_hr=max_hr,
+                rest_hr=rest_hr,
+                bike_type=bike_type,
+                post_workout_recovery=post_workout_recovery,
+            )
+            if cached is not None:
+                return cached
+            assert llm_features is not None and visual_payload is not None and tag_tone is not None
 
             llm_report, used_model = await generate_ride_analysis_with_llm(llm_features)
             generated_at = utc_now_iso()
@@ -3566,44 +3928,19 @@ class RideAnalysisScheduler:
             report_json_str = json.dumps(stored_payload, ensure_ascii=False)
 
             # 写入缓存前检查用户目录与该骑行是否仍存在，防止已清空用户数据被后台任务回写
-            persisted = False
-            with _user_lifecycle_lock:
-                if paths.db_path.exists():
-                    with get_user_db(paths) as conn:
-                        still_exists = conn.execute(
-                            "SELECT updated_at FROM rides WHERE id = ?;",
-                            (ride_id,),
-                        ).fetchone()
-                        if still_exists is not None:
-                            conn.execute(
-                                """
-                                INSERT INTO ride_ai_reports (
-                                    ride_id, ride_updated_at, model, report_json, generated_at, schema_version, context_fingerprint
-                                )
-                                VALUES (?, ?, ?, ?, ?, ?, ?)
-                                ON CONFLICT(ride_id) DO UPDATE SET
-                                    ride_updated_at = excluded.ride_updated_at,
-                                    model = excluded.model,
-                                    report_json = excluded.report_json,
-                                    generated_at = excluded.generated_at,
-                                    schema_version = excluded.schema_version,
-                                    context_fingerprint = excluded.context_fingerprint;
-                                """,
-                                (
-                                    ride_id,
-                                    ride_updated_at,
-                                    used_model,
-                                    report_json_str,
-                                    generated_at,
-                                    REPORT_SCHEMA_VERSION,
-                                    expected_fingerprint,
-                                ),
-                            )
-                            conn.commit()
-                            persisted = True
+            persisted = await asyncio.to_thread(
+                self._persist_analysis_report_sync,
+                paths=paths,
+                ride_id=ride_id,
+                ride_updated_at=ride_updated_at,
+                used_model=used_model,
+                report_json_str=report_json_str,
+                generated_at=generated_at,
+                expected_fingerprint=expected_fingerprint,
+            )
 
             if persisted:
-                run_rolling_backup_if_needed(paths)
+                schedule_rolling_backup_if_needed(paths)
 
             return RideAnalysisReportResponse(
                 rideId=ride_id,
@@ -3682,7 +4019,6 @@ BIKE_PHYSICS_PRESETS: dict[str, tuple[float, float]] = {
     "mountain": (0.0125, 0.56),
     "commuter": (0.0090, 0.52),
 }
-DEFAULT_RIDER_TOTAL_MASS_KG = 78.0
 DEFAULT_DRIVETRAIN_EFFICIENCY = 0.95
 
 _admin_login_lock = threading.Lock()
@@ -4273,7 +4609,7 @@ def _compute_3s_sustained_peak(
     values: list[float],
     timestamps: list[datetime],
     *,
-    gap_threshold_seconds: float = 15.0,
+    gap_threshold_seconds: float = OFFLINE_PAUSE_GAP_SECONDS,
     window_duration: float = 3.0,
     segment_breaks: set[int] | None = None,
 ) -> float:
@@ -4400,10 +4736,12 @@ def _estimate_track_powers_martin1998(
     points: list[dict[str, Any]],
     *,
     bike_type: str | None = None,
+    total_mass_kg: float = DEFAULT_RIDER_TOTAL_MASS_KG,
     segment_breaks: set[int] | None = None,
 ) -> list[float]:
     """Estimate realistic cycling powers per track point using VeloPro Martin (1998) calibrated physics."""
     crr, cda = BIKE_PHYSICS_PRESETS.get((bike_type or "road").lower(), BIKE_PHYSICS_PRESETS["road"])
+    safe_mass = total_mass_kg if (math.isfinite(total_mass_kg) and 30.0 <= total_mass_kg <= 250.0) else DEFAULT_RIDER_TOTAL_MASS_KG
     breaks = segment_breaks or set()
     powers: list[float] = []
     smoothed_power: float | None = None
@@ -4420,7 +4758,7 @@ def _estimate_track_powers_martin1998(
         dt = 0.0
         if idx > 0 and idx not in breaks:
             dt = (pt["ts"] - points[idx - 1]["ts"]).total_seconds()
-            if dt <= 0.0 or dt > 15.0:
+            if dt <= 0.0 or dt > OFFLINE_PAUSE_GAP_SECONDS:
                 smoothed_power = None
                 smoothed_accel = 0.0
                 prev_speed = None
@@ -4448,17 +4786,22 @@ def _estimate_track_powers_martin1998(
         mid_speed = 0.5 * (prev_speed + speed) if prev_speed is not None else speed
         cadence_val = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
         if cadence_val == 0:
-            raw_p = 0.0
-        else:
-            raw_p = _martin_instantaneous_power(
-                speed_mps=speed,
-                grade_pct=float(pt.get("grade") or 0.0),
-                altitude_m=float(pt.get("altitude") or 0.0),
-                crr=crr,
-                cda=cda,
-                accel_mps2=smoothed_accel,
-                kinetic_ref_speed=mid_speed,
-            )
+            # 0 RPM 停脚滑行立即门控归零，绝不保留 3 秒 EMA 拖尾
+            smoothed_power = 0.0
+            prev_speed = speed
+            powers.append(0.0)
+            continue
+
+        raw_p = _martin_instantaneous_power(
+            speed_mps=speed,
+            grade_pct=float(pt.get("grade") or 0.0),
+            altitude_m=float(pt.get("altitude") or 0.0),
+            crr=crr,
+            cda=cda,
+            mass_kg=safe_mass,
+            accel_mps2=smoothed_accel,
+            kinetic_ref_speed=mid_speed,
+        )
         if smoothed_power is None or dt <= 0.0:
             smoothed_power = raw_p
         else:
@@ -4493,7 +4836,7 @@ def _compute_mechanical_work(
         cadence_val = _sanitize_cadence_value(points[idx].get("cadence"), allow_zero=True)
         p = 0.0 if cadence_val == 0 else (max(0.0, powers[idx]) if math.isfinite(powers[idx]) else 0.0)
         joules += p * dt
-        if p > 0.0 or float(points[idx].get("speed") or 0.0) >= 0.8:
+        if p > 0.0 or float(points[idx].get("speed") or 0.0) >= OFFLINE_MOVING_SPEED_MPS:
             active_duration += dt
     return joules, active_duration
 
@@ -4517,7 +4860,7 @@ def _expand_moving_powers_per_second(
             continue
         cadence_val = _sanitize_cadence_value(points[idx].get("cadence"), allow_zero=True)
         p = 0.0 if cadence_val == 0 else (max(0.0, powers[idx]) if math.isfinite(powers[idx]) else 0.0)
-        if not (p > 0.0 or float(points[idx].get("speed") or 0.0) >= 0.8):
+        if not (p > 0.0 or float(points[idx].get("speed") or 0.0) >= OFFLINE_MOVING_SPEED_MPS):
             continue
         secs = min(60, max(1, int(round(dt))))
         expanded.extend([p] * secs)
@@ -4632,6 +4975,7 @@ def _recompute_ride_metrics(
     max_hr: int = DEFAULT_MAX_HR,
     rest_hr: int = DEFAULT_REST_HR,
     bike_type: str | None = None,
+    total_mass_kg: float = DEFAULT_RIDER_TOTAL_MASS_KG,
     segment_breaks: set[int] | None = None,
     original_active_calories: float | None = None,
     original_points_for_crop: list[dict[str, Any]] | None = None,
@@ -4649,9 +4993,9 @@ def _recompute_ride_metrics(
     elapsed_time = max(0.0, (end_dt - start_dt).total_seconds())
     total_distance = max(0.0, float(points[-1]["distance"]))
 
-    # 1. Moving time (excluding stationary intervals, >15s pauses, and merged segment breaks)
-    stationary_threshold = 0.8
-    pause_gap_threshold = 15.0
+    # 1. Moving time (excluding stationary intervals, >10s pauses, and merged segment breaks; aligned with RideMotionThresholds)
+    stationary_threshold = OFFLINE_MOVING_SPEED_MPS
+    pause_gap_threshold = OFFLINE_PAUSE_GAP_SECONDS
     moving_time = 0.0
     for idx in range(1, len(points)):
         if idx in breaks:
@@ -4842,6 +5186,7 @@ def _recompute_ride_metrics(
         est_powers = _estimate_track_powers_martin1998(
             points,
             bike_type=bike_type,
+            total_mass_kg=total_mass_kg,
             segment_breaks=breaks,
         )
         est_joules, _ = _compute_mechanical_work(points, est_powers, segment_breaks=breaks)
@@ -4876,11 +5221,12 @@ def _recompute_ride_metrics(
     }
 
 
-def _downsample_track_points_for_preview(
-    raw_points: list[dict[str, Any]],
+def _downsample_normalized_track_points_for_preview(
+    norm_points: list[dict[str, Any]],
     max_points: int = 600,
 ) -> list[dict[str, Any]]:
-    total = len(raw_points)
+    """Downsample normalized track points for admin detail preview using the exact same index space as admin_crop_ride."""
+    total = len(norm_points)
     if total == 0:
         return []
     safe_max = max(2, min(5000, max_points))
@@ -4899,25 +5245,35 @@ def _downsample_track_points_for_preview(
 
     preview: list[dict[str, Any]] = []
     for idx in indices:
-        pt = raw_points[idx]
-        if not isinstance(pt, dict):
-            continue
+        pt = norm_points[idx]
+        ts = pt.get("ts")
+        ts_str = format_iso8601_utc_millis(ts) if isinstance(ts, datetime) else pt.get("timestamp")
+        cad_val = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
+        pwr_val = 0.0 if cad_val == 0 else float(pt.get("power", pt.get("estimatedPower", 0.0)) or 0.0)
         preview.append(
             {
                 "index": idx,
-                "timestamp": pt.get("timestamp"),
-                "latitude": pt.get("latitude"),
-                "longitude": pt.get("longitude"),
+                "timestamp": ts_str,
+                "latitude": pt.get("lat", pt.get("latitude")),
+                "longitude": pt.get("lon", pt.get("longitude")),
                 "altitude": pt.get("altitude", 0.0),
                 "speed": pt.get("speed", 0.0),
                 "heartRate": pt.get("heartRate"),
-                "cadence": pt.get("cadence"),
-                "estimatedPower": pt.get("estimatedPower", 0.0),
+                "cadence": cad_val,
+                "estimatedPower": pwr_val,
                 "grade": pt.get("grade", 0.0),
-                "distanceFromStart": pt.get("distanceFromStart", 0.0),
+                "distanceFromStart": pt.get("distance", pt.get("distanceFromStart", 0.0)),
             }
         )
     return preview
+
+
+def _downsample_track_points_for_preview(
+    raw_points: list[dict[str, Any]],
+    max_points: int = 600,
+) -> list[dict[str, Any]]:
+    norm_points = _normalize_raw_track_for_recompute(raw_points)
+    return _downsample_normalized_track_points_for_preview(norm_points, max_points=max_points)
 
 
 def _make_safe_gpx_filename(title: str, start_date_iso: str) -> str:
@@ -4988,12 +5344,12 @@ def _build_gpx_1_1_xml(
         lon_str = f'{pt["_lon"]:.7f}'
         alt = _safe_float(pt.get("altitude"))
         ele_str = f"{alt if alt is not None else 0.0:.1f}"
-        time_str = format_iso8601_utc(pt["_ts"])
+        time_str = format_iso8601_utc_millis(pt["_ts"])
         raw_hr = _safe_float(pt.get("heartRate"))
         hr_int = int(round(raw_hr)) if (raw_hr is not None and 30.0 <= raw_hr <= 240.0) else None
         cad_int = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
         raw_pwr = _safe_float(pt.get("estimatedPower"))
-        power_watts = int(round(max(0.0, raw_pwr))) if raw_pwr is not None else 0
+        power_watts = 0 if cad_int == 0 else (int(round(max(0.0, raw_pwr))) if raw_pwr is not None else 0)
 
         parts.append(f'      <trkpt lat="{lat_str}" lon="{lon_str}">\n')
         parts.append(f"        <ele>{ele_str}</ele>\n")
@@ -5030,6 +5386,7 @@ def _parse_gpx_xml_to_points(
     xml_bytes: bytes,
     *,
     bike_type: str | None = None,
+    total_mass_kg: float = DEFAULT_RIDER_TOTAL_MASS_KG,
 ) -> tuple[str | None, list[dict[str, Any]], set[int]]:
     """Parse GPX 1.1 XML via stdlib ElementTree into normalized track points + segment_breaks."""
     if not xml_bytes or not xml_bytes.strip():
@@ -5110,8 +5467,6 @@ def _parse_gpx_xml_to_points(
                         num = _safe_float(ext.text.strip())
                         if num is not None and 0.0 <= num <= 2500.0:
                             pwr_val = num
-                            if num > 0.0:
-                                has_explicit_power = True
 
         if ts_val is None:
             return None, last_alt
@@ -5119,6 +5474,13 @@ def _parse_gpx_xml_to_points(
             last_alt = ele_val
         else:
             ele_val = last_alt
+
+        if cad_val == 0:
+            gated_power = 0.0
+        else:
+            gated_power = pwr_val if pwr_val is not None else 0.0
+            if gated_power > 0.0:
+                has_explicit_power = True
 
         return (
             {
@@ -5130,7 +5492,7 @@ def _parse_gpx_xml_to_points(
                 "speed": 0.0,
                 "heartRate": hr_val,
                 "cadence": cad_val,
-                "power": pwr_val if pwr_val is not None else 0.0,
+                "power": gated_power,
                 "grade": 0.0,
                 "distance": 0.0,
             },
@@ -5214,7 +5576,7 @@ def _parse_gpx_xml_to_points(
             while left < right and (merged_points[right]["distance"] - merged_points[left]["distance"]) > 30.0:
                 left += 1
             ds = merged_points[right]["distance"] - merged_points[left]["distance"]
-            if ds >= 15.0 and merged_points[right]["speed"] >= 0.8:
+            if ds >= 15.0 and merged_points[right]["speed"] >= OFFLINE_MOVING_SPEED_MPS:
                 de = merged_points[right]["altitude"] - merged_points[left]["altitude"]
                 merged_points[right]["grade"] = round(max(-30.0, min(30.0, (de / ds) * 100.0)), 2)
             else:
@@ -5225,6 +5587,7 @@ def _parse_gpx_xml_to_points(
         est_powers = _estimate_track_powers_martin1998(
             merged_points,
             bike_type=bike_type,
+            total_mass_kg=total_mass_kg,
             segment_breaks=segment_breaks,
         )
         for pt, pwr in zip(merged_points, est_powers):
@@ -5242,7 +5605,6 @@ class AdminLoginRequest(BaseModel):
 
 class AdminLoginResponse(BaseModel):
     authenticated: bool
-    token: str
     expiresAt: str
 
 
@@ -5502,7 +5864,7 @@ async def admin_login(
         delay = _get_admin_login_fail_delay()
         if delay > 0.0:
             await asyncio.sleep(delay)
-        append_admin_audit_log("login_failed", detail=f"ip={client_ip}")
+        await asyncio.to_thread(append_admin_audit_log, "login_failed", detail=f"ip={client_ip}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid admin password",
@@ -5520,8 +5882,8 @@ async def admin_login(
         secure=is_https,
         path="/",
     )
-    append_admin_audit_log("login_success", detail=f"ip={client_ip}")
-    return AdminLoginResponse(authenticated=True, token=token, expiresAt=expires_at)
+    await asyncio.to_thread(append_admin_audit_log, "login_success", detail=f"ip={client_ip}")
+    return AdminLoginResponse(authenticated=True, expiresAt=expires_at)
 
 
 @app.post("/api/admin/logout")
@@ -5634,7 +5996,7 @@ def admin_patch_user(
                 (new_max, new_rest, new_bike, utc_now_iso()),
             )
             conn.commit()
-        run_rolling_backup_if_needed(paths)
+        schedule_rolling_backup_if_needed(paths)
 
     append_admin_audit_log(
         "update_user",
@@ -5654,7 +6016,7 @@ def admin_clear_user_ignored_healthkit(user_id: str) -> dict[str, Any]:
         cursor = conn.execute("DELETE FROM ignored_healthkit_uuids;")
         cleared_count = int(cursor.rowcount or 0)
         conn.commit()
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
     append_admin_audit_log(
         "clear_ignored_healthkit",
         target_user_id=paths.user_id,
@@ -5670,6 +6032,7 @@ def admin_clear_user_ignored_healthkit(user_id: str) -> dict[str, Any]:
 def admin_delete_user(user_id: str) -> dict[str, Any]:
     paths = ensure_existing_user_paths(user_id)
     _analysis_scheduler.cancel_user_threadsafe(paths.user_id)
+    wait_pending_backups(user_id=paths.user_id, timeout=5.0)
     with _user_lifecycle_lock:
         with _backup_lock:
             _last_backup_at_by_user.pop(paths.user_id, None)
@@ -5809,11 +6172,12 @@ def admin_get_ride_detail(
         ai_report = _read_cached_v2_analysis(conn, paths.user_id, normalized_id, str(row["updated_at"]))
 
     raw_points = _load_ride_track_points_for_analysis(paths, normalized_id)
-    preview = _downsample_track_points_for_preview(raw_points, max_points=max_points)
+    norm_points = _normalize_raw_track_for_recompute(raw_points)
+    preview = _downsample_normalized_track_points_for_preview(norm_points, max_points=max_points)
 
     return AdminRideDetailResponse(
         ride=summary,
-        totalTrackPointCount=len(raw_points),
+        totalTrackPointCount=len(norm_points),
         previewTrackPoints=preview,
         aiReport=ai_report,
     )
@@ -5939,7 +6303,7 @@ def admin_patch_ride(
         conn.commit()
         updated_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (normalized_id,)).fetchone()
 
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
     if metric_fields_changed and get_llm_api_key():
         dist_val = float(updated_row["total_distance"] or 0.0)
         move_val = float(updated_row["moving_time"] or 0.0)
@@ -5995,7 +6359,7 @@ def admin_delete_ride(
     if not deleted_db and not deleted_file:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
 
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
     append_admin_audit_log(
         "delete_ride",
         target_user_id=paths.user_id,
@@ -6082,12 +6446,19 @@ def admin_copy_ride(body: AdminRideCopyRequest) -> AdminRideCopyResponse:
         # Recompute reasonable calories independent of source user's HealthKit HR calories
         if len(copied_points) >= 2:
             ts_list = [pt["ts"] for pt in copied_points]
+            raw_copied_powers = [
+                0.0 if _sanitize_cadence_value(pt.get("cadence"), allow_zero=True) == 0 else pt["power"]
+                for pt in copied_points
+            ]
             despiked_p = _despike_series(
-                [pt["power"] for pt in copied_points],
+                raw_copied_powers,
                 ts_list,
                 max_reasonable=1500.0,
                 gap_threshold_seconds=60.0,
             )
+            for idx, pt in enumerate(copied_points):
+                if _sanitize_cadence_value(pt.get("cadence"), allow_zero=True) == 0:
+                    despiked_p[idx] = 0.0
             joules, _ = _compute_mechanical_work(copied_points, despiked_p)
             if joules > 0.0:
                 recomputed_calories = round(joules / 1000.0, 2)
@@ -6095,10 +6466,13 @@ def admin_copy_ride(body: AdminRideCopyRequest) -> AdminRideCopyResponse:
                 est_p = _estimate_track_powers_martin1998(
                     copied_points,
                     bike_type=target_profile.get("bike_type"),
+                    total_mass_kg=float(target_profile.get("total_mass_kg") or DEFAULT_RIDER_TOTAL_MASS_KG),
                 )
                 est_j, _ = _compute_mechanical_work(copied_points, est_p)
                 if est_j > 0.0:
                     recomputed_calories = round(est_j / 1000.0, 2)
+                elif any(_sanitize_cadence_value(pt.get("cadence"), allow_zero=True) == 0 for pt in copied_points):
+                    recomputed_calories = 0.0
                 else:
                     recomputed_calories = round(max(0.0, (float(src_data["total_distance"] or 0.0) / 1000.0) * 28.0), 2)
         else:
@@ -6181,7 +6555,7 @@ def admin_copy_ride(body: AdminRideCopyRequest) -> AdminRideCopyResponse:
         tgt_conn.commit()
         new_row = tgt_conn.execute("SELECT * FROM rides WHERE id = ?;", (new_ride_id,)).fetchone()
 
-    run_rolling_backup_if_needed(target_paths)
+    schedule_rolling_backup_if_needed(target_paths)
     is_short = float(new_row["total_distance"] or 0.0) < 50.0 and float(new_row["moving_time"] or 0.0) < 15.0
     if not is_short and get_llm_api_key():
         _analysis_scheduler.enqueue_background_threadsafe(target_user_id, new_ride_id)
@@ -6252,18 +6626,20 @@ def admin_merge_rides(
     merged_points: list[dict[str, Any]] = []
     segment_breaks: set[int] = set()
     cumulative_distance_offset = 0.0
+    trackless_items: list[dict[str, Any]] = []
 
     for item in loaded_rides:
         seg_pts = item["points"]
-        if not seg_pts:
-            cumulative_distance_offset += max(0.0, float(item["row"]["total_distance"] or 0.0))
+        if len(seg_pts) < 2:
+            trackless_items.append(item)
             continue
 
         rebased_seg = _rebase_segment_distances(seg_pts)
         if merged_points:
             last_ts = merged_points[-1]["ts"]
             filtered_seg = [pt for pt in rebased_seg if pt["ts"] >= last_ts]
-            if not filtered_seg:
+            if len(filtered_seg) < 2:
+                trackless_items.append(item)
                 continue
             rebased_seg = _rebase_segment_distances(filtered_seg)
             segment_breaks.add(len(merged_points))
@@ -6278,6 +6654,7 @@ def admin_merge_rides(
             max_hr=int(user_profile["max_hr"]),
             rest_hr=int(user_profile["rest_hr"]),
             bike_type=user_profile.get("bike_type"),
+            total_mass_kg=float(user_profile.get("total_mass_kg") or DEFAULT_RIDER_TOTAL_MASS_KG),
             segment_breaks=segment_breaks,
         )
         # If none of the tracks contained power data, preserve sum of original calories when larger
@@ -6285,6 +6662,124 @@ def admin_merge_rides(
             orig_cal_sum = sum(max(0.0, float(item["row"]["active_calories"] or 0.0)) for item in loaded_rides)
             if orig_cal_sum > 0.0:
                 metrics["active_calories"] = round(orig_cal_sum, 2)
+
+        # Merge summary contributions from any trackless rides so distance & moving_time stay physically aligned
+        if trackless_items:
+            tracked_dist = float(metrics["total_distance"] or 0.0)
+            tracked_move = float(metrics["moving_time"] or 0.0)
+            extra_dist = sum(max(0.0, float(item["row"]["total_distance"] or 0.0)) for item in trackless_items)
+            extra_move = sum(max(0.0, float(item["row"]["moving_time"] or 0.0)) for item in trackless_items)
+            extra_gain = sum(max(0.0, float(item["row"]["total_elevation_gain"] or 0.0)) for item in trackless_items)
+            extra_loss = sum(max(0.0, float(item["row"]["total_elevation_loss"] or 0.0)) for item in trackless_items)
+            extra_cal = sum(max(0.0, float(item["row"]["active_calories"] or 0.0)) for item in trackless_items)
+
+            combined_dist = tracked_dist + extra_dist
+            combined_move = tracked_move + extra_move
+            combined_avg_speed = (combined_dist / combined_move) if combined_move > 0.0 else 0.0
+
+            all_start_dts = [
+                dt
+                for dt in (
+                    _parse_utc_datetime(metrics["start_date"]),
+                    *(_parse_utc_datetime(item["row"]["start_date"]) for item in loaded_rides),
+                )
+                if dt is not None
+            ]
+            all_end_dts = [
+                dt
+                for dt in (
+                    _parse_utc_datetime(metrics["end_date"]),
+                    *(_parse_utc_datetime(item["row"]["end_date"]) for item in loaded_rides),
+                )
+                if dt is not None
+            ]
+            combined_start = min(all_start_dts) if all_start_dts else datetime.now(timezone.utc)
+            combined_end = max(all_end_dts) if all_end_dts else combined_start
+            combined_elapsed = max(
+                float(metrics["elapsed_time"] or 0.0),
+                max(0.0, (combined_end - combined_start).total_seconds()),
+            )
+            combined_max_speed = max(
+                [
+                    float(metrics["max_speed"] or 0.0),
+                    combined_avg_speed,
+                    *(float(item["row"]["max_speed"] or 0.0) for item in trackless_items),
+                ]
+            )
+
+            # Weighted HR / power / cadence / HR zones blend with trackless segments
+            zones_acc = dict(metrics["heart_rate_zone_seconds"])
+            hr_sum = (float(metrics["average_heart_rate"]) * tracked_move) if (metrics["average_heart_rate"] and tracked_move > 0.0) else 0.0
+            hr_weight = tracked_move if (metrics["average_heart_rate"] and tracked_move > 0.0) else 0.0
+            max_hr_vals = [int(metrics["max_heart_rate"])] if metrics["max_heart_rate"] else []
+
+            p_sum = (float(metrics["average_power"]) * tracked_move) if (metrics["average_power"] is not None and tracked_move > 0.0) else 0.0
+            p_weight = tracked_move if (metrics["average_power"] is not None and tracked_move > 0.0) else 0.0
+            max_p_vals = [float(metrics["max_power"])] if metrics["max_power"] is not None else []
+            np_base = float(metrics["normalized_power_watts"]) if metrics["normalized_power_watts"] is not None else None
+
+            cad_sum = (float(metrics["average_cadence"]) * tracked_move) if (metrics["average_cadence"] and tracked_move > 0.0) else 0.0
+            cad_weight = tracked_move if (metrics["average_cadence"] and tracked_move > 0.0) else 0.0
+            max_cad_vals = [int(metrics["max_cadence"])] if metrics["max_cadence"] else []
+
+            for item in trackless_items:
+                r = item["row"]
+                w = max(1.0, float(r["moving_time"] or 0.0))
+                if r["average_heart_rate"]:
+                    hr_sum += float(r["average_heart_rate"]) * w
+                    hr_weight += w
+                if r["max_heart_rate"]:
+                    max_hr_vals.append(int(r["max_heart_rate"]))
+                if r["average_power"] is not None and float(r["average_power"]) > 0.0:
+                    p_sum += float(r["average_power"]) * w
+                    p_weight += w
+                if r["max_power"] is not None and float(r["max_power"]) > 0.0:
+                    max_p_vals.append(float(r["max_power"]))
+                avg_c = _sanitize_cadence_value(r.get("average_cadence"), allow_zero=False)
+                if avg_c is not None:
+                    cad_sum += float(avg_c) * w
+                    cad_weight += w
+                max_c = _sanitize_cadence_value(r.get("max_cadence"), allow_zero=False)
+                if max_c is not None:
+                    max_cad_vals.append(max_c)
+                try:
+                    z = normalize_hr_zone_seconds(json.loads(r["heart_rate_zone_seconds"] or "{}"))
+                except json.JSONDecodeError:
+                    z = {}
+                for k, v in z.items():
+                    zones_acc[k] = round(zones_acc.get(k, 0.0) + v, 2)
+
+            comb_avg_p = (p_sum / p_weight) if p_weight > 0.0 else None
+            comb_max_p = max(max_p_vals) if max_p_vals else comb_avg_p
+            comb_avg_p, comb_np, comb_max_p = _enforce_power_invariants(
+                comb_avg_p,
+                np_base if np_base is not None else comb_avg_p,
+                comb_max_p,
+            )
+            comb_avg_cad = int(round(cad_sum / cad_weight)) if cad_weight > 0.0 else None
+            comb_max_cad = max(max_cad_vals) if max_cad_vals else comb_avg_cad
+            if comb_avg_cad is not None and comb_max_cad is not None:
+                comb_max_cad = max(comb_max_cad, comb_avg_cad)
+
+            metrics["start_date"] = format_iso8601_utc(combined_start)
+            metrics["end_date"] = format_iso8601_utc(combined_end)
+            metrics["total_distance"] = round(combined_dist, 2)
+            metrics["moving_time"] = round(combined_move, 2)
+            metrics["elapsed_time"] = round(combined_elapsed, 2)
+            metrics["total_elevation_gain"] = round(float(metrics["total_elevation_gain"] or 0.0) + extra_gain, 2)
+            metrics["total_elevation_loss"] = round(float(metrics["total_elevation_loss"] or 0.0) + extra_loss, 2)
+            metrics["average_moving_speed"] = round(combined_avg_speed, 4)
+            metrics["max_speed"] = round(combined_max_speed, 4)
+            metrics["average_heart_rate"] = int(round(hr_sum / hr_weight)) if hr_weight > 0.0 else None
+            metrics["max_heart_rate"] = max(max_hr_vals) if max_hr_vals else None
+            metrics["average_power"] = round(comb_avg_p, 2) if comb_avg_p is not None else None
+            metrics["max_power"] = round(comb_max_p, 2) if comb_max_p is not None else None
+            metrics["normalized_power_watts"] = round(comb_np, 2) if comb_np is not None else None
+            if metrics["average_power"] is not None:
+                metrics["active_calories"] = round(float(metrics["active_calories"] or 0.0) + extra_cal, 2)
+            metrics["heart_rate_zone_seconds"] = zones_acc
+            metrics["average_cadence"] = comb_avg_cad
+            metrics["max_cadence"] = comb_max_cad
     else:
         # Fallback merge when source rides lack track points
         first_row = loaded_rides[0]["row"]
@@ -6448,7 +6943,7 @@ def admin_merge_rides(
         for old_id in ordered_ids:
             track_file_path(paths, old_id).unlink(missing_ok=True)
 
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
     is_short = metrics["total_distance"] < 50.0 and metrics["moving_time"] < 15.0
     if not is_short and get_llm_api_key():
         _analysis_scheduler.enqueue_background_threadsafe(paths.user_id, new_ride_id)
@@ -6510,19 +7005,30 @@ def admin_crop_ride(
         max_hr=int(user_profile["max_hr"]),
         rest_hr=int(user_profile["rest_hr"]),
         bike_type=user_profile.get("bike_type"),
+        total_mass_kg=float(user_profile.get("total_mass_kg") or DEFAULT_RIDER_TOTAL_MASS_KG),
         original_active_calories=orig_calories,
         original_points_for_crop=norm_points,
     )
 
     _analysis_scheduler.cancel_ride_threadsafe(paths.user_id, normalized_id)
     track_models = _dict_points_to_track_models(rebased)
-    write_tracks_gzip_atomic(paths, normalized_id, track_models)
 
     new_updated_at = _bump_updated_at_iso(old_updated_at)
     new_synced_at = utc_now_iso()
 
+    # 先校验数据库行仍存在再写 .json.gz，避免并发删除后写入孤儿文件或 row_to_summary(None) 500
     with get_user_db(paths) as conn:
-        conn.execute(
+        still_exists = conn.execute(
+            "SELECT 1 FROM rides WHERE id = ?;",
+            (normalized_id,),
+        ).fetchone()
+        if still_exists is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
+
+    write_tracks_gzip_atomic(paths, normalized_id, track_models)
+
+    with get_user_db(paths) as conn:
+        cursor = conn.execute(
             """
             UPDATE rides SET
                 start_date = ?,
@@ -6573,11 +7079,18 @@ def admin_crop_ride(
                 normalized_id,
             ),
         )
+        if cursor.rowcount == 0:
+            conn.rollback()
+            track_file_path(paths, normalized_id).unlink(missing_ok=True)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
         conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (normalized_id,))
         conn.commit()
         updated_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (normalized_id,)).fetchone()
+        if updated_row is None:
+            track_file_path(paths, normalized_id).unlink(missing_ok=True)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
 
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
     is_short = metrics["total_distance"] < 50.0 and metrics["moving_time"] < 15.0
     if not is_short and get_llm_api_key():
         _analysis_scheduler.enqueue_background_threadsafe(paths.user_id, normalized_id)
@@ -6596,67 +7109,23 @@ def admin_crop_ride(
     )
 
 
-@app.post(
-    "/api/admin/users/{user_id}/import-gpx",
-    response_model=AdminImportGpxResponse,
-    dependencies=[Depends(verify_admin_auth)],
-)
-async def admin_import_gpx(
-    user_id: str,
-    request: Request,
-    title: Annotated[str | None, Query()] = None,
-    location_name: Annotated[str | None, Query()] = None,
-    filename: Annotated[str | None, Query()] = None,
+def _admin_import_gpx_sync(
+    *,
+    valid_user_id: str,
+    xml_bytes: bytes,
+    override_title: str | None,
+    override_location: str | None,
+    uploaded_filename: str | None,
 ) -> AdminImportGpxResponse:
-    valid_user_id = validate_admin_user_id(user_id)
     paths = ensure_user_storage_ready(valid_user_id)
-
-    content_type = (request.headers.get("content-type") or "").lower()
-    xml_bytes = b""
-    override_title = title
-    override_location = location_name
-    uploaded_filename = filename
-
-    if "multipart/form-data" in content_type:
-        form = await request.form()
-        file_obj = form.get("file")
-        if file_obj is None or not hasattr(file_obj, "read"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Multipart upload requires a 'file' field",
-            )
-        xml_bytes = await file_obj.read()
-        if getattr(file_obj, "filename", None):
-            uploaded_filename = str(file_obj.filename)
-        if not override_title and isinstance(form.get("title"), str) and str(form.get("title")).strip():
-            override_title = str(form.get("title")).strip()
-        form_loc = form.get("locationName") or form.get("location_name")
-        if not override_location and isinstance(form_loc, str) and form_loc.strip():
-            override_location = form_loc.strip()
-    elif "application/json" in content_type:
-        try:
-            payload = await request.json()
-        except Exception as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON body") from exc
-        raw_xml = payload.get("gpxXml") or payload.get("content") or ""
-        if not isinstance(raw_xml, str):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing gpxXml string")
-        xml_bytes = raw_xml.encode("utf-8")
-        if not override_title and isinstance(payload.get("title"), str):
-            override_title = payload["title"].strip() or None
-        if not override_location and isinstance(payload.get("locationName"), str):
-            override_location = payload["locationName"].strip() or None
-        if not uploaded_filename and isinstance(payload.get("filename"), str):
-            uploaded_filename = payload["filename"].strip() or None
-    else:
-        xml_bytes = await request.body()
-
     with get_user_db(paths) as conn:
         user_profile = _load_user_profile(conn)
 
+    total_mass_kg = float(user_profile.get("total_mass_kg") or DEFAULT_RIDER_TOTAL_MASS_KG)
     detected_title, parsed_points, segment_breaks = _parse_gpx_xml_to_points(
         xml_bytes,
         bike_type=user_profile.get("bike_type"),
+        total_mass_kg=total_mass_kg,
     )
 
     metrics = _recompute_ride_metrics(
@@ -6664,6 +7133,7 @@ async def admin_import_gpx(
         max_hr=int(user_profile["max_hr"]),
         rest_hr=int(user_profile["rest_hr"]),
         bike_type=user_profile.get("bike_type"),
+        total_mass_kg=total_mass_kg,
         segment_breaks=segment_breaks,
     )
 
@@ -6730,7 +7200,7 @@ async def admin_import_gpx(
         conn.commit()
         new_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (new_ride_id,)).fetchone()
 
-    run_rolling_backup_if_needed(paths)
+    schedule_rolling_backup_if_needed(paths)
     is_short = metrics["total_distance"] < 50.0 and metrics["moving_time"] < 15.0
     if not is_short and get_llm_api_key():
         _analysis_scheduler.enqueue_background_threadsafe(paths.user_id, new_ride_id)
@@ -6748,6 +7218,70 @@ async def admin_import_gpx(
     )
 
 
+@app.post(
+    "/api/admin/users/{user_id}/import-gpx",
+    response_model=AdminImportGpxResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+async def admin_import_gpx(
+    user_id: str,
+    request: Request,
+    title: Annotated[str | None, Query()] = None,
+    location_name: Annotated[str | None, Query()] = None,
+    filename: Annotated[str | None, Query()] = None,
+) -> AdminImportGpxResponse:
+    valid_user_id = validate_admin_user_id(user_id)
+
+    content_type = (request.headers.get("content-type") or "").lower()
+    xml_bytes = b""
+    override_title = title
+    override_location = location_name
+    uploaded_filename = filename
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        file_obj = form.get("file")
+        if file_obj is None or not hasattr(file_obj, "read"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Multipart upload requires a 'file' field",
+            )
+        xml_bytes = await file_obj.read()
+        if getattr(file_obj, "filename", None):
+            uploaded_filename = str(file_obj.filename)
+        if not override_title and isinstance(form.get("title"), str) and str(form.get("title")).strip():
+            override_title = str(form.get("title")).strip()
+        form_loc = form.get("locationName") or form.get("location_name")
+        if not override_location and isinstance(form_loc, str) and form_loc.strip():
+            override_location = form_loc.strip()
+    elif "application/json" in content_type:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON body") from exc
+        raw_xml = payload.get("gpxXml") or payload.get("content") or ""
+        if not isinstance(raw_xml, str):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing gpxXml string")
+        xml_bytes = raw_xml.encode("utf-8")
+        if not override_title and isinstance(payload.get("title"), str):
+            override_title = payload["title"].strip() or None
+        if not override_location and isinstance(payload.get("locationName"), str):
+            override_location = payload["locationName"].strip() or None
+        if not uploaded_filename and isinstance(payload.get("filename"), str):
+            uploaded_filename = payload["filename"].strip() or None
+    else:
+        xml_bytes = await request.body()
+
+    return await asyncio.to_thread(
+        _admin_import_gpx_sync,
+        valid_user_id=valid_user_id,
+        xml_bytes=xml_bytes,
+        override_title=override_title,
+        override_location=override_location,
+        uploaded_filename=uploaded_filename,
+    )
+
+
 # MARK: - Admin System Ops & Hot Backup Download Endpoints
 
 
@@ -6757,6 +7291,7 @@ async def admin_import_gpx(
     dependencies=[Depends(verify_admin_auth)],
 )
 def admin_system_status() -> AdminSystemResponse:
+    wait_pending_backups(timeout=3.0)
     user_ids = list_existing_user_ids()
     meta_map = get_all_user_meta()
     total_rides = 0
@@ -6863,7 +7398,7 @@ async def admin_generate_ride_analysis(
     ride_id: str,
     force: Annotated[bool, Query(description="Set true to bypass cache and regenerate")] = False,
 ) -> RideAnalysisReportResponse:
-    paths = ensure_existing_user_paths(user_id)
+    paths = await asyncio.to_thread(ensure_existing_user_paths, user_id)
     normalized_id = normalize_ride_id(ride_id)
     report = await _analysis_scheduler.request_foreground(
         user_id=paths.user_id,
@@ -6874,7 +7409,8 @@ async def admin_generate_ride_analysis(
         bike_type=None,
         post_workout_recovery=None,
     )
-    append_admin_audit_log(
+    await asyncio.to_thread(
+        append_admin_audit_log,
         "generate_ai_report",
         target_user_id=paths.user_id,
         target_ride_id=normalized_id,

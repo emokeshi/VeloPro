@@ -19,6 +19,7 @@ struct RideAIReportSectionView: View {
     let analysisService: any RideAnalysisServiceProtocol
     let postWorkoutRecovery: PostWorkoutHeartRateRecovery?
     let hasResolvedPostWorkoutRecovery: Bool
+    let onRefreshPostWorkoutRecovery: (@MainActor () async -> PostWorkoutHeartRateRecovery?)?
 
     @State private var report: RideAnalysisReport?
     @State private var isLoadingInitial = false
@@ -32,12 +33,14 @@ struct RideAIReportSectionView: View {
         ride: RideRecord,
         analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared,
         postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil,
-        hasResolvedPostWorkoutRecovery: Bool = true
+        hasResolvedPostWorkoutRecovery: Bool = true,
+        onRefreshPostWorkoutRecovery: (@MainActor () async -> PostWorkoutHeartRateRecovery?)? = nil
     ) {
         self.ride = ride
         self.analysisService = analysisService
         self.postWorkoutRecovery = postWorkoutRecovery
         self.hasResolvedPostWorkoutRecovery = hasResolvedPostWorkoutRecovery
+        self.onRefreshPostWorkoutRecovery = onRefreshPostWorkoutRecovery
         let initialCached = analysisService.memoryCachedReportIfAvailable(for: ride)
         _report = State(initialValue: initialCached)
     }
@@ -94,7 +97,7 @@ struct RideAIReportSectionView: View {
                 Button {
                     HapticFeedback.light()
                     Task {
-                        await loadReport(forceRefresh: true)
+                        await loadReport(forceRefresh: true, shouldRefreshRecoveryIfNil: true)
                     }
                 } label: {
                     Image(systemName: "arrow.clockwise")
@@ -161,7 +164,7 @@ struct RideAIReportSectionView: View {
                     Button("重试") {
                         HapticFeedback.light()
                         Task {
-                            await loadReport(forceRefresh: true)
+                            await loadReport(forceRefresh: true, shouldRefreshRecoveryIfNil: true)
                         }
                     }
                     .font(.system(size: 12, weight: .semibold))
@@ -354,7 +357,7 @@ struct RideAIReportSectionView: View {
             Button("重试") {
                 HapticFeedback.light()
                 Task {
-                    await loadReport(forceRefresh: false)
+                    await loadReport(forceRefresh: false, shouldRefreshRecoveryIfNil: true)
                 }
             }
             .font(.system(size: 14, weight: .semibold))
@@ -365,13 +368,12 @@ struct RideAIReportSectionView: View {
 
     // MARK: - 双端缓存加载逻辑（v2 自动平滑刷新为 v3，支持透传训练后心率恢复）
 
-    private func loadReport(forceRefresh: Bool) async {
+    private func loadReport(
+        forceRefresh: Bool,
+        shouldRefreshRecoveryIfNil: Bool = false
+    ) async {
         let settings = settingsStore.settings
         let activeUserID = analysisService.currentUserID()
-        let contextFingerprint = RideAnalysisContextFingerprint(
-            settings: settings,
-            postWorkoutRecovery: postWorkoutRecovery
-        )
         let showAsRefresh: Bool
 
         if forceRefresh {
@@ -380,41 +382,47 @@ struct RideAIReportSectionView: View {
             isRefreshing = true
             refreshFailedMessage = nil
         } else {
-            // 若当前已有匹配用户、v3 版本、更新时间与生理上下文指纹的报告在内存中，直接保留避免任何闪烁
-            if let current = report,
-               current.isValidCache(
-                   forUserID: activeUserID,
-                   rideUpdatedAt: ride.updatedAt,
-                   expectedContextFingerprint: contextFingerprint
-               ) {
-                return
-            }
-            // 通过后台 actor 异步水合当前用户本地 v3 缓存（零主线程磁盘 I/O）
-            if let cached = await analysisService.loadCachedReport(
-                for: ride,
-                settings: settings,
-                postWorkoutRecovery: postWorkoutRecovery
-            ) {
-                guard !Task.isCancelled else { return }
-                report = cached
-                errorMessage = nil
-                refreshFailedMessage = nil
-                isLoadingInitial = false
-                return
-            }
-            // 若路线裁剪或切换了同步 ID，清理旧展示状态进入占位态；若仅恢复心率就绪或心率基线变更，平滑静默刷新
-            if let current = report,
-               !current.isValidCache(forUserID: activeUserID, rideUpdatedAt: ride.updatedAt) {
-                report = nil
-            }
-            // 尚未完成 HealthKit 训练后心率恢复查询时，稍候一次再发远端请求以确保恢复数据随首帧透传
-            if !hasResolvedPostWorkoutRecovery {
-                if report == nil {
-                    isLoadingInitial = true
+            if !shouldRefreshRecoveryIfNil {
+                let initialFingerprint = RideAnalysisContextFingerprint(
+                    settings: settings,
+                    postWorkoutRecovery: postWorkoutRecovery
+                )
+                // 若当前已有匹配用户、v3 版本、更新时间与生理上下文指纹的报告在内存中，直接保留避免任何闪烁
+                if let current = report,
+                   current.isValidCache(
+                       forUserID: activeUserID,
+                       rideUpdatedAt: ride.updatedAt,
+                       expectedContextFingerprint: initialFingerprint
+                   ) {
+                    return
                 }
-                errorMessage = nil
-                refreshFailedMessage = nil
-                return
+                // 通过后台 actor 异步水合当前用户本地 v3 缓存（零主线程磁盘 I/O）
+                if let cached = await analysisService.loadCachedReport(
+                    for: ride,
+                    settings: settings,
+                    postWorkoutRecovery: postWorkoutRecovery
+                ) {
+                    guard !Task.isCancelled else { return }
+                    report = cached
+                    errorMessage = nil
+                    refreshFailedMessage = nil
+                    isLoadingInitial = false
+                    return
+                }
+                // 若路线裁剪或切换了同步 ID，清理旧展示状态进入占位态；若仅恢复心率就绪或心率基线变更，平滑静默刷新
+                if let current = report,
+                   !current.isValidCache(forUserID: activeUserID, rideUpdatedAt: ride.updatedAt) {
+                    report = nil
+                }
+                // 尚未完成 HealthKit 训练后心率恢复查询时，稍候一次再发远端请求以确保恢复数据随首帧透传
+                if !hasResolvedPostWorkoutRecovery {
+                    if report == nil {
+                        isLoadingInitial = true
+                    }
+                    errorMessage = nil
+                    refreshFailedMessage = nil
+                    return
+                }
             }
             if report != nil {
                 guard !isRefreshing else { return }
@@ -436,12 +444,21 @@ struct RideAIReportSectionView: View {
             }
         }
 
+        // 手动刷新或失败重试时，若当前恢复心率为 nil，先补查一次 HealthKit 恢复心率再发起请求
+        var effectiveRecovery = postWorkoutRecovery
+        if shouldRefreshRecoveryIfNil, effectiveRecovery == nil, let onRefreshPostWorkoutRecovery {
+            if let refreshed = await onRefreshPostWorkoutRecovery() {
+                effectiveRecovery = refreshed
+            }
+            guard !Task.isCancelled else { return }
+        }
+
         do {
             let fetched = try await analysisService.fetchAnalysis(
                 for: ride,
                 settings: settings,
                 forceRefresh: forceRefresh,
-                postWorkoutRecovery: postWorkoutRecovery
+                postWorkoutRecovery: effectiveRecovery
             )
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.22)) {

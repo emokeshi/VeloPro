@@ -13,6 +13,129 @@ import SwiftData
 import SwiftUI
 import UIKit
 
+/// 切换同步账号（`X-User-Id`）的本地彻底隔离清理与云端全量拉取协调器（便于单元测试）。
+@MainActor
+enum RideAccountSwitchCoordinator {
+    struct SwitchResult: Sendable, Equatable {
+        let previousUserID: String
+        let newUserID: String
+        let clearedLocalRideCount: Int
+        let didSyncRemotely: Bool
+        let didApplyRemoteProfile: Bool
+    }
+
+    static func applyRemoteProfile(
+        _ remoteProfile: RemoteUserProfile,
+        to settings: inout RideSettings
+    ) -> Bool {
+        var didChange = false
+        if let maxHr = remoteProfile.maxHr,
+           (100...230).contains(maxHr),
+           settings.maxHeartRate != maxHr {
+            settings.maxHeartRate = maxHr
+            didChange = true
+        }
+        if let restHr = remoteProfile.restHr,
+           (HeartRateBaselineCalibrator.minValidRestingHeartRate...HeartRateBaselineCalibrator.maxValidRestingHeartRate).contains(restHr),
+           restHr < settings.maxHeartRate - 10,
+           settings.restingHeartRate != restHr {
+            settings.restingHeartRate = restHr
+            didChange = true
+        }
+        if let rawBike = remoteProfile.bikeType,
+           let parsedBike = BikeType(rawValue: rawBike.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+           settings.bikeType != parsedBike {
+            settings.applyBikeTypeDefaults(parsedBike)
+            didChange = true
+        }
+        if let riderWeight = remoteProfile.riderWeightKg,
+           riderWeight.isFinite,
+           (30.0...200.0).contains(riderWeight),
+           abs(settings.riderWeightKg - riderWeight) >= 0.05 {
+            settings.riderWeightKg = riderWeight
+            didChange = true
+        }
+        if let bikeWeight = remoteProfile.bikeWeightKg,
+           bikeWeight.isFinite,
+           (3.0...50.0).contains(bikeWeight),
+           abs(settings.bikeWeightKg - bikeWeight) >= 0.05 {
+            settings.bikeWeightKg = bikeWeight
+            didChange = true
+        }
+        return didChange
+    }
+
+    static func switchAccount(
+        to targetUserID: String,
+        modelContext: ModelContext,
+        settingsStore: RideSettingsStore,
+        identityStore: any RideUserIdentityStoreProtocol,
+        syncService: any RideSyncServiceProtocol,
+        trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
+        analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared
+    ) async throws -> SwitchResult {
+        let previousUserID = identityStore.currentUserID()
+        guard let normalizedTarget = RideUserIdentityStore.normalizedValidUserID(from: targetUserID) else {
+            throw RideSyncError.invalidResponse
+        }
+
+        // 1. 清空旧账号在本机的 SwiftData 骑行记录、轨迹文件与路线缩略图缓存
+        let existingRides = try modelContext.fetch(FetchDescriptor<RideRecord>())
+        let clearedRideCount = existingRides.count
+        let tracksToDelete: [(rideID: UUID, path: String)] = existingRides.map {
+            (rideID: $0.id, path: $0.trackFileRelativePath)
+        }
+        for ride in existingRides {
+            modelContext.delete(ride)
+        }
+        if !existingRides.isEmpty {
+            try modelContext.save()
+        }
+        for item in tracksToDelete {
+            if !item.path.isEmpty {
+                try? await trackStore.deleteTrackFile(relativePath: item.path)
+            }
+            await RideRouteSnapshotStore.shared.removeSnapshots(for: item.rideID)
+        }
+
+        // 2. 清空旧账号本地 AI 分析缓存
+        await analysisService.clearCachedReports(forUserID: previousUserID)
+
+        // 3. 切换新 X-User-Id 并重置新账号增量游标
+        guard identityStore.importUserID(normalizedTarget) else {
+            throw RideSyncError.invalidResponse
+        }
+        syncService.clearIncrementalSyncCursor()
+
+        // 4. 若已配置服务器，先拉取新账号档案再执行 forceFullSync 全量拉取新账号数据与墓碑
+        var didSyncRemotely = false
+        var didApplyRemoteProfile = false
+        if settingsStore.settings.hasConfiguredServer {
+            if let remoteProfile = await syncService.fetchUserProfile(settings: settingsStore.settings) {
+                var updatedSettings = settingsStore.settings
+                if applyRemoteProfile(remoteProfile, to: &updatedSettings) {
+                    settingsStore.settings = updatedSettings
+                    didApplyRemoteProfile = true
+                }
+            }
+            _ = try await syncService.syncAll(
+                modelContext: modelContext,
+                settings: settingsStore.settings,
+                forceFullSync: true
+            )
+            didSyncRemotely = true
+        }
+
+        return SwitchResult(
+            previousUserID: previousUserID,
+            newUserID: normalizedTarget,
+            clearedLocalRideCount: clearedRideCount,
+            didSyncRemotely: didSyncRemotely,
+            didApplyRemoteProfile: didApplyRemoteProfile
+        )
+    }
+}
+
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -37,7 +160,9 @@ struct SettingsView: View {
     @State private var currentSyncUserID = ""
     @State private var hasCopiedSyncUserID = false
     @State private var isSwitchUserIDAlertPresented = false
+    @State private var isSwitchUserIDConfirmAlertPresented = false
     @State private var switchUserIDInput = ""
+    @State private var pendingSwitchUserID = ""
     @State private var isClearRemoteDataAlertPresented = false
 
     init(
@@ -572,11 +697,21 @@ struct SettingsView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button("取消", role: .cancel) {}
-            Button("确认切换") {
-                applyImportedSyncUserID()
+            Button("继续") {
+                prepareImportedSyncUserIDSwitch()
             }
         } message: {
             Text("用于换机找回旧云端数据，格式为 u_ 加 8 至 24 位小写字母或数字。")
+        }
+        .alert("确认切换账号", isPresented: $isSwitchUserIDConfirmAlertPresented) {
+            Button("取消", role: .cancel) {
+                pendingSwitchUserID = ""
+            }
+            Button("清除并切换", role: .destructive) {
+                applyImportedSyncUserID()
+            }
+        } message: {
+            Text("切换为 \(pendingSwitchUserID) 将清除本机当前账号的骑行记录、轨迹文件与分析缓存，并立即从云端拉取新账号数据。")
         }
         .alert("清空云端数据", isPresented: $isClearRemoteDataAlertPresented) {
             Button("取消", role: .cancel) {}
@@ -732,27 +867,62 @@ struct SettingsView: View {
         }
     }
 
-    private func applyImportedSyncUserID() {
+    private func prepareImportedSyncUserIDSwitch() {
         let previousUserID = identityStore.currentUserID()
-        let trimmed = switchUserIDInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard identityStore.importUserID(trimmed) else {
+        guard let normalized = RideUserIdentityStore.normalizedValidUserID(from: switchUserIDInput) else {
             syncTransientIsHighlighted = false
             cloudSyncSheetStatusMessage = "ID 格式无效"
             return
         }
-        let updatedUserID = identityStore.currentUserID()
-        currentSyncUserID = updatedUserID
-        syncService.clearIncrementalSyncCursor()
-        Task {
-            if previousUserID != updatedUserID {
-                await RideAnalysisService.shared.clearCachedReports(forUserID: previousUserID)
-            } else {
+        if normalized == previousUserID {
+            Task {
                 await RideAnalysisService.shared.cleanupLegacyFlatCache()
             }
+            cloudSyncSheetStatusMessage = "当前已使用该 ID"
+            return
         }
-        syncTransientIsHighlighted = true
-        syncTransientStatus = "已切换 ID"
-        cloudSyncSheetStatusMessage = "已切换 ID"
+        pendingSwitchUserID = normalized
+        isSwitchUserIDConfirmAlertPresented = true
+    }
+
+    private func applyImportedSyncUserID() {
+        guard !isSyncingNow, !isReimportingHealthKit, !isClearingRemoteData else { return }
+        let targetUserID = pendingSwitchUserID.isEmpty ? switchUserIDInput : pendingSwitchUserID
+        pendingSwitchUserID = ""
+        guard let normalizedTarget = RideUserIdentityStore.normalizedValidUserID(from: targetUserID) else {
+            syncTransientIsHighlighted = false
+            cloudSyncSheetStatusMessage = "ID 格式无效"
+            return
+        }
+
+        isSyncingNow = true
+        syncTransientStatus = nil
+        cloudSyncSheetStatusMessage = "切换同步中"
+
+        let activeIdentityStore = identityStore
+        let activeSyncService = syncService
+
+        Task { @MainActor in
+            defer { isSyncingNow = false }
+            do {
+                let result = try await RideAccountSwitchCoordinator.switchAccount(
+                    to: normalizedTarget,
+                    modelContext: modelContext,
+                    settingsStore: settingsStore,
+                    identityStore: activeIdentityStore,
+                    syncService: activeSyncService
+                )
+                currentSyncUserID = result.newUserID
+                syncTransientIsHighlighted = true
+                syncTransientStatus = result.didSyncRemotely ? "已切换并同步" : "已切换 ID"
+                cloudSyncSheetStatusMessage = result.didSyncRemotely ? "已切换并同步" : "已切换 ID"
+            } catch {
+                currentSyncUserID = activeIdentityStore.currentUserID()
+                syncTransientIsHighlighted = false
+                syncTransientStatus = "已切换，拉取失败"
+                cloudSyncSheetStatusMessage = "已切换，拉取失败"
+            }
+        }
     }
 
     private func performClearRemoteUserData() {
@@ -1012,6 +1182,7 @@ private struct BodyAndBikeSettingsView: View {
                             Button {
                                 HapticFeedback.light()
                                 settingsStore.settings.applyBikeTypeDefaults(bikeType)
+                                syncProfileInBackground(settingsStore.settings)
                             } label: {
                                 HStack {
                                     Text(bikeType.displayName)
@@ -1261,6 +1432,7 @@ private struct BodyAndBikeSettingsView: View {
                 let rounded = (clamp(newValue, to: WeightLimits.riderRange) * 2.0).rounded() / 2.0
                 settingsStore.settings.riderWeightKg = rounded
                 settingsStore.settings.hasCustomRiderWeight = true
+                syncProfileInBackground(settingsStore.settings)
             }
         )
     }
@@ -1271,6 +1443,7 @@ private struct BodyAndBikeSettingsView: View {
             set: { newValue in
                 let rounded = (clamp(newValue, to: WeightLimits.bikeRange) * 2.0).rounded() / 2.0
                 settingsStore.settings.bikeWeightKg = rounded
+                syncProfileInBackground(settingsStore.settings)
             }
         )
     }
