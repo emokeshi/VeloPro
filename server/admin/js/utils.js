@@ -95,10 +95,17 @@ export function formatNumber(val, digits = 0, fallback = "--") {
   return num.toFixed(digits);
 }
 
+export function formatWeightKg(val) {
+  if (val === null || val === undefined || val === "") return null;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num.toFixed(1);
+}
+
 export function formatDateTimeLocal(isoStr) {
   if (!isoStr) return "--";
   const dt = new Date(isoStr);
-  if (Number.isNaN(dt.getTime())) return String(isoStr);
+  if (Number.isNaN(dt.getTime())) return "--";
   const y = dt.getFullYear();
   const m = String(dt.getMonth() + 1).padStart(2, "0");
   const d = String(dt.getDate()).padStart(2, "0");
@@ -107,10 +114,43 @@ export function formatDateTimeLocal(isoStr) {
   return `${y}-${m}-${d} ${hh}:${mm}`;
 }
 
+export function formatDateTimeCompact(isoStr) {
+  if (!isoStr) return "--";
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return "--";
+  const nowYear = new Date().getFullYear();
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const d = String(dt.getDate()).padStart(2, "0");
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  return y === nowYear ? `${m}-${d} ${hh}:${mm}` : `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
+export function formatDateRange(startIso, endIso) {
+  if (!startIso) return "--";
+  const s = new Date(startIso);
+  if (Number.isNaN(s.getTime())) return "--";
+  const startText = formatDateTimeLocal(startIso);
+  if (!endIso) return startText;
+  const e = new Date(endIso);
+  if (Number.isNaN(e.getTime())) return startText;
+  const sameDay =
+    s.getFullYear() === e.getFullYear() &&
+    s.getMonth() === e.getMonth() &&
+    s.getDate() === e.getDate();
+  if (sameDay) {
+    const hh = String(e.getHours()).padStart(2, "0");
+    const mm = String(e.getMinutes()).padStart(2, "0");
+    return `${startText} – ${hh}:${mm}`;
+  }
+  return `${startText} – ${formatDateTimeLocal(endIso)}`;
+}
+
 export function formatDateShort(isoStr) {
   if (!isoStr) return "暂无记录";
   const dt = new Date(isoStr);
-  if (Number.isNaN(dt.getTime())) return String(isoStr);
+  if (Number.isNaN(dt.getTime())) return "--";
   const y = dt.getFullYear();
   const m = String(dt.getMonth() + 1).padStart(2, "0");
   const d = String(dt.getDate()).padStart(2, "0");
@@ -147,6 +187,30 @@ export function bikeTypeLabel(code) {
   return map[code] || "未指定";
 }
 
+/**
+ * 清洗地名展示（与 iOS RideMetricsFormatter.cleanedLocationName 对齐）
+ */
+export function cleanLocationName(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const ignored = new Set(["中国", "中国大陆", "中华人民共和国", "china", "china mainland", "mainland china"]);
+  const parts = trimmed
+    .split(/[,，·]/)
+    .map((seg) => {
+      let t = seg.trim();
+      if (!t || ignored.has(t.toLowerCase())) return "";
+      for (const prefix of ["中华人民共和国", "中国大陆", "中国"]) {
+        if (t.startsWith(prefix) && t.length > prefix.length) {
+          t = t.slice(prefix.length).trim();
+        }
+      }
+      return t;
+    })
+    .filter(Boolean);
+  return parts.join(" · ");
+}
+
 export function userDisplayName(user) {
   if (!user) return "";
   return user.alias && user.alias.trim() ? user.alias.trim() : user.userId;
@@ -163,25 +227,25 @@ export function buildWeeklySparklineSvg(weeklyKm = []) {
   const maxVal = Math.max(...values, 1);
 
   const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("viewBox", "0 0 120 28");
+  svg.setAttribute("viewBox", "0 0 180 36");
   svg.setAttribute("class", "user-spark-svg");
   svg.setAttribute("role", "img");
   svg.setAttribute("aria-label", "近 12 周每周里程柱图");
 
-  const barW = 7;
-  const gap = 3;
+  const barW = 10;
+  const gap = 5;
   values.forEach((km, idx) => {
-    const x = idx * (barW + gap) + 1;
-    const h = km > 0 ? Math.max(3, Math.round((km / maxVal) * 24)) : 2;
-    const y = 27 - h;
+    const x = idx * (barW + gap) + 2;
+    const h = km > 0 ? Math.max(4, Math.round((km / maxVal) * 32)) : 3;
+    const y = 35 - h;
     const rect = document.createElementNS(ns, "rect");
     rect.setAttribute("x", String(x));
     rect.setAttribute("y", String(y));
     rect.setAttribute("width", String(barW));
     rect.setAttribute("height", String(h));
-    rect.setAttribute("rx", "2");
+    rect.setAttribute("rx", "2.5");
     rect.setAttribute("fill", km > 0 ? "#FC4C02" : "currentColor");
-    rect.setAttribute("fill-opacity", km > 0 ? (idx === 11 ? "1" : "0.78") : "0.14");
+    rect.setAttribute("fill-opacity", km > 0 ? (idx === 11 ? "1" : "0.72") : "0.14");
 
     const title = document.createElementNS(ns, "title");
     const weeksAgo = 11 - idx;

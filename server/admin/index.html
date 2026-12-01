@@ -10,7 +10,7 @@
         localStorage.getItem("color-scheme") ?? "light dark";
     } catch (_) {}
   </script>
-  <title>VeloPro 骑行数据管理后台</title>
+  <title>VeloPro 管理后台</title>
   <link rel="stylesheet" href="/admin/styles.css">
 </head>
 <body>
@@ -19,9 +19,9 @@
     <div class="login-card">
       <div class="login-brand">
         <span class="brand-mark" aria-hidden="true"></span>
-        <div>
+        <div class="login-brand-text">
           <h1 class="login-title">VeloPro</h1>
-          <p class="login-subtitle">骑行同步与数据管理后台</p>
+          <p class="login-subtitle">骑行数据管理后台</p>
         </div>
       </div>
 
@@ -34,21 +34,21 @@
             type="password"
             class="input-control"
             autocomplete="current-password"
-            placeholder="请输入管理员访问密码"
+            placeholder="请输入管理员密码"
             required
           >
         </div>
         <p id="login-error" class="inline-error" role="alert" hidden></p>
         <button id="login-submit-btn" type="submit" class="btn btn-primary btn-block">
-          登录管理后台
+          登录
         </button>
       </form>
 
       <div class="login-footer">
-        <span>会话 Cookie 有效期 7 天</span>
-        <button id="login-theme-btn" type="button" class="btn-icon-text theme-toggle-btn" aria-label="切换浅色或深色外观">
-          <span class="theme-label-light">切换深色</span>
-          <span class="theme-label-dark">切换浅色</span>
+        <span>会话保持 7 天</span>
+        <button id="login-theme-btn" type="button" class="btn-link theme-toggle-btn" aria-label="切换浅色或深色外观">
+          <span class="theme-label-light">深色外观</span>
+          <span class="theme-label-dark">浅色外观</span>
         </button>
       </div>
     </div>
@@ -57,389 +57,553 @@
   <!-- 主工作台视图 -->
   <div id="app-view" class="app-shell" hidden>
     <header class="topbar">
-      <div class="topbar-left">
-        <div class="brand-lockup">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <span class="brand-name">VeloPro</span>
-          <span class="brand-divider" aria-hidden="true"></span>
-          <span class="brand-env">管理后台</span>
-        </div>
-        <div id="topbar-summary" class="topbar-summary" aria-live="polite"></div>
-      </div>
+      <div class="topbar-inner">
+        <div class="topbar-left">
+          <a id="brand-home-link" href="#rides" class="brand-lockup">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <span class="brand-name">VeloPro</span>
+            <span class="brand-divider" aria-hidden="true"></span>
+            <span class="brand-env">管理后台</span>
+          </a>
 
-      <div class="topbar-actions">
-        <button id="btn-open-system" type="button" class="btn btn-secondary btn-sm">
-          系统运维与备份
-        </button>
-        <button id="btn-theme-toggle" type="button" class="btn btn-ghost btn-sm theme-toggle-btn" aria-label="切换浅色或深色外观">
-          <svg class="icon-svg theme-icon-light" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/>
-          </svg>
-          <svg class="icon-svg theme-icon-dark" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4"/>
-            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
-          </svg>
-          <span class="theme-label-light">深色</span>
-          <span class="theme-label-dark">浅色</span>
-        </button>
-        <button id="btn-logout" type="button" class="btn btn-ghost btn-sm">
-          退出
-        </button>
+          <nav class="primary-nav" aria-label="主导航">
+            <button id="nav-tab-rides" type="button" class="nav-tab is-active" aria-current="page">
+              骑行管理
+            </button>
+            <button id="nav-tab-system" type="button" class="nav-tab">
+              系统运维
+            </button>
+          </nav>
+        </div>
+
+        <div class="topbar-right">
+          <div id="topbar-summary" class="topbar-summary tabular" aria-live="polite"></div>
+          <div class="topbar-actions">
+            <button id="btn-theme-toggle" type="button" class="btn btn-ghost btn-sm theme-toggle-btn" aria-label="切换浅色或深色外观">
+              <svg class="icon-svg theme-icon-light" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/>
+              </svg>
+              <svg class="icon-svg theme-icon-dark" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4"/>
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+              </svg>
+              <span class="theme-label-light">深色</span>
+              <span class="theme-label-dark">浅色</span>
+            </button>
+            <button id="btn-logout" type="button" class="btn btn-ghost btn-sm">
+              退出
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
-    <div id="workspace" class="workspace">
-      <!-- 左栏：用户总览 -->
-      <aside id="users-panel" class="panel panel-users" aria-label="用户总览">
-        <div class="panel-header">
-          <div>
-            <h2 class="panel-title">用户档案</h2>
-            <span id="users-count-badge" class="panel-caption">加载中</span>
-          </div>
-          <button id="btn-refresh-users" type="button" class="btn btn-ghost btn-xs">刷新</button>
-        </div>
-        <div id="users-list" class="users-list"></div>
-      </aside>
-
-      <!-- 中栏：当前用户骑行列表 -->
-      <section id="rides-panel" class="panel panel-rides" aria-label="骑行列表">
-        <div id="gpx-drop-overlay" class="drop-overlay" hidden>
-          <div class="drop-overlay-inner">
-            <p class="drop-overlay-title">释放以导入 GPX 轨迹文件</p>
-            <p class="drop-overlay-sub">支持标准 GPX 1.1（含心率与功率扩展）</p>
-          </div>
-        </div>
-
-        <div class="panel-header rides-header">
-          <div class="rides-header-title-row">
-            <div>
-              <h2 id="rides-panel-title" class="panel-title">骑行记录</h2>
-              <span id="rides-count-badge" class="panel-caption">请选择用户</span>
+    <main class="page-main">
+      <!-- 视图 1：用户与骑行列表 -->
+      <div id="view-rides" class="page-stack">
+        <!-- 用户切换条 -->
+        <section class="user-switcher-bar" aria-label="同步用户切换">
+          <div class="user-switcher-head">
+            <div class="user-switcher-title-wrap">
+              <h2 class="section-eyebrow">同步用户</h2>
+              <span id="users-count-badge" class="muted-count tabular">加载中</span>
             </div>
-            <div class="rides-header-actions">
-              <button id="btn-toggle-merge" type="button" class="btn btn-secondary btn-xs">
-                合并多段
-              </button>
-              <button id="btn-import-gpx" type="button" class="btn btn-primary btn-xs">
-                导入 GPX
-              </button>
-              <input id="gpx-file-input" type="file" accept=".gpx,application/gpx+xml,text/xml" hidden>
-            </div>
+            <button id="btn-refresh-users" type="button" class="btn btn-secondary btn-sm">刷新列表</button>
           </div>
+          <div id="users-list" class="users-strip" role="tablist" aria-label="选择用户"></div>
+        </section>
 
-          <div class="rides-filter-bar">
-            <input
-              id="filter-search"
-              type="search"
-              class="input-control input-sm"
-              placeholder="搜索标题或地点"
-              aria-label="搜索骑行标题或地点"
-            >
-            <div class="filter-row-compact">
-              <input id="filter-start-date" type="date" class="input-control input-xs" aria-label="开始日期">
-              <span class="date-sep">至</span>
-              <input id="filter-end-date" type="date" class="input-control input-xs" aria-label="结束日期">
-              <select id="filter-sort" class="input-control input-xs" aria-label="排序方式">
-                <option value="startDate:desc">时间最新</option>
-                <option value="startDate:asc">时间最早</option>
-                <option value="distance:desc">里程最长</option>
-                <option value="averageSpeed:desc">均速最快</option>
-                <option value="elevationGain:desc">爬升最多</option>
-                <option value="movingTime:desc">时长最长</option>
-              </select>
-            </div>
-          </div>
-        </div>
+        <!-- 空用户占位 -->
+        <section id="no-users-state" class="card empty-card" hidden>
+          <h2 class="empty-title">暂无同步用户</h2>
+          <p class="empty-desc">等待手机端首次同步后自动显示。</p>
+        </section>
 
-        <div id="rides-list" class="rides-list"></div>
-
-        <!-- 多选合并底部浮条 -->
-        <div id="merge-bar" class="merge-bar" hidden>
-          <div class="merge-bar-top">
-            <span id="merge-count-label" class="merge-count-label">已选 0 条骑行</span>
-            <button id="btn-cancel-merge" type="button" class="btn btn-ghost btn-xs">取消</button>
-          </div>
-          <input
-            id="merge-title-input"
-            type="text"
-            class="input-control input-sm"
-            placeholder="合并后新标题（留空默认首段标题）"
-          >
-          <div class="merge-bar-bottom">
-            <label class="checkbox-label" for="merge-delete-originals">
-              <input id="merge-delete-originals" type="checkbox">
-              <span>合并后删除原记录</span>
-            </label>
-            <button id="btn-confirm-merge" type="button" class="btn btn-primary btn-sm" disabled>
-              合并为一条
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <!-- 右栏：骑行详情工作台 -->
-      <main id="detail-panel" class="panel panel-detail" aria-label="骑行详情工作台">
-        <div id="detail-empty" class="empty-state detail-empty-state">
-          <div class="empty-mark" aria-hidden="true"></div>
-          <h3 class="empty-title">选择一条骑行查看详情</h3>
-          <p class="empty-desc">支持高精度 GCJ-02 路网轨迹预览、多维图表联动、路线裁剪、跨用户复制与 AI 报告重算</p>
-        </div>
-
-        <div id="detail-content" class="detail-content" hidden>
-          <!-- 移动端返回条 -->
-          <div class="mobile-detail-nav">
-            <button id="btn-mobile-back" type="button" class="btn btn-ghost btn-sm">
-              返回骑行列表
-            </button>
-          </div>
-
-          <!-- 详情标题与操作工具栏 -->
-          <header class="detail-header-card card">
-            <div class="detail-title-block">
-              <div class="detail-title-row">
-                <h1 id="detail-title" class="detail-title"></h1>
-                <span id="detail-hk-badge" class="meta-pill" hidden>Apple 健康</span>
+        <!-- 当前选中用户工作区 -->
+        <div id="user-workspace" class="page-stack" hidden>
+          <!-- 骑行者档案与累计概览卡 -->
+          <section class="card profile-card" aria-label="骑行者档案">
+            <div class="card-head">
+              <div class="profile-identity">
+                <span id="profile-user-dot" class="user-dot user-dot-lg" aria-hidden="true"></span>
+                <div class="profile-identity-text">
+                  <div class="profile-title-row">
+                    <h1 id="profile-user-name" class="page-title">骑行者档案</h1>
+                    <span id="profile-user-id" class="mono-id"></span>
+                  </div>
+                  <p id="profile-sync-meta" class="meta-caption tabular"></p>
+                </div>
               </div>
-              <p id="detail-meta-line" class="detail-meta-line"></p>
-            </div>
 
-            <div class="detail-toolbar">
-              <button id="btn-ride-copy" type="button" class="btn btn-secondary btn-sm">复制给其他用户</button>
-              <button id="btn-ride-crop" type="button" class="btn btn-secondary btn-sm">裁剪路线</button>
-              <button id="btn-ride-edit" type="button" class="btn btn-secondary btn-sm">编辑</button>
-              <button id="btn-ride-gpx" type="button" class="btn btn-secondary btn-sm">下载 GPX</button>
-              <button id="btn-ride-delete" type="button" class="btn btn-danger-ghost btn-sm">删除</button>
-            </div>
-          </header>
-
-          <!-- 核心指标网格 -->
-          <section id="detail-metrics-grid" class="metrics-grid" aria-label="核心骑行指标"></section>
-
-          <!-- 地图工作区 -->
-          <section class="card map-card" aria-label="骑行轨迹地图">
-            <div class="section-bar">
-              <div class="section-bar-left">
-                <h3 class="section-title">路线轨迹</h3>
-                <span id="map-point-caption" class="section-caption"></span>
-              </div>
-              <div class="map-controls">
-                <button id="btn-map-mode" type="button" class="btn btn-secondary btn-xs">
-                  纯轨迹素净
+              <div class="action-group">
+                <button id="btn-user-ops" type="button" class="btn btn-secondary btn-sm">
+                  账号运维
                 </button>
-                <button id="btn-map-zoom-in" type="button" class="btn btn-secondary btn-xs" aria-label="放大地图">+</button>
-                <button id="btn-map-zoom-out" type="button" class="btn btn-secondary btn-xs" aria-label="缩小地图">-</button>
-                <button id="btn-map-fit" type="button" class="btn btn-secondary btn-xs">居中</button>
+                <button id="btn-edit-profile" type="button" class="btn btn-primary btn-sm">
+                  编辑档案
+                </button>
               </div>
             </div>
 
-            <div class="map-canvas-wrap">
-              <canvas id="route-map-canvas" class="route-map-canvas"></canvas>
-              <div id="map-hover-readout" class="map-hover-readout" hidden></div>
-              <div class="map-legend">
-                <span class="legend-item"><i class="legend-dot legend-start"></i>起点</span>
-                <span class="legend-item"><i class="legend-dot legend-end"></i>终点</span>
-                <span id="map-tile-status" class="legend-status"></span>
-              </div>
-            </div>
+            <!-- 同步档案网格：车型 / 体重车重总重 / 最大心率 / 静息心率 / 踏频传感器 -->
+            <div id="profile-fields-grid" class="ledger-grid" aria-label="同步档案参数"></div>
 
-            <!-- 内联路线裁剪面板 -->
-            <div id="crop-panel" class="crop-panel" hidden>
-              <div class="crop-panel-header">
-                <div>
-                  <h4 class="crop-title">裁剪路线起终点</h4>
-                  <p class="crop-hint">拖动起止滑块，地图橙色为保留段，灰色为裁掉段</p>
-                </div>
-                <div id="crop-stats" class="crop-stats"></div>
-              </div>
+            <div class="hairline-sep" role="separator"></div>
 
-              <div class="crop-sliders">
-                <div class="crop-slider-row">
-                  <label class="crop-slider-label" for="crop-start-range">起点</label>
-                  <input id="crop-start-range" type="range" min="0" max="100" value="0" class="range-input">
-                  <span id="crop-start-readout" class="crop-slider-val">0.00 km</span>
+            <!-- 累计数据与近 12 周节奏 -->
+            <div class="user-kpi-row">
+              <div id="user-kpis-grid" class="kpi-inline-grid" aria-label="累计骑行统计"></div>
+              <div class="spark-panel">
+                <div class="spark-panel-head">
+                  <span class="metric-label">近 12 周里程</span>
+                  <span id="user-spark-week-val" class="spark-week-val tabular"></span>
                 </div>
-                <div class="crop-slider-row">
-                  <label class="crop-slider-label" for="crop-end-range">终点</label>
-                  <input id="crop-end-range" type="range" min="0" max="100" value="100" class="range-input">
-                  <span id="crop-end-readout" class="crop-slider-val">0.00 km</span>
-                </div>
-              </div>
-
-              <div class="crop-actions">
-                <button id="btn-crop-reset" type="button" class="btn btn-ghost btn-sm">重置范围</button>
-                <div class="crop-actions-right">
-                  <button id="btn-crop-cancel" type="button" class="btn btn-secondary btn-sm">取消裁剪</button>
-                  <button id="btn-crop-apply" type="button" class="btn btn-primary btn-sm">确认裁剪并重算指标</button>
-                </div>
+                <div id="user-spark-container" class="spark-svg-host"></div>
               </div>
             </div>
           </section>
 
-          <!-- 4 张精简实心面积图 -->
-          <section class="charts-grid" aria-label="骑行数据曲线">
-            <article class="card chart-card">
-              <div class="chart-card-head">
-                <div class="chart-card-title-wrap">
-                  <span class="chart-swatch swatch-hr"></span>
-                  <h3 class="chart-title">心率</h3>
-                </div>
-                <div id="chart-meta-hr" class="chart-meta"></div>
+          <!-- 骑行记录卡片（含拖放导入、筛选、多选合并、宽敞数据表格） -->
+          <section id="rides-panel" class="card rides-card" aria-label="骑行记录">
+            <div id="gpx-drop-overlay" class="drop-overlay" hidden>
+              <div class="drop-overlay-inner">
+                <p class="drop-overlay-title">释放以导入 GPX 轨迹</p>
+                <p class="drop-overlay-sub">支持标准 GPX 1.1（含心率、功率与踏频扩展）</p>
               </div>
-              <canvas id="chart-canvas-hr" class="chart-canvas"></canvas>
-            </article>
+            </div>
 
-            <article class="card chart-card">
-              <div class="chart-card-head">
-                <div class="chart-card-title-wrap">
-                  <span class="chart-swatch swatch-speed"></span>
-                  <h3 class="chart-title">速度</h3>
-                </div>
-                <div id="chart-meta-speed" class="chart-meta"></div>
+            <div class="card-head">
+              <div class="card-head-title-group">
+                <h2 id="rides-panel-title" class="card-title">骑行记录</h2>
+                <span id="rides-count-badge" class="muted-count tabular">共 0 条</span>
               </div>
-              <canvas id="chart-canvas-speed" class="chart-canvas"></canvas>
-            </article>
 
-            <article class="card chart-card">
-              <div class="chart-card-head">
-                <div class="chart-card-title-wrap">
-                  <span class="chart-swatch swatch-power"></span>
-                  <h3 class="chart-title">功率</h3>
-                </div>
-                <div id="chart-meta-power" class="chart-meta"></div>
+              <div class="action-group">
+                <button id="btn-toggle-merge" type="button" class="btn btn-secondary btn-sm">
+                  合并多段
+                </button>
+                <button id="btn-import-gpx" type="button" class="btn btn-primary btn-sm">
+                  导入 GPX
+                </button>
+                <input id="gpx-file-input" type="file" accept=".gpx,application/gpx+xml,text/xml" hidden>
               </div>
-              <canvas id="chart-canvas-power" class="chart-canvas"></canvas>
-            </article>
+            </div>
 
-            <article id="chart-card-cadence" class="card chart-card" hidden>
-              <div class="chart-card-head">
-                <div class="chart-card-title-wrap">
-                  <span class="chart-swatch swatch-cadence"></span>
-                  <h3 class="chart-title">踏频</h3>
-                </div>
-                <div id="chart-meta-cadence" class="chart-meta"></div>
+            <!-- 筛选工具栏 -->
+            <div class="filter-toolbar">
+              <div class="filter-search-wrap">
+                <input
+                  id="filter-search"
+                  type="search"
+                  class="input-control"
+                  placeholder="搜索骑行标题或地点"
+                  aria-label="搜索骑行标题或地点"
+                >
               </div>
-              <canvas id="chart-canvas-cadence" class="chart-canvas"></canvas>
-            </article>
 
-            <article class="card chart-card">
-              <div class="chart-card-head">
-                <div class="chart-card-title-wrap">
-                  <span class="chart-swatch swatch-elev"></span>
-                  <h3 class="chart-title">海拔</h3>
-                </div>
-                <div id="chart-meta-elev" class="chart-meta"></div>
+              <div class="filter-dates-wrap">
+                <input id="filter-start-date" type="date" class="input-control" aria-label="开始日期">
+                <span class="date-sep">至</span>
+                <input id="filter-end-date" type="date" class="input-control" aria-label="结束日期">
               </div>
-              <canvas id="chart-canvas-elev" class="chart-canvas"></canvas>
-            </article>
-          </section>
 
-          <!-- AI 骑行分析 -->
-          <section class="card ai-card" aria-label="骑行分析">
-            <div class="section-bar">
-              <div class="section-bar-left">
-                <h3 class="section-title">骑行分析</h3>
-                <span id="ai-model-caption" class="section-caption"></span>
+              <div class="filter-sort-wrap">
+                <select id="filter-sort" class="input-control" aria-label="排序方式">
+                  <option value="startDate:desc">时间最新</option>
+                  <option value="startDate:asc">时间最早</option>
+                  <option value="distance:desc">里程最长</option>
+                  <option value="averageSpeed:desc">均速最快</option>
+                  <option value="elevationGain:desc">爬升最多</option>
+                  <option value="movingTime:desc">时长最长</option>
+                </select>
               </div>
-              <button id="btn-ai-regenerate" type="button" class="btn btn-secondary btn-xs">
-                重新生成
+
+              <button id="btn-reset-filters" type="button" class="btn btn-ghost btn-sm" hidden>
+                重置筛选
               </button>
             </div>
-            <div id="ai-report-body" class="ai-report-body"></div>
+
+            <!-- 多选合并工具条 -->
+            <div id="merge-bar" class="merge-bar" hidden>
+              <div class="merge-bar-main">
+                <span id="merge-count-label" class="merge-count-label tabular">已选 0 条骑行（至少 2 条）</span>
+                <input
+                  id="merge-title-input"
+                  type="text"
+                  class="input-control merge-title-input"
+                  placeholder="合并后新标题（留空沿用首段标题）"
+                >
+                <label class="checkbox-label" for="merge-delete-originals">
+                  <input id="merge-delete-originals" type="checkbox">
+                  <span>合并后删除原记录</span>
+                </label>
+              </div>
+              <div class="action-group">
+                <button id="btn-cancel-merge" type="button" class="btn btn-secondary btn-sm">取消</button>
+                <button id="btn-confirm-merge" type="button" class="btn btn-primary btn-sm" disabled>
+                  合并为一条
+                </button>
+              </div>
+            </div>
+
+            <!-- 宽敞数据表格容器 -->
+            <div id="rides-table-host" class="rides-table-host"></div>
           </section>
         </div>
-      </main>
-    </div>
+      </div>
+
+      <!-- 视图 2：骑行详情工作台（全宽舒展） -->
+      <div id="view-detail" class="page-stack" hidden>
+        <div class="breadcrumb-bar">
+          <button id="btn-back-to-list" type="button" class="btn btn-secondary btn-sm">
+            返回骑行列表
+          </button>
+          <span id="detail-breadcrumb-user" class="breadcrumb-caption"></span>
+        </div>
+
+        <!-- 详情标题与操作栏 -->
+        <header class="card detail-header-card">
+          <div class="detail-title-block">
+            <div class="detail-title-row">
+              <h1 id="detail-title" class="detail-title"></h1>
+              <span id="detail-hk-badge" class="subtle-tag" hidden>Apple 健康</span>
+            </div>
+            <div id="detail-meta-row" class="detail-meta-row tabular"></div>
+          </div>
+
+          <div class="action-group">
+            <button id="btn-ride-edit" type="button" class="btn btn-secondary btn-sm">编辑</button>
+            <button id="btn-ride-crop" type="button" class="btn btn-secondary btn-sm">裁剪路线</button>
+            <button id="btn-ride-copy" type="button" class="btn btn-secondary btn-sm">复制给其他用户</button>
+            <button id="btn-ride-gpx" type="button" class="btn btn-secondary btn-sm">下载 GPX</button>
+            <button id="btn-ride-delete" type="button" class="btn btn-danger-ghost btn-sm">删除</button>
+          </div>
+        </header>
+
+        <!-- 核心指标网格 -->
+        <section id="detail-metrics-grid" class="metrics-grid" aria-label="核心骑行指标"></section>
+
+        <!-- 路线地图与内联裁剪 -->
+        <section class="card map-card" aria-label="路线轨迹">
+          <div class="card-head">
+            <div class="card-head-title-group">
+              <h2 class="card-title">路线轨迹</h2>
+              <span id="map-point-caption" class="muted-count tabular"></span>
+            </div>
+            <div class="action-group">
+              <button id="btn-map-mode" type="button" class="btn btn-secondary btn-sm">
+                纯轨迹素净
+              </button>
+              <button id="btn-map-zoom-in" type="button" class="btn btn-secondary btn-sm btn-square" aria-label="放大地图">+</button>
+              <button id="btn-map-zoom-out" type="button" class="btn btn-secondary btn-sm btn-square" aria-label="缩小地图">-</button>
+              <button id="btn-map-fit" type="button" class="btn btn-secondary btn-sm">居中</button>
+            </div>
+          </div>
+
+          <div class="map-canvas-wrap">
+            <canvas id="route-map-canvas" class="route-map-canvas"></canvas>
+            <div id="map-hover-readout" class="map-hover-readout tabular" hidden></div>
+            <div class="map-legend">
+              <span class="legend-item"><i class="legend-dot legend-start"></i>起点</span>
+              <span class="legend-item"><i class="legend-dot legend-end"></i>终点</span>
+              <span id="map-tile-status" class="legend-status"></span>
+            </div>
+          </div>
+
+          <!-- 内联双滑块路线裁剪 -->
+          <div id="crop-panel" class="crop-panel" hidden>
+            <div class="crop-panel-header">
+              <div>
+                <h3 class="crop-title">裁剪路线起终点</h3>
+                <p class="crop-hint">拖动起止滑块，地图橙色为保留段，灰色虚线为裁除段</p>
+              </div>
+              <div id="crop-stats" class="crop-stats tabular"></div>
+            </div>
+
+            <div class="crop-sliders">
+              <div class="crop-slider-row">
+                <label class="crop-slider-label" for="crop-start-range">起点</label>
+                <input id="crop-start-range" type="range" min="0" max="100" value="0" class="range-input">
+                <span id="crop-start-readout" class="crop-slider-val tabular">0.00 km</span>
+              </div>
+              <div class="crop-slider-row">
+                <label class="crop-slider-label" for="crop-end-range">终点</label>
+                <input id="crop-end-range" type="range" min="0" max="100" value="100" class="range-input">
+                <span id="crop-end-readout" class="crop-slider-val tabular">0.00 km</span>
+              </div>
+            </div>
+
+            <div class="crop-actions">
+              <button id="btn-crop-reset" type="button" class="btn btn-ghost btn-sm">重置范围</button>
+              <div class="action-group">
+                <button id="btn-crop-cancel" type="button" class="btn btn-secondary btn-sm">取消裁剪</button>
+                <button id="btn-crop-apply" type="button" class="btn btn-primary btn-sm">确认裁剪并重算</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 多维遥测图表（速度 / 心率 / 功率 / 踏频 / 海拔） -->
+        <section class="charts-grid" aria-label="骑行数据曲线">
+          <article class="card chart-card">
+            <div class="chart-card-head">
+              <div class="chart-card-title-wrap">
+                <span class="chart-swatch swatch-speed"></span>
+                <h2 class="chart-title">速度</h2>
+              </div>
+              <div id="chart-meta-speed" class="chart-meta tabular"></div>
+            </div>
+            <canvas id="chart-canvas-speed" class="chart-canvas"></canvas>
+          </article>
+
+          <article class="card chart-card">
+            <div class="chart-card-head">
+              <div class="chart-card-title-wrap">
+                <span class="chart-swatch swatch-hr"></span>
+                <h2 class="chart-title">心率</h2>
+              </div>
+              <div id="chart-meta-hr" class="chart-meta tabular"></div>
+            </div>
+            <canvas id="chart-canvas-hr" class="chart-canvas"></canvas>
+          </article>
+
+          <article class="card chart-card">
+            <div class="chart-card-head">
+              <div class="chart-card-title-wrap">
+                <span class="chart-swatch swatch-power"></span>
+                <h2 class="chart-title">功率</h2>
+              </div>
+              <div id="chart-meta-power" class="chart-meta tabular"></div>
+            </div>
+            <canvas id="chart-canvas-power" class="chart-canvas"></canvas>
+          </article>
+
+          <article id="chart-card-cadence" class="card chart-card" hidden>
+            <div class="chart-card-head">
+              <div class="chart-card-title-wrap">
+                <span class="chart-swatch swatch-cadence"></span>
+                <h2 class="chart-title">踏频</h2>
+              </div>
+              <div id="chart-meta-cadence" class="chart-meta tabular"></div>
+            </div>
+            <canvas id="chart-canvas-cadence" class="chart-canvas"></canvas>
+          </article>
+
+          <article class="card chart-card">
+            <div class="chart-card-head">
+              <div class="chart-card-title-wrap">
+                <span class="chart-swatch swatch-elev"></span>
+                <h2 class="chart-title">海拔</h2>
+              </div>
+              <div id="chart-meta-elev" class="chart-meta tabular"></div>
+            </div>
+            <canvas id="chart-canvas-elev" class="chart-canvas"></canvas>
+          </article>
+        </section>
+
+        <!-- AI 骑行分析简报 -->
+        <section class="card ai-card" aria-label="骑行分析">
+          <div class="card-head">
+            <div class="card-head-title-group">
+              <h2 class="card-title">骑行分析</h2>
+              <span id="ai-model-caption" class="muted-count"></span>
+            </div>
+            <button id="btn-ai-regenerate" type="button" class="btn btn-secondary btn-sm">
+              重新生成
+            </button>
+          </div>
+          <div id="ai-report-body" class="ai-report-body"></div>
+        </section>
+      </div>
+
+      <!-- 视图 3：系统运维、热备份与审计日志（全宽表格防挤压） -->
+      <div id="view-system" class="page-stack" hidden>
+        <section class="card ops-header-card">
+          <div class="card-head">
+            <div>
+              <h1 class="page-title">系统运维与审计</h1>
+              <p id="ops-server-meta" class="meta-caption tabular">加载中</p>
+            </div>
+            <button id="btn-refresh-ops" type="button" class="btn btn-secondary btn-sm">
+              刷新状态
+            </button>
+          </div>
+        </section>
+
+        <div id="ops-body" class="page-stack"></div>
+      </div>
+    </main>
   </div>
 
-  <!-- 模态框 1：用户设置与高危操作 -->
-  <dialog id="dialog-user-settings" class="modal-dialog" closedby="any" aria-labelledby="dlg-user-title">
+  <!-- 模态框 1：编辑骑行者档案（全字段双向同步） -->
+  <dialog id="dialog-user-profile" class="modal-dialog modal-md" closedby="any" aria-labelledby="dlg-profile-title">
     <div class="modal-head">
       <div>
-        <h1 id="dlg-user-title" class="modal-title">用户设置</h1>
-        <p id="dlg-user-id-sub" class="modal-subtitle mono"></p>
+        <h1 id="dlg-profile-title" class="modal-title">编辑骑行者档案</h1>
+        <p id="dlg-profile-sub" class="modal-subtitle mono"></p>
       </div>
-      <button type="button" class="btn btn-ghost btn-xs modal-close-btn" data-close-dialog aria-label="关闭弹窗">关闭</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog aria-label="关闭弹窗">关闭</button>
     </div>
-    <form id="form-user-settings" class="modal-body">
-      <div class="form-grid-2">
-        <div class="field-group">
-          <label class="field-label" for="user-alias-input">管理员备注名称</label>
-          <input id="user-alias-input" type="text" class="input-control" maxlength="40" placeholder="例如：我自己 / 骑友A" autofocus>
+
+    <form id="form-user-profile" class="modal-body" novalidate>
+      <div class="form-section">
+        <h2 class="form-section-title">车辆与重量</h2>
+        <div class="form-grid-3">
+          <div class="field-group">
+            <label class="field-label" for="profile-bike-select">默认车型</label>
+            <select id="profile-bike-select" class="input-control" autofocus>
+              <option value="">未指定</option>
+              <option value="road">公路车</option>
+              <option value="gravel">砾石车</option>
+              <option value="mountain">山地车</option>
+              <option value="commuter">通勤车</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="profile-rider-weight">骑行者体重 (kg)</label>
+            <input
+              id="profile-rider-weight"
+              type="number"
+              step="0.1"
+              min="30"
+              max="200"
+              class="input-control tabular"
+              placeholder="30–200"
+            >
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="profile-bike-weight">整车重量 (kg)</label>
+            <input
+              id="profile-bike-weight"
+              type="number"
+              step="0.1"
+              min="3"
+              max="50"
+              class="input-control tabular"
+              placeholder="3–50"
+            >
+          </div>
         </div>
-        <div class="field-group">
-          <label class="field-label" for="user-color-input">用户标签色</label>
-          <div class="color-picker-row">
-            <input id="user-color-input" type="color" class="color-input" value="#FC4C02">
-            <div id="user-color-swatches" class="color-swatches"></div>
+        <p id="profile-total-weight-preview" class="field-hint tabular"></p>
+      </div>
+
+      <div class="hairline-sep" role="separator"></div>
+
+      <div class="form-section">
+        <h2 class="form-section-title">心率基线与校准态</h2>
+        <div class="form-grid-2">
+          <div class="field-group">
+            <label class="field-label" for="profile-maxhr-input">最大心率 (100–230 bpm)</label>
+            <input
+              id="profile-maxhr-input"
+              type="number"
+              step="1"
+              min="100"
+              max="230"
+              class="input-control tabular"
+              required
+            >
+            <label class="checkbox-label" for="profile-maxhr-locked">
+              <input id="profile-maxhr-locked" type="checkbox">
+              <span>手动锁定（取消勾选恢复自动校准）</span>
+            </label>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="profile-resthr-input">静息心率 (38–85 bpm)</label>
+            <input
+              id="profile-resthr-input"
+              type="number"
+              step="1"
+              min="38"
+              max="85"
+              class="input-control tabular"
+              required
+            >
+            <label class="checkbox-label" for="profile-resthr-locked">
+              <input id="profile-resthr-locked" type="checkbox">
+              <span>手动锁定（取消勾选恢复自动校准）</span>
+            </label>
+          </div>
+        </div>
+        <p class="field-hint">保存后将推进云端档案时间戳，手机端下次同步自动拉回最新设置。</p>
+      </div>
+
+      <div class="hairline-sep" role="separator"></div>
+
+      <div class="form-section">
+        <h2 class="form-section-title">后台显示备注</h2>
+        <div class="form-grid-2">
+          <div class="field-group">
+            <label class="field-label" for="user-alias-input">备注名称</label>
+            <input id="user-alias-input" type="text" class="input-control" maxlength="40" placeholder="例如：主力设备">
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="user-color-input">标识色点</label>
+            <div class="color-picker-row">
+              <input id="user-color-input" type="color" class="color-input" value="#FC4C02">
+              <div id="user-color-swatches" class="color-swatches"></div>
+            </div>
           </div>
         </div>
       </div>
 
-      <div class="form-grid-3">
-        <div class="field-group">
-          <label class="field-label" for="user-maxhr-input">最大心率 (bpm)</label>
-          <input id="user-maxhr-input" type="number" min="100" max="230" class="input-control">
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="user-resthr-input">静息心率 (bpm)</label>
-          <input id="user-resthr-input" type="number" min="30" max="120" class="input-control">
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="user-bike-select">默认车型</label>
-          <select id="user-bike-select" class="input-control">
-            <option value="">未指定</option>
-            <option value="road">公路车</option>
-            <option value="gravel">砾石车</option>
-            <option value="mountain">山地车</option>
-            <option value="commuter">通勤车</option>
-          </select>
-        </div>
-      </div>
+      <p id="profile-form-error" class="inline-error" role="alert" hidden></p>
 
       <div class="modal-footer-inline">
         <button type="button" class="btn btn-secondary btn-sm" data-close-dialog>取消</button>
-        <button id="btn-save-user" type="submit" class="btn btn-primary btn-sm">保存设置</button>
-      </div>
-
-      <hr class="modal-divider">
-
-      <div class="danger-zone">
-        <h2 class="danger-zone-title">高危运维操作</h2>
-        <div class="danger-row">
-          <div>
-            <p class="danger-item-title">清空 Apple 健康删除墓碑</p>
-            <p id="danger-hk-desc" class="danger-item-desc">当前共 0 条已忽略记录，清空后客户端可重新导入</p>
-          </div>
-          <button id="btn-clear-hk" type="button" class="btn btn-secondary btn-sm">清空墓碑</button>
-        </div>
-
-        <div class="danger-row">
-          <div>
-            <p class="danger-item-title">清空该用户全部云端数据</p>
-            <p class="danger-item-desc">永久删除该用户的数据库、轨迹文件、AI 缓存与备份，不可撤销</p>
-          </div>
-          <button id="btn-arm-delete-user" type="button" class="btn btn-danger-ghost btn-sm">准备清空</button>
-        </div>
-
-        <div id="delete-user-confirm-box" class="danger-confirm-box" hidden>
-          <p class="danger-confirm-text">请输入下方用户 ID 以二次确认永久清空：</p>
-          <div class="danger-confirm-controls">
-            <input id="delete-user-confirm-input" type="text" class="input-control input-sm mono" placeholder="">
-            <button id="btn-confirm-delete-user" type="button" class="btn btn-danger btn-sm" disabled>确认永久删除</button>
-          </div>
-        </div>
+        <button id="btn-save-profile" type="submit" class="btn btn-primary btn-sm">保存档案</button>
       </div>
     </form>
   </dialog>
 
-  <!-- 模态框 2：跨用户复制骑行 -->
+  <!-- 模态框 2：账号高危运维（健康墓碑 / 永久清空） -->
+  <dialog id="dialog-user-ops" class="modal-dialog modal-sm" closedby="any" aria-labelledby="dlg-user-ops-title">
+    <div class="modal-head">
+      <div>
+        <h1 id="dlg-user-ops-title" class="modal-title">账号运维</h1>
+        <p id="dlg-user-ops-sub" class="modal-subtitle mono"></p>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog aria-label="关闭弹窗">关闭</button>
+    </div>
+
+    <div class="modal-body">
+      <div class="danger-row">
+        <div class="danger-row-text">
+          <p class="danger-item-title">清空 Apple 健康删除墓碑</p>
+          <p id="danger-hk-desc" class="danger-item-desc">当前共 0 条已忽略记录，清空后手机端可重新导入</p>
+        </div>
+        <button id="btn-clear-hk" type="button" class="btn btn-secondary btn-sm" autofocus>清空墓碑</button>
+      </div>
+
+      <div class="hairline-sep" role="separator"></div>
+
+      <div class="danger-row">
+        <div class="danger-row-text">
+          <p class="danger-item-title">清空该用户全部云端数据</p>
+          <p class="danger-item-desc">永久删除数据库、轨迹文件、AI 缓存与热备，不可撤销</p>
+        </div>
+        <button id="btn-arm-delete-user" type="button" class="btn btn-danger-ghost btn-sm">准备清空</button>
+      </div>
+
+      <div id="delete-user-confirm-box" class="danger-confirm-box" hidden>
+        <p class="danger-confirm-text">请输入完整用户 ID 以确认永久删除：</p>
+        <div class="danger-confirm-controls">
+          <input id="delete-user-confirm-input" type="text" class="input-control mono" placeholder="">
+          <button id="btn-confirm-delete-user" type="button" class="btn btn-danger btn-sm" disabled>确认删除</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 模态框 3：跨用户复制骑行 -->
   <dialog id="dialog-copy-ride" class="modal-dialog modal-sm" closedby="any" aria-labelledby="dlg-copy-title">
     <div class="modal-head">
       <div>
         <h1 id="dlg-copy-title" class="modal-title">复制给其他用户</h1>
         <p id="dlg-copy-sub" class="modal-subtitle"></p>
       </div>
-      <button type="button" class="btn btn-ghost btn-xs modal-close-btn" data-close-dialog>关闭</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog aria-label="关闭弹窗">关闭</button>
     </div>
     <form id="form-copy-ride" class="modal-body">
       <div class="field-group">
@@ -448,13 +612,13 @@
       </div>
       <div class="field-group">
         <label class="field-label" for="copy-custom-title">目标骑行标题（可选）</label>
-        <input id="copy-custom-title" type="text" class="input-control" placeholder="留空沿用原骑行标题">
+        <input id="copy-custom-title" type="text" class="input-control" placeholder="留空沿用原标题">
       </div>
       <label class="checkbox-label" for="copy-clear-hr">
         <input id="copy-clear-hr" type="checkbox" checked>
-        <span>清除原心率数据并按机械功重算活跃千卡（推荐）</span>
+        <span>清除原心率并按机械功重算活跃千卡</span>
       </label>
-      <p class="field-hint">源用户原记录与轨迹保持零修改；目标副本不会绑定 HealthKit UUID。</p>
+      <p class="field-hint">源用户记录保持不变；副本不绑定 HealthKit UUID。</p>
       <div class="modal-footer-inline">
         <button type="button" class="btn btn-secondary btn-sm" data-close-dialog>取消</button>
         <button id="btn-submit-copy" type="submit" class="btn btn-primary btn-sm">立即复制</button>
@@ -462,14 +626,14 @@
     </form>
   </dialog>
 
-  <!-- 模态框 3：编辑骑行记录 -->
+  <!-- 模态框 4：编辑骑行记录 -->
   <dialog id="dialog-edit-ride" class="modal-dialog modal-lg" closedby="any" aria-labelledby="dlg-edit-title">
     <div class="modal-head">
       <div>
         <h1 id="dlg-edit-title" class="modal-title">编辑骑行记录</h1>
         <p id="dlg-edit-sub" class="modal-subtitle mono"></p>
       </div>
-      <button type="button" class="btn btn-ghost btn-xs modal-close-btn" data-close-dialog>关闭</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog aria-label="关闭弹窗">关闭</button>
     </div>
     <form id="form-edit-ride" class="modal-body">
       <div class="form-grid-2">
@@ -485,87 +649,87 @@
 
       <div class="form-grid-2">
         <div class="field-group">
-          <label class="field-label" for="edit-start-date">开始时间（本地时间）</label>
-          <input id="edit-start-date" type="datetime-local" step="1" class="input-control">
+          <label class="field-label" for="edit-start-date">开始时间（本地）</label>
+          <input id="edit-start-date" type="datetime-local" step="1" class="input-control tabular">
         </div>
         <div class="field-group">
-          <label class="field-label" for="edit-end-date">结束时间（本地时间）</label>
-          <input id="edit-end-date" type="datetime-local" step="1" class="input-control">
+          <label class="field-label" for="edit-end-date">结束时间（本地）</label>
+          <input id="edit-end-date" type="datetime-local" step="1" class="input-control tabular">
         </div>
       </div>
 
       <div class="form-grid-3">
         <div class="field-group">
           <label class="field-label" for="edit-distance-km">总里程 (km)</label>
-          <input id="edit-distance-km" type="number" step="0.01" min="0" class="input-control">
+          <input id="edit-distance-km" type="number" step="0.01" min="0" class="input-control tabular">
         </div>
         <div class="field-group">
           <label class="field-label" for="edit-moving-sec">移动时长 (秒)</label>
-          <input id="edit-moving-sec" type="number" step="1" min="0" class="input-control">
+          <input id="edit-moving-sec" type="number" step="1" min="0" class="input-control tabular">
         </div>
         <div class="field-group">
           <label class="field-label" for="edit-elapsed-sec">总耗时 (秒)</label>
-          <input id="edit-elapsed-sec" type="number" step="1" min="0" class="input-control">
+          <input id="edit-elapsed-sec" type="number" step="1" min="0" class="input-control tabular">
         </div>
       </div>
 
       <div class="form-grid-3">
         <div class="field-group">
           <label class="field-label" for="edit-avg-speed">均速 (km/h)</label>
-          <input id="edit-avg-speed" type="number" step="0.1" min="0" class="input-control">
+          <input id="edit-avg-speed" type="number" step="0.1" min="0" class="input-control tabular">
         </div>
         <div class="field-group">
           <label class="field-label" for="edit-max-speed">极速 (km/h)</label>
-          <input id="edit-max-speed" type="number" step="0.1" min="0" class="input-control">
+          <input id="edit-max-speed" type="number" step="0.1" min="0" class="input-control tabular">
         </div>
         <div class="field-group">
           <label class="field-label" for="edit-calories">活跃千卡 (kcal)</label>
-          <input id="edit-calories" type="number" step="1" min="0" class="input-control">
+          <input id="edit-calories" type="number" step="1" min="0" class="input-control tabular">
         </div>
       </div>
 
       <div class="form-grid-3">
         <div class="field-group">
           <label class="field-label" for="edit-elev-gain">累计爬升 (m)</label>
-          <input id="edit-elev-gain" type="number" step="0.1" min="0" class="input-control">
+          <input id="edit-elev-gain" type="number" step="0.1" min="0" class="input-control tabular">
         </div>
         <div class="field-group">
           <label class="field-label" for="edit-elev-loss">累计下降 (m)</label>
-          <input id="edit-elev-loss" type="number" step="0.1" min="0" class="input-control">
+          <input id="edit-elev-loss" type="number" step="0.1" min="0" class="input-control tabular">
         </div>
         <div class="field-group">
-          <label class="field-label" for="edit-avg-hr">平均心率 (bpm，可空)</label>
-          <input id="edit-avg-hr" type="number" min="30" max="240" class="input-control" placeholder="无">
+          <label class="field-label" for="edit-avg-hr">平均心率 (bpm)</label>
+          <input id="edit-avg-hr" type="number" min="30" max="240" class="input-control tabular" placeholder="无">
         </div>
       </div>
 
       <div class="form-grid-3">
         <div class="field-group">
-          <label class="field-label" for="edit-max-hr">最大心率 (bpm，可空)</label>
-          <input id="edit-max-hr" type="number" min="30" max="240" class="input-control" placeholder="无">
+          <label class="field-label" for="edit-max-hr">最大心率 (bpm)</label>
+          <input id="edit-max-hr" type="number" min="30" max="240" class="input-control tabular" placeholder="无">
         </div>
         <div class="field-group">
-          <label class="field-label" for="edit-avg-power">平均功率 (W，可空)</label>
-          <input id="edit-avg-power" type="number" step="1" min="0" class="input-control" placeholder="无">
+          <label class="field-label" for="edit-avg-power">平均功率 (W)</label>
+          <input id="edit-avg-power" type="number" step="1" min="0" class="input-control tabular" placeholder="无">
         </div>
         <div class="field-group">
-          <label class="field-label" for="edit-np-power">标准化功率 NP (W，可空)</label>
-          <input id="edit-np-power" type="number" step="1" min="0" class="input-control" placeholder="无">
+          <label class="field-label" for="edit-np-power">标准化功率 NP (W)</label>
+          <input id="edit-np-power" type="number" step="1" min="0" class="input-control tabular" placeholder="无">
         </div>
       </div>
 
       <div class="form-grid-2">
         <div class="field-group">
-          <label class="field-label" for="edit-avg-cadence">平均踏频 (RPM，可空)</label>
-          <input id="edit-avg-cadence" type="number" step="1" min="1" max="250" class="input-control" placeholder="无">
+          <label class="field-label" for="edit-avg-cadence">平均踏频 (RPM)</label>
+          <input id="edit-avg-cadence" type="number" step="1" min="1" max="250" class="input-control tabular" placeholder="无">
         </div>
         <div class="field-group">
-          <label class="field-label" for="edit-max-cadence">峰值踏频 (RPM，可空)</label>
-          <input id="edit-max-cadence" type="number" step="1" min="1" max="250" class="input-control" placeholder="无">
+          <label class="field-label" for="edit-max-cadence">峰值踏频 (RPM)</label>
+          <input id="edit-max-cadence" type="number" step="1" min="1" max="250" class="input-control tabular" placeholder="无">
         </div>
       </div>
 
-      <p class="field-hint">修改核心指标将自动刷新同步时间戳，并清空旧 AI 报告等待重新生成。</p>
+      <p class="field-hint">仅修改标题或地点将保留现有 AI 分析缓存；修改运动指标将自动失效旧缓存。</p>
       <div class="modal-footer-inline">
         <button type="button" class="btn btn-secondary btn-sm" data-close-dialog>取消</button>
         <button id="btn-submit-edit" type="submit" class="btn btn-primary btn-sm">保存修改</button>
@@ -573,11 +737,11 @@
     </form>
   </dialog>
 
-  <!-- 模态框 4：删除骑行确认 -->
+  <!-- 模态框 5：删除骑行确认 -->
   <dialog id="dialog-delete-ride" class="modal-dialog modal-sm" closedby="any" aria-labelledby="dlg-delete-title">
     <div class="modal-head">
       <h1 id="dlg-delete-title" class="modal-title">删除骑行记录</h1>
-      <button type="button" class="btn btn-ghost btn-xs modal-close-btn" data-close-dialog>关闭</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog aria-label="关闭弹窗">关闭</button>
     </div>
     <div class="modal-body">
       <p id="delete-ride-desc" class="confirm-text"></p>
@@ -590,21 +754,6 @@
         <button id="btn-confirm-delete-ride" type="button" class="btn btn-danger btn-sm">确认删除</button>
       </div>
     </div>
-  </dialog>
-
-  <!-- 模态框 5：系统运维与热备份 -->
-  <dialog id="dialog-system-ops" class="modal-dialog modal-xl" closedby="any" aria-labelledby="dlg-ops-title">
-    <div class="modal-head">
-      <div>
-        <h1 id="dlg-ops-title" class="modal-title">系统运维与热备份</h1>
-        <p id="ops-server-meta" class="modal-subtitle">加载中</p>
-      </div>
-      <div class="modal-head-actions">
-        <button id="btn-refresh-ops" type="button" class="btn btn-secondary btn-xs">刷新状态</button>
-        <button type="button" class="btn btn-ghost btn-xs modal-close-btn" data-close-dialog>关闭</button>
-      </div>
-    </div>
-    <div id="ops-body" class="modal-body ops-body"></div>
   </dialog>
 
   <!-- 轻提示容器 -->

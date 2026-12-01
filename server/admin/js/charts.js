@@ -1,28 +1,22 @@
 /**
- * VeloPro Web Admin — 4 张精简实心面积图（心率红 / 速度蓝 / 功率紫 / 海拔灰）
- * 纯原生 HTML5 Canvas 绘制，支持鼠标与手指悬停四图联动 + 同步地图高亮游标。
+ * VeloPro Web Admin — 多维遥测图表（速度 / 心率 / 功率 / 条件踏频 / 海拔）
+ * 纯原生 HTML5 Canvas 绘制，与 iOS VeloPalette 同源克制色板，
+ * 支持多图同步游标、干净悬浮读数气泡与高 DPI 锐利曲线。
  */
 
 const CHART_CONFIGS = [
-  {
-    key: "hr",
-    canvasId: "chart-canvas-hr",
-    metaId: "chart-meta-hr",
-    unit: "bpm",
-    digits: 0,
-    fillLight: "#CE3C3C",
-    fillDark: "#D64949",
-    extract: (pt) => (pt.heartRate !== null && pt.heartRate !== undefined && pt.heartRate > 0 ? Number(pt.heartRate) : null),
-    minFloor: 50,
-  },
   {
     key: "speed",
     canvasId: "chart-canvas-speed",
     metaId: "chart-meta-speed",
     unit: "km/h",
     digits: 1,
-    fillLight: "#2D73C7",
-    fillDark: "#3E86DC",
+    strokeLight: "#2D73C7",
+    strokeDark: "#5396E6",
+    fillTopLight: "rgba(45, 115, 199, 0.18)",
+    fillBotLight: "rgba(45, 115, 199, 0.01)",
+    fillTopDark: "rgba(83, 150, 230, 0.22)",
+    fillBotDark: "rgba(83, 150, 230, 0.02)",
     extract: (pt) => {
       const v = Number(pt.speed);
       return Number.isFinite(v) && v >= 0 ? v * 3.6 : null;
@@ -30,13 +24,35 @@ const CHART_CONFIGS = [
     minFloor: 0,
   },
   {
+    key: "hr",
+    canvasId: "chart-canvas-hr",
+    metaId: "chart-meta-hr",
+    unit: "bpm",
+    digits: 0,
+    strokeLight: "#C83737",
+    strokeDark: "#E05A5A",
+    fillTopLight: "rgba(200, 55, 55, 0.16)",
+    fillBotLight: "rgba(200, 55, 55, 0.01)",
+    fillTopDark: "rgba(224, 90, 90, 0.22)",
+    fillBotDark: "rgba(224, 90, 90, 0.02)",
+    extract: (pt) =>
+      pt.heartRate !== null && pt.heartRate !== undefined && Number(pt.heartRate) > 0
+        ? Number(pt.heartRate)
+        : null,
+    minFloor: 50,
+  },
+  {
     key: "power",
     canvasId: "chart-canvas-power",
     metaId: "chart-meta-power",
     unit: "W",
     digits: 0,
-    fillLight: "#7A46D4",
-    fillDark: "#8F5CE8",
+    strokeLight: "#6F52B8",
+    strokeDark: "#957CE0",
+    fillTopLight: "rgba(111, 82, 184, 0.16)",
+    fillBotLight: "rgba(111, 82, 184, 0.01)",
+    fillTopDark: "rgba(149, 124, 224, 0.22)",
+    fillBotDark: "rgba(149, 124, 224, 0.02)",
     extract: (pt) => {
       if (pt.cadence !== null && pt.cadence !== undefined && Number(pt.cadence) === 0) {
         return 0;
@@ -53,8 +69,12 @@ const CHART_CONFIGS = [
     metaId: "chart-meta-cadence",
     unit: "RPM",
     digits: 0,
-    fillLight: "#1D9A8C",
-    fillDark: "#2BB3A4",
+    strokeLight: "#1F8A70",
+    strokeDark: "#38B294",
+    fillTopLight: "rgba(31, 138, 112, 0.16)",
+    fillBotLight: "rgba(31, 138, 112, 0.01)",
+    fillTopDark: "rgba(56, 178, 148, 0.22)",
+    fillBotDark: "rgba(56, 178, 148, 0.02)",
     optional: true,
     extract: (pt) => {
       if (pt.cadence === null || pt.cadence === undefined) return null;
@@ -69,8 +89,12 @@ const CHART_CONFIGS = [
     metaId: "chart-meta-elev",
     unit: "m",
     digits: 0,
-    fillLight: "#B6B6B3",
-    fillDark: "#7E7E7B",
+    strokeLight: "#7C7A74",
+    strokeDark: "#94949B",
+    fillTopLight: "rgba(124, 122, 116, 0.22)",
+    fillBotLight: "rgba(124, 122, 116, 0.03)",
+    fillTopDark: "rgba(148, 148, 155, 0.24)",
+    fillBotDark: "rgba(148, 148, 155, 0.03)",
     extract: (pt) => {
       const v = Number(pt.altitude);
       return Number.isFinite(v) ? v : null;
@@ -78,6 +102,11 @@ const CHART_CONFIGS = [
     minFloor: null,
   },
 ];
+
+const PAD_LEFT = 46;
+const PAD_RIGHT = 14;
+const PAD_TOP = 16;
+const PAD_BOTTOM = 24;
 
 export class TelemetryChartsPanel {
   constructor(options = {}) {
@@ -94,6 +123,7 @@ export class TelemetryChartsPanel {
       minVal: 0,
       maxVal: 1,
       avgVal: 0,
+      peakVal: 0,
     }));
 
     this._bindEvents();
@@ -118,16 +148,13 @@ export class TelemetryChartsPanel {
   }
 
   _bindEvents() {
-    const padLeft = 36;
-    const padRight = 10;
-
     for (const ch of this.charts) {
       if (!ch.canvas) continue;
       const handlePointer = (clientX) => {
         if (!this.points.length) return;
         const rect = ch.canvas.getBoundingClientRect();
-        const plotW = Math.max(1, rect.width - padLeft - padRight);
-        const rel = Math.max(0, Math.min(1, (clientX - rect.left - padLeft) / plotW));
+        const plotW = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
+        const rel = Math.max(0, Math.min(1, (clientX - rect.left - PAD_LEFT) / plotW));
         const idx = Math.round(rel * (this.points.length - 1));
         this.setHoverIndex(idx, true);
       };
@@ -149,28 +176,32 @@ export class TelemetryChartsPanel {
       ch.hasData =
         valid.length >= 2 &&
         ((ch.cfg.key !== "power" && ch.cfg.key !== "cadence") || valid.some((v) => v > 0));
+
       if (ch.cardEl && ch.cfg.optional) {
         ch.cardEl.hidden = !ch.hasData;
       }
+
       if (ch.hasData) {
         const rawMin = Math.min(...valid);
         const rawMax = Math.max(...valid);
-        const avgPool =
-          ch.cfg.key === "cadence" ? valid.filter((v) => v > 0) : valid;
+        const avgPool = ch.cfg.key === "cadence" ? valid.filter((v) => v > 0) : valid;
         ch.avgVal = avgPool.length > 0
           ? avgPool.reduce((a, b) => a + b, 0) / avgPool.length
           : 0;
+        ch.peakVal = rawMax;
+
         if (ch.cfg.minFloor !== null) {
           ch.minVal = Math.min(ch.cfg.minFloor, rawMin);
         } else {
           const margin = Math.max(4, (rawMax - rawMin) * 0.14);
           ch.minVal = rawMin - margin;
         }
-        ch.maxVal = rawMax <= ch.minVal ? ch.minVal + 10 : rawMax + (rawMax - ch.minVal) * 0.08;
+        ch.maxVal = rawMax <= ch.minVal ? ch.minVal + 10 : rawMax + (rawMax - ch.minVal) * 0.10;
       } else {
         ch.minVal = 0;
         ch.maxVal = 1;
         ch.avgVal = 0;
+        ch.peakVal = 0;
       }
       this._updateMetaHeader(ch);
     }
@@ -198,22 +229,36 @@ export class TelemetryChartsPanel {
       return;
     }
     const { digits, unit } = ch.cfg;
-    if (this.hoverIndex !== null && ch.values[this.hoverIndex] !== null && ch.values[this.hoverIndex] !== undefined) {
+    if (
+      this.hoverIndex !== null &&
+      ch.values[this.hoverIndex] !== null &&
+      ch.values[this.hoverIndex] !== undefined
+    ) {
       const v = ch.values[this.hoverIndex];
       const pt = this.points[this.hoverIndex];
       const distKm = ((Number(pt?.distanceFromStart) || 0) / 1000).toFixed(2);
       ch.metaEl.textContent = `${v.toFixed(digits)} ${unit} · ${distKm} km`;
     } else {
-      const valid = ch.values.filter((v) => v !== null);
-      const peak = Math.max(...valid);
-      ch.metaEl.textContent = `均 ${ch.avgVal.toFixed(digits)} / 峰 ${peak.toFixed(digits)} ${unit}`;
+      ch.metaEl.textContent = `均 ${ch.avgVal.toFixed(digits)} / 峰 ${ch.peakVal.toFixed(digits)} ${unit}`;
     }
   }
 
   drawAll() {
     for (const ch of this.charts) {
+      if (ch.cardEl && ch.cardEl.hidden) continue;
       this._drawChart(ch);
     }
+  }
+
+  _drawRoundedRect(ctx, x, y, width, height, radius) {
+    const r = Math.min(radius, width / 2, height / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + width, y, x + width, y + height, r);
+    ctx.arcTo(x + width, y + height, x, y + height, r);
+    ctx.arcTo(x, y + height, x, y, r);
+    ctx.arcTo(x, y, x + width, y, r);
+    ctx.closePath();
   }
 
   _drawChart(ch) {
@@ -237,61 +282,59 @@ export class TelemetryChartsPanel {
     const w = rect.width;
     const h = rect.height;
     const dark = this._isDarkMode();
-    const padLeft = 36;
-    const padRight = 10;
-    const padTop = 8;
-    const padBottom = 20;
-    const plotW = Math.max(10, w - padLeft - padRight);
-    const plotH = Math.max(10, h - padTop - padBottom);
+    const plotW = Math.max(10, w - PAD_LEFT - PAD_RIGHT);
+    const plotH = Math.max(10, h - PAD_TOP - PAD_BOTTOM);
+    const baseY = PAD_TOP + plotH;
 
     if (!ch.hasData) {
-      ctx.fillStyle = dark ? "#6D6D75" : "#8F8D87";
-      ctx.font = "500 12px -apple-system, BlinkMacSystemFont, PingFang SC, sans-serif";
+      ctx.fillStyle = dark ? "#6D6D76" : "#8C8A82";
+      ctx.font = "500 12.5px -apple-system, BlinkMacSystemFont, PingFang SC, sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText("本次骑行未记录该项数据", w / 2, h / 2 + 3);
+      ctx.textBaseline = "middle";
+      ctx.fillText("本次骑行未记录该项数据", w / 2, h / 2);
       return;
     }
 
-    const gridColor = dark ? "rgba(255,255,255,0.09)" : "rgba(17,17,17,0.075)";
-    const labelColor = dark ? "#8C8C94" : "#807E78";
-    const fillColor = dark ? ch.cfg.fillDark : ch.cfg.fillLight;
+    const gridColor = dark ? "rgba(255, 255, 255, 0.075)" : "rgba(17, 17, 17, 0.065)";
+    const labelColor = dark ? "#8A8A94" : "#85837B";
+    const strokeColor = dark ? ch.cfg.strokeDark : ch.cfg.strokeLight;
 
-    // 水平参考线与 Y 轴刻度（3 档）
-    ctx.font = "500 10px -apple-system, BlinkMacSystemFont, sans-serif";
+    // 极淡水平参考线与 3 档 Y 轴刻度
+    ctx.font = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     for (let i = 0; i <= 2; i++) {
       const frac = i / 2;
-      const y = padTop + plotH * (1 - frac);
+      const y = Math.round(PAD_TOP + plotH * (1 - frac)) + 0.5;
       const val = ch.minVal + (ch.maxVal - ch.minVal) * frac;
 
       ctx.beginPath();
-      ctx.moveTo(padLeft, y);
-      ctx.lineTo(padLeft + plotW, y);
+      ctx.moveTo(PAD_LEFT, y);
+      ctx.lineTo(PAD_LEFT + plotW, y);
       ctx.strokeStyle = gridColor;
       ctx.lineWidth = 1;
       ctx.stroke();
 
       ctx.fillStyle = labelColor;
-      ctx.fillText(val.toFixed(0), padLeft - 5, y);
+      ctx.fillText(Math.round(val).toString(), PAD_LEFT - 8, y);
     }
 
-    // 实心面积图绘制
     const n = ch.values.length;
     const denom = Math.max(1, n - 1);
-    const baseY = padTop + plotH;
     const range = Math.max(1e-6, ch.maxVal - ch.minVal);
+    const xOf = (idx) => PAD_LEFT + (idx / denom) * plotW;
+    const yOf = (val) => PAD_TOP + plotH * (1 - Math.max(0, Math.min(1, (val - ch.minVal) / range)));
 
-    const xOf = (idx) => padLeft + (idx / denom) * plotW;
-    const yOf = (val) => padTop + plotH * (1 - Math.max(0, Math.min(1, (val - ch.minVal) / range)));
+    // 柔和低饱和填充 + 锐利主曲线
+    const fillGrad = ctx.createLinearGradient(0, PAD_TOP, 0, baseY);
+    fillGrad.addColorStop(0, dark ? ch.cfg.fillTopDark : ch.cfg.fillTopLight);
+    fillGrad.addColorStop(1, dark ? ch.cfg.fillBotDark : ch.cfg.fillBotLight);
 
-    ctx.save();
-    ctx.fillStyle = fillColor;
-    ctx.globalAlpha = ch.cfg.key === "elev" ? 0.55 : 0.88;
-
-    let runStart = null;
-    const flushRun = (startI, endI) => {
+    const drawRun = (startI, endI) => {
       if (startI === null || endI < startI) return;
+
+      // 柔淡面积填充
+      ctx.save();
       ctx.beginPath();
       ctx.moveTo(xOf(startI), baseY);
       for (let i = startI; i <= endI; i++) {
@@ -299,55 +342,101 @@ export class TelemetryChartsPanel {
       }
       ctx.lineTo(xOf(endI), baseY);
       ctx.closePath();
+      ctx.fillStyle = fillGrad;
       ctx.fill();
+      ctx.restore();
+
+      // 清晰克制曲线描边
+      ctx.save();
+      ctx.beginPath();
+      for (let i = startI; i <= endI; i++) {
+        const px = xOf(i);
+        const py = yOf(ch.values[i]);
+        if (i === startI) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 1.8;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.stroke();
+      ctx.restore();
     };
 
+    let runStart = null;
     for (let i = 0; i < n; i++) {
       if (ch.values[i] !== null) {
         if (runStart === null) runStart = i;
       } else if (runStart !== null) {
-        flushRun(runStart, i - 1);
+        drawRun(runStart, i - 1);
         runStart = null;
       }
     }
-    if (runStart !== null) flushRun(runStart, n - 1);
-    ctx.restore();
+    if (runStart !== null) drawRun(runStart, n - 1);
 
-    // 底部距离刻度
+    // 底部距离刻度（简洁不重叠）
     const totalDistKm = (Number(this.points[n - 1]?.distanceFromStart) || 0) / 1000;
     ctx.fillStyle = labelColor;
-    ctx.font = "500 10px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.font = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.textBaseline = "top";
     ctx.textAlign = "left";
-    ctx.fillText("0 km", padLeft, baseY + 5);
+    ctx.fillText("0 km", PAD_LEFT, baseY + 7);
     if (totalDistKm > 0.2) {
-      ctx.textAlign = "center";
-      ctx.fillText(`${(totalDistKm / 2).toFixed(1)} km`, padLeft + plotW / 2, baseY + 5);
+      if (plotW > 220) {
+        ctx.textAlign = "center";
+        ctx.fillText(`${(totalDistKm / 2).toFixed(1)} km`, PAD_LEFT + plotW / 2, baseY + 7);
+      }
       ctx.textAlign = "right";
-      ctx.fillText(`${totalDistKm.toFixed(1)} km`, padLeft + plotW, baseY + 5);
+      ctx.fillText(`${totalDistKm.toFixed(1)} km`, PAD_LEFT + plotW, baseY + 7);
     }
 
-    // 同步悬停标尺线与圆点
+    // 悬停同步标尺线、圆点与干净读数气泡
     if (this.hoverIndex !== null && this.hoverIndex >= 0 && this.hoverIndex < n) {
       const hx = xOf(this.hoverIndex);
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(hx, padTop);
-      ctx.lineTo(hx, baseY);
-      ctx.strokeStyle = dark ? "rgba(255,255,255,0.55)" : "rgba(17,17,17,0.45)";
+      ctx.moveTo(Math.round(hx) + 0.5, PAD_TOP);
+      ctx.lineTo(Math.round(hx) + 0.5, baseY);
+      ctx.strokeStyle = dark ? "rgba(255, 255, 255, 0.35)" : "rgba(17, 17, 17, 0.28)";
       ctx.lineWidth = 1;
       ctx.stroke();
 
       const hv = ch.values[this.hoverIndex];
-      if (hv !== null) {
+      if (hv !== null && hv !== undefined) {
         const hy = yOf(hv);
         ctx.beginPath();
         ctx.arc(hx, hy, 4, 0, Math.PI * 2);
-        ctx.fillStyle = "#FFFFFF";
+        ctx.fillStyle = dark ? "#16161A" : "#FFFFFF";
         ctx.fill();
         ctx.lineWidth = 2;
-        ctx.strokeStyle = fillColor;
+        ctx.strokeStyle = strokeColor;
         ctx.stroke();
+
+        // 干净纸面悬浮读数气泡
+        const distKm = ((Number(this.points[this.hoverIndex]?.distanceFromStart) || 0) / 1000).toFixed(2);
+        const bubbleText = `${hv.toFixed(ch.cfg.digits)} ${ch.cfg.unit} · ${distKm} km`;
+        ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+        const textW = ctx.measureText(bubbleText).width;
+        const boxW = textW + 16;
+        const boxH = 24;
+        let bx = hx - boxW / 2;
+        const minX = PAD_LEFT + 2;
+        const maxX = PAD_LEFT + plotW - boxW - 2;
+        if (bx < minX) bx = minX;
+        if (bx > maxX) bx = maxX;
+        const by = Math.max(2, PAD_TOP - 6);
+
+        this._drawRoundedRect(ctx, bx, by, boxW, boxH, 7);
+        ctx.fillStyle = dark ? "rgba(22, 22, 26, 0.96)" : "rgba(255, 255, 255, 0.96)";
+        ctx.fill();
+        ctx.strokeStyle = dark ? "rgba(255, 255, 255, 0.16)" : "rgba(17, 17, 17, 0.12)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.fillStyle = dark ? "#F5F5F7" : "#111111";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(bubbleText, bx + boxW / 2, by + boxH / 2 + 0.5);
       }
       ctx.restore();
     }

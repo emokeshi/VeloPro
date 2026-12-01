@@ -83,6 +83,10 @@ export const api = {
     return request("/api/admin/users");
   },
 
+  getUser(userId) {
+    return request(`/api/admin/users/${encodeURIComponent(userId)}`);
+  },
+
   patchUser(userId, payload) {
     return request(`/api/admin/users/${encodeURIComponent(userId)}`, {
       method: "PATCH",

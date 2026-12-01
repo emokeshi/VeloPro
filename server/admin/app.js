@@ -1,5 +1,5 @@
 /**
- * VeloPro Web Admin — 主控应用（纯原生 ES6+ 模块，零外部依赖）
+ * VeloPro Web Admin — 主控应用（纯原生 ES6+ 模块，零外部依赖，纯安全 DOM 构造）
  */
 
 import { api, setUnauthorizedHandler } from "./js/api.js";
@@ -8,24 +8,29 @@ import { RouteMapCanvas } from "./js/map-canvas.js";
 import {
   bikeTypeLabel,
   buildWeeklySparklineSvg,
+  cleanLocationName,
   clear,
   el,
+  formatDateRange,
   formatDateShort,
+  formatDateTimeCompact,
   formatDateTimeLocal,
   formatDistanceKm,
   formatDuration,
   formatNumber,
   formatSpeedKmh,
+  formatWeightKg,
   fromDatetimeLocalInputValue,
   showToast,
   toDatetimeLocalInputValue,
   userDisplayName,
 } from "./js/utils.js";
 
-const COLOR_PRESETS = ["#FC4C02", "#2D73C7", "#249E4D", "#7A46D4", "#D97A00", "#111111"];
+const COLOR_PRESETS = ["#FC4C02", "#2D73C7", "#1F8A70", "#6F52B8", "#C98324", "#111111"];
 
 const state = {
   authenticated: false,
+  activeView: "rides", // "rides" | "detail" | "system"
   users: [],
   selectedUserId: null,
   rides: [],
@@ -137,6 +142,37 @@ function setupDialogLightDismissFallback() {
   }
 }
 
+// MARK: - View Routing
+
+function setActiveView(viewName) {
+  state.activeView = viewName;
+  document.getElementById("view-rides").hidden = viewName !== "rides";
+  document.getElementById("view-detail").hidden = viewName !== "detail";
+  document.getElementById("view-system").hidden = viewName !== "system";
+
+  const ridesTab = document.getElementById("nav-tab-rides");
+  const systemTab = document.getElementById("nav-tab-system");
+  const isSystem = viewName === "system";
+  ridesTab.classList.toggle("is-active", !isSystem);
+  systemTab.classList.toggle("is-active", isSystem);
+  if (isSystem) {
+    ridesTab.removeAttribute("aria-current");
+    systemTab.setAttribute("aria-current", "page");
+  } else {
+    systemTab.removeAttribute("aria-current");
+    ridesTab.setAttribute("aria-current", "page");
+  }
+
+  window.scrollTo({ top: 0, behavior: "instant" });
+
+  if (viewName === "detail") {
+    requestAnimationFrame(() => {
+      if (mapCanvas) mapCanvas.fitToTrack();
+      if (chartsPanel) chartsPanel.drawAll();
+    });
+  }
+}
+
 // MARK: - Auth & Shell Views
 
 function showLoginView(message = "") {
@@ -167,6 +203,7 @@ function showAppView() {
   state.authenticated = true;
   document.getElementById("login-view").hidden = true;
   document.getElementById("app-view").hidden = false;
+  setActiveView("rides");
 }
 
 async function handleLoginSubmit(e) {
@@ -202,7 +239,7 @@ async function handleLoginSubmit(e) {
     errEl.hidden = false;
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = "登录管理后台";
+    submitBtn.textContent = "登录";
   }
 }
 
@@ -214,37 +251,45 @@ async function handleLogout() {
   showToast("已退出管理后台");
 }
 
-// MARK: - Users Sidebar
+// MARK: - Users Strip & Rider Profile Card
+
+function getSelectedUser() {
+  return state.users.find((u) => u.userId === state.selectedUserId) || null;
+}
 
 async function loadUsers(autoSelectFirst = false) {
-  const listEl = document.getElementById("users-list");
   const badgeEl = document.getElementById("users-count-badge");
   badgeEl.textContent = "加载中";
 
   try {
     const res = await api.listUsers();
     state.users = Array.isArray(res.users) ? res.users : [];
-    renderUsersList();
+    renderUsersStrip();
     updateTopbarSummary();
 
     if (state.users.length === 0) {
       state.selectedUserId = null;
       state.rides = [];
       state.rideDetail = null;
-      renderRidesList();
-      renderDetailEmpty();
+      document.getElementById("no-users-state").hidden = false;
+      document.getElementById("user-workspace").hidden = true;
       return;
     }
+
+    document.getElementById("no-users-state").hidden = true;
+    document.getElementById("user-workspace").hidden = false;
 
     const exists = state.users.some((u) => u.userId === state.selectedUserId);
     if (!exists && (autoSelectFirst || state.selectedUserId)) {
       await selectUser(state.users[0].userId);
     } else if (exists) {
-      renderUsersList();
+      renderUsersStrip();
+      renderRiderProfile(getSelectedUser());
     }
   } catch (err) {
-    clear(listEl);
-    listEl.appendChild(el("div", { className: "empty-state", text: err.message }));
+    const stripEl = document.getElementById("users-list");
+    clear(stripEl);
+    stripEl.appendChild(el("div", { className: "inline-error", text: err.message }));
   }
 }
 
@@ -258,163 +303,285 @@ function updateTopbarSummary() {
   summaryEl.textContent = `${totalUsers} 位用户 · ${totalRides} 条骑行 · ${totalKm.toFixed(1)} km · ${totalMb.toFixed(2)} MB`;
 }
 
-function renderUsersList() {
-  const listEl = document.getElementById("users-list");
+function renderUsersStrip() {
+  const stripEl = document.getElementById("users-list");
   const badgeEl = document.getElementById("users-count-badge");
-  clear(listEl);
-  badgeEl.textContent = `共 ${state.users.length} 位用户`;
-
-  if (state.users.length === 0) {
-    listEl.appendChild(
-      el(
-        "div",
-        { className: "empty-state" },
-        el("h3", { className: "empty-title", text: "暂无同步用户" }),
-        el("p", { className: "empty-desc", text: "等待客户端首次同步或导入 GPX 后自动出现" })
-      )
-    );
-    return;
-  }
+  clear(stripEl);
+  badgeEl.textContent = `共 ${state.users.length} 位`;
 
   for (const user of state.users) {
     const selected = user.userId === state.selectedUserId;
     const displayName = userDisplayName(user);
-    const hasAlias = Boolean(user.alias && user.alias.trim());
     const dotColor = user.tagColor || "#FC4C02";
+    const metaText = `${user.rideCount || 0} 次 · ${formatNumber(user.totalDistanceKm, 1, "0.0")} km · ${bikeTypeLabel(user.userProfile?.bikeType)}`;
 
-    const settingsBtn = el("button", {
-      type: "button",
-      className: "btn btn-ghost btn-xs",
-      text: "设置",
-      onClick: (e) => {
-        e.stopPropagation();
-        openUserSettingsDialog(user);
-      },
-    });
-
-    const card = el(
-      "div",
+    const tabBtn = el(
+      "button",
       {
-        className: `user-card${selected ? " is-selected" : ""}`,
+        type: "button",
+        role: "tab",
+        "aria-selected": selected ? "true" : "false",
+        className: `user-tab${selected ? " is-selected" : ""}`,
         onClick: () => selectUser(user.userId),
       },
       el(
         "div",
-        { className: "user-card-top" },
-        el(
-          "div",
-          { className: "user-identity" },
-          el("span", { className: "user-dot", style: { backgroundColor: dotColor } }),
-          el(
-            "div",
-            { className: "user-names" },
-            el("div", { className: "user-alias", text: displayName }),
-            el("div", {
-              className: "user-id-sub",
-              text: hasAlias ? user.userId : `${bikeTypeLabel(user.userProfile?.bikeType)}`,
-            })
-          )
-        ),
-        settingsBtn
+        { className: "user-tab-top" },
+        el("span", { className: "user-dot", style: { backgroundColor: dotColor } }),
+        el("span", { className: "user-tab-name", text: displayName })
       ),
-      el(
-        "div",
-        { className: "user-stats-row" },
-        el(
-          "div",
-          { className: "user-stat-cell" },
-          el("span", { className: "user-stat-val", text: String(user.rideCount || 0) }),
-          el("span", { className: "user-stat-lbl", text: "骑行次数" })
-        ),
-        el(
-          "div",
-          { className: "user-stat-cell" },
-          el(
-            "span",
-            { className: "user-stat-val" },
-            formatNumber(user.totalDistanceKm, 1, "0.0"),
-            el("span", { className: "user-stat-unit", text: "km" })
-          ),
-          el("span", { className: "user-stat-lbl", text: "总里程" })
-        ),
-        el(
-          "div",
-          { className: "user-stat-cell" },
-          el(
-            "span",
-            { className: "user-stat-val" },
-            formatNumber(user.totalElevationGainM, 0, "0"),
-            el("span", { className: "user-stat-unit", text: "m" })
-          ),
-          el("span", { className: "user-stat-lbl", text: "总爬升" })
-        )
-      ),
-      el(
-        "div",
-        { className: "user-spark-wrap" },
-        el(
-          "div",
-          { className: "user-spark-head" },
-          el("span", { text: "近 12 周里程" }),
-          el("span", {
-            className: "tabular",
-            text: `本周 ${(Number(user.weeklyKm?.[11]) || 0).toFixed(1)} km`,
-          })
-        ),
-        buildWeeklySparklineSvg(user.weeklyKm)
-      ),
-      el(
-        "div",
-        { className: "user-foot-meta" },
-        el("span", { text: `最近 ${formatDateShort(user.lastRideAt)}` }),
-        el("span", { text: `${formatNumber(user.diskUsageMb, 2, "0.00")} MB` })
-      )
+      el("div", { className: "user-tab-meta tabular", text: metaText })
     );
 
-    listEl.appendChild(card);
+    stripEl.appendChild(tabBtn);
   }
+}
+
+function renderRiderProfile(user) {
+  if (!user) return;
+  const profile = user.userProfile || {};
+  const displayName = userDisplayName(user);
+
+  document.getElementById("profile-user-dot").style.backgroundColor = user.tagColor || "#FC4C02";
+  document.getElementById("profile-user-name").textContent = displayName;
+  document.getElementById("profile-user-id").textContent = user.alias && user.alias.trim() ? user.userId : "";
+
+  const metaBits = [];
+  metaBits.push(
+    profile.updatedAt
+      ? `档案同步 ${formatDateTimeLocal(profile.updatedAt)}`
+      : "档案尚未同步"
+  );
+  if (user.lastRideAt) {
+    metaBits.push(`最近骑行 ${formatDateTimeCompact(user.lastRideAt)}`);
+  }
+  metaBits.push(`占用 ${formatNumber(user.diskUsageMb, 2, "0.00")} MB`);
+  document.getElementById("profile-sync-meta").textContent = metaBits.join(" · ");
+
+  // 同步档案 5 项核心网格
+  const grid = document.getElementById("profile-fields-grid");
+  clear(grid);
+
+  // 1. 车型
+  const bikeText = bikeTypeLabel(profile.bikeType);
+  grid.appendChild(
+    buildLedgerItem({
+      label: "默认车型",
+      value: bikeText,
+      isTextValue: true,
+      sub: profile.bikeType ? "已匹配物理滚阻与风阻参数" : "未设定默认车型",
+    })
+  );
+
+  // 2. 体重、车重与总重
+  const riderWt = formatWeightKg(profile.riderWeightKg);
+  const bikeWt = formatWeightKg(profile.bikeWeightKg);
+  const hasBothWeights = riderWt !== null && bikeWt !== null;
+  const totalWt = hasBothWeights
+    ? (Number(profile.riderWeightKg) + Number(profile.bikeWeightKg)).toFixed(1)
+    : null;
+
+  let weightMainVal = "--";
+  let weightUnit = "";
+  let weightSub = "等待手机端同步体重与车重";
+  if (hasBothWeights) {
+    weightMainVal = totalWt;
+    weightUnit = "kg";
+    weightSub = `体重 ${riderWt} kg · 车重 ${bikeWt} kg`;
+  } else if (riderWt !== null) {
+    weightMainVal = riderWt;
+    weightUnit = "kg";
+    weightSub = "体重已同步 · 车重未设";
+  } else if (bikeWt !== null) {
+    weightMainVal = bikeWt;
+    weightUnit = "kg";
+    weightSub = "车重已同步 · 体重未设";
+  }
+
+  grid.appendChild(
+    buildLedgerItem({
+      label: "人车总重",
+      value: weightMainVal,
+      unit: weightUnit,
+      sub: weightSub,
+    })
+  );
+
+  // 3. 最大心率 + 校准态
+  const maxLocked = Boolean(profile.maxHrLocked);
+  grid.appendChild(
+    buildLedgerItem({
+      label: "最大心率",
+      value: profile.maxHr ? String(profile.maxHr) : "--",
+      unit: profile.maxHr ? "bpm" : "",
+      statusText: maxLocked ? "手动锁定" : "自动校准",
+      statusLocked: maxLocked,
+      sub: maxLocked ? "不受自动推算覆盖" : "跟随健康档案与实测突破",
+    })
+  );
+
+  // 4. 静息心率 + 校准态
+  const restLocked = Boolean(profile.restHrLocked);
+  grid.appendChild(
+    buildLedgerItem({
+      label: "静息心率",
+      value: profile.restHr ? String(profile.restHr) : "--",
+      unit: profile.restHr ? "bpm" : "",
+      statusText: restLocked ? "手动锁定" : "自动校准",
+      statusLocked: restLocked,
+      sub: restLocked ? "不受健康基线覆盖" : "跟随近 30 天健康静息基线",
+    })
+  );
+
+  // 5. 踏频传感器只读摘要
+  const sensorName = profile.cadenceSensorName && profile.cadenceSensorName.trim()
+    ? profile.cadenceSensorName.trim()
+    : null;
+  const sensorBat =
+    profile.cadenceSensorBattery !== null && profile.cadenceSensorBattery !== undefined
+      ? Number(profile.cadenceSensorBattery)
+      : null;
+  const sensorBound = Boolean(sensorName || sensorBat !== null);
+
+  let sensorSub = "手机端配对后自动同步";
+  if (sensorBound) {
+    const subParts = [];
+    if (sensorBat !== null && Number.isFinite(sensorBat)) {
+      subParts.push(`电量 ${sensorBat}%`);
+    }
+    if (profile.cadenceSensorBatteryUpdatedAt) {
+      subParts.push(`更新 ${formatDateTimeCompact(profile.cadenceSensorBatteryUpdatedAt)}`);
+    }
+    sensorSub = subParts.length > 0 ? subParts.join(" · ") : "已绑定（待读取电量）";
+  }
+
+  grid.appendChild(
+    buildLedgerItem({
+      label: "踏频传感器",
+      value: sensorBound ? (sensorName || "BLE 踏频器") : "未绑定",
+      isTextValue: true,
+      sub: sensorSub,
+    })
+  );
+
+  // 累计统计行
+  const kpiGrid = document.getElementById("user-kpis-grid");
+  clear(kpiGrid);
+  kpiGrid.appendChild(buildInlineKpi("骑行次数", String(user.rideCount || 0), "次"));
+  kpiGrid.appendChild(buildInlineKpi("总里程", formatNumber(user.totalDistanceKm, 1, "0.0"), "km"));
+  kpiGrid.appendChild(buildInlineKpi("累计爬升", formatNumber(user.totalElevationGainM, 0, "0"), "m"));
+  kpiGrid.appendChild(buildInlineKpi("AI 简报", String(user.aiReportCount || 0), "份"));
+
+  // 近 12 周柱图
+  const thisWeekKm = Number(user.weeklyKm?.[11]) || 0;
+  document.getElementById("user-spark-week-val").textContent = `本周 ${thisWeekKm.toFixed(1)} km`;
+  const sparkHost = document.getElementById("user-spark-container");
+  clear(sparkHost);
+  sparkHost.appendChild(buildWeeklySparklineSvg(user.weeklyKm));
+}
+
+function buildLedgerItem({ label, value, unit = "", isTextValue = false, statusText = "", statusLocked = false, sub = "" }) {
+  return el(
+    "div",
+    { className: "ledger-item" },
+    el("span", { className: "metric-label", text: label }),
+    el(
+      "div",
+      { className: "ledger-value-row" },
+      el(
+        "span",
+        { className: isTextValue ? "ledger-value-text" : "ledger-value" },
+        value,
+        unit ? el("span", { className: "metric-unit", text: unit }) : null
+      ),
+      statusText
+        ? el("span", {
+            className: `status-note${statusLocked ? " is-locked" : ""}`,
+            text: statusText,
+          })
+        : null
+    ),
+    sub ? el("span", { className: "ledger-sub", text: sub }) : null
+  );
+}
+
+function buildInlineKpi(label, value, unit) {
+  return el(
+    "div",
+    { className: "kpi-inline-cell" },
+    el("span", { className: "metric-label", text: label }),
+    el(
+      "span",
+      { className: "kpi-inline-val" },
+      value,
+      unit ? el("span", { className: "metric-unit", text: unit }) : null
+    )
+  );
 }
 
 async function selectUser(userId) {
   state.selectedUserId = userId;
   state.selectedRideId = null;
   state.rideDetail = null;
-  exitMergeMode();
+  exitMergeMode(false);
   exitCropMode();
-  closeMobileDetail();
-  renderUsersList();
-  renderDetailEmpty();
-  await loadUserRides(true);
+  renderUsersStrip();
+  renderRiderProfile(getSelectedUser());
+  if (state.activeView === "detail") {
+    setActiveView("rides");
+  }
+  await loadUserRides();
 }
 
-// MARK: - User Settings Modal
+// MARK: - Edit Rider Profile Dialog (Full Bidirectional Sync)
 
-function openUserSettingsDialog(user) {
+function updateTotalWeightPreview() {
+  const previewEl = document.getElementById("profile-total-weight-preview");
+  const riderRaw = document.getElementById("profile-rider-weight").value.trim();
+  const bikeRaw = document.getElementById("profile-bike-weight").value.trim();
+  const riderVal = riderRaw === "" ? null : Number(riderRaw);
+  const bikeVal = bikeRaw === "" ? null : Number(bikeRaw);
+
+  if (riderVal !== null && bikeVal !== null && Number.isFinite(riderVal) && Number.isFinite(bikeVal)) {
+    previewEl.textContent = `当前人车总重：${(riderVal + bikeVal).toFixed(1)} kg（体重 ${riderVal.toFixed(1)} kg + 车重 ${bikeVal.toFixed(1)} kg）`;
+  } else {
+    previewEl.textContent = "填写体重与车重后，后端功率估算与 AI 分析将实时采用最新人车总重。";
+  }
+}
+
+function openEditProfileDialog() {
+  const user = getSelectedUser();
+  if (!user) return;
   state.editingUserId = user.userId;
-  const dlg = document.getElementById("dialog-user-settings");
 
-  document.getElementById("dlg-user-id-sub").textContent = user.userId;
+  const profile = user.userProfile || {};
+  document.getElementById("dlg-profile-sub").textContent = user.userId;
+  document.getElementById("profile-bike-select").value = profile.bikeType || "";
+  document.getElementById("profile-rider-weight").value =
+    profile.riderWeightKg !== null && profile.riderWeightKg !== undefined
+      ? Number(profile.riderWeightKg).toFixed(1)
+      : "";
+  document.getElementById("profile-bike-weight").value =
+    profile.bikeWeightKg !== null && profile.bikeWeightKg !== undefined
+      ? Number(profile.bikeWeightKg).toFixed(1)
+      : "";
+
+  document.getElementById("profile-maxhr-input").value = profile.maxHr ?? 190;
+  document.getElementById("profile-maxhr-locked").checked = Boolean(profile.maxHrLocked);
+  document.getElementById("profile-resthr-input").value = profile.restHr ?? 60;
+  document.getElementById("profile-resthr-locked").checked = Boolean(profile.restHrLocked);
+
   document.getElementById("user-alias-input").value = user.alias || "";
   const colorVal = user.tagColor || "#FC4C02";
   document.getElementById("user-color-input").value = colorVal;
   renderColorSwatches(colorVal);
 
-  document.getElementById("user-maxhr-input").value = user.userProfile?.maxHr ?? 190;
-  document.getElementById("user-resthr-input").value = user.userProfile?.restHr ?? 60;
-  document.getElementById("user-bike-select").value = user.userProfile?.bikeType || "";
+  const errEl = document.getElementById("profile-form-error");
+  errEl.hidden = true;
+  errEl.textContent = "";
 
-  document.getElementById("danger-hk-desc").textContent =
-    `当前共 ${user.ignoredHealthKitCount || 0} 条已忽略健康记录，清空后客户端可重新导入`;
-
-  const confirmBox = document.getElementById("delete-user-confirm-box");
-  const confirmInput = document.getElementById("delete-user-confirm-input");
-  const confirmBtn = document.getElementById("btn-confirm-delete-user");
-  confirmBox.hidden = true;
-  confirmInput.value = "";
-  confirmInput.placeholder = user.userId;
-  confirmBtn.disabled = true;
-
-  dlg.showModal();
+  updateTotalWeightPreview();
+  document.getElementById("dialog-user-profile").showModal();
 }
 
 function renderColorSwatches(activeHex) {
@@ -426,7 +593,7 @@ function renderColorSwatches(activeHex) {
       type: "button",
       className: `swatch-btn${hex.toUpperCase() === normalized ? " is-active" : ""}`,
       style: { backgroundColor: hex },
-      "aria-label": `选择颜色 ${hex}`,
+      "aria-label": `选择标识色 ${hex}`,
       onClick: () => {
         document.getElementById("user-color-input").value = hex;
         renderColorSwatches(hex);
@@ -436,34 +603,113 @@ function renderColorSwatches(activeHex) {
   }
 }
 
-async function handleSaveUserSettings(e) {
+async function handleSaveUserProfile(e) {
   e.preventDefault();
   const userId = state.editingUserId;
   if (!userId) return;
 
+  const errEl = document.getElementById("profile-form-error");
+  const showFormErr = (msg) => {
+    errEl.textContent = msg;
+    errEl.hidden = false;
+  };
+  errEl.hidden = true;
+
+  const maxHrRaw = document.getElementById("profile-maxhr-input").value.trim();
+  const restHrRaw = document.getElementById("profile-resthr-input").value.trim();
+  const maxHr = Number.parseInt(maxHrRaw, 10);
+  const restHr = Number.parseInt(restHrRaw, 10);
+
+  if (!Number.isInteger(maxHr) || maxHr < 100 || maxHr > 230) {
+    showFormErr("最大心率须为 100 至 230 之间的整数");
+    return;
+  }
+  if (!Number.isInteger(restHr) || restHr < 38 || restHr > 85) {
+    showFormErr("静息心率须为 38 至 85 之间的整数");
+    return;
+  }
+  if (restHr >= maxHr - 10) {
+    showFormErr("静息心率须至少低于最大心率 10 bpm");
+    return;
+  }
+
+  const riderRaw = document.getElementById("profile-rider-weight").value.trim();
+  const bikeRaw = document.getElementById("profile-bike-weight").value.trim();
+  let riderWeightKg = null;
+  let bikeWeightKg = null;
+
+  if (riderRaw !== "") {
+    riderWeightKg = Number(riderRaw);
+    if (!Number.isFinite(riderWeightKg) || riderWeightKg < 30 || riderWeightKg > 200) {
+      showFormErr("骑行者体重须在 30.0 至 200.0 kg 之间");
+      return;
+    }
+    riderWeightKg = Math.round(riderWeightKg * 10) / 10;
+  }
+
+  if (bikeRaw !== "") {
+    bikeWeightKg = Number(bikeRaw);
+    if (!Number.isFinite(bikeWeightKg) || bikeWeightKg < 3 || bikeWeightKg > 50) {
+      showFormErr("整车重量须在 3.0 至 50.0 kg 之间");
+      return;
+    }
+    bikeWeightKg = Math.round(bikeWeightKg * 10) / 10;
+  }
+
   const payload = {
+    bikeType: document.getElementById("profile-bike-select").value || null,
+    riderWeightKg,
+    bikeWeightKg,
+    maxHr,
+    maxHrLocked: document.getElementById("profile-maxhr-locked").checked,
+    restHr,
+    restHrLocked: document.getElementById("profile-resthr-locked").checked,
     alias: document.getElementById("user-alias-input").value.trim(),
     tagColor: document.getElementById("user-color-input").value.trim(),
-    bikeType: document.getElementById("user-bike-select").value || null,
   };
-  const maxHrRaw = document.getElementById("user-maxhr-input").value.trim();
-  const restHrRaw = document.getElementById("user-resthr-input").value.trim();
-  if (maxHrRaw !== "") payload.maxHr = Number.parseInt(maxHrRaw, 10);
-  if (restHrRaw !== "") payload.restHr = Number.parseInt(restHrRaw, 10);
 
-  const btn = document.getElementById("btn-save-user");
+  const btn = document.getElementById("btn-save-profile");
   btn.disabled = true;
+  btn.textContent = "保存中...";
   try {
-    await api.patchUser(userId, payload);
-    document.getElementById("dialog-user-settings").close();
-    showToast("用户设置已保存", "success");
-    await loadUsers(false);
+    const updatedUser = await api.patchUser(userId, payload);
+    const idx = state.users.findIndex((u) => u.userId === userId);
+    if (idx >= 0) {
+      state.users[idx] = updatedUser;
+    }
+    document.getElementById("dialog-user-profile").close();
+    renderUsersStrip();
+    renderRiderProfile(updatedUser);
     updateRidesHeaderTitle();
+    showToast("骑行者档案已保存，手机端下次同步自动更新", "success");
   } catch (err) {
-    showToast(err.message, "error");
+    showFormErr(err.message);
   } finally {
     btn.disabled = false;
+    btn.textContent = "保存档案";
   }
+}
+
+// MARK: - User Account Danger Ops Dialog
+
+function openUserOpsDialog() {
+  const user = getSelectedUser();
+  if (!user) return;
+  state.editingUserId = user.userId;
+
+  document.getElementById("dlg-user-ops-sub").textContent = user.userId;
+  document.getElementById("danger-hk-desc").textContent =
+    `当前共 ${user.ignoredHealthKitCount || 0} 条已忽略健康记录，清空后手机端可重新导入`;
+
+  const confirmBox = document.getElementById("delete-user-confirm-box");
+  const confirmInput = document.getElementById("delete-user-confirm-input");
+  const confirmBtn = document.getElementById("btn-confirm-delete-user");
+  confirmBox.hidden = true;
+  confirmInput.value = "";
+  confirmInput.placeholder = user.userId;
+  confirmBtn.disabled = true;
+
+  document.getElementById("dialog-user-ops").showModal();
 }
 
 async function handleClearUserTombstones() {
@@ -473,9 +719,12 @@ async function handleClearUserTombstones() {
   btn.disabled = true;
   try {
     const res = await api.clearIgnoredHealthKit(userId);
-    showToast(`已清空 ${res.clearedCount || 0} 条 Apple 健康删除墓碑`, "success");
-    document.getElementById("danger-hk-desc").textContent = "当前共 0 条已忽略健康记录，清空后客户端可重新导入";
-    await loadUsers(false);
+    showToast(`已清空 ${res.clearedCount || 0} 条健康删除墓碑`, "success");
+    document.getElementById("danger-hk-desc").textContent =
+      "当前共 0 条已忽略健康记录，清空后手机端可重新导入";
+    const refreshed = await api.getUser(userId);
+    const idx = state.users.findIndex((u) => u.userId === userId);
+    if (idx >= 0) state.users[idx] = refreshed;
   } catch (err) {
     showToast(err.message, "error");
   } finally {
@@ -493,7 +742,7 @@ async function handleConfirmDeleteUser() {
   btn.disabled = true;
   try {
     await api.deleteUser(userId);
-    document.getElementById("dialog-user-settings").close();
+    document.getElementById("dialog-user-ops").close();
     showToast(`已永久清空用户 ${userId} 的全部云端数据`, "success");
     if (state.selectedUserId === userId) {
       state.selectedUserId = null;
@@ -507,22 +756,34 @@ async function handleConfirmDeleteUser() {
   }
 }
 
-// MARK: - Rides List, Filters, GPX Import & Multi-Select Merge
+// MARK: - Rides Table, Filters, GPX Import & Multi-Select Merge
 
 function updateRidesHeaderTitle() {
-  const user = state.users.find((u) => u.userId === state.selectedUserId);
+  const user = getSelectedUser();
   const titleEl = document.getElementById("rides-panel-title");
-  titleEl.textContent = user ? `${userDisplayName(user)} · 骑行记录` : "骑行记录";
+  titleEl.textContent = user ? `${userDisplayName(user)} 的骑行记录` : "骑行记录";
 }
 
-async function loadUserRides(autoSelectFirst = false) {
+function updateResetFilterVisibility() {
+  const hasFilter = Boolean(
+    state.filters.q.trim() ||
+    state.filters.startDate ||
+    state.filters.endDate ||
+    state.filters.sortBy !== "startDate" ||
+    state.filters.sortOrder !== "desc"
+  );
+  document.getElementById("btn-reset-filters").hidden = !hasFilter;
+}
+
+async function loadUserRides() {
   updateRidesHeaderTitle();
-  const listEl = document.getElementById("rides-list");
+  updateResetFilterVisibility();
+  const hostEl = document.getElementById("rides-table-host");
   const badgeEl = document.getElementById("rides-count-badge");
 
   if (!state.selectedUserId) {
-    clear(listEl);
-    badgeEl.textContent = "请选择用户";
+    clear(hostEl);
+    badgeEl.textContent = "未选择用户";
     return;
   }
 
@@ -538,138 +799,156 @@ async function loadUserRides(autoSelectFirst = false) {
     });
     state.rides = Array.isArray(res.rides) ? res.rides : [];
     state.ridesTotal = res.total || state.rides.length;
-    badgeEl.textContent = `共 ${state.ridesTotal} 条记录`;
-    renderRidesList();
-
-    if (state.rides.length === 0) {
-      state.selectedRideId = null;
-      state.rideDetail = null;
-      renderDetailEmpty();
-      return;
-    }
-
-    const stillExists = state.rides.some((r) => r.id === state.selectedRideId);
-    if (stillExists) {
-      // Keep current selection highlighted
-    } else if (autoSelectFirst && window.innerWidth > 960) {
-      await selectRide(state.rides[0].id);
-    } else if (!stillExists) {
-      state.selectedRideId = null;
-      state.rideDetail = null;
-      renderDetailEmpty();
-    }
+    badgeEl.textContent = `共 ${state.ridesTotal} 条`;
+    renderRidesTable();
   } catch (err) {
-    clear(listEl);
-    listEl.appendChild(el("div", { className: "empty-state", text: err.message }));
+    clear(hostEl);
+    hostEl.appendChild(el("div", { className: "inline-error", text: err.message }));
   }
 }
 
-function renderRidesList() {
-  const listEl = document.getElementById("rides-list");
-  clear(listEl);
+function renderRidesTable() {
+  const hostEl = document.getElementById("rides-table-host");
+  clear(hostEl);
 
-  if (!state.selectedUserId) {
-    listEl.appendChild(
-      el("div", { className: "empty-state" }, el("p", { className: "empty-desc", text: "请先在左侧选择一位用户" }))
-    );
-    return;
-  }
+  if (!state.selectedUserId) return;
 
   if (state.rides.length === 0) {
-    listEl.appendChild(
+    hostEl.appendChild(
       el(
         "div",
         { className: "empty-state" },
-        el("h3", { className: "empty-title", text: "暂无匹配骑行" }),
-        el("p", { className: "empty-desc", text: "可调整筛选条件，或直接将 .gpx 文件拖入此区域导入" })
+        el("h3", { className: "empty-title", text: "暂无匹配骑行记录" }),
+        el("p", { className: "empty-desc", text: "可调整筛选条件，或直接将 .gpx 文件拖入此卡片导入。" })
       )
     );
     return;
   }
 
+  const headRow = el("tr");
+  if (state.mergeMode) {
+    headRow.appendChild(el("th", { className: "col-check", text: "选" }));
+  }
+  headRow.append(
+    el("th", { text: "骑行" }),
+    el("th", { className: "col-time", text: "时间" }),
+    el("th", { className: "col-num", text: "里程" }),
+    el("th", { className: "col-num", text: "均速" }),
+    el("th", { className: "col-num", text: "时长" }),
+    el("th", { className: "col-num", text: "爬升" }),
+    el("th", { className: "col-num", text: "均心率" }),
+    el("th", { className: "col-num", text: "均功" }),
+    el("th", { className: "col-num", text: "均踏频" }),
+    el("th", { className: "col-action", text: "操作" })
+  );
+
+  const tbody = el("tbody");
   for (const ride of state.rides) {
-    const isSelected = ride.id === state.selectedRideId;
     const isChecked = state.mergeSelectedIds.has(ride.id);
+    const cleanedLoc = cleanLocationName(ride.locationName);
 
-    const metaParts = [formatDateTimeLocal(ride.startDate)];
-    if (ride.locationName) metaParts.push(ride.locationName);
-    if (ride.averageCadence) metaParts.push(`均踏频 ${ride.averageCadence} RPM`);
-
-    const checkbox = state.mergeMode
-      ? el("input", {
-          type: "checkbox",
-          className: "ride-card-check",
-          checked: isChecked,
-          onClick: (e) => e.stopPropagation(),
-          onChange: () => toggleMergeSelection(ride.id),
-        })
-      : null;
-
-    const hrVal = ride.averageHeartRate ? `${ride.averageHeartRate}` : "--";
-    const pwrVal = ride.averagePower ? `${Math.round(ride.averagePower)}` : "--";
-
-    const card = el(
-      "article",
-      {
-        className: `ride-card${isSelected && !state.mergeMode ? " is-selected" : ""}`,
-        onClick: () => {
-          if (state.mergeMode) {
-            toggleMergeSelection(ride.id);
-          } else {
-            selectRide(ride.id, true);
-          }
-        },
+    const row = el("tr", {
+      className: `is-clickable${state.mergeMode && isChecked ? " is-checked" : ""}`,
+      onClick: () => {
+        if (state.mergeMode) {
+          toggleMergeSelection(ride.id);
+        } else {
+          selectRide(ride.id);
+        }
       },
-      checkbox,
+    });
+
+    if (state.mergeMode) {
+      row.appendChild(
+        el(
+          "td",
+          { className: "col-check" },
+          el("input", {
+            type: "checkbox",
+            checked: isChecked,
+            "aria-label": `选择 ${ride.title}`,
+            onClick: (e) => e.stopPropagation(),
+            onChange: () => toggleMergeSelection(ride.id),
+          })
+        )
+      );
+    }
+
+    const titleCell = el(
+      "td",
+      {},
       el(
         "div",
-        { className: "ride-card-body" },
+        { className: "ride-cell-main" },
         el(
           "div",
-          { className: "ride-card-head" },
-          el("div", { className: "ride-card-title", text: ride.title }),
-          ride.hasAiReport ? el("span", { className: "ai-pill", text: "AI 简报" }) : null
+          { className: "ride-cell-title-row" },
+          el("span", { className: "ride-cell-title", text: ride.title, title: ride.title }),
+          ride.hasAiReport ? el("span", { className: "inline-marker", text: "AI" }) : null
         ),
-        el("div", { className: "ride-card-sub", text: metaParts.join(" · ") }),
-        el(
-          "div",
-          { className: "ride-card-metrics" },
-          buildMiniMetric(formatDistanceKm(ride.totalDistance), "km", "里程"),
-          buildMiniMetric(formatSpeedKmh(ride.averageMovingSpeed), "km/h", "均速"),
-          buildMiniMetric(formatDuration(ride.movingTime), "", "时长"),
-          buildMiniMetric(formatNumber(ride.totalElevationGain, 0, "0"), "m", "爬升"),
-          buildMiniMetric(hrVal, ride.averageHeartRate ? "bpm" : "", "均心率"),
-          buildMiniMetric(pwrVal, ride.averagePower ? "W" : "", "均功率")
-        )
+        cleanedLoc
+          ? el("span", { className: "ride-cell-loc", text: cleanedLoc, title: cleanedLoc })
+          : null
       )
     );
 
-    listEl.appendChild(card);
-  }
-}
+    row.append(
+      titleCell,
+      el("td", { className: "col-time", text: formatDateTimeCompact(ride.startDate) }),
+      buildNumCell(formatDistanceKm(ride.totalDistance), "km"),
+      buildNumCell(formatSpeedKmh(ride.averageMovingSpeed), "km/h"),
+      buildNumCell(formatDuration(ride.movingTime), ""),
+      buildNumCell(formatNumber(ride.totalElevationGain, 0, "0"), "m"),
+      ride.averageHeartRate
+        ? buildNumCell(String(ride.averageHeartRate), "bpm")
+        : el("td", { className: "col-num num-muted", text: "--" }),
+      ride.averagePower
+        ? buildNumCell(String(Math.round(ride.averagePower)), "W")
+        : el("td", { className: "col-num num-muted", text: "--" }),
+      ride.averageCadence
+        ? buildNumCell(String(ride.averageCadence), "RPM")
+        : el("td", { className: "col-num num-muted", text: "--" }),
+      el(
+        "td",
+        { className: "col-action" },
+        el("span", { className: "row-action-label", text: state.mergeMode ? (isChecked ? "已选" : "选择") : "详情" })
+      )
+    );
 
-function buildMiniMetric(value, unit, label) {
-  return el(
-    "div",
-    { className: "mini-metric" },
+    tbody.appendChild(row);
+  }
+
+  hostEl.appendChild(
     el(
-      "span",
-      { className: "mini-metric-val" },
-      value,
-      unit ? el("span", { className: "mini-metric-unit", text: unit }) : null
-    ),
-    el("span", { className: "mini-metric-lbl", text: label })
+      "div",
+      {
+        className: "table-wrap",
+        tabindex: "0",
+        role: "region",
+        "aria-label": "骑行记录列表",
+      },
+      el("table", { className: "data-table rides-table" }, el("thead", {}, headRow), tbody)
+    )
   );
 }
 
-// Merge mode
+function buildNumCell(val, unit) {
+  return el(
+    "td",
+    { className: "col-num" },
+    el("span", { className: "num-val", text: val }),
+    unit ? el("span", { className: "num-unit", text: unit }) : null
+  );
+}
+
+// Merge Mode
 function toggleMergeMode() {
   if (!state.selectedUserId) {
     showToast("请先选择一位用户", "error");
     return;
   }
   if (state.mergeMode) {
-    exitMergeMode();
+    exitMergeMode(true);
   } else {
     state.mergeMode = true;
     state.mergeSelectedIds.clear();
@@ -678,16 +957,16 @@ function toggleMergeMode() {
     document.getElementById("merge-title-input").value = "";
     document.getElementById("merge-delete-originals").checked = false;
     updateMergeBar();
-    renderRidesList();
+    renderRidesTable();
   }
 }
 
-function exitMergeMode() {
+function exitMergeMode(shouldRender = true) {
   state.mergeMode = false;
   state.mergeSelectedIds.clear();
   document.getElementById("btn-toggle-merge").classList.remove("is-active");
   document.getElementById("merge-bar").hidden = true;
-  renderRidesList();
+  if (shouldRender) renderRidesTable();
 }
 
 function toggleMergeSelection(rideId) {
@@ -697,7 +976,7 @@ function toggleMergeSelection(rideId) {
     state.mergeSelectedIds.add(rideId);
   }
   updateMergeBar();
-  renderRidesList();
+  renderRidesTable();
 }
 
 function updateMergeBar() {
@@ -720,10 +999,10 @@ async function handleConfirmMerge() {
       newTitle,
       deleteOriginals,
     });
-    exitMergeMode();
+    exitMergeMode(false);
     showToast(`合并完成：${res.ride.title}`, "success");
-    await Promise.all([loadUsers(false), loadUserRides(false)]);
-    await selectRide(res.ride.id, false);
+    await Promise.all([loadUsers(false), loadUserRides()]);
+    await selectRide(res.ride.id);
   } catch (err) {
     showToast(err.message, "error");
     btn.disabled = false;
@@ -735,10 +1014,12 @@ async function handleConfirmMerge() {
 // GPX Upload & Drag-and-Drop
 async function handleGpxFiles(files) {
   if (!state.selectedUserId) {
-    showToast("请先选择要导入的目标用户", "error");
+    showToast("请先选择目标用户", "error");
     return;
   }
-  const gpxFiles = [...files].filter((f) => f.name.toLowerCase().endsWith(".gpx") || f.type.includes("xml"));
+  const gpxFiles = [...files].filter(
+    (f) => f.name.toLowerCase().endsWith(".gpx") || f.type.includes("xml")
+  );
   if (gpxFiles.length === 0) {
     showToast("请选择有效的 .gpx 轨迹文件", "error");
     return;
@@ -759,9 +1040,9 @@ async function handleGpxFiles(files) {
   }
 
   if (successCount > 0) {
-    await Promise.all([loadUsers(false), loadUserRides(false)]);
+    await Promise.all([loadUsers(false), loadUserRides()]);
     if (lastImportedId) {
-      await selectRide(lastImportedId, false);
+      await selectRide(lastImportedId);
     }
   }
 }
@@ -799,36 +1080,19 @@ function setupGpxDropZone() {
   });
 }
 
-// MARK: - Ride Detail Workbench
+// MARK: - Ride Detail View
 
-function openMobileDetail() {
-  if (window.innerWidth <= 960) {
-    document.getElementById("workspace").classList.add("mobile-detail-open");
-    window.scrollTo({ top: 0, behavior: "instant" });
-  }
-}
-
-function closeMobileDetail() {
-  document.getElementById("workspace").classList.remove("mobile-detail-open");
-}
-
-function renderDetailEmpty() {
-  document.getElementById("detail-empty").hidden = false;
-  document.getElementById("detail-content").hidden = true;
-}
-
-async function selectRide(rideId, openOnMobile = false) {
+async function selectRide(rideId) {
   if (!state.selectedUserId) return;
   state.selectedRideId = rideId;
   exitCropMode();
-  renderRidesList();
-  if (openOnMobile) openMobileDetail();
 
   try {
     const detail = await api.getRideDetail(state.selectedUserId, rideId, 1200);
     if (state.selectedRideId !== rideId) return;
     state.rideDetail = detail;
     renderRideDetail(detail);
+    setActiveView("detail");
   } catch (err) {
     showToast(`加载骑行详情失败：${err.message}`, "error");
   }
@@ -836,26 +1100,30 @@ async function selectRide(rideId, openOnMobile = false) {
 
 function renderRideDetail(detail) {
   const { ride, totalTrackPointCount, previewTrackPoints, aiReport } = detail;
+  const user = getSelectedUser();
 
-  document.getElementById("detail-empty").hidden = true;
-  document.getElementById("detail-content").hidden = false;
+  document.getElementById("detail-breadcrumb-user").textContent = user
+    ? `${userDisplayName(user)} / ${ride.title}`
+    : ride.title;
 
   document.getElementById("detail-title").textContent = ride.title;
   document.getElementById("detail-hk-badge").hidden = !ride.healthKitWorkoutUUID;
 
-  const metaParts = [
-    `${formatDateTimeLocal(ride.startDate)} 至 ${formatDateTimeLocal(ride.endDate)}`,
-  ];
-  if (ride.locationName) metaParts.push(ride.locationName);
-  metaParts.push(`ID ${ride.id.slice(0, 8)}`);
-  document.getElementById("detail-meta-line").textContent = metaParts.join(" · ");
+  const metaRow = document.getElementById("detail-meta-row");
+  clear(metaRow);
+  const cleanedLoc = cleanLocationName(ride.locationName);
+  if (cleanedLoc) {
+    metaRow.appendChild(el("span", { className: "detail-meta-location", text: cleanedLoc }));
+  }
+  metaRow.appendChild(el("span", { text: formatDateRange(ride.startDate, ride.endDate) }));
+  metaRow.appendChild(el("span", { className: "mono", text: `ID ${ride.id.slice(0, 8)}` }));
 
-  // 裁剪按钮在轨迹点不足 2 个时禁用
   document.getElementById("btn-ride-crop").disabled = totalTrackPointCount < 2;
 
-  // 核心指标 8 格
+  // 核心指标网格（宽松自适应，含条件踏频）
   const metricsGrid = document.getElementById("detail-metrics-grid");
   clear(metricsGrid);
+
   const metricDefs = [
     {
       label: "总里程",
@@ -894,18 +1162,19 @@ function renderRideDetail(detail) {
       sub: ride.maxPower ? `峰值 ${Math.round(ride.maxPower)} W` : "无功率数据",
     },
     {
-      label: "标准化功率 NP",
+      label: "标准化功率",
       val: ride.normalizedPowerWatts ? String(Math.round(ride.normalizedPowerWatts)) : "--",
       unit: ride.normalizedPowerWatts ? "W" : "",
-      sub: "Coggan 30s 滚动",
+      sub: "Coggan 30s NP",
     },
     {
       label: "活跃消耗",
       val: formatNumber(ride.activeCalories, 0, "0"),
       unit: "kcal",
-      sub: `同步 ${formatDateShort(ride.syncedAt)}`,
+      sub: `同步 ${formatDateTimeCompact(ride.syncedAt)}`,
     },
   ];
+
   if (ride.averageCadence || ride.maxCadence) {
     metricDefs.push({
       label: "平均踏频",
@@ -932,10 +1201,10 @@ function renderRideDetail(detail) {
     );
   }
 
-  // 地图与四维图表
+  // 地图与多维图表
   document.getElementById("map-point-caption").textContent =
     previewTrackPoints.length < totalTrackPointCount
-      ? `降采样展示 ${previewTrackPoints.length} / ${totalTrackPointCount} 点`
+      ? `降采样预览 ${previewTrackPoints.length} / ${totalTrackPointCount} 点`
       : `完整轨迹 ${totalTrackPointCount} 点`;
 
   document.getElementById("map-hover-readout").hidden = true;
@@ -961,8 +1230,13 @@ function handleChartHover(idx) {
     `海拔 ${formatNumber(pt.altitude, 0, "0")} m`,
   ];
   if (pt.heartRate) parts.push(`心率 ${pt.heartRate} bpm`);
-  const gatedPower = pt.cadence !== null && pt.cadence !== undefined && Number(pt.cadence) === 0 ? 0 : Number(pt.estimatedPower);
-  if (Number.isFinite(gatedPower) && gatedPower > 0) parts.push(`功率 ${Math.round(gatedPower)} W`);
+  const gatedPower =
+    pt.cadence !== null && pt.cadence !== undefined && Number(pt.cadence) === 0
+      ? 0
+      : Number(pt.estimatedPower);
+  if (Number.isFinite(gatedPower) && gatedPower > 0) {
+    parts.push(`功率 ${Math.round(gatedPower)} W`);
+  }
   if (pt.cadence !== null && pt.cadence !== undefined && Number.isFinite(Number(pt.cadence))) {
     parts.push(`踏频 ${Math.round(Number(pt.cadence))} RPM`);
   }
@@ -982,16 +1256,15 @@ function renderAiReport(report) {
     captionEl.textContent = "尚未生成";
     regenBtn.textContent = "生成分析";
     bodyEl.appendChild(
-      el(
-        "div",
-        { className: "ai-empty" },
-        el("span", { text: "当前骑行暂无缓存的 AI 骑行分析报告（点击右上角按钮立即生成）。" })
-      )
+      el("p", {
+        className: "ai-empty",
+        text: "当前骑行暂无 AI 分析缓存，点击右上角按钮即可生成。",
+      })
     );
     return;
   }
 
-  captionEl.textContent = `${report.model} · Schema v${report.schemaVersion}`;
+  captionEl.textContent = `${report.model} · v${report.schemaVersion}`;
   regenBtn.textContent = "重新生成";
 
   bodyEl.appendChild(
@@ -999,12 +1272,12 @@ function renderAiReport(report) {
       "div",
       { className: "ai-head-row" },
       el("div", { className: "ai-tag", text: report.tag || "骑行简报" }),
-      el("span", { className: "ai-generated-at", text: `生成于 ${formatDateTimeLocal(report.generatedAt)}` })
-    ),
-    el("p", { className: "ai-summary", text: report.summary || "" })
+      el("span", { className: "ai-generated-at tabular", text: `生成于 ${formatDateTimeLocal(report.generatedAt)}` })
+    )
   );
 
-  // 4 档有氧/无氧彩条
+  bodyEl.appendChild(el("p", { className: "ai-summary", text: report.summary || "" }));
+
   const ib = report.visual?.intensity_breakdown;
   if (ib) {
     const segs = [
@@ -1039,14 +1312,13 @@ function renderAiReport(report) {
       el(
         "div",
         { className: "ai-intensity-wrap" },
-        el("div", { className: "ai-intensity-title", text: "强度分布（四档）" }),
+        el("div", { className: "ai-intensity-title", text: "强度分布" }),
         bar,
         legend
       )
     );
   }
 
-  // 3 条洞察
   if (Array.isArray(report.highlights) && report.highlights.length > 0) {
     const ul = el("ul", { className: "ai-highlights-list" });
     for (const item of report.highlights) {
@@ -1055,7 +1327,6 @@ function renderAiReport(report) {
     bodyEl.appendChild(ul);
   }
 
-  // 1 句务实建议
   if (report.advice) {
     bodyEl.appendChild(
       el(
@@ -1081,11 +1352,10 @@ async function handleRegenerateAiReport() {
       state.rideDetail.aiReport = report;
       renderAiReport(report);
     }
-    // 刷新列表中的 AI 简报标记
     const targetRide = state.rides.find((r) => r.id === state.selectedRideId);
     if (targetRide) {
       targetRide.hasAiReport = true;
-      renderRidesList();
+      renderRidesTable();
     }
     showToast("AI 骑行分析已更新", "success");
   } catch (err) {
@@ -1096,7 +1366,7 @@ async function handleRegenerateAiReport() {
   }
 }
 
-// MARK: - Inline Crop Panel
+// MARK: - Inline Dual-Slider Crop Panel
 
 function toggleCropMode() {
   if (!state.rideDetail || state.rideDetail.previewTrackPoints.length < 2) {
@@ -1139,8 +1409,8 @@ function syncCropPreview() {
   const pts = state.rideDetail.previewTrackPoints;
   const maxIdx = pts.length - 1;
 
-  let s = Math.max(0, Math.min(maxIdx - 1, state.cropStartPreviewIdx));
-  let e = Math.max(s + 1, Math.min(maxIdx, state.cropEndPreviewIdx));
+  const s = Math.max(0, Math.min(maxIdx - 1, state.cropStartPreviewIdx));
+  const e = Math.max(s + 1, Math.min(maxIdx, state.cropEndPreviewIdx));
   state.cropStartPreviewIdx = s;
   state.cropEndPreviewIdx = e;
 
@@ -1159,7 +1429,9 @@ function syncCropPreview() {
   document.getElementById("crop-stats").textContent =
     `保留 ${keepOriginalPts} 点 · 约 ${keepDistKm.toFixed(2)} km`;
 
-  const isTrimmed = (startPt.index ?? s) > 0 || (endPt.index ?? e) < state.rideDetail.totalTrackPointCount - 1;
+  const isTrimmed =
+    (startPt.index ?? s) > 0 ||
+    (endPt.index ?? e) < state.rideDetail.totalTrackPointCount - 1;
   document.getElementById("btn-crop-apply").disabled = !isTrimmed;
 
   mapCanvas.setCropRange({ startIdx: s, endIdx: e });
@@ -1178,18 +1450,18 @@ async function handleApplyCrop() {
 
   const btn = document.getElementById("btn-crop-apply");
   btn.disabled = true;
-  btn.textContent = "裁剪重算中...";
+  btn.textContent = "重算中...";
   try {
     const res = await api.cropRide(state.selectedUserId, state.selectedRideId, startOrig, endOrig);
     exitCropMode();
     showToast(`裁剪完成：保留 ${res.croppedPointCount} / ${res.originalPointCount} 点`, "success");
-    await Promise.all([loadUsers(false), loadUserRides(false)]);
-    await selectRide(state.selectedRideId, false);
+    await Promise.all([loadUsers(false), loadUserRides()]);
+    await selectRide(state.selectedRideId);
   } catch (err) {
     showToast(`裁剪失败：${err.message}`, "error");
     btn.disabled = false;
   } finally {
-    btn.textContent = "确认裁剪并重算指标";
+    btn.textContent = "确认裁剪并重算";
   }
 }
 
@@ -1204,13 +1476,12 @@ function openCopyRideDialog() {
   const others = state.users.filter((u) => u.userId !== state.selectedUserId);
   const candidates = others.length > 0 ? others : state.users;
   for (const u of candidates) {
-    const label = u.alias && u.alias.trim()
-      ? `${u.alias.trim()} (${u.userId})`
-      : u.userId;
+    const label = u.alias && u.alias.trim() ? `${u.alias.trim()} (${u.userId})` : u.userId;
     selectEl.appendChild(el("option", { value: u.userId, text: label }));
   }
 
-  document.getElementById("dlg-copy-sub").textContent = `源记录：${ride.title} (${formatDistanceKm(ride.totalDistance)} km)`;
+  document.getElementById("dlg-copy-sub").textContent =
+    `源记录：${ride.title}（${formatDistanceKm(ride.totalDistance)} km）`;
   document.getElementById("copy-custom-title").value = "";
   document.getElementById("copy-clear-hr").checked = true;
   document.getElementById("dialog-copy-ride").showModal();
@@ -1240,10 +1511,13 @@ async function handleSubmitCopyRide(e) {
     });
     document.getElementById("dialog-copy-ride").close();
     const tgtUser = state.users.find((u) => u.userId === targetUserId);
-    showToast(`已复制至 ${userDisplayName(tgtUser || { userId: targetUserId })}：${res.ride.title}`, "success");
+    showToast(
+      `已复制至 ${userDisplayName(tgtUser || { userId: targetUserId })}：${res.ride.title}`,
+      "success"
+    );
     await loadUsers(false);
     if (targetUserId === state.selectedUserId) {
-      await loadUserRides(false);
+      await loadUserRides();
     }
   } catch (err) {
     showToast(`复制失败：${err.message}`, "error");
@@ -1276,8 +1550,12 @@ function openEditRideDialog() {
 
   document.getElementById("edit-avg-hr").value = r.averageHeartRate ?? "";
   document.getElementById("edit-max-hr").value = r.maxHeartRate ?? "";
-  document.getElementById("edit-avg-power").value = r.averagePower !== null && r.averagePower !== undefined ? Math.round(r.averagePower) : "";
-  document.getElementById("edit-np-power").value = r.normalizedPowerWatts !== null && r.normalizedPowerWatts !== undefined ? Math.round(r.normalizedPowerWatts) : "";
+  document.getElementById("edit-avg-power").value =
+    r.averagePower !== null && r.averagePower !== undefined ? Math.round(r.averagePower) : "";
+  document.getElementById("edit-np-power").value =
+    r.normalizedPowerWatts !== null && r.normalizedPowerWatts !== undefined
+      ? Math.round(r.normalizedPowerWatts)
+      : "";
   document.getElementById("edit-avg-cadence").value = r.averageCadence ?? "";
   document.getElementById("edit-max-cadence").value = r.maxCadence ?? "";
 
@@ -1352,19 +1630,35 @@ async function handleSubmitEditRide(e) {
   }
 
   const avgHr = numField("edit-avg-hr");
-  if (avgHr !== (orig.averageHeartRate ?? null)) payload.averageHeartRate = avgHr === null ? null : Math.round(avgHr);
+  if (avgHr !== (orig.averageHeartRate ?? null)) {
+    payload.averageHeartRate = avgHr === null ? null : Math.round(avgHr);
+  }
   const maxHr = numField("edit-max-hr");
-  if (maxHr !== (orig.maxHeartRate ?? null)) payload.maxHeartRate = maxHr === null ? null : Math.round(maxHr);
+  if (maxHr !== (orig.maxHeartRate ?? null)) {
+    payload.maxHeartRate = maxHr === null ? null : Math.round(maxHr);
+  }
   const avgPwr = numField("edit-avg-power");
-  const origAvgPwr = orig.averagePower !== null && orig.averagePower !== undefined ? Math.round(orig.averagePower) : null;
+  const origAvgPwr =
+    orig.averagePower !== null && orig.averagePower !== undefined
+      ? Math.round(orig.averagePower)
+      : null;
   if (avgPwr !== origAvgPwr) payload.averagePower = avgPwr;
+
   const npPwr = numField("edit-np-power");
-  const origNpPwr = orig.normalizedPowerWatts !== null && orig.normalizedPowerWatts !== undefined ? Math.round(orig.normalizedPowerWatts) : null;
+  const origNpPwr =
+    orig.normalizedPowerWatts !== null && orig.normalizedPowerWatts !== undefined
+      ? Math.round(orig.normalizedPowerWatts)
+      : null;
   if (npPwr !== origNpPwr) payload.normalizedPowerWatts = npPwr;
+
   const avgCad = numField("edit-avg-cadence");
-  if (avgCad !== (orig.averageCadence ?? null)) payload.averageCadence = avgCad === null ? null : Math.round(avgCad);
+  if (avgCad !== (orig.averageCadence ?? null)) {
+    payload.averageCadence = avgCad === null ? null : Math.round(avgCad);
+  }
   const maxCad = numField("edit-max-cadence");
-  if (maxCad !== (orig.maxCadence ?? null)) payload.maxCadence = maxCad === null ? null : Math.round(maxCad);
+  if (maxCad !== (orig.maxCadence ?? null)) {
+    payload.maxCadence = maxCad === null ? null : Math.round(maxCad);
+  }
 
   if (Object.keys(payload).length === 0) {
     document.getElementById("dialog-edit-ride").close();
@@ -1378,8 +1672,8 @@ async function handleSubmitEditRide(e) {
     await api.patchRide(state.selectedUserId, orig.id, payload);
     document.getElementById("dialog-edit-ride").close();
     showToast("骑行记录已更新", "success");
-    await Promise.all([loadUsers(false), loadUserRides(false)]);
-    await selectRide(orig.id, false);
+    await Promise.all([loadUsers(false), loadUserRides()]);
+    await selectRide(orig.id);
   } catch (err) {
     showToast(`更新失败：${err.message}`, "error");
   } finally {
@@ -1409,13 +1703,12 @@ async function handleConfirmDeleteRide() {
     document.getElementById("dialog-delete-ride").close();
     state.selectedRideId = null;
     state.rideDetail = null;
-    closeMobileDetail();
-    renderDetailEmpty();
+    setActiveView("rides");
     showToast(
       res.tombstoneRecorded ? "骑行已删除并记入健康墓碑" : "骑行已删除",
       "success"
     );
-    await Promise.all([loadUsers(false), loadUserRides(true)]);
+    await Promise.all([loadUsers(false), loadUserRides()]);
   } catch (err) {
     showToast(`删除失败：${err.message}`, "error");
   } finally {
@@ -1423,59 +1716,69 @@ async function handleConfirmDeleteRide() {
   }
 }
 
-// MARK: - System Ops & Hot Backups Modal
+// MARK: - System Ops, Hot Backups & 5-Column Audit Log View
 
-async function openSystemOpsDialog() {
-  const dlg = document.getElementById("dialog-system-ops");
-  if (!dlg.open) dlg.showModal();
+async function openSystemOpsView() {
+  setActiveView("system");
   await loadSystemOpsContent();
 }
 
 async function loadSystemOpsContent() {
   const bodyEl = document.getElementById("ops-body");
   const metaEl = document.getElementById("ops-server-meta");
-  metaEl.textContent = "正在获取服务器实时状态...";
+  metaEl.textContent = "正在读取服务器实时状态...";
   clear(bodyEl);
 
   try {
     const data = await api.getSystemStatus();
-    metaEl.textContent = `VeloPro Server v${data.serverVersion} · 服务器时间 ${formatDateTimeLocal(data.serverTimeUtc)}`;
+    metaEl.textContent =
+      `VeloPro Server v${data.serverVersion} · 服务器时间 ${formatDateTimeLocal(data.serverTimeUtc)}`;
 
-    // 4 KPI 卡片
-    const kpis = el(
-      "div",
-      { className: "ops-kpis" },
-      buildOpsKpi("总磁盘占用", `${formatNumber(data.totalDiskUsageMb, 2, "0.00")} MB`),
-      buildOpsKpi("同步用户数", String(data.userCount || 0)),
-      buildOpsKpi("云端总骑行", String(data.totalRideCount || 0)),
-      buildOpsKpi("LLM 配置状态", data.aiQueueStatus?.llmConfigured ? "已启用" : "未配置")
-    );
-    bodyEl.appendChild(kpis);
-
-    // AI 调度队列实时状态
-    const q = data.aiQueueStatus || {};
-    bodyEl.appendChild(el("h2", { className: "ops-section-title", text: "AI 分析调度队列状态" }));
+    // 4 自适应 KPI 卡片
     bodyEl.appendChild(
       el(
-        "div",
-        { className: "ops-queue-grid" },
-        buildQueueItem("活跃并发槽位", `${q.activeSlots ?? 0} / ${q.maxConcurrency ?? 0}`),
-        buildQueueItem("前台排队 / 进行中", `${q.foregroundWaiters ?? 0} / ${q.inflightCount ?? 0}`),
-        buildQueueItem("后台预热队列", `${q.queuedBackgroundCount ?? 0} 条`),
-        buildQueueItem("主分析模型", q.primaryModel || "--"),
-        buildQueueItem("备用模型", q.fallbackModel || "--"),
-        buildQueueItem("后台进行中", `${q.backgroundInflightCount ?? 0} 条`)
+        "section",
+        { className: "ops-kpis", "aria-label": "系统总览指标" },
+        buildOpsKpi("总磁盘占用", `${formatNumber(data.totalDiskUsageMb, 2, "0.00")} MB`),
+        buildOpsKpi("同步用户数", String(data.userCount || 0)),
+        buildOpsKpi("云端总骑行", String(data.totalRideCount || 0)),
+        buildOpsKpi("AI 模型状态", data.aiQueueStatus?.llmConfigured ? "已启用" : "未配置")
       )
     );
 
-    // 近 7 天各用户热备份安全下载
-    bodyEl.appendChild(el("h2", { className: "ops-section-title", text: "各用户近 7 天 SQLite 热备份" }));
+    // AI 调度队列
+    const q = data.aiQueueStatus || {};
+    bodyEl.appendChild(
+      el(
+        "section",
+        { className: "card ops-section-card", "aria-label": "AI 调度状态" },
+        el("h2", { className: "card-title", text: "AI 分析调度队列" }),
+        el(
+          "div",
+          { className: "ops-queue-grid" },
+          buildQueueItem("活跃并发槽位", `${q.activeSlots ?? 0} / ${q.maxConcurrency ?? 0}`),
+          buildQueueItem("前台排队 / 进行中", `${q.foregroundWaiters ?? 0} / ${q.inflightCount ?? 0}`),
+          buildQueueItem("后台预热队列", `${q.queuedBackgroundCount ?? 0} 条`),
+          buildQueueItem("后台进行中", `${q.backgroundInflightCount ?? 0} 条`),
+          buildQueueItem("主分析模型", q.primaryModel || "--"),
+          buildQueueItem("备用模型", q.fallbackModel || "--")
+        )
+      )
+    );
+
+    // 近 7 天 SQLite 热备份
     const backups = Array.isArray(data.backups) ? data.backups : [];
+    const backupCard = el(
+      "section",
+      { className: "card ops-section-card", "aria-label": "SQLite 热备份" },
+      el("h2", { className: "card-title", text: "各用户近 7 天热备份" })
+    );
     if (backups.length === 0) {
-      bodyEl.appendChild(el("p", { className: "field-hint", text: "暂无用户备份文件" }));
+      backupCard.appendChild(el("p", { className: "field-hint", text: "暂无用户备份文件" }));
     } else {
+      const listWrap = el("div", { className: "backup-list" });
       for (const grp of backups) {
-        const titleText = grp.alias ? `${grp.alias} (${grp.userId})` : grp.userId;
+        const titleText = grp.alias ? `${grp.alias}（${grp.userId}）` : grp.userId;
         const filesWrap = el("div", { className: "backup-files-list" });
         if (!grp.files || grp.files.length === 0) {
           filesWrap.appendChild(el("span", { className: "field-hint", text: "暂无热备文件" }));
@@ -1491,7 +1794,7 @@ async function loadSystemOpsContent() {
             );
           }
         }
-        bodyEl.appendChild(
+        listWrap.appendChild(
           el(
             "div",
             { className: "backup-group" },
@@ -1499,51 +1802,76 @@ async function loadSystemOpsContent() {
               "div",
               { className: "backup-group-head" },
               el("span", { text: titleText }),
-              el("span", { className: "panel-caption", text: `共 ${grp.files?.length || 0} 份` })
+              el("span", { className: "muted-count tabular", text: `共 ${grp.files?.length || 0} 份` })
             ),
             filesWrap
           )
         );
       }
+      backupCard.appendChild(listWrap);
     }
+    bodyEl.appendChild(backupCard);
 
-    // 近期审计日志
-    bodyEl.appendChild(el("h2", { className: "ops-section-title", text: "近期管理审计记录（admin_audit.log）" }));
+    // 5 列管理审计日志（宽敞防挤压）
     const logs = Array.isArray(data.recentAuditLogs) ? data.recentAuditLogs : [];
+    const auditCard = el(
+      "section",
+      { className: "card ops-section-card", "aria-label": "管理审计日志" },
+      el(
+        "div",
+        { className: "card-head" },
+        el(
+          "div",
+          { className: "card-head-title-group" },
+          el("h2", { className: "card-title", text: "管理审计日志" }),
+          el("span", { className: "muted-count tabular", text: `最近 ${logs.length} 条` })
+        )
+      )
+    );
+
     if (logs.length === 0) {
-      bodyEl.appendChild(el("p", { className: "field-hint", text: "暂无审计记录" }));
+      auditCard.appendChild(el("p", { className: "field-hint", text: "暂无审计记录" }));
     } else {
       const tbody = el("tbody");
       for (const entry of logs) {
         const tsVal = entry.timestamp || entry.ts;
         const userVal = entry.targetUserId || entry.userId;
         const rideVal = entry.targetRideId || entry.rideId;
+        const detailText = entry.detail
+          ? String(entry.detail).replace(/,(?!\s)/g, ", ")
+          : "--";
         tbody.appendChild(
           el(
             "tr",
             {},
-            el("td", { className: "tabular", text: formatDateTimeLocal(tsVal) }),
-            el("td", { className: "mono", text: entry.action || "--" }),
-            el("td", { className: "mono", text: userVal || "--" }),
-            el("td", { className: "mono", text: rideVal ? String(rideVal).slice(0, 8) : "--" }),
-            el("td", { text: entry.detail || "--" })
+            el("td", { className: "col-time", text: formatDateTimeLocal(tsVal) }),
+            el("td", { className: "col-action-code mono", text: entry.action || "--" }),
+            el("td", { className: "col-user-id mono", text: userVal || "--" }),
+            el("td", { className: "col-ride-id mono", text: rideVal ? String(rideVal).slice(0, 8) : "--" }),
+            el("td", { className: "col-detail", text: detailText })
           )
         );
       }
-      bodyEl.appendChild(
+
+      auditCard.appendChild(
         el(
           "div",
-          { className: "ops-table-wrap" },
+          {
+            className: "table-wrap",
+            tabindex: "0",
+            role: "region",
+            "aria-label": "管理审计日志表格",
+          },
           el(
             "table",
-            { className: "ops-table" },
+            { className: "data-table audit-table" },
             el(
               "thead",
               {},
               el(
                 "tr",
                 {},
-                el("th", { text: "时间" }),
+                el("th", { className: "col-time", text: "时间" }),
                 el("th", { text: "操作" }),
                 el("th", { text: "用户" }),
                 el("th", { text: "骑行" }),
@@ -1555,6 +1883,7 @@ async function loadSystemOpsContent() {
         )
       );
     }
+    bodyEl.appendChild(auditCard);
   } catch (err) {
     metaEl.textContent = "加载失败";
     bodyEl.appendChild(el("p", { className: "inline-error", text: err.message }));
@@ -1574,8 +1903,8 @@ function buildQueueItem(label, val) {
   return el(
     "div",
     { className: "ops-queue-item" },
-    el("span", { style: { color: "var(--text-secondary)" }, text: label }),
-    el("strong", { text: String(val) })
+    el("span", { className: "metric-label", text: label }),
+    el("span", { className: "ops-queue-val", text: String(val) })
   );
 }
 
@@ -1591,30 +1920,68 @@ function bindEvents() {
     btn.addEventListener("click", toggleColorScheme);
   });
 
-  // Topbar & Sidebar
-  document.getElementById("btn-open-system").addEventListener("click", openSystemOpsDialog);
+  // Topbar Navigation
+  document.getElementById("brand-home-link").addEventListener("click", (e) => {
+    e.preventDefault();
+    setActiveView("rides");
+  });
+  document.getElementById("nav-tab-rides").addEventListener("click", () => {
+    setActiveView("rides");
+  });
+  document.getElementById("nav-tab-system").addEventListener("click", openSystemOpsView);
   document.getElementById("btn-refresh-ops").addEventListener("click", loadSystemOpsContent);
   document.getElementById("btn-refresh-users").addEventListener("click", () => loadUsers(false));
+
+  // Rider Profile & Danger Ops buttons
+  document.getElementById("btn-edit-profile").addEventListener("click", openEditProfileDialog);
+  document.getElementById("btn-user-ops").addEventListener("click", openUserOpsDialog);
+  document.getElementById("profile-rider-weight").addEventListener("input", updateTotalWeightPreview);
+  document.getElementById("profile-bike-weight").addEventListener("input", updateTotalWeightPreview);
+  document.getElementById("user-color-input").addEventListener("input", (e) => {
+    renderColorSwatches(e.target.value);
+  });
+  document.getElementById("form-user-profile").addEventListener("submit", handleSaveUserProfile);
+
+  // User Danger Ops modal controls
+  document.getElementById("btn-clear-hk").addEventListener("click", handleClearUserTombstones);
+  document.getElementById("btn-arm-delete-user").addEventListener("click", () => {
+    const box = document.getElementById("delete-user-confirm-box");
+    box.hidden = !box.hidden;
+    if (!box.hidden) document.getElementById("delete-user-confirm-input").focus();
+  });
+  document.getElementById("delete-user-confirm-input").addEventListener("input", (e) => {
+    document.getElementById("btn-confirm-delete-user").disabled =
+      e.target.value.trim() !== state.editingUserId;
+  });
+  document.getElementById("btn-confirm-delete-user").addEventListener("click", handleConfirmDeleteUser);
 
   // Rides filters
   document.getElementById("filter-search").addEventListener("input", (e) => {
     state.filters.q = e.target.value;
     clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = setTimeout(() => loadUserRides(false), 260);
+    searchDebounceTimer = setTimeout(() => loadUserRides(), 260);
   });
   document.getElementById("filter-start-date").addEventListener("change", (e) => {
     state.filters.startDate = e.target.value;
-    loadUserRides(false);
+    loadUserRides();
   });
   document.getElementById("filter-end-date").addEventListener("change", (e) => {
     state.filters.endDate = e.target.value;
-    loadUserRides(false);
+    loadUserRides();
   });
   document.getElementById("filter-sort").addEventListener("change", (e) => {
     const [sortBy, sortOrder] = e.target.value.split(":");
     state.filters.sortBy = sortBy;
     state.filters.sortOrder = sortOrder || "desc";
-    loadUserRides(false);
+    loadUserRides();
+  });
+  document.getElementById("btn-reset-filters").addEventListener("click", () => {
+    state.filters = { q: "", startDate: "", endDate: "", sortBy: "startDate", sortOrder: "desc" };
+    document.getElementById("filter-search").value = "";
+    document.getElementById("filter-start-date").value = "";
+    document.getElementById("filter-end-date").value = "";
+    document.getElementById("filter-sort").value = "startDate:desc";
+    loadUserRides();
   });
 
   // GPX Import & Dropzone
@@ -1636,16 +2003,19 @@ function bindEvents() {
 
   // Merge mode
   document.getElementById("btn-toggle-merge").addEventListener("click", toggleMergeMode);
-  document.getElementById("btn-cancel-merge").addEventListener("click", exitMergeMode);
+  document.getElementById("btn-cancel-merge").addEventListener("click", () => exitMergeMode(true));
   document.getElementById("btn-confirm-merge").addEventListener("click", handleConfirmMerge);
 
-  // Mobile back
-  document.getElementById("btn-mobile-back").addEventListener("click", closeMobileDetail);
+  // Back to list from Detail
+  document.getElementById("btn-back-to-list").addEventListener("click", () => {
+    exitCropMode();
+    setActiveView("rides");
+  });
 
   // Detail toolbar actions
-  document.getElementById("btn-ride-copy").addEventListener("click", openCopyRideDialog);
-  document.getElementById("btn-ride-crop").addEventListener("click", toggleCropMode);
   document.getElementById("btn-ride-edit").addEventListener("click", openEditRideDialog);
+  document.getElementById("btn-ride-crop").addEventListener("click", toggleCropMode);
+  document.getElementById("btn-ride-copy").addEventListener("click", openCopyRideDialog);
   document.getElementById("btn-ride-gpx").addEventListener("click", () => {
     if (!state.selectedUserId || !state.selectedRideId) return;
     window.location.href = api.gpxDownloadUrl(state.selectedUserId, state.selectedRideId);
@@ -1690,23 +2060,6 @@ function bindEvents() {
   // AI regenerate
   document.getElementById("btn-ai-regenerate").addEventListener("click", handleRegenerateAiReport);
 
-  // User Settings modal
-  document.getElementById("user-color-input").addEventListener("input", (e) => {
-    renderColorSwatches(e.target.value);
-  });
-  document.getElementById("form-user-settings").addEventListener("submit", handleSaveUserSettings);
-  document.getElementById("btn-clear-hk").addEventListener("click", handleClearUserTombstones);
-  document.getElementById("btn-arm-delete-user").addEventListener("click", () => {
-    const box = document.getElementById("delete-user-confirm-box");
-    box.hidden = !box.hidden;
-    if (!box.hidden) document.getElementById("delete-user-confirm-input").focus();
-  });
-  document.getElementById("delete-user-confirm-input").addEventListener("input", (e) => {
-    document.getElementById("btn-confirm-delete-user").disabled =
-      e.target.value.trim() !== state.editingUserId;
-  });
-  document.getElementById("btn-confirm-delete-user").addEventListener("click", handleConfirmDeleteUser);
-
   // Copy / Edit / Delete ride modals
   document.getElementById("form-copy-ride").addEventListener("submit", handleSubmitCopyRide);
   document.getElementById("form-edit-ride").addEventListener("submit", handleSubmitEditRide);
@@ -1729,7 +2082,7 @@ async function bootstrap() {
 
   setUnauthorizedHandler(() => {
     if (state.authenticated) {
-      showLoginView("管理员登录态已过期，请重新登录");
+      showLoginView("管理员会话已过期，请重新登录");
     }
   });
 
