@@ -112,6 +112,52 @@ def _make_ride_payload(
     }
 
 
+def _make_v4_llm_report(
+    *,
+    tag: str = "稳态有氧巡航",
+    summary: str = "本次骑行节奏分布均衡，移动均速保持稳定，心肺区间落在舒适有氧范围内，后程未见明显衰减。",
+    advice: str = "下次可选红绿灯更少的路段连续巡航 45 分钟，稳住 82 到 90 RPM 提升有氧巡航效率。",
+) -> dict[str, Any]:
+    insights = [
+        {
+            "category": "配速效率",
+            "headline": "后半程配速稳定未见掉速",
+            "metric": "+0.6 km/h",
+            "metricLabel": "后半程变化",
+            "detail": "前半程控制克制，后半程顺势小幅提速，路口启停后的再加速衔接顺畅，整体配速波动很小。",
+            "tone": "green",
+        },
+        {
+            "category": "心肺恢复",
+            "headline": "有氧心率平稳体能留有余量",
+            "metric": "148 次/分",
+            "metricLabel": "平均心率",
+            "detail": "心率主要落在有氧区间，后半程心率漂移幅度很小，说明当前巡航强度对心肺压力完全可控。",
+            "tone": "blue",
+        },
+        {
+            "category": "近期趋势",
+            "headline": "输出连贯契合近期训练节奏",
+            "metric": "2.64 W/kg",
+            "metricLabel": "平均功重比",
+            "detail": "本次功率与速度匹配良好，整场骑行没有出现无谓的猛踩猛停，适合作为周中耐力打底。",
+            "tone": "orange",
+        },
+    ]
+    return {
+        "tag": tag,
+        "summary": summary,
+        "insights": insights,
+        "highlights": server_main._insights_to_highlights(insights),
+        "nextRideTarget": {
+            "title": "下次骑行目标",
+            "target": "连续骑行 45 分钟稳住 28.0 km/h",
+            "tone": "orange",
+        },
+        "advice": advice,
+    }
+
+
 class VeloProAdminBackendIsolationTests(unittest.TestCase):
     API_KEY = "test-velopro-sync-api-key-001"
     ADMIN_PW = "Adm1nPass9876"
@@ -945,16 +991,11 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
 
         async def _fake_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
             return (
-                {
-                    "tag": "稳态有氧巡航",
-                    "summary": "本次浦东绕圈全程节奏均匀，移动均速稳定，后半程速度保持良好，心率与功率输出匹配度高。",
-                    "highlights": [
-                        "全程均速保持稳定，未出现明显掉速。",
-                        "爬升路段功率输出平滑，呼吸节奏可控。",
-                        "中后段巡航效率维持在较高水平。",
-                    ],
-                    "advice": "下次可将耐力巡航时长拉长 15 分钟，巩固有氧基础。",
-                },
+                _make_v4_llm_report(
+                    tag="稳态有氧巡航",
+                    summary="本次浦东绕圈全程节奏均匀，移动均速稳定，后半程速度保持良好，心率与功率输出匹配度高。",
+                    advice="下次可将耐力巡航时长拉长 15 分钟，巩固有氧基础。",
+                ),
                 "glm-4.7-flash",
             )
 
@@ -1038,16 +1079,11 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             max_hr = features.get("rider_profile", {}).get("max_hr_setting")
             tag = f"恢复版{max_hr}" if has_rec else f"无恢复版{max_hr}"
             return (
-                {
-                    "tag": tag,
-                    "summary": "测试总结：全程节奏均匀，移动均速稳定，心率输出平稳。",
-                    "highlights": [
-                        "配速与路况：全程均速稳定。",
-                        "心肺与恢复：心肺负荷处于合理区间。",
-                        "近期趋势：里程符合近期节奏。",
-                    ],
-                    "advice": "下次保持相同配速节奏。",
-                },
+                _make_v4_llm_report(
+                    tag=tag,
+                    summary="测试总结：全程节奏均匀，移动均速稳定，心率输出平稳。",
+                    advice="下次保持相同配速节奏。",
+                ),
                 "glm-4.7-flash",
             )
 
@@ -1150,15 +1186,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         async def _counting_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
             nonlocal llm_call_count
             llm_call_count += 1
-            return (
-                {
-                    "tag": "测试",
-                    "summary": "测试总结。",
-                    "highlights": ["要点一", "要点二", "要点三"],
-                    "advice": "测试建议。",
-                },
-                "glm-4.7-flash",
-            )
+            return (_make_v4_llm_report(tag="测试巡航"), "glm-4.7-flash")
 
         server_main.generate_ride_analysis_with_llm = _counting_llm
         try:
@@ -1436,16 +1464,11 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         async def _capture_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
             captured_features[features["ride"]["title"]] = features
             return (
-                {
-                    "tag": "平路稳态巡航",
-                    "summary": "本次骑行节奏顺畅，整体均速稳定，踩踏与心肺输出匹配合理。",
-                    "highlights": [
-                        "配速与路况：全程均速稳定，起伏控制得当。",
-                        "心肺与恢复：心率区间平稳，体能余量充足。",
-                        "体能与输出：输出连续稳定，节奏可控。",
-                    ],
-                    "advice": "下次可保持轻快齿比继续拉长巡航距离。",
-                },
+                _make_v4_llm_report(
+                    tag="平路稳态巡航",
+                    summary="本次骑行节奏顺畅，整体均速稳定，踩踏与心肺输出匹配合理。",
+                    advice="下次可保持轻快齿比继续拉长巡航距离。",
+                ),
                 "glm-4.7-flash",
             )
 
@@ -1457,7 +1480,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                 headers=self._sync_headers(self.USER_A),
             )
             self.assertEqual(r_cad.status_code, 200, r_cad.text)
-            self.assertEqual(r_cad.json()["schemaVersion"], 3)
+            self.assertEqual(r_cad.json()["schemaVersion"], server_main.REPORT_SCHEMA_VERSION)
 
             r_no_cad = self.client.get(
                 f"/api/rides/{no_cad_ride_id}/analysis",
@@ -1465,7 +1488,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                 headers=self._sync_headers(self.USER_A),
             )
             self.assertEqual(r_no_cad.status_code, 200, r_no_cad.text)
-            self.assertEqual(r_no_cad.json()["schemaVersion"], 3)
+            self.assertEqual(r_no_cad.json()["schemaVersion"], server_main.REPORT_SCHEMA_VERSION)
 
             cad_feat = captured_features["含踏频AI测试"]
             self.assertIn("cadence", cad_feat)
@@ -2385,15 +2408,18 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             profile = server_main._load_user_profile(conn)
             fp = server_main._build_analysis_context_fingerprint(profile)
             cached_payload = {
-                "tag": "轻松巡航",
+                **_make_v4_llm_report(
+                    tag="轻松巡航",
+                    summary="节奏平稳，整体配速控制克制，有氧输出顺畅。",
+                    advice="保持恢复骑行。",
+                ),
                 "tagTone": "green",
-                "summary": "节奏平稳。",
-                "highlights": ["配速稳", "心率稳", "路况顺"],
-                "advice": "保持恢复骑行。",
                 "visual": {
                     "intensity_breakdown": None,
                     "pace_comparison": None,
                     "quick_stats": [{"label": "负荷", "value": "轻松", "tone": "green"}],
+                    "baseline_deltas": [],
+                    "cadence_visual": None,
                 },
             }
             conn.execute(
@@ -2466,16 +2492,11 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         import httpx
 
         valid_report_json = json.dumps(
-            {
-                "tag": "稳态有氧巡航",
-                "summary": "本次骑行整体配速分布均衡，平路巡航控制稳定，心肺区间落在高效有氧范围内，后程未见明显衰减。",
-                "highlights": [
-                    "配速与路况：平路巡航保持连贯，转弯与路口减速后提速果断，整体速度波动小。",
-                    "心肺与恢复：平均心率处于舒适有氧区间，强度分配克制，心率漂移幅度较低。",
-                    "近期趋势：与近期骑行基线相比节奏更加从容，适合作为周中耐力打底。",
-                ],
-                "advice": "下次可选择连续无红灯路段维持 80 到 90 RPM 踩踏，逐步延长稳态有氧巡航时间。",
-            },
+            _make_v4_llm_report(
+                tag="稳态有氧巡航",
+                summary="本次骑行整体配速分布均衡，平路巡航控制稳定，心肺区间落在高效有氧范围内，后程未见明显衰减。",
+                advice="下次可选择连续无红灯路段维持 80 到 90 RPM 踩踏，逐步延长稳态有氧巡航时间。",
+            ),
             ensure_ascii=False,
         )
 
@@ -2571,16 +2592,11 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         import httpx
 
         valid_report_json = json.dumps(
-            {
-                "tag": "平路节奏骑行",
-                "summary": "平路巡航速度稳定，整体踩踏节奏流畅，心率曲线平缓，是一次完成度较高的常规训练。",
-                "highlights": [
-                    "配速与路况：全程均速稳定，路口停顿后衔接迅速。",
-                    "心肺与恢复：心率主要落在有氧区，体能消耗适中。",
-                    "近期趋势：保持当前训练频率有助于持续稳固耐力底子。",
-                ],
-                "advice": "下次可增加一段 15 分钟持续稳态巡航，进一步巩固有氧巡航能力。",
-            },
+            _make_v4_llm_report(
+                tag="平路节奏骑行",
+                summary="平路巡航速度稳定，整体踩踏节奏流畅，心率曲线平缓，是一次完成度较高的常规训练。",
+                advice="下次可增加一段 15 分钟持续稳态巡航，进一步巩固有氧巡航能力。",
+            ),
             ensure_ascii=False,
         )
 
@@ -2642,16 +2658,11 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         from fastapi import HTTPException
 
         valid_report_json = json.dumps(
-            {
-                "tag": "有氧耐力拉练",
-                "summary": "本次骑行距离与爬升搭配均衡，后程配速保持良好，有氧输出连贯稳定。",
-                "highlights": [
-                    "配速与路况：起伏路段配速衔接自然，下坡控车稳健。",
-                    "心肺与恢复：心率区间分布合理，高心率段占比可控。",
-                    "近期趋势：近期骑行强度稳步提升，耐力基础扎实。",
-                ],
-                "advice": "骑后注意补水与腿部拉伸，隔天安排轻松恢复骑即可。",
-            },
+            _make_v4_llm_report(
+                tag="有氧耐力拉练",
+                summary="本次骑行距离与爬升搭配均衡，后程配速保持良好，有氧输出连贯稳定。",
+                advice="骑后注意补水与腿部拉伸，隔天安排轻松恢复骑即可。",
+            ),
             ensure_ascii=False,
         )
 
@@ -2728,6 +2739,484 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         finally:
             httpx.AsyncClient = orig_client  # type: ignore[misc]
             server_main.LLM_RETRY_BACKOFF_SECONDS = orig_backoff
+
+    # 14. AI Analysis v4: Full Sports-Science Feature Injection & Deterministic Visual Contract
+    def test_ai_v4_sports_science_features_and_visual_contract(self) -> None:
+        self.assertEqual(server_main.REPORT_SCHEMA_VERSION, 4)
+
+        # Configure rider profile with custom weight & HR bounds for exact W/kg and HR% verification
+        put_prof = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "maxHr": 192,
+                "restHr": 52,
+                "bikeType": "road",
+                "riderWeightKg": 70.0,
+                "bikeWeightKg": 8.0,
+            },
+        )
+        self.assertEqual(put_prof.status_code, 200, put_prof.text)
+
+        # Seed 2 historical rides within 30d & 7d so has_sufficient_baseline == True
+        now_base = datetime(2026, 11, 25, 8, 0, 0, tzinfo=timezone.utc)
+        for day_offset, speed_mps, hr_val, pwr_val in ((6, 7.2, 140, 165.0), (2, 7.6, 144, 175.0)):
+            st = now_base - timedelta(days=day_offset)
+            h_pts = _make_track_points(
+                start_dt=st,
+                count=80,
+                step_seconds=5,
+                speed_mps=speed_mps,
+                hr_base=hr_val,
+                power_watts=pwr_val,
+            )
+            self._upload_ride(
+                self.USER_A,
+                _make_ride_payload(title=f"历史基线骑行-{day_offset}d", start_dt=st, track_points=h_pts),
+            )
+
+        # Target ride (> 2.5 km, 2 distinct speed/power/HR halves + cadence + climb)
+        pts: list[dict[str, Any]] = []
+        cum_dist = 0.0
+        for i in range(120):
+            ts = now_base + timedelta(seconds=i * 5)
+            is_second = i >= 60
+            spd = 8.6 if is_second else 7.4
+            hr = 154 if is_second else 142
+            pwr = 210.0 if is_second else 170.0
+            alt = 10.0 + (i * 0.55 if i < 40 else 22.0 + (i - 40) * 0.1)
+            cad = 0 if (i % 12 == 0) else (66 if i < 40 else 86)
+            if i > 0:
+                cum_dist += spd * 5.0
+            pts.append(
+                {
+                    "timestamp": _iso(ts),
+                    "latitude": round(31.2304 + cum_dist / 111_320.0, 6),
+                    "longitude": 121.4737,
+                    "altitude": round(alt, 1),
+                    "horizontalAccuracy": 4.0,
+                    "speed": spd,
+                    "heartRate": hr,
+                    "estimatedPower": pwr,
+                    "cadence": cad,
+                    "grade": 4.2 if i < 40 else 0.5,
+                    "distanceFromStart": round(cum_dist, 1),
+                }
+            )
+        target_payload = _make_ride_payload(title="v4全量特征目标骑行", start_dt=now_base, track_points=pts)
+        target_payload["totalElevationGain"] = 45.0
+        target_payload["averagePower"] = 189.0
+        target_payload["normalizedPowerWatts"] = 198.5
+        target_payload["averageCadence"] = 80
+        target_payload["maxCadence"] = 94
+        target_ride_id = self._upload_ride(self.USER_A, target_payload)
+
+        # Also upload a second ride without cadence to verify cadence_visual == None when absent
+        no_cad_start = now_base + timedelta(hours=3)
+        no_cad_pts = _make_track_points(start_dt=no_cad_start, count=80, step_seconds=5, speed_mps=7.8)
+        no_cad_ride_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="v4无踏频对照骑行", start_dt=no_cad_start, track_points=no_cad_pts),
+        )
+
+        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+        original_llm_fn = server_main.generate_ride_analysis_with_llm
+        captured_features: dict[str, dict[str, Any]] = {}
+
+        async def _capture(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            captured_features[features["ride"]["title"]] = features
+            return _make_v4_llm_report(), "glm-4.7-flash"
+
+        server_main.generate_ride_analysis_with_llm = _capture
+        try:
+            res = self.client.get(
+                f"/api/rides/{target_ride_id}/analysis",
+                params={"force": "true"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            body = res.json()
+
+            res_no_cad = self.client.get(
+                f"/api/rides/{no_cad_ride_id}/analysis",
+                params={"force": "true"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(res_no_cad.status_code, 200, res_no_cad.text)
+            body_no_cad = res_no_cad.json()
+        finally:
+            server_main.generate_ride_analysis_with_llm = original_llm_fn
+
+        # Verify Task 1 sports-science features injected into llm_features
+        feat = captured_features["v4全量特征目标骑行"]
+        ride_f = feat["ride"]
+        self.assertAlmostEqual(ride_f["np_w"], 198.5, places=1)
+        self.assertIsNotNone(ride_f["elev_gain_per_km"])
+        self.assertGreater(ride_f["elev_gain_per_km"], 0.0)
+        self.assertAlmostEqual(ride_f["power_to_weight_w_per_kg"], round(189.0 / 70.0, 2), places=2)
+        self.assertIsNotNone(ride_f["mechanical_work_kj"])
+        self.assertGreater(ride_f["mechanical_work_kj"], 50.0)
+
+        hr_f = feat["heart_rate"]
+        self.assertIsNotNone(hr_f["avg_hr_pct_of_max"])
+        self.assertIsNotNone(hr_f["max_hr_pct_of_max"])
+        self.assertIsNotNone(hr_f["intensity_breakdown_minutes"])
+        for k in ("recovery_minutes", "aerobic_minutes", "tempo_minutes", "anaerobic_minutes"):
+            self.assertIn(k, hr_f["intensity_breakdown_minutes"])
+            self.assertGreaterEqual(hr_f["intensity_breakdown_minutes"][k], 0.0)
+
+        hs_f = feat["half_splits"]
+        self.assertIsNotNone(hs_f)
+        self.assertIsNotNone(hs_f["first_half_avg_power_w"])
+        self.assertIsNotNone(hs_f["second_half_avg_power_w"])
+        self.assertIsNotNone(hs_f["power_diff_pct"])
+        self.assertIn("decoupling_pct", hs_f)
+        self.assertIsNotNone(hs_f["decoupling_pct"])
+
+        km_f = feat["km_highlights"]
+        self.assertIsNotNone(km_f)
+        self.assertIsNotNone(km_f["fastest_km"]["avg_hr_bpm"])
+        self.assertIsNotNone(km_f["slowest_km"]["avg_hr_bpm"])
+        self.assertIsNotNone(km_f["max_climb_km"])
+        self.assertIsNotNone(km_f["max_climb_km"]["avg_hr_bpm"])
+
+        base_f = feat["history_baseline"]
+        self.assertTrue(base_f["has_sufficient_baseline"])
+        self.assertIsNotNone(base_f["avg_hr_30d_bpm"])
+        self.assertIsNotNone(base_f["avg_np_30d_w"])
+        self.assertIsNotNone(base_f["vs_30d_np_pct"])
+        self.assertIsNotNone(base_f["total_moving_time_7d_hours"])
+        self.assertGreater(base_f["total_moving_time_7d_hours"], 0.0)
+
+        # Verify Task 2 v4 top-level contract & deterministic visual payload
+        self.assertEqual(body["schemaVersion"], 4)
+        self.assertEqual(len(body["insights"]), 3)
+        self.assertEqual(len(body["highlights"]), 3)
+        for ins in body["insights"]:
+            for key in ("category", "headline", "metric", "metricLabel", "detail", "tone"):
+                self.assertIn(key, ins)
+                self.assertTrue(str(ins[key]).strip())
+        self.assertIn("nextRideTarget", body)
+        self.assertTrue(body["nextRideTarget"]["title"])
+        self.assertTrue(body["nextRideTarget"]["target"])
+        self.assertIn(body["nextRideTarget"]["tone"], ("orange", "green", "blue", "neutral"))
+
+        vis = body["visual"]
+        self.assertEqual(len(vis["quick_stats"]), 3)
+        self.assertGreaterEqual(len(vis["baseline_deltas"]), 2)
+        for delta in vis["baseline_deltas"]:
+            for key in ("label", "value_text", "delta_pct", "direction", "tone"):
+                self.assertIn(key, delta)
+            self.assertIn(delta["direction"], ("positive", "negative", "neutral"))
+
+        pace_vis = vis["pace_comparison"]
+        self.assertIsNotNone(pace_vis)
+        self.assertIsNotNone(pace_vis["first_half_hr_bpm"])
+        self.assertIsNotNone(pace_vis["second_half_hr_bpm"])
+        self.assertIsNotNone(pace_vis["speed_diff_pct"])
+
+        ib_vis = vis["intensity_breakdown"]
+        self.assertIsNotNone(ib_vis)
+        for k in ("recovery_minutes", "aerobic_minutes", "tempo_minutes", "anaerobic_minutes"):
+            self.assertIn(k, ib_vis)
+            self.assertIsNotNone(ib_vis[k])
+
+        cad_vis = vis["cadence_visual"]
+        self.assertIsNotNone(cad_vis)
+        self.assertEqual(cad_vis["avg_rpm"], 80)
+        self.assertEqual(cad_vis["max_rpm"], 94)
+        self.assertIsNotNone(cad_vis["coasting_pct"])
+        self.assertIsNotNone(cad_vis["low_heavy_pct"])
+        self.assertIsNotNone(cad_vis["efficient_pct"])
+        self.assertIsNotNone(cad_vis["high_pct"])
+
+        # Ride without cadence must have cadence_visual == None
+        self.assertIsNone(body_no_cad["visual"]["cadence_visual"])
+
+    # 15. AI Analysis v4: Prompt Hygiene, Strict Parser Validation & Rule-Based Fallback Contract
+    def test_ai_v4_prompt_parser_validation_and_rule_fallback_contract(self) -> None:
+        prompt = server_main.CYCLING_COACH_SYSTEM_PROMPT
+        self.assertIn("insights", prompt)
+        self.assertIn("nextRideTarget", prompt)
+        self.assertIn("headline", prompt)
+        self.assertIn("metricLabel", prompt)
+        self.assertIn("W/kg", prompt)
+        self.assertIn("climb_avg_cadence_rpm", prompt)
+        self.assertIn("coasting_zero_cadence_pct", prompt)
+        self.assertIn("护膝", prompt)
+
+        # Valid v4 JSON parses cleanly, strips markdown/emoji, fills missing metricLabel/tone, maps highlights
+        raw_valid = json.dumps(
+            {
+                "tag": "稳态节奏拉练、额外词",
+                "summary": "**本场配速控制非常紧凑**，全程移动均速 28.4 公里每小时，后程心率漂移很低。",
+                "insights": [
+                    {
+                        "category": "配速效率",
+                        "headline": "后半程提速且心率很稳",
+                        "metric": "+0.9 km/h",
+                        "metricLabel": "后半程变化",
+                        "detail": "前半程按 27.9 km/h 压住节奏，后半程顺势拉到 28.8 km/h 且心率几乎没飘，说明有氧耐力余量充足。",
+                        "tone": "green",
+                    },
+                    {
+                        "category": "踏频发力",
+                        "headline": "爬坡偏重齿比注意护膝",
+                        "metric": "68 RPM",
+                        "detail": "平路踏频保持在 86 RPM 很顺畅，但上坡掉到 68 RPM 偏重齿比硬踩，长时间拉练会增加膝关节压力。",
+                        "tone": "invalid-tone",
+                    },
+                    {
+                        "category": "功率输出",
+                        "headline": "功重比稳在 2.65 W/kg",
+                        "metric": "2.65 W/kg",
+                        "metricLabel": "平均功重比",
+                        "detail": "整场估算均功 186 W、总机械功 558 kJ，发力连贯度高，适合继续拉长稳态巡航时间。",
+                        "tone": "orange",
+                    },
+                ],
+                "nextRideTarget": {
+                    "title": "下次骑行目标",
+                    "target": "爬坡稳住 78–85 RPM",
+                    "tone": "orange",
+                },
+                "advice": "下次遇到 3% 以上坡段提前退两档轻齿比，把转速拉到 80 RPM 左右，能明显减轻下肢疲劳。",
+            },
+            ensure_ascii=False,
+        )
+        parsed = server_main._parse_and_validate_llm_report_v4(f"```json\n{raw_valid}\n```")
+        self.assertEqual(parsed["tag"], "稳态节奏拉练")
+        self.assertIn("km/h", parsed["summary"])
+        self.assertNotIn("公里每小时", parsed["summary"])
+        self.assertNotIn("**", parsed["summary"])
+        self.assertEqual(len(parsed["insights"]), 3)
+        self.assertEqual(parsed["insights"][1]["tone"], "neutral")
+        self.assertEqual(parsed["insights"][1]["metricLabel"], "关键指标")
+        self.assertEqual(len(parsed["highlights"]), 3)
+        self.assertIn("配速效率：后半程提速且心率很稳", parsed["highlights"][0])
+        self.assertEqual(parsed["nextRideTarget"]["target"], "爬坡稳住 78–85 RPM")
+
+        # Invalid payloads (missing insights or missing nextRideTarget) must raise ValueError
+        with self.assertRaises(ValueError):
+            server_main._parse_and_validate_llm_report_v4(
+                json.dumps({"tag": "测试", "summary": "总结", "highlights": ["a", "b", "c"], "advice": "建议"})
+            )
+        with self.assertRaises(ValueError):
+            bad_no_target = json.loads(raw_valid)
+            bad_no_target.pop("nextRideTarget")
+            server_main._parse_and_validate_llm_report_v4(json.dumps(bad_no_target, ensure_ascii=False))
+
+        # Rule-based fallback must produce 100% valid v4 JSON accepted by strict parser
+        sample_features = {
+            "load_level": "适中",
+            "ride": {
+                "distance_km": 32.5,
+                "avg_moving_speed_kmh": 27.4,
+                "elevation_gain_m": 210.0,
+                "elev_gain_per_km": 6.5,
+                "pause_ratio_pct": 8.2,
+                "avg_power_w": 182.0,
+                "np_w": 191.0,
+                "power_to_weight_w_per_kg": 2.60,
+                "mechanical_work_kj": 775.0,
+            },
+            "heart_rate": {
+                "has_heart_rate": True,
+                "avg_hr_bpm": 146,
+                "max_hr_bpm": 172,
+                "avg_hr_pct_of_max": 76.8,
+                "max_hr_pct_of_max": 90.5,
+            },
+            "post_workout_recovery": {
+                "has_recovery_data": True,
+                "drop_1m_bpm": 26,
+                "start_hr_bpm": 144,
+                "end_hr_bpm": 102,
+                "recovery_status": "恢复较快",
+            },
+            "half_splits": {
+                "first_half_speed_kmh": 26.8,
+                "second_half_speed_kmh": 28.0,
+                "speed_diff_pct": 4.5,
+            },
+            "history_baseline": {"has_sufficient_baseline": False},
+        }
+        rule_report = server_main._build_rule_based_ride_analysis(sample_features)
+        validated_rule = server_main._parse_and_validate_llm_report_v4(
+            json.dumps(rule_report, ensure_ascii=False)
+        )
+        self.assertEqual(len(validated_rule["insights"]), 3)
+        self.assertTrue(validated_rule["nextRideTarget"]["target"])
+
+    # 16. Admin Batch Regenerate AI Reports: Auth, Outdated Filtering, Scoping, Conflict & Status Tracking
+    def test_admin_batch_regenerate_auth_scoping_concurrency_and_status(self) -> None:
+        import time
+
+        # 1. Both endpoints must reject unauthenticated requests with 401
+        r_unauth_post = self.client.post("/api/admin/analysis/regenerate-all", json={"onlyOutdated": True})
+        self.assertEqual(r_unauth_post.status_code, 401)
+        r_unauth_get = self.client.get("/api/admin/analysis/regenerate-status")
+        self.assertEqual(r_unauth_get.status_code, 401)
+
+        # 2. Seed rides across USER_A and USER_B:
+        #    - USER_A ride_v3: has outdated schema_version = 3 cache
+        #    - USER_A ride_v4: already has up-to-date schema_version = 4 cache
+        #    - USER_A ride_tiny: < 50m and < 15s (must always be excluded)
+        #    - USER_B ride_missing: no AI cache yet
+        t0 = datetime(2026, 11, 20, 8, 0, 0, tzinfo=timezone.utc)
+        ride_v3 = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="旧版v3待升级", start_dt=t0),
+        )
+        ride_v4 = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="新版v4已就绪", start_dt=t0 + timedelta(days=1)),
+        )
+        tiny_pts = _make_track_points(start_dt=t0 + timedelta(days=2), count=2, step_seconds=5, speed_mps=2.0)
+        tiny_payload = _make_ride_payload(title="短测试忽略", start_dt=t0 + timedelta(days=2), track_points=tiny_pts)
+        tiny_payload["totalDistance"] = 12.0
+        tiny_payload["movingTime"] = 6.0
+        tiny_payload["elapsedTime"] = 6.0
+        self._upload_ride(self.USER_A, tiny_payload)
+
+        ride_b_missing = self._upload_ride(
+            self.USER_B,
+            _make_ride_payload(title="用户B缺失缓存", start_dt=t0 + timedelta(days=3)),
+        )
+
+        # Manually seed v3 row for ride_v3 and v4 row for ride_v4
+        paths_a = server_main.get_user_storage_paths(self.USER_A)
+        with server_main.get_user_db(paths_a) as conn:
+            row_v3 = conn.execute("SELECT updated_at FROM rides WHERE id = ?;", (ride_v3,)).fetchone()
+            row_v4 = conn.execute("SELECT updated_at FROM rides WHERE id = ?;", (ride_v4,)).fetchone()
+            conn.execute(
+                """
+                INSERT INTO ride_ai_reports (
+                    ride_id, ride_updated_at, model, report_json, generated_at, schema_version, context_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (ride_v3, str(row_v3["updated_at"]), "glm-4.7-flash", "{}", str(row_v3["updated_at"]), 3, ""),
+            )
+            v4_cached_json = json.dumps(
+                {
+                    **_make_v4_llm_report(tag="已有新版缓存"),
+                    "tagTone": "green",
+                    "visual": {
+                        "intensity_breakdown": None,
+                        "pace_comparison": None,
+                        "quick_stats": [{"label": "负荷", "value": "适中", "tone": "green"}],
+                        "baseline_deltas": [],
+                        "cadence_visual": None,
+                    },
+                },
+                ensure_ascii=False,
+            )
+            conn.execute(
+                """
+                INSERT INTO ride_ai_reports (
+                    ride_id, ride_updated_at, model, report_json, generated_at, schema_version, context_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (ride_v4, str(row_v4["updated_at"]), "glm-4.7-flash", v4_cached_json, str(row_v4["updated_at"]), 4, ""),
+            )
+            conn.commit()
+
+        self._login_admin()
+        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+
+        original_llm_fn = server_main.generate_ride_analysis_with_llm
+        regenerated_titles: list[str] = []
+
+        async def _fake_batch_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            title = str(features["ride"]["title"])
+            regenerated_titles.append(title)
+            return _make_v4_llm_report(tag="批量升级成功"), "glm-4.7-flash"
+
+        server_main.generate_ride_analysis_with_llm = _fake_batch_llm
+        try:
+            # 3. Trigger onlyOutdated=true across all users -> should process ride_v3 + ride_b_missing (total=2)
+            start_res = self.client.post(
+                "/api/admin/analysis/regenerate-all",
+                json={"onlyOutdated": True},
+            )
+            self.assertEqual(start_res.status_code, 200, start_res.text)
+            start_body = start_res.json()
+            self.assertEqual(start_body["total"], 2)
+
+            # Poll until finished
+            status_body = start_body
+            for _ in range(40):
+                st_res = self.client.get("/api/admin/analysis/regenerate-status")
+                self.assertEqual(st_res.status_code, 200, st_res.text)
+                status_body = st_res.json()
+                if not status_body["running"]:
+                    break
+                time.sleep(0.05)
+
+            self.assertFalse(status_body["running"])
+            self.assertEqual(status_body["total"], 2)
+            self.assertEqual(status_body["completed"], 2)
+            self.assertEqual(status_body["succeeded"], 2)
+            self.assertEqual(status_body["failed"], 0)
+            self.assertIsNotNone(status_body["startedAt"])
+            self.assertIsNotNone(status_body["finishedAt"])
+            self.assertEqual(set(regenerated_titles), {"旧版v3待升级", "用户B缺失缓存"})
+
+            # Verify DB schema_version upgraded to 4 for ride_v3 and ride_b_missing, while ride_v4 kept original
+            with server_main.get_user_db(paths_a) as conn:
+                v3_now = conn.execute(
+                    "SELECT schema_version, report_json FROM ride_ai_reports WHERE ride_id = ?;",
+                    (ride_v3,),
+                ).fetchone()
+                self.assertEqual(int(v3_now["schema_version"]), 4)
+                self.assertIn("批量升级成功", str(v3_now["report_json"]))
+                v4_now = conn.execute(
+                    "SELECT report_json FROM ride_ai_reports WHERE ride_id = ?;",
+                    (ride_v4,),
+                ).fetchone()
+                self.assertIn("已有新版缓存", str(v4_now["report_json"]))
+
+            paths_b = server_main.get_user_storage_paths(self.USER_B)
+            with server_main.get_user_db(paths_b) as conn:
+                b_now = conn.execute(
+                    "SELECT schema_version FROM ride_ai_reports WHERE ride_id = ?;",
+                    (ride_b_missing,),
+                ).fetchone()
+                self.assertIsNotNone(b_now)
+                self.assertEqual(int(b_now["schema_version"]), 4)
+
+            # 4. Trigger onlyOutdated=false scoped to USER_A -> regenerates both valid USER_A rides (total=2), ignores tiny & USER_B
+            regenerated_titles.clear()
+            force_res = self.client.post(
+                "/api/admin/analysis/regenerate-all",
+                json={"userId": self.USER_A, "onlyOutdated": False},
+            )
+            self.assertEqual(force_res.status_code, 200, force_res.text)
+            self.assertEqual(force_res.json()["total"], 2)
+
+            for _ in range(40):
+                st_res = self.client.get("/api/admin/analysis/regenerate-status")
+                status_body = st_res.json()
+                if not status_body["running"]:
+                    break
+                time.sleep(0.05)
+
+            self.assertFalse(status_body["running"])
+            self.assertEqual(status_body["succeeded"], 2)
+            self.assertEqual(set(regenerated_titles), {"旧版v3待升级", "新版v4已就绪"})
+
+            # 5. Concurrent trigger guard: when already running, second POST returns 409
+            server_main._batch_regen_manager._running = True
+            try:
+                conflict_res = self.client.post(
+                    "/api/admin/analysis/regenerate-all",
+                    json={"onlyOutdated": True},
+                )
+                self.assertEqual(conflict_res.status_code, 409)
+            finally:
+                server_main._batch_regen_manager._running = False
+        finally:
+            server_main.generate_ride_analysis_with_llm = original_llm_fn
 
 
 if __name__ == "__main__":

@@ -179,6 +179,20 @@ export const api = {
     );
   },
 
+  startBatchRegenerateAnalysis({ userId = null, onlyOutdated = true } = {}) {
+    return request("/api/admin/analysis/regenerate-all", {
+      method: "POST",
+      json: {
+        userId: userId || null,
+        onlyOutdated: Boolean(onlyOutdated),
+      },
+    });
+  },
+
+  getBatchRegenerateStatus() {
+    return request("/api/admin/analysis/regenerate-status");
+  },
+
   getSystemStatus() {
     return request("/api/admin/system");
   },

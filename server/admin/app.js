@@ -55,6 +55,8 @@ const state = {
 let mapCanvas = null;
 let chartsPanel = null;
 let searchDebounceTimer = null;
+let batchRegenPollTimer = null;
+let batchRegenControls = null;
 
 // MARK: - Theme Toggle (Two-State Override + Cross-Tab Sync)
 
@@ -161,6 +163,7 @@ function setActiveView(viewName) {
   } else {
     systemTab.removeAttribute("aria-current");
     ridesTab.setAttribute("aria-current", "page");
+    stopBatchRegenPolling();
   }
 
   window.scrollTo({ top: 0, behavior: "instant" });
@@ -1246,6 +1249,12 @@ function handleChartHover(idx) {
 
 // MARK: - AI Ride Analysis Section
 
+function aiToneClass(tone) {
+  const allowed = new Set(["orange", "green", "blue", "red", "neutral"]);
+  const cleaned = typeof tone === "string" ? tone.trim().toLowerCase() : "neutral";
+  return `ai-tone-${allowed.has(cleaned) ? cleaned : "neutral"}`;
+}
+
 function renderAiReport(report) {
   const bodyEl = document.getElementById("ai-report-body");
   const captionEl = document.getElementById("ai-model-caption");
@@ -1271,30 +1280,54 @@ function renderAiReport(report) {
     el(
       "div",
       { className: "ai-head-row" },
-      el("div", { className: "ai-tag", text: report.tag || "骑行简报" }),
+      el(
+        "div",
+        { className: "ai-tag-group" },
+        el("div", { className: `ai-tag ${aiToneClass(report.tagTone)}`, text: report.tag || "骑行简报" })
+      ),
       el("span", { className: "ai-generated-at tabular", text: `生成于 ${formatDateTimeLocal(report.generatedAt)}` })
     )
   );
 
+  // 顶栏 3 枚确定性速览（无嵌套灰盒，轻量竖线分隔）
+  const quickStats = Array.isArray(report.visual?.quick_stats) ? report.visual.quick_stats : [];
+  if (quickStats.length > 0) {
+    const strip = el("div", { className: "ai-quick-stats tabular" });
+    for (const stat of quickStats) {
+      strip.appendChild(
+        el(
+          "div",
+          { className: "ai-quick-stat" },
+          el("span", { className: "ai-quick-stat-label", text: stat.label || "--" }),
+          el("span", { className: `ai-quick-stat-val ${aiToneClass(stat.tone)}`, text: stat.value || "--" })
+        )
+      );
+    }
+    bodyEl.appendChild(strip);
+  }
+
   bodyEl.appendChild(el("p", { className: "ai-summary", text: report.summary || "" }));
 
+  // 强度分布（百分比 + 精准分钟数）
   const ib = report.visual?.intensity_breakdown;
   if (ib) {
     const segs = [
-      { key: "recovery", label: "恢复", pct: Number(ib.recovery) || 0, cls: "seg-recovery" },
-      { key: "aerobic", label: "有氧", pct: Number(ib.aerobic) || 0, cls: "seg-aerobic" },
-      { key: "tempo", label: "节奏", pct: Number(ib.tempo) || 0, cls: "seg-tempo" },
-      { key: "anaerobic", label: "无氧", pct: Number(ib.anaerobic) || 0, cls: "seg-anaerobic" },
+      { key: "recovery", minKey: "recovery_minutes", label: "恢复", pct: Number(ib.recovery) || 0, cls: "seg-recovery" },
+      { key: "aerobic", minKey: "aerobic_minutes", label: "有氧", pct: Number(ib.aerobic) || 0, cls: "seg-aerobic" },
+      { key: "tempo", minKey: "tempo_minutes", label: "节奏", pct: Number(ib.tempo) || 0, cls: "seg-tempo" },
+      { key: "anaerobic", minKey: "anaerobic_minutes", label: "无氧", pct: Number(ib.anaerobic) || 0, cls: "seg-anaerobic" },
     ];
     const bar = el("div", { className: "ai-intensity-bar" });
     const legend = el("div", { className: "ai-intensity-legend" });
     for (const s of segs) {
+      const mins = ib[s.minKey];
+      const minsSuffix = typeof mins === "number" && Number.isFinite(mins) ? ` · ${mins.toFixed(1)}分` : "";
       if (s.pct > 0) {
         bar.appendChild(
           el("div", {
             className: `ai-intensity-seg ${s.cls}`,
             style: { width: `${s.pct}%` },
-            title: `${s.label} ${s.pct}%`,
+            title: `${s.label} ${s.pct}%${minsSuffix}`,
           })
         );
       }
@@ -1303,7 +1336,7 @@ function renderAiReport(report) {
           "span",
           { className: "ai-intensity-item" },
           el("span", { className: `chart-swatch ${s.cls}` }),
-          `${s.label} ${s.pct}%`
+          `${s.label} ${s.pct}%${minsSuffix}`
         )
       );
     }
@@ -1311,15 +1344,119 @@ function renderAiReport(report) {
     bodyEl.appendChild(
       el(
         "div",
-        { className: "ai-intensity-wrap" },
-        el("div", { className: "ai-intensity-title", text: "强度分布" }),
+        { className: "ai-visual-section" },
+        el("div", { className: "ai-visual-title", text: "心率强度分布" }),
         bar,
         legend
       )
     );
   }
 
-  if (Array.isArray(report.highlights) && report.highlights.length > 0) {
+  // 前后半程对比 + 近30天基线变化 + 踏频分布（仅在有数据时展示）
+  const pace = report.visual?.pace_comparison;
+  const deltas = Array.isArray(report.visual?.baseline_deltas) ? report.visual.baseline_deltas : [];
+  const cadVis = report.visual?.cadence_visual;
+
+  if (pace || deltas.length > 0 || cadVis) {
+    const metaGrid = el("div", { className: "ai-visual-meta-grid tabular" });
+
+    if (pace) {
+      const diffPct = pace.speed_diff_pct;
+      const diffText =
+        typeof diffPct === "number" && Number.isFinite(diffPct)
+          ? ` (${diffPct > 0 ? "+" : ""}${diffPct.toFixed(1)}%)`
+          : "";
+      const hrText =
+        pace.first_half_hr_bpm != null && pace.second_half_hr_bpm != null
+          ? ` · 心率 ${Math.round(pace.first_half_hr_bpm)} → ${Math.round(pace.second_half_hr_bpm)} 次/分`
+          : "";
+      metaGrid.appendChild(
+        el(
+          "div",
+          { className: "ai-visual-meta-item" },
+          el("span", { className: "ai-visual-title", text: `前后半程 · ${pace.label || "配速对比"}` }),
+          el("span", {
+            className: "ai-visual-meta-val",
+            text: `${formatNumber(pace.first_half_kmh, 1)} → ${formatNumber(pace.second_half_kmh, 1)} km/h${diffText}${hrText}`,
+          })
+        )
+      );
+    }
+
+    if (deltas.length > 0) {
+      const deltaRow = el("div", { className: "ai-deltas-inline" });
+      for (const d of deltas) {
+        deltaRow.appendChild(
+          el(
+            "span",
+            { className: "ai-delta-chip" },
+            el("span", { className: "ai-delta-label", text: `${d.label} ` }),
+            el("strong", { className: aiToneClass(d.tone), text: d.value_text || "--" })
+          )
+        );
+      }
+      metaGrid.appendChild(
+        el(
+          "div",
+          { className: "ai-visual-meta-item" },
+          el("span", { className: "ai-visual-title", text: "对比近 30 天均值" }),
+          deltaRow
+        )
+      );
+    }
+
+    if (cadVis) {
+      const cadParts = [];
+      if (cadVis.avg_rpm != null) cadParts.push(`均 ${cadVis.avg_rpm} RPM`);
+      if (cadVis.max_rpm != null) cadParts.push(`峰 ${cadVis.max_rpm} RPM`);
+      if (cadVis.coasting_pct != null) cadParts.push(`滑行 ${formatNumber(cadVis.coasting_pct, 1)}%`);
+      if (cadVis.efficient_pct != null) cadParts.push(`高效区 ${formatNumber(cadVis.efficient_pct, 1)}%`);
+      if (cadVis.low_heavy_pct != null && Number(cadVis.low_heavy_pct) > 0) {
+        cadParts.push(`重齿比 ${formatNumber(cadVis.low_heavy_pct, 1)}%`);
+      }
+      metaGrid.appendChild(
+        el(
+          "div",
+          { className: "ai-visual-meta-item" },
+          el("span", { className: "ai-visual-title", text: "踏频与踩踏分布" }),
+          el("span", { className: "ai-visual-meta-val", text: cadParts.join(" · ") || "--" })
+        )
+      );
+    }
+
+    bodyEl.appendChild(metaGrid);
+  }
+
+  // v4 结构化 3 条洞察（带 headline + 右侧醒目 metric 锚点；旧版回退 highlights）
+  if (Array.isArray(report.insights) && report.insights.length > 0) {
+    const list = el("div", { className: "ai-insights-list" });
+    for (const ins of report.insights) {
+      list.appendChild(
+        el(
+          "article",
+          { className: "ai-insight-row" },
+          el(
+            "div",
+            { className: "ai-insight-main" },
+            el(
+              "div",
+              { className: "ai-insight-head" },
+              el("span", { className: "ai-insight-category", text: ins.category || "洞察" }),
+              el("h3", { className: "ai-insight-headline", text: ins.headline || "" })
+            ),
+            el("p", { className: "ai-insight-detail", text: ins.detail || "" })
+          ),
+          el(
+            "div",
+            { className: "ai-insight-metric tabular" },
+            el("div", { className: `ai-insight-metric-val ${aiToneClass(ins.tone)}`, text: ins.metric || "--" }),
+            el("div", { className: "ai-insight-metric-label", text: ins.metricLabel || "" })
+          )
+        )
+      );
+    }
+    bodyEl.appendChild(list);
+  } else if (Array.isArray(report.highlights) && report.highlights.length > 0) {
     const ul = el("ul", { className: "ai-highlights-list" });
     for (const item of report.highlights) {
       ul.appendChild(el("li", { text: item }));
@@ -1327,15 +1464,31 @@ function renderAiReport(report) {
     bodyEl.appendChild(ul);
   }
 
-  if (report.advice) {
-    bodyEl.appendChild(
-      el(
-        "div",
-        { className: "ai-advice-box" },
-        el("span", { className: "ai-advice-label", text: "下次建议" }),
-        document.createTextNode(report.advice)
-      )
-    );
+  // 下次骑行目标 + 落地建议
+  const nextTarget = report.nextRideTarget;
+  if ((nextTarget && nextTarget.target) || report.advice) {
+    const adviceBox = el("div", { className: "ai-advice-box" });
+    if (nextTarget && nextTarget.target) {
+      adviceBox.appendChild(
+        el(
+          "div",
+          { className: "ai-next-target-row" },
+          el("span", { className: "ai-advice-label", text: nextTarget.title || "下次骑行目标" }),
+          el("span", { className: `ai-next-target-val ${aiToneClass(nextTarget.tone)}`, text: nextTarget.target })
+        )
+      );
+    }
+    if (report.advice) {
+      adviceBox.appendChild(
+        el(
+          "p",
+          { className: "ai-advice-text" },
+          el("span", { className: "ai-advice-label", text: "落地建议" }),
+          document.createTextNode(report.advice)
+        )
+      );
+    }
+    bodyEl.appendChild(adviceBox);
   }
 }
 
@@ -1718,6 +1871,210 @@ async function handleConfirmDeleteRide() {
 
 // MARK: - System Ops, Hot Backups & 5-Column Audit Log View
 
+function stopBatchRegenPolling() {
+  if (batchRegenPollTimer !== null) {
+    clearTimeout(batchRegenPollTimer);
+    batchRegenPollTimer = null;
+  }
+}
+
+function updateBatchRegenUi(statusData) {
+  if (!batchRegenControls || !statusData) return;
+  const { badgeEl, btnEl, scopeSelectEl, modeCheckEl, progressFillEl, summaryEl, errorEl } = batchRegenControls;
+  const running = Boolean(statusData.running);
+  const total = Number(statusData.total) || 0;
+  const completed = Number(statusData.completed) || 0;
+  const succeeded = Number(statusData.succeeded) || 0;
+  const failed = Number(statusData.failed) || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : (statusData.finishedAt ? 100 : 0);
+
+  btnEl.disabled = running;
+  btnEl.textContent = running ? "升级执行中..." : "开始批量升级";
+  scopeSelectEl.disabled = running;
+  modeCheckEl.disabled = running;
+
+  if (running) {
+    badgeEl.textContent = `执行中 · ${completed}/${total}`;
+    badgeEl.className = "ops-batch-badge is-running tabular";
+  } else if (statusData.finishedAt) {
+    badgeEl.textContent = failed > 0 ? `已完成（${failed} 项失败）` : "已完成";
+    badgeEl.className = "ops-batch-badge is-done tabular";
+  } else {
+    badgeEl.textContent = "空闲";
+    badgeEl.className = "ops-batch-badge tabular";
+  }
+
+  progressFillEl.style.width = `${pct}%`;
+
+  const parts = [];
+  if (running || statusData.startedAt) {
+    parts.push(`进度 ${completed} / ${total}（${pct}%）`);
+    parts.push(`成功 ${succeeded}`);
+    parts.push(`失败 ${failed}`);
+    if (running && statusData.currentUserId) {
+      parts.push(`当前用户 ${statusData.currentUserId}`);
+    }
+    if (statusData.startedAt) {
+      parts.push(`开始于 ${formatDateTimeCompact(statusData.startedAt)}`);
+    }
+    if (!running && statusData.finishedAt) {
+      parts.push(`结束于 ${formatDateTimeCompact(statusData.finishedAt)}`);
+    }
+  } else {
+    parts.push("支持仅升级旧版 v3 / 缺失缓存，或全量强制重刷为 v4 报告（并发上限 2，不阻塞 App 前台请求）。");
+  }
+  summaryEl.textContent = parts.join(" · ");
+
+  if (statusData.lastError) {
+    errorEl.textContent = `最近错误：${statusData.lastError}`;
+    errorEl.hidden = false;
+  } else {
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+  }
+}
+
+function scheduleBatchRegenPoll() {
+  stopBatchRegenPolling();
+  batchRegenPollTimer = setTimeout(async () => {
+    batchRegenPollTimer = null;
+    if (state.activeView !== "system") return;
+    try {
+      const st = await api.getBatchRegenerateStatus();
+      updateBatchRegenUi(st);
+      if (st && st.running) {
+        scheduleBatchRegenPoll();
+      } else if (st && st.finishedAt) {
+        const msg = st.failed > 0
+          ? `批量升级结束：成功 ${st.succeeded} 条，失败 ${st.failed} 条`
+          : `批量升级完成：共更新 ${st.succeeded} 条 v4 报告`;
+        showToast(msg, st.failed > 0 ? "error" : "success");
+      }
+    } catch (_) {
+      // 网络短暂抖动时下次手动刷新即可
+    }
+  }, 2000);
+}
+
+function buildBatchRegenCard(backupsList, initialStatus, llmConfigured) {
+  const badgeEl = el("span", { className: "ops-batch-badge tabular", text: "空闲" });
+  const scopeSelectEl = el(
+    "select",
+    { className: "input-control ops-batch-select", "aria-label": "批量升级范围" },
+    el("option", { value: "", text: "全部用户" })
+  );
+  const seenUsers = new Set();
+  for (const grp of backupsList) {
+    if (!grp.userId || seenUsers.has(grp.userId)) continue;
+    seenUsers.add(grp.userId);
+    const label = grp.alias ? `${grp.alias}（${grp.userId}）` : grp.userId;
+    scopeSelectEl.appendChild(el("option", { value: grp.userId, text: label }));
+  }
+
+  const modeCheckEl = el("input", { type: "checkbox", id: "ops-batch-only-outdated", checked: true });
+  const modeLabelEl = el(
+    "label",
+    { className: "checkbox-label", for: "ops-batch-only-outdated" },
+    modeCheckEl,
+    el("span", { text: "仅升级旧版 v3 或缺失报告（取消勾选则全量强制重刷）" })
+  );
+
+  const btnEl = el("button", {
+    type: "button",
+    className: "btn btn-primary btn-sm",
+    text: "开始批量升级",
+    disabled: !llmConfigured,
+  });
+
+  const progressFillEl = el("div", { className: "ops-batch-progress-fill", style: { width: "0%" } });
+  const progressTrackEl = el("div", { className: "ops-batch-progress-track" }, progressFillEl);
+  const summaryEl = el("p", { className: "ops-batch-summary tabular" });
+  const errorEl = el("p", { className: "inline-error", hidden: true });
+
+  batchRegenControls = {
+    badgeEl,
+    btnEl,
+    scopeSelectEl,
+    modeCheckEl,
+    progressFillEl,
+    summaryEl,
+    errorEl,
+  };
+
+  btnEl.addEventListener("click", async () => {
+    const selectedUid = scopeSelectEl.value.trim() || null;
+    const onlyOutdated = Boolean(modeCheckEl.checked);
+    btnEl.disabled = true;
+    btnEl.textContent = "启动中...";
+    try {
+      const st = await api.startBatchRegenerateAnalysis({
+        userId: selectedUid,
+        onlyOutdated,
+      });
+      updateBatchRegenUi(st);
+      if (st.running) {
+        showToast(`已启动批量升级，共 ${st.total} 条有效骑行`, "success");
+        scheduleBatchRegenPoll();
+      } else {
+        showToast("所有目标骑行均已是最新 v4 报告，无需重刷", "success");
+      }
+    } catch (err) {
+      showToast(`启动批量升级失败：${err.message}`, "error");
+      try {
+        const latest = await api.getBatchRegenerateStatus();
+        updateBatchRegenUi(latest);
+        if (latest && latest.running) scheduleBatchRegenPoll();
+      } catch (_) {
+        btnEl.disabled = !llmConfigured;
+        btnEl.textContent = "开始批量升级";
+      }
+    }
+  });
+
+  if (initialStatus) {
+    updateBatchRegenUi(initialStatus);
+    if (initialStatus.running) {
+      scheduleBatchRegenPoll();
+    }
+  } else {
+    updateBatchRegenUi({
+      running: false,
+      total: 0,
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+    });
+  }
+  if (!llmConfigured && !(initialStatus && initialStatus.running)) {
+    btnEl.disabled = true;
+  }
+
+  return el(
+    "section",
+    { className: "card ops-section-card", "aria-label": "批量升级 AI 报告" },
+    el(
+      "div",
+      { className: "card-head" },
+      el(
+        "div",
+        { className: "card-head-title-group" },
+        el("h2", { className: "card-title", text: "批量升级 AI 报告" }),
+        badgeEl
+      ),
+      btnEl
+    ),
+    el(
+      "div",
+      { className: "ops-batch-controls" },
+      scopeSelectEl,
+      modeLabelEl
+    ),
+    progressTrackEl,
+    summaryEl,
+    errorEl
+  );
+}
+
 async function openSystemOpsView() {
   setActiveView("system");
   await loadSystemOpsContent();
@@ -1727,10 +2084,15 @@ async function loadSystemOpsContent() {
   const bodyEl = document.getElementById("ops-body");
   const metaEl = document.getElementById("ops-server-meta");
   metaEl.textContent = "正在读取服务器实时状态...";
+  stopBatchRegenPolling();
+  batchRegenControls = null;
   clear(bodyEl);
 
   try {
-    const data = await api.getSystemStatus();
+    const [data, batchStatus] = await Promise.all([
+      api.getSystemStatus(),
+      api.getBatchRegenerateStatus().catch(() => null),
+    ]);
     metaEl.textContent =
       `VeloPro Server v${data.serverVersion} · 服务器时间 ${formatDateTimeLocal(data.serverTimeUtc)}`;
 
@@ -1766,8 +2128,11 @@ async function loadSystemOpsContent() {
       )
     );
 
-    // 近 7 天 SQLite 热备份
+    // 批量升级 AI 报告（v3 -> v4 / 全量重刷）
     const backups = Array.isArray(data.backups) ? data.backups : [];
+    bodyEl.appendChild(buildBatchRegenCard(backups, batchStatus, Boolean(q.llmConfigured)));
+
+    // 近 7 天 SQLite 热备份
     const backupCard = el(
       "section",
       { className: "card ops-section-card", "aria-label": "SQLite 热备份" },

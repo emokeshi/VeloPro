@@ -1501,10 +1501,49 @@ body {
   gap: 8px 16px;
 }
 
+.ai-tag-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
 .ai-tag {
   font-size: 17px;
   font-weight: 700;
   color: var(--text-primary);
+}
+
+.ai-tone-orange { color: var(--brand); }
+.ai-tone-green { color: var(--zone-aerobic); }
+.ai-tone-blue { color: var(--zone-recovery); }
+.ai-tone-red { color: var(--zone-anaerobic); }
+.ai-tone-neutral { color: var(--text-primary); }
+
+.ai-quick-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 28px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-card);
+}
+
+.ai-quick-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ai-quick-stat-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  letter-spacing: 0.04em;
+}
+
+.ai-quick-stat-val {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
 }
 
 .ai-generated-at {
@@ -1521,6 +1560,7 @@ body {
   color: var(--text-primary);
 }
 
+.ai-visual-section,
 .ai-intensity-wrap {
   padding-top: 16px;
   border-top: 1px solid var(--border-card);
@@ -1529,10 +1569,204 @@ body {
   gap: 10px;
 }
 
+.ai-visual-title,
 .ai-intensity-title {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
+  letter-spacing: 0.03em;
+}
+
+.ai-visual-meta-grid {
+  padding-top: 14px;
+  border-top: 1px solid var(--border-card);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px 24px;
+}
+
+.ai-visual-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ai-visual-meta-val {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.5;
+}
+
+.ai-deltas-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  font-size: 13.5px;
+}
+
+.ai-delta-chip {
+  white-space: nowrap;
+}
+
+.ai-delta-label {
+  color: var(--text-secondary);
+}
+
+.ai-insights-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-card);
+}
+
+.ai-insight-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px 28px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--border-card);
+}
+
+.ai-insight-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 72ch;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-insight-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+}
+
+.ai-insight-category {
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--text-tertiary);
+}
+
+.ai-insight-headline {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.ai-insight-detail {
+  margin: 0;
+  font-size: 13.8px;
+  line-height: 1.68;
+  color: var(--text-secondary);
+}
+
+.ai-insight-metric {
+  flex: 0 0 auto;
+  text-align: right;
+  min-width: 108px;
+  padding-top: 2px;
+}
+
+.ai-insight-metric-val {
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.ai-insight-metric-label {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.ai-next-target-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  margin-bottom: 6px;
+}
+
+.ai-next-target-val {
+  font-size: 14.5px;
+  font-weight: 700;
+}
+
+.ai-advice-text {
+  margin: 0;
+}
+
+/* 批量升级 AI 报告运维卡 */
+.ops-batch-badge {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.ops-batch-badge.is-running {
+  color: var(--brand);
+}
+
+.ops-batch-badge.is-done {
+  color: var(--zone-aerobic);
+}
+
+.ops-batch-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+}
+
+.ops-batch-select {
+  width: auto;
+  min-width: 220px;
+  max-width: 320px;
+}
+
+.ops-batch-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+
+.ops-batch-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--brand);
+  transition: width 0.25s ease;
+}
+
+.ops-batch-summary {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+@media (max-width: 720px) {
+  .ai-insight-row {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .ai-insight-metric {
+    text-align: left;
+    min-width: 0;
+  }
 }
 
 .ai-intensity-bar {

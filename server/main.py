@@ -55,7 +55,7 @@ DEFAULT_LLM_FALLBACK_TIMEOUT_SECONDS = 30.0
 DEFAULT_LLM_MAX_TOKENS = 2048
 LLM_RETRY_BACKOFF_SECONDS = 1.5
 RULE_FALLBACK_MODEL_NAME = "rule-fallback"
-REPORT_SCHEMA_VERSION = 3
+REPORT_SCHEMA_VERSION = 4
 DEFAULT_MAX_HR = 190
 DEFAULT_REST_HR = 60
 MIN_VALID_REST_HR = 38
@@ -567,6 +567,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        await _batch_regen_manager.stop()
         await _analysis_scheduler.stop()
         await asyncio.to_thread(wait_pending_backups, None, 5.0)
 
@@ -709,12 +710,19 @@ class IntensityBreakdownModel(BaseModel):
     aerobic: int
     tempo: int
     anaerobic: int
+    recovery_minutes: float | None = None
+    aerobic_minutes: float | None = None
+    tempo_minutes: float | None = None
+    anaerobic_minutes: float | None = None
 
 
 class PaceComparisonModel(BaseModel):
     first_half_kmh: float
     second_half_kmh: float
     label: str
+    first_half_hr_bpm: float | None = None
+    second_half_hr_bpm: float | None = None
+    speed_diff_pct: float | None = None
 
 
 class QuickStatModel(BaseModel):
@@ -723,10 +731,44 @@ class QuickStatModel(BaseModel):
     tone: str
 
 
+class BaselineDeltaModel(BaseModel):
+    label: str
+    value_text: str
+    delta_pct: float
+    direction: str
+    tone: str
+
+
+class CadenceVisualModel(BaseModel):
+    avg_rpm: int | None = None
+    max_rpm: int | None = None
+    coasting_pct: float | None = None
+    low_heavy_pct: float | None = None
+    efficient_pct: float | None = None
+    high_pct: float | None = None
+
+
 class RideAnalysisVisualModel(BaseModel):
     intensity_breakdown: IntensityBreakdownModel | None = None
     pace_comparison: PaceComparisonModel | None = None
     quick_stats: list[QuickStatModel]
+    baseline_deltas: list[BaselineDeltaModel] = Field(default_factory=list)
+    cadence_visual: CadenceVisualModel | None = None
+
+
+class RideAnalysisInsightModel(BaseModel):
+    category: str
+    headline: str
+    metric: str
+    metricLabel: str
+    detail: str
+    tone: str
+
+
+class RideAnalysisNextTargetModel(BaseModel):
+    title: str
+    target: str
+    tone: str
 
 
 class RideAnalysisReportResponse(BaseModel):
@@ -736,7 +778,9 @@ class RideAnalysisReportResponse(BaseModel):
     tag: str
     tagTone: str
     summary: str
+    insights: list[RideAnalysisInsightModel]
     highlights: list[str]
+    nextRideTarget: RideAnalysisNextTargetModel
     advice: str
     visual: RideAnalysisVisualModel
     rideUpdatedAt: str
@@ -1454,52 +1498,84 @@ def clear_user_data(
 # MARK: - Sports-Science Telemetry Pre-Calculator & Zhipu LLM Analysis Engine
 
 
-CYCLING_COACH_SYSTEM_PROMPT = """你是一位懂运动科学、讲话自然克制的资深骑友兼实用派教练。
-你要根据传入的单次骑行数据 JSON，用骑行者爱看、有信息量且不啰嗦的自然人话写出黄金篇幅的中文骑行分析。
+CYCLING_COACH_SYSTEM_PROMPT = """你是一位直率、犀利、有干货的实用派骑行教练。
+你要根据传入的单次骑行遥测 JSON，用克制、专业、一句顶三句的自然中文，输出高密度的结构化骑行复盘。每一句话都必须带来信息增量，严禁任何模糊套话、客套寒暄或复读流水账。
 
 必须严格遵守以下硬性规则：
-1. 严禁干巴巴复述数字，也严禁晦涩学术黑话与生硬机器句式：
-   - 不要机械念流水账，要讲清楚数据背后的骑行体感、体能余量、路况影响与近期变化；
-   - 绝对禁止出现“VI”“功率变异性指数”“EF”“效率因子”“有氧脱钩”“脱钩率”“神经系统”“碳水化合物与电解质”“糖原”“乳酸阈”“最大摄氧”“基线激增”等词；
-   - 严禁输出“最近两天有休息。”“最近三天没骑。”“本次距离较长。”这类孤立干瘪的电报式短句，句与句之间必须衔接自然流畅，像真实骑友口语化复盘（例如将间隔自然融入语境：“歇了两天出门，今天踩起来明显更松弛”）；
-   - 请改用自然骑行表达（如“起步加减速频繁”“红绿灯启停较多”“后半程心率很稳、没怎么掉速”“后程越骑越顺”“体能留有明显余量”）。
-2. 严禁鸡汤夸赞与低幼口吻：
-   - 绝对禁止出现“太棒了”“真厉害”“加油”“精彩骑行”“超越自我”“可圈可点”“非常出色”“令人印象深刻”“继续保持”“点赞”“贴心”“赋能”等空话。
-3. 数值准确性、单位与去重规范：
-   - 速度统一写为 `16.0 km/h`（严格使用 `km/h`，严禁出现冗长的“公里每小时”“公里/小时”或“公里/时”）；
-   - 距离统一写为 `23.9 公里`（保留 1~2 位小数）；心率与回落值一律带单位 `次/分`（如 `平均 121 次/分`、`从 139 次/分回落至 108 次/分`、`1 分钟回落 24 次/分`），绝不可裸写数字漏单位；
-   - 严格区分 `recovery`（轻松恢复区）与 `aerobic`（有氧耐力区），不可把以恢复区为主的骑行笼统说成“全程都在有氧区”；
-   - 所有比例与涨幅必须严格忠实于输入 JSON（如 `+187%` 直接写 `高出 187%`，严禁随口换算成“多了一倍”），严禁漏写百分号，严禁出现英文下划线字段名；
-   - `summary` 与 3 条 `highlights` 各自聚焦不同侧面，避免整句重复相同措辞。
-4. 严禁编造缺失指标：
-   - 若 `has_heart_rate` 为 false，绝不提心率或有氧/无氧区间；
-   - 若 `post_workout_recovery.has_recovery_data` 为 false，绝不提训练后心率回落；若为 true，必须在 `心肺与恢复` 中结合 1 分钟心率回落值（`drop_1m_bpm`）、恢复状态（`recovery_status`）及起终点心率（`start_hr_bpm`、`end_hr_bpm`）客观评价恢复情况；
-   - 若输入 JSON 包含 `cadence` 字段，**必须**在总评、洞察与建议中具体结合真实踏频数值（`avg_cadence_rpm` 均踏频、`max_cadence_rpm` 峰值踏频，以及可用的 `climb_avg_cadence_rpm` 爬坡踏频、`flat_avg_cadence_rpm` 平路踏频、`coasting_zero_cadence_pct` 滑行占比、`cadence_zones_pct` 区间分布，单位统一写为 `RPM`），结合功率/心率客观分析踩踏效率与齿比节奏，并给出针对性齿比或护膝建议（如重齿比低踏频偏多时提示轻齿比拉高转速护膝、滑行占比偏高时结合路况点评）；若无 `cadence` 字段，绝不编造或提及具体踏频数值；
-   - 若 `has_sufficient_baseline` 为 false，绝不编造近 30 天对比。
-5. 建议必须贴合真实强度：
-   - 若本次为轻松或低强度骑行（如 `load_level` 为“轻松”，或均心率低于 130 且均速低于 18 km/h），严禁建议“完全休息 1 到 2 天”或强调严肃恢复，应给出轻松务实的落地建议（如选红绿灯更少的路段拉高巡航连续性、尝试把踏频踩轻稳住均速、或明天想骑随时可以出门）；
-   - 若为中等有氧或偏高/高强度骑行，再对应给出补水拉伸、轻松排酸或休息安排。
+1. 讲透原因与体感，严禁晦涩缩写黑话与电报式碎句：
+   - 必须把数据背后的配速策略、体能余量、爬坡密度、齿比效率与近期变化讲清楚，不要平铺直叙念流水账；
+   - 绝对禁止输出“VI”“功率变异性指数”“EF”“效率因子”“有氧脱钩”“脱钩率”“神经系统”“碳水化合物与电解质”“糖原”“乳酸阈”“最大摄氧”“基线激增”等学术黑话；参考 `half_splits.decoupling_pct` 数值精准判断漂移程度，但输出一律改用自然骑行人话（如“后半程心率几乎没飘”“后半程心率漂移偏大、体能见底”“前半程压着骑、后半程发力顺”）；
+   - 严禁出现“最近两天有休息。”“本次距离较长。”这类干瘪电报短句，句与句之间要自然衔接；
+   - 严禁在文案中出现任何具体消费设备型号名（如耳机或手表型号），统一称“心率”“心率传感器”。
+2. 严禁鸡汤夸赞与空洞鼓励：
+   - 绝对禁止出现“太棒了”“真厉害”“加油”“精彩骑行”“超越自我”“可圈可点”“非常出色”“令人印象深刻”“继续保持”“点赞”“贴心”“赋能”“值得肯定”等空话。
+3. 数值绝对忠实、单位严谨、零编造：
+   - 所有数字、差值、百分比与 `insights[].metric` **必须严格忠实于输入 JSON 中的真实数值**，严禁自行编造或胡乱四舍五入换算（例如 `+187%` 就写 `+187%` 或 `高出 187%`，不可随口改写为“翻倍”）；
+   - 单位规范：速度统一写 `km/h`（严禁写“公里每小时”“公里/小时”“公里/时”）；距离写 `公里`；心率与回落值一律带 `次/分`；踏频写 `RPM`；功率写 `W`，功重比写 `W/kg`，机械功写 `kJ`，爬升密度写 `m/km`，区间时长写 `分钟`；绝不裸写数字漏单位，绝不出现英文下划线字段名；
+   - 严格区分 `recovery`（轻松恢复区）与 `aerobic`（有氧耐力区），结合 `intensity_breakdown_minutes` 精准时长判断真实负荷，不可把以恢复区为主的骑行说成“全程有氧”。
+4. 严禁编造缺失指标，有则必须用透：
+   - 若 `heart_rate.has_heart_rate` 为 false，绝不提心率、最大心率占比或有氧/无氧区间；
+   - 若 `post_workout_recovery.has_recovery_data` 为 false，绝不提训练后心率回落；若为 true，必须在心肺相关洞察中结合 1 分钟回落值（`drop_1m_bpm`）、恢复状态（`recovery_status`）及起终点心率（`start_hr_bpm`、`end_hr_bpm`）客观评价恢复效率；
+   - 若输入 JSON 包含 `cadence` 字段，**必须**在 `summary` 中自然带出均踏频节奏，**必须至少有一条 `insights` 深度解析真实踏频**（结合 `avg_cadence_rpm` 均踏频、`max_cadence_rpm` 峰值、可用的 `climb_avg_cadence_rpm` 爬坡踏频 vs `flat_avg_cadence_rpm` 平路踏频、`coasting_zero_cadence_pct` 滑行占比、`cadence_zones_pct` 齿比分布与护膝效率），且 `nextRideTarget` 给出带具体 RPM 数字的量化目标，`advice` 给出针对性齿比与护膝做法；若无 `cadence` 字段，绝不提具体踏频数值；
+   - 若 `history_baseline.has_sufficient_baseline` 为 false，绝不编造近 30 天对比，第 3 条洞察改聚焦功率输出（`avg_power_w`、`np_w`、`power_to_weight_w_per_kg`、`mechanical_work_kj`）或爬坡/分段表现；
+   - 充分利用 `km_highlights` 各分段速度、爬升与 `avg_hr_bpm`，以及 `half_splits` 的前后半程速度、心率、功率差与心率漂移数值做精准诊断。
+5. 建议与目标必须贴合真实强度：
+   - 若本次为轻松或低强度骑行（如 `load_level` 为“轻松”，或均心率低于 130 次/分且均速低于 18 km/h），严禁建议“完全休息 1 到 2 天”，应给务实提效目标（如连续无停顿巡航时长、轻齿比拉高踏频、控心率提均速）；
+   - 若为偏高/高强度或高爬升骑行，则结合心率占比与恢复回落给出补水、排酸或恢复安排。
 6. 零 Emoji、零颜文字、零 Markdown 符号（禁 **、*、#、-、>、反引号）。
-7. 严格遵守黄金篇幅与结构（务必写足字数，不要过短）：
-   - `tag`：必须严格为 **4 到 6 个连续汉字** 的简明短标题（如：平路轻松巡航、有氧耐力骑行、节奏拉练、无氧冲刺、轻松恢复骑、爬坡拉练），严禁使用顿号 `、`、逗号、斜杠、空格或任何标点符号拼接多个短语，确保绝不截断，且与实际强度一致。
-   - `summary`（默认展示）：2 到 3 句完整连贯、口语自然的总评，严格控制在 **95 到 125 个汉字**；自然融汇本次里程、均速、心率体感、近 30 天基线对比及前后半程变化（若输入包含 `cadence`，须自然带出均踏频 RPM 与整体踩踏节奏），直接给出核心判断，杜绝电报式生硬断句。
-   - `highlights`（展开展示）：固定 3 条带清晰小标题的干货短评，格式严格为 `小标题：正文`，每条严格控制在 **48 到 65 个汉字**：
-     1) `配速与路况：...`（结合具体最快/最慢公里分段极值、停顿占比与前后半程配速变化写洞察；若输入包含 `cadence`，须融入真实均踏频/爬坡与平路踏频/滑行占比与齿比发力效率点评）；
-     2) `心肺与恢复：...`（结合恢复/有氧/无氧占比、均心率体感，以及训练后 1 分钟心率回落与起终点心率（有则评、无绝不编）写洞察）；
-     3) `近期趋势：...`（结合近 30 天均距/均速变化百分比、近 7 天骑行频次与累计里程写洞察；无基线时改写 `体能与输出`）。
-   - `advice`：1 到 2 句具体可落地的实用建议，严格控制在 **48 到 68 个汉字**，紧贴本次真实强度与路况特点，给出下一次骑行节奏、路线或恢复建议（若输入包含 `cadence`，须结合本次实际踏频区间或爬坡踏频给出具体齿比调整与护膝建议）。
+7. 严格遵守 v4 结构与篇幅：
+   - `tag`：严格 **4 到 6 个连续汉字** 的简明定性标签（如：平路轻松巡航、有氧耐力骑行、稳态节奏拉练、高强爬坡拉练、轻松恢复骑），禁标点空格拼接。
+   - `summary`：严格 **75 到 105 个汉字**，固定 **2 句**，直接给出本场定性与最核心的 1 到 2 个亮点或短板，严禁流水账，绝不与下方 `insights` 重复措辞。
+   - `insights`：固定 **3 条** 结构化干货洞察对象，每条聚焦不同维度（建议覆盖：配速/踏频效率、心肺与恢复、近期趋势或功率输出），每条字段要求：
+     - `category`：2 到 5 字分类（如 `配速效率`、`踏频发力`、`心肺恢复`、`近期趋势`、`功率输出`）
+     - `headline`：6 到 14 字一眼看懂的犀利结论标题（如 `后半程提速且心率很稳`、`爬坡偏重齿比注意护膝`）
+     - `metric`：醒目核心数据锚点字符串，必须来自输入 JSON 且带清晰单位（如 `+0.8 km/h`、`86 RPM`、`-24 次/分`、`+18%`、`2.35 W/kg`、`142 次/分`）
+     - `metricLabel`：2 到 6 字指标说明（如 `后半程变化`、`平均踏频`、`1分钟回落`、`较近30天`、`功重比`）
+     - `detail`：42 到 70 字高密度干货解读，直指成因与骑行体感，零废话。
+     - `tone`：仅限 `"orange" | "green" | "blue" | "red" | "neutral"`
+   - `nextRideTarget`：下一次可执行量化目标对象：
+     - `title`：4 到 6 字（默认 `"下次骑行目标"`）
+     - `target`：8 到 18 字，**必须包含具体数字或数值区间**（如 `"爬坡稳住 78–85 RPM"`、`"巡航心率压在 145 次/分内"`、`"连续骑行 45 分钟不掉速"`）
+     - `tone`：仅限 `"orange" | "green" | "blue" | "neutral"`
+   - `advice`：45 到 70 字，1 到 2 句落地做法与原因，与 `nextRideTarget` 呼应但不重复套话。
 8. 必须且仅输出一个合法 JSON 对象，禁止代码块包裹，禁止任何前后说明文字。
 
 输出 JSON 格式：
 {
   "tag": "4到6字标签",
-  "summary": "2到3句完整有洞察的总评，严格95到125字。",
-  "highlights": [
-    "配速与路况：第1条干货短评，严格48到65字。",
-    "心肺与恢复：第2条干货短评，严格48到65字。",
-    "近期趋势：第3条干货短评，严格48到65字。"
+  "summary": "2句直接定性与核心亮点或问题，严格75到105字。",
+  "insights": [
+    {
+      "category": "配速效率",
+      "headline": "6到14字犀利结论标题",
+      "metric": "+0.8 km/h",
+      "metricLabel": "后半程变化",
+      "detail": "42到70字高密度干货解读，直指原因与体感。",
+      "tone": "green"
+    },
+    {
+      "category": "心肺恢复",
+      "headline": "6到14字犀利结论标题",
+      "metric": "-24 次/分",
+      "metricLabel": "1分钟回落",
+      "detail": "42到70字高密度干货解读，直指原因与体感。",
+      "tone": "blue"
+    },
+    {
+      "category": "近期趋势",
+      "headline": "6到14字犀利结论标题",
+      "metric": "+18%",
+      "metricLabel": "较近30天",
+      "detail": "42到70字高密度干货解读，直指原因与体感。",
+      "tone": "orange"
+    }
   ],
-  "advice": "1到2句具体可落地的实用建议，严格48到68字。"
+  "nextRideTarget": {
+    "title": "下次骑行目标",
+    "target": "8到18字带具体数字的目标",
+    "tone": "orange"
+  },
+  "advice": "45到70字具体落地做法与原因。"
 }"""
 
 _EMOJI_PATTERN = re.compile(
@@ -2148,6 +2224,7 @@ def _compute_km_split_highlights(
             "km": steepest["km"],
             "net_elevation_m": steepest["net_elevation_m"],
             "avg_speed_kmh": steepest["avg_speed_kmh"],
+            "avg_hr_bpm": steepest["avg_hr_bpm"],
         }
         if steepest["net_elevation_m"] >= 2.0
         else None
@@ -2159,11 +2236,13 @@ def _compute_km_split_highlights(
             "km": fastest["km"],
             "avg_speed_kmh": fastest["avg_speed_kmh"],
             "net_elevation_m": fastest["net_elevation_m"],
+            "avg_hr_bpm": fastest["avg_hr_bpm"],
         },
         "slowest_km": {
             "km": slowest["km"],
             "avg_speed_kmh": slowest["avg_speed_kmh"],
             "net_elevation_m": slowest["net_elevation_m"],
+            "avg_hr_bpm": slowest["avg_hr_bpm"],
         },
         "max_climb_km": max_climb,
     }
@@ -2699,7 +2778,7 @@ def _resolve_effective_hr_zones(
     return persisted_zones
 
 
-def _compute_intensity_breakdown(zones_sec: dict[str, float]) -> dict[str, int] | None:
+def _compute_intensity_breakdown(zones_sec: dict[str, float]) -> dict[str, Any] | None:
     total = sum(max(0.0, v) for v in zones_sec.values())
     if total <= 0.0:
         return None
@@ -2723,11 +2802,16 @@ def _compute_intensity_breakdown(zones_sec: dict[str, float]) -> dict[str, int] 
             if floors[name] > 0:
                 floors[name] -= 1
 
+    bucket_sec = dict(raw_buckets)
     return {
         "recovery": floors["recovery"],
         "aerobic": floors["aerobic"],
         "tempo": floors["tempo"],
         "anaerobic": floors["anaerobic"],
+        "recovery_minutes": round(bucket_sec["recovery"] / 60.0, 1),
+        "aerobic_minutes": round(bucket_sec["aerobic"] / 60.0, 1),
+        "tempo_minutes": round(bucket_sec["tempo"] / 60.0, 1),
+        "anaerobic_minutes": round(bucket_sec["anaerobic"] / 60.0, 1),
     }
 
 
@@ -2739,22 +2823,24 @@ def _compute_visual_payload(
     elev_gain_m: float,
     pause_ratio_pct: float,
     avg_hr_bpm: int | None,
-    intensity_breakdown: dict[str, int] | None,
+    intensity_breakdown: dict[str, Any] | None,
     half_splits: dict[str, Any] | None,
     history_baseline: dict[str, Any],
     max_hr: int,
     rest_hr: int,
+    power_to_weight_w_per_kg: float | None = None,
+    cadence_payload: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str, str]:
-    """确定性计算彩色可视化数据（intensity_breakdown / pace_comparison / quick_stats）与负荷等级、语义色。"""
+    """确定性计算 v4 视觉数据（quick_stats / baseline_deltas / pace_comparison / intensity_breakdown / cadence_visual）与负荷等级、语义色。"""
     moving_time_min = moving_time_s / 60.0
 
     # 1. 负荷评估（4 档：轻松 blue / 适中 green / 偏高 orange / 高强度 red）
     if avg_hr_bpm is not None or intensity_breakdown is not None:
         hrr_span = float(max(1, max_hr - rest_hr))
         avg_hrr = ((avg_hr_bpm - rest_hr) / hrr_span) if avg_hr_bpm is not None else 0.0
-        aerobic_pct = intensity_breakdown["aerobic"] if intensity_breakdown else 0
-        tempo_pct = intensity_breakdown["tempo"] if intensity_breakdown else 0
-        anaerobic_pct = intensity_breakdown["anaerobic"] if intensity_breakdown else 0
+        aerobic_pct = int(intensity_breakdown["aerobic"]) if intensity_breakdown else 0
+        tempo_pct = int(intensity_breakdown["tempo"]) if intensity_breakdown else 0
+        anaerobic_pct = int(intensity_breakdown["anaerobic"]) if intensity_breakdown else 0
         mid_high_pct = tempo_pct + anaerobic_pct
 
         if (
@@ -2802,7 +2888,7 @@ def _compute_visual_payload(
         else:
             load_label, load_tone = "轻松", "blue"
 
-    # 2. 前后半程配速对比（无心率时作为主视觉，有心率时也供参考）
+    # 2. 前后半程配速与心率对比
     pace_comparison: dict[str, Any] | None = None
     pace_label_from_splits: str | None = None
     if half_splits is not None:
@@ -2819,6 +2905,9 @@ def _compute_visual_payload(
             "first_half_kmh": first_kmh,
             "second_half_kmh": second_kmh,
             "label": pace_label_from_splits,
+            "first_half_hr_bpm": half_splits["first_half"].get("avg_hr_bpm"),
+            "second_half_hr_bpm": half_splits["second_half"].get("avg_hr_bpm"),
+            "speed_diff_pct": diff_pct,
         }
 
     # 3. 节奏标签（后程更快 / 配速均匀 / 后程放缓 / 启停较多）
@@ -2835,38 +2924,130 @@ def _compute_visual_payload(
     else:
         rhythm_label, rhythm_tone = "配速均匀", "blue"
 
-    # 4. 对比标签（有近 30 天基线取最显著变化，无基线显示停顿占比）
-    compare_value = f"停顿占比 {int(round(pause_ratio_pct))}%"
-    compare_tone = "orange" if pause_ratio_pct >= 25.0 else "blue"
-
+    # 4. 近 30 天确定性对比数组 baseline_deltas（仅 has_sufficient_baseline == True 时返回 2~3 条）
+    baseline_deltas: list[dict[str, Any]] = []
     if history_baseline.get("has_sufficient_baseline"):
-        candidates: list[tuple[str, float]] = []
-        for metric_name, key in (
-            ("距离", "vs_30d_distance_pct"),
-            ("均速", "vs_30d_speed_pct"),
-            ("心率", "vs_30d_hr_pct"),
+        vs_dist = history_baseline.get("vs_30d_distance_pct")
+        if vs_dist is not None and math.isfinite(float(vs_dist)):
+            delta_pct = round(float(vs_dist), 1)
+            rounded_pct = int(round(delta_pct))
+            sign = "+" if rounded_pct > 0 else ""
+            direction = "positive" if delta_pct > 1.0 else ("negative" if delta_pct < -1.0 else "neutral")
+            tone = "green" if direction == "positive" else ("blue" if direction == "negative" else "neutral")
+            baseline_deltas.append(
+                {
+                    "label": "距离",
+                    "value_text": f"{sign}{rounded_pct}%",
+                    "delta_pct": delta_pct,
+                    "direction": direction,
+                    "tone": tone,
+                }
+            )
+
+        vs_speed = history_baseline.get("vs_30d_speed_pct")
+        avg_speed_30d = history_baseline.get("avg_speed_30d_kmh")
+        if (
+            vs_speed is not None
+            and math.isfinite(float(vs_speed))
+            and avg_speed_30d is not None
+            and avg_moving_speed_kmh > 0
+        ):
+            delta_pct = round(float(vs_speed), 1)
+            diff_kmh = round(avg_moving_speed_kmh - float(avg_speed_30d), 1)
+            sign = "+" if diff_kmh > 0 else ""
+            direction = "positive" if delta_pct > 1.0 else ("negative" if delta_pct < -1.0 else "neutral")
+            tone = "green" if direction == "positive" else ("blue" if direction == "negative" else "neutral")
+            baseline_deltas.append(
+                {
+                    "label": "均速",
+                    "value_text": f"{sign}{diff_kmh:.1f} km/h",
+                    "delta_pct": delta_pct,
+                    "direction": direction,
+                    "tone": tone,
+                }
+            )
+
+        vs_hr = history_baseline.get("vs_30d_hr_pct")
+        avg_hr_30d = history_baseline.get("avg_hr_30d_bpm")
+        if (
+            vs_hr is not None
+            and math.isfinite(float(vs_hr))
+            and avg_hr_30d is not None
+            and avg_hr_bpm is not None
+        ):
+            delta_pct = round(float(vs_hr), 1)
+            diff_bpm = int(round(avg_hr_bpm - float(avg_hr_30d)))
+            sign = "+" if diff_bpm > 0 else ""
+            direction = "positive" if delta_pct > 1.0 else ("negative" if delta_pct < -1.0 else "neutral")
+            tone = "orange" if delta_pct >= 5.0 else ("blue" if delta_pct <= -5.0 else "neutral")
+            baseline_deltas.append(
+                {
+                    "label": "心率",
+                    "value_text": f"{sign}{diff_bpm} 次/分",
+                    "delta_pct": delta_pct,
+                    "direction": direction,
+                    "tone": tone,
+                }
+            )
+
+    # 5. 踏频可视化载荷（条件字段：有踏频时返回，否则 None）
+    cadence_visual: dict[str, Any] | None = None
+    if isinstance(cadence_payload, dict) and cadence_payload.get("has_cadence"):
+        zones = cadence_payload.get("cadence_zones_pct") or {}
+        cadence_visual = {
+            "avg_rpm": cadence_payload.get("avg_cadence_rpm"),
+            "max_rpm": cadence_payload.get("max_cadence_rpm"),
+            "coasting_pct": cadence_payload.get("coasting_zero_cadence_pct"),
+            "low_heavy_pct": zones.get("low_heavy_lt70"),
+            "efficient_pct": zones.get("efficient_70_95"),
+            "high_pct": zones.get("high_gt95"),
+        }
+
+    # 6. 顶栏 3 枚速览 quick_stats（负荷定级 + 较30天变化或节奏 + 均踏频/功重比/停顿占比）
+    slot_2_label = "节奏"
+    slot_2_value = rhythm_label
+    slot_2_tone = rhythm_tone
+    if history_baseline.get("has_sufficient_baseline"):
+        compare_candidates: list[tuple[str, float]] = []
+        for label_name, key in (
+            ("较30天均速", "vs_30d_speed_pct"),
+            ("较30天距离", "vs_30d_distance_pct"),
         ):
             val = history_baseline.get(key)
             if val is not None and math.isfinite(float(val)):
-                candidates.append((metric_name, float(val)))
-        if candidates:
-            top_name, top_pct = max(candidates, key=lambda item: abs(item[1]))
+                compare_candidates.append((label_name, float(val)))
+        if compare_candidates:
+            top_label, top_pct = max(compare_candidates, key=lambda item: abs(item[1]))
             rounded_pct = int(round(top_pct))
             sign = "+" if rounded_pct > 0 else ""
-            compare_value = f"{top_name} {sign}{rounded_pct}%"
-            if top_name == "心率":
-                compare_tone = "orange" if rounded_pct >= 5 else ("blue" if rounded_pct <= -5 else "green")
-            else:
-                compare_tone = "green" if rounded_pct >= 0 else "blue"
+            slot_2_label = top_label
+            slot_2_value = f"{sign}{rounded_pct}%"
+            slot_2_tone = "green" if rounded_pct >= 0 else "blue"
+
+    if cadence_visual is not None and cadence_visual.get("avg_rpm") is not None:
+        avg_rpm = int(cadence_visual["avg_rpm"])
+        slot_3_label = "均踏频"
+        slot_3_value = f"{avg_rpm} RPM"
+        slot_3_tone = "orange" if avg_rpm < 70 else ("green" if avg_rpm <= 95 else "blue")
+    elif power_to_weight_w_per_kg is not None:
+        slot_3_label = "功重比"
+        slot_3_value = f"{power_to_weight_w_per_kg:.2f} W/kg"
+        slot_3_tone = "orange" if power_to_weight_w_per_kg >= 2.8 else ("green" if power_to_weight_w_per_kg >= 1.8 else "blue")
+    else:
+        slot_3_label = "停顿占比"
+        slot_3_value = f"{int(round(pause_ratio_pct))}%"
+        slot_3_tone = "orange" if pause_ratio_pct >= 25.0 else "blue"
 
     visual = {
         "intensity_breakdown": intensity_breakdown,
         "pace_comparison": pace_comparison,
         "quick_stats": [
             {"label": "负荷", "value": load_label, "tone": load_tone},
-            {"label": "节奏", "value": rhythm_label, "tone": rhythm_tone},
-            {"label": "对比", "value": compare_value, "tone": compare_tone},
+            {"label": slot_2_label, "value": slot_2_value, "tone": slot_2_tone},
+            {"label": slot_3_label, "value": slot_3_value, "tone": slot_3_tone},
         ],
+        "baseline_deltas": baseline_deltas,
+        "cadence_visual": cadence_visual,
     }
     return visual, load_label, load_tone
 
@@ -3046,12 +3227,12 @@ def compute_ride_analysis_features(
         else:
             pace_stability_note = "起步加减速或启停起伏较明显"
 
-    # 前后半程配速与心率漂移（去学术化表达）
+    # 前后半程配速、功率与心率漂移
     half_splits = _compute_half_splits_and_decoupling(moving_intervals)
     half_splits_summary: dict[str, Any] | None = None
     if half_splits is not None:
         hr_drift_note: str | None = None
-        decoupling_pct = half_splits.get("decoupling_pct")
+        decoupling_pct = half_splits.get("decoupling_pct") if has_heart_rate else None
         if has_heart_rate and decoupling_pct is not None and not half_splits.get("is_short_for_decoupling"):
             if decoupling_pct < 0.0:
                 hr_drift_note = "后半程速度略提但心率几乎没飘，体能留有余量"
@@ -3068,10 +3249,14 @@ def compute_ride_analysis_features(
             "first_half_hr_bpm": half_splits["first_half"]["avg_hr_bpm"],
             "second_half_hr_bpm": half_splits["second_half"]["avg_hr_bpm"],
             "hr_diff_bpm": half_splits["hr_diff_bpm"],
+            "first_half_avg_power_w": half_splits["first_half"]["avg_power_w"],
+            "second_half_avg_power_w": half_splits["second_half"]["avg_power_w"],
+            "power_diff_pct": half_splits["power_diff_pct"],
+            "decoupling_pct": decoupling_pct,
             "hr_drift_note": hr_drift_note,
         }
 
-    # 分段极值亮点（每 1 km）
+    # 分段极值亮点（每 1 km，含各段均心率）
     km_highlights = _compute_km_split_highlights(moving_intervals)
 
     # 个人近 30 天与 7 天历史纵向基线（严格限定于当前用户独立 DB）
@@ -3082,20 +3267,6 @@ def compute_ride_analysis_features(
         this_speed_kmh=avg_moving_speed_kmh,
         this_avg_hr=avg_hr_bpm,
         this_np_w=np_w,
-    )
-
-    visual_payload, load_label, tag_tone = _compute_visual_payload(
-        distance_km=distance_km,
-        moving_time_s=moving_time_s,
-        avg_moving_speed_kmh=avg_moving_speed_kmh,
-        elev_gain_m=elev_gain_m,
-        pause_ratio_pct=pause_ratio_pct,
-        avg_hr_bpm=avg_hr_bpm,
-        intensity_breakdown=intensity_breakdown,
-        half_splits=half_splits,
-        history_baseline=history_baseline,
-        max_hr=profile_max_hr,
-        rest_hr=profile_rest_hr,
     )
 
     bike_type_cn = BIKE_TYPE_CN_MAP.get(profile_bike_type) if profile_bike_type else None
@@ -3110,68 +3281,30 @@ def compute_ride_analysis_features(
         else DEFAULT_BIKE_WEIGHT_KG
     )
     eff_total_mass_kg = float(profile.get("total_mass_kg") or round(eff_rider_weight_kg + eff_bike_weight_kg, 1))
-    llm_features: dict[str, Any] = {
-        "rider_profile": {
-            "bike_type": profile_bike_type or "road",
-            "bike_type_cn": bike_type_cn or BIKE_TYPE_CN_MAP["road"],
-            "rider_weight_kg": round(eff_rider_weight_kg, 1),
-            "bike_weight_kg": round(eff_bike_weight_kg, 1),
-            "total_mass_kg": round(eff_total_mass_kg, 1),
-            "max_hr_setting": profile_max_hr,
-            "rest_hr_setting": profile_rest_hr,
-            "max_hr_locked": bool(profile.get("max_hr_locked", False)),
-            "rest_hr_locked": bool(profile.get("rest_hr_locked", False)),
-        },
-        "load_level": load_label,
-        "ride": {
-            "title": ride_row["title"],
-            "date_local": date_local,
-            "time_of_day": time_of_day,
-            "location": location_name,
-            "distance_km": distance_km,
-            "moving_time_display": _format_duration_cn(moving_time_s),
-            "elapsed_time_display": _format_duration_cn(elapsed_time_s),
-            "pause_ratio_pct": pause_ratio_pct,
-            "avg_moving_speed_kmh": avg_moving_speed_kmh,
-            "max_speed_3s_kmh": max_speed_3s_kmh,
-            "elevation_gain_m": elev_gain_m,
-            "elevation_loss_m": elev_loss_m,
-            "terrain_type": terrain_type,
-            "active_calories_kcal": active_calories_kcal,
-            "avg_power_w": avg_power_w,
-            "pace_stability_note": pace_stability_note,
-        },
-        "heart_rate": {
-            "has_heart_rate": has_heart_rate,
-            "avg_hr_bpm": avg_hr_bpm,
-            "max_hr_bpm": max_hr_bpm,
-            "intensity_breakdown_pct": intensity_breakdown,
-        },
-        "post_workout_recovery": post_workout_recovery
-        or {
-            "has_recovery_data": False,
-            "drop_1m_bpm": None,
-            "start_hr_bpm": None,
-            "end_hr_bpm": None,
-            "recovery_status": None,
-        },
-        "half_splits": half_splits_summary,
-        "km_highlights": km_highlights,
-        "history_baseline": {
-            "has_sufficient_baseline": history_baseline["has_sufficient_baseline"],
-            "ride_count_30d": history_baseline["ride_count_30d"],
-            "avg_distance_30d_km": history_baseline.get("avg_distance_30d_km"),
-            "avg_speed_30d_kmh": history_baseline.get("avg_speed_30d_kmh"),
-            "vs_30d_distance_pct": history_baseline.get("vs_30d_distance_pct"),
-            "vs_30d_speed_pct": history_baseline.get("vs_30d_speed_pct"),
-            "vs_30d_hr_pct": history_baseline.get("vs_30d_hr_pct"),
-            "ride_count_7d": history_baseline["ride_count_7d"],
-            "total_distance_7d_km": history_baseline["total_distance_7d_km"],
-            "rest_days_since_last_ride": history_baseline.get("rest_days_since_last_ride"),
-        },
-    }
 
-    # 仅在骑行包含有效踏频数据时才注入 cadence 上下文；无踏频数据时 Prompt 载荷 100% 保持原样
+    # 功重比、总机械功与最大心率占比
+    power_to_weight_w_per_kg: float | None = (
+        round(avg_power_w / eff_rider_weight_kg, 2)
+        if avg_power_w is not None and avg_power_w > 0 and eff_rider_weight_kg > 0
+        else None
+    )
+    mechanical_work_kj: float | None = (
+        round((avg_power_w * moving_time_s) / 1000.0, 1)
+        if avg_power_w is not None and avg_power_w > 0 and moving_time_s > 0
+        else None
+    )
+    avg_hr_pct_of_max: float | None = (
+        round((avg_hr_bpm / profile_max_hr) * 100.0, 1)
+        if avg_hr_bpm is not None and profile_max_hr > 0
+        else None
+    )
+    max_hr_pct_of_max: float | None = (
+        round((max_hr_bpm / profile_max_hr) * 100.0, 1)
+        if max_hr_bpm is not None and profile_max_hr > 0
+        else None
+    )
+
+    # 仅在骑行包含有效踏频数据时才构造 cadence 上下文与 cadence_visual；无踏频数据时保持 None
     row_keys = ride_row.keys()
     avg_cadence_rpm = (
         _sanitize_cadence_value(ride_row["average_cadence"], allow_zero=False)
@@ -3190,11 +3323,12 @@ def compute_ride_analysis_features(
         if max_cadence_rpm is None:
             max_cadence_rpm = track_max_cad
 
+    cadence_payload: dict[str, Any] | None = None
     if avg_cadence_rpm is not None or max_cadence_rpm is not None:
         if avg_cadence_rpm is not None and max_cadence_rpm is not None:
             max_cadence_rpm = max(max_cadence_rpm, avg_cadence_rpm)
 
-        cadence_payload: dict[str, Any] = {
+        cadence_payload = {
             "has_cadence": True,
             "avg_cadence_rpm": avg_cadence_rpm,
             "max_cadence_rpm": max_cadence_rpm,
@@ -3263,6 +3397,117 @@ def compute_ride_analysis_features(
             note_parts.append(f"低于 70 RPM 的重齿比踩踏占比 {low_heavy_pct:.1f}%，可适当切轻齿比护膝")
 
         cadence_payload["cadence_efficiency_note"] = "；".join(note_parts) if note_parts else None
+
+    visual_payload, load_label, tag_tone = _compute_visual_payload(
+        distance_km=distance_km,
+        moving_time_s=moving_time_s,
+        avg_moving_speed_kmh=avg_moving_speed_kmh,
+        elev_gain_m=elev_gain_m,
+        pause_ratio_pct=pause_ratio_pct,
+        avg_hr_bpm=avg_hr_bpm,
+        intensity_breakdown=intensity_breakdown,
+        half_splits=half_splits,
+        history_baseline=history_baseline,
+        max_hr=profile_max_hr,
+        rest_hr=profile_rest_hr,
+        power_to_weight_w_per_kg=power_to_weight_w_per_kg,
+        cadence_payload=cadence_payload,
+    )
+
+    intensity_pct_payload = (
+        {
+            "recovery": intensity_breakdown["recovery"],
+            "aerobic": intensity_breakdown["aerobic"],
+            "tempo": intensity_breakdown["tempo"],
+            "anaerobic": intensity_breakdown["anaerobic"],
+        }
+        if intensity_breakdown is not None
+        else None
+    )
+    intensity_minutes_payload = (
+        {
+            "recovery_minutes": intensity_breakdown["recovery_minutes"],
+            "aerobic_minutes": intensity_breakdown["aerobic_minutes"],
+            "tempo_minutes": intensity_breakdown["tempo_minutes"],
+            "anaerobic_minutes": intensity_breakdown["anaerobic_minutes"],
+        }
+        if intensity_breakdown is not None
+        else None
+    )
+
+    llm_features: dict[str, Any] = {
+        "rider_profile": {
+            "bike_type": profile_bike_type or "road",
+            "bike_type_cn": bike_type_cn or BIKE_TYPE_CN_MAP["road"],
+            "rider_weight_kg": round(eff_rider_weight_kg, 1),
+            "bike_weight_kg": round(eff_bike_weight_kg, 1),
+            "total_mass_kg": round(eff_total_mass_kg, 1),
+            "max_hr_setting": profile_max_hr,
+            "rest_hr_setting": profile_rest_hr,
+            "max_hr_locked": bool(profile.get("max_hr_locked", False)),
+            "rest_hr_locked": bool(profile.get("rest_hr_locked", False)),
+        },
+        "load_level": load_label,
+        "ride": {
+            "title": ride_row["title"],
+            "date_local": date_local,
+            "time_of_day": time_of_day,
+            "location": location_name,
+            "distance_km": distance_km,
+            "moving_time_display": _format_duration_cn(moving_time_s),
+            "elapsed_time_display": _format_duration_cn(elapsed_time_s),
+            "pause_ratio_pct": pause_ratio_pct,
+            "avg_moving_speed_kmh": avg_moving_speed_kmh,
+            "max_speed_3s_kmh": max_speed_3s_kmh,
+            "elevation_gain_m": elev_gain_m,
+            "elevation_loss_m": elev_loss_m,
+            "elev_gain_per_km": elev_gain_per_km,
+            "terrain_type": terrain_type,
+            "active_calories_kcal": active_calories_kcal,
+            "avg_power_w": avg_power_w,
+            "np_w": np_w,
+            "power_to_weight_w_per_kg": power_to_weight_w_per_kg,
+            "mechanical_work_kj": mechanical_work_kj,
+            "pace_stability_note": pace_stability_note,
+        },
+        "heart_rate": {
+            "has_heart_rate": has_heart_rate,
+            "avg_hr_bpm": avg_hr_bpm,
+            "max_hr_bpm": max_hr_bpm,
+            "avg_hr_pct_of_max": avg_hr_pct_of_max,
+            "max_hr_pct_of_max": max_hr_pct_of_max,
+            "intensity_breakdown_pct": intensity_pct_payload,
+            "intensity_breakdown_minutes": intensity_minutes_payload,
+        },
+        "post_workout_recovery": post_workout_recovery
+        or {
+            "has_recovery_data": False,
+            "drop_1m_bpm": None,
+            "start_hr_bpm": None,
+            "end_hr_bpm": None,
+            "recovery_status": None,
+        },
+        "half_splits": half_splits_summary,
+        "km_highlights": km_highlights,
+        "history_baseline": {
+            "has_sufficient_baseline": history_baseline["has_sufficient_baseline"],
+            "ride_count_30d": history_baseline["ride_count_30d"],
+            "avg_distance_30d_km": history_baseline.get("avg_distance_30d_km"),
+            "avg_speed_30d_kmh": history_baseline.get("avg_speed_30d_kmh"),
+            "avg_hr_30d_bpm": history_baseline.get("avg_hr_30d_bpm"),
+            "avg_np_30d_w": history_baseline.get("avg_np_30d_w"),
+            "vs_30d_distance_pct": history_baseline.get("vs_30d_distance_pct"),
+            "vs_30d_speed_pct": history_baseline.get("vs_30d_speed_pct"),
+            "vs_30d_hr_pct": history_baseline.get("vs_30d_hr_pct"),
+            "vs_30d_np_pct": history_baseline.get("vs_30d_np_pct"),
+            "ride_count_7d": history_baseline["ride_count_7d"],
+            "total_distance_7d_km": history_baseline["total_distance_7d_km"],
+            "total_moving_time_7d_hours": history_baseline.get("total_moving_time_7d_hours"),
+            "rest_days_since_last_ride": history_baseline.get("rest_days_since_last_ride"),
+        },
+    }
+
+    if cadence_payload is not None:
         llm_features["cadence"] = cadence_payload
 
     return llm_features, visual_payload, tag_tone
@@ -3291,7 +3536,38 @@ def _sanitize_report_tag(raw_tag: Any) -> str:
     return compact[:6]
 
 
-def _parse_and_validate_llm_report_v2(raw_content: str) -> dict[str, Any]:
+_VALID_INSIGHT_TONES = {"orange", "green", "blue", "red", "neutral"}
+_VALID_TARGET_TONES = {"orange", "green", "blue", "neutral"}
+_DEFAULT_INSIGHT_CATEGORIES = ("配速效率", "心肺恢复", "近期趋势")
+
+
+def _sanitize_insight_tone(raw_tone: Any, *, allow_red: bool = True, default: str = "neutral") -> str:
+    if isinstance(raw_tone, str):
+        cleaned = raw_tone.strip().lower()
+        if cleaned in _VALID_INSIGHT_TONES:
+            if not allow_red and cleaned == "red":
+                return "orange"
+            return cleaned
+    return default
+
+
+def _insights_to_highlights(insights: list[dict[str, Any]]) -> list[str]:
+    highlights: list[str] = []
+    for item in insights:
+        category = _sanitize_plain_chinese_text(item.get("category"))
+        headline = _sanitize_plain_chinese_text(item.get("headline")).rstrip("。！？!?；;")
+        detail = _sanitize_plain_chinese_text(item.get("detail"))
+        if headline and detail:
+            body = detail if detail.startswith(headline) else f"{headline}。{detail}"
+        else:
+            body = detail or headline
+        text = f"{category}：{body}" if (category and body) else (body or category)
+        if text:
+            highlights.append(text)
+    return highlights
+
+
+def _parse_and_validate_llm_report_v4(raw_content: str) -> dict[str, Any]:
     cleaned = raw_content.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
@@ -3310,160 +3586,387 @@ def _parse_and_validate_llm_report_v2(raw_content: str) -> dict[str, Any]:
     tag = _sanitize_report_tag(parsed.get("tag"))
     summary = _sanitize_plain_chinese_text(parsed.get("summary"))
     advice = _sanitize_plain_chinese_text(parsed.get("advice"))
-    raw_highlights = parsed.get("highlights")
 
     if not tag or not summary or not advice:
         raise ValueError("LLM output missing required string fields (tag/summary/advice)")
-    if not isinstance(raw_highlights, list):
-        raise ValueError("LLM output missing highlights list")
 
-    highlights: list[str] = []
-    for item in raw_highlights:
-        if isinstance(item, dict):
-            sub_title = _sanitize_plain_chinese_text(item.get("title") or item.get("heading"))
-            sub_body = _sanitize_plain_chinese_text(
-                item.get("detail") or item.get("content") or item.get("body") or item.get("text")
-            )
-            text = f"{sub_title}：{sub_body}" if (sub_title and sub_body) else (sub_body or sub_title)
-        else:
-            text = _sanitize_plain_chinese_text(item)
-        if text:
-            highlights.append(text)
-    if len(highlights) < 3:
-        raise ValueError("LLM output highlights list requires 3 valid items for v3")
+    raw_insights = parsed.get("insights")
+    if not isinstance(raw_insights, list):
+        raise ValueError("LLM output missing insights list for v4")
+
+    insights: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_insights):
+        if not isinstance(item, dict):
+            continue
+        fallback_cat = _DEFAULT_INSIGHT_CATEGORIES[min(idx, len(_DEFAULT_INSIGHT_CATEGORIES) - 1)]
+        raw_cat = _sanitize_plain_chinese_text(item.get("category") or item.get("title"))
+        category = re.sub(r"[\s:：。！!？?]+", "", raw_cat)[:6] or fallback_cat
+        headline = _sanitize_plain_chinese_text(item.get("headline") or item.get("heading")).rstrip("。！？!?")
+        detail = _sanitize_plain_chinese_text(
+            item.get("detail") or item.get("content") or item.get("body") or item.get("text")
+        )
+        if not headline or not detail:
+            continue
+        metric = _sanitize_plain_chinese_text(item.get("metric") or item.get("value")) or "--"
+        metric_label = (
+            _sanitize_plain_chinese_text(item.get("metricLabel") or item.get("metric_label"))
+            or "关键指标"
+        )
+        tone = _sanitize_insight_tone(item.get("tone"), allow_red=True, default="neutral")
+        insights.append(
+            {
+                "category": category,
+                "headline": headline,
+                "metric": metric,
+                "metricLabel": metric_label,
+                "detail": detail,
+                "tone": tone,
+            }
+        )
+
+    if len(insights) < 3:
+        raise ValueError("LLM output insights list requires 3 valid structured items for v4")
+    insights = insights[:3]
+
+    raw_target = parsed.get("nextRideTarget") or parsed.get("next_ride_target")
+    if isinstance(raw_target, str):
+        target_text = _sanitize_plain_chinese_text(raw_target)
+        next_ride_target = {
+            "title": "下次骑行目标",
+            "target": target_text,
+            "tone": "orange",
+        }
+    elif isinstance(raw_target, dict):
+        target_title = _sanitize_plain_chinese_text(raw_target.get("title")) or "下次骑行目标"
+        target_title = re.sub(r"[\s:：。！!？?]+", "", target_title)[:8] or "下次骑行目标"
+        target_text = _sanitize_plain_chinese_text(raw_target.get("target") or raw_target.get("text"))
+        target_tone = _sanitize_insight_tone(raw_target.get("tone"), allow_red=False, default="orange")
+        next_ride_target = {
+            "title": target_title,
+            "target": target_text,
+            "tone": target_tone,
+        }
+    else:
+        raise ValueError("LLM output missing nextRideTarget for v4")
+
+    if not next_ride_target["target"]:
+        raise ValueError("LLM output nextRideTarget.target must be non-empty for v4")
+
+    highlights = _insights_to_highlights(insights)
 
     return {
         "tag": tag,
         "summary": summary,
-        "highlights": highlights[:3],
+        "insights": insights,
+        "highlights": highlights,
+        "nextRideTarget": next_ride_target,
         "advice": advice,
     }
 
 
-def _parse_cached_v2_report_json(raw_json: str) -> dict[str, Any]:
+def _parse_and_validate_llm_report_v2(raw_content: str) -> dict[str, Any]:
+    return _parse_and_validate_llm_report_v4(raw_content)
+
+
+def _parse_cached_v4_report_json(raw_json: str) -> dict[str, Any]:
     parsed = json.loads(raw_json)
     if not isinstance(parsed, dict):
         raise ValueError("Cached report JSON root must be a dict")
-    validated_text = _parse_and_validate_llm_report_v2(raw_json)
+    validated_text = _parse_and_validate_llm_report_v4(raw_json)
     visual = parsed.get("visual")
     tag_tone = parsed.get("tagTone")
     if not isinstance(visual, dict) or not isinstance(visual.get("quick_stats"), list):
-        raise ValueError("Cached v2 report missing visual payload")
-    if not isinstance(tag_tone, str) or tag_tone not in {"blue", "green", "orange", "red", "neutral"}:
+        raise ValueError("Cached v4 report missing visual payload")
+    normalized_visual = {
+        "intensity_breakdown": visual.get("intensity_breakdown"),
+        "pace_comparison": visual.get("pace_comparison"),
+        "quick_stats": visual.get("quick_stats") or [],
+        "baseline_deltas": visual.get("baseline_deltas") if isinstance(visual.get("baseline_deltas"), list) else [],
+        "cadence_visual": visual.get("cadence_visual"),
+    }
+    if not isinstance(tag_tone, str) or tag_tone not in _VALID_INSIGHT_TONES:
         tag_tone = "blue"
     return {
         **validated_text,
         "tagTone": tag_tone,
-        "visual": visual,
+        "visual": normalized_visual,
     }
 
 
+def _parse_cached_v2_report_json(raw_json: str) -> dict[str, Any]:
+    return _parse_cached_v4_report_json(raw_json)
+
+
 def _build_rule_based_ride_analysis(llm_features: dict[str, Any]) -> dict[str, Any]:
-    """离线/规则兜底骑行分析生成器（严格遵循 Schema v3、零 Emoji、零鸡汤，含踏频深度点评）。"""
+    """离线/规则兜底骑行分析生成器（严格遵循 Schema v4、零 Emoji、零鸡汤，含结构化洞察、目标与踏频深度点评）。"""
     ride = llm_features.get("ride") or {}
     hr = llm_features.get("heart_rate") or {}
     cadence = llm_features.get("cadence")
     recovery = llm_features.get("post_workout_recovery") or {}
     baseline = llm_features.get("history_baseline") or {}
+    half_splits = llm_features.get("half_splits") or {}
 
     dist_km = float(ride.get("distance_km") or 0.0)
-    avg_speed = float(ride.get("avg_speed_kmh") or 0.0)
+    avg_speed = float(ride.get("avg_moving_speed_kmh") or ride.get("avg_speed_kmh") or 0.0)
     elev_gain = float(ride.get("elevation_gain_m") or 0.0)
+    elev_per_km = ride.get("elev_gain_per_km")
     pause_pct = float(ride.get("pause_ratio_pct") or 0.0)
-    load_level = str(ride.get("load_level") or "轻松")
+    load_level = str(llm_features.get("load_level") or ride.get("load_level") or "轻松")
 
-    if elev_gain >= 300:
+    if elev_gain >= 300 or (elev_per_km is not None and float(elev_per_km) >= 18.0):
         tag = "爬坡拉练"
     elif load_level in {"偏高", "高强度"}:
         tag = "节奏拉练"
-    elif load_level == "中等":
+    elif load_level in {"适中", "中等"}:
         tag = "有氧耐力骑行"
     else:
         tag = "平路轻松巡航"
 
-    summary_parts = [
-        f"本次骑行共 {dist_km:.1f} 公里，移动均速 {avg_speed:.1f} km/h，累计爬升 {elev_gain:.0f} 米，整体体感属于{load_level}强度。",
-    ]
-    if isinstance(cadence, dict) and cadence.get("has_cadence"):
-        avg_cad = cadence.get("avg_cadence_rpm")
+    # 2 句精炼总评（75~105 字）
+    sent_1 = f"本场完成 {dist_km:.1f} 公里、均速 {avg_speed:.1f} km/h、爬升 {elev_gain:.0f} 米，整体属于{load_level}负荷。"
+    if isinstance(cadence, dict) and cadence.get("has_cadence") and cadence.get("avg_cadence_rpm") is not None:
+        avg_cad = int(cadence["avg_cadence_rpm"])
         coast_pct = cadence.get("coasting_zero_cadence_pct")
-        if avg_cad is not None and coast_pct is not None:
-            summary_parts.append(f"全程平均踏频 {avg_cad} RPM，滑行占比 {coast_pct:.1f}%，踩踏节奏清晰可追踪。")
-        elif avg_cad is not None:
-            summary_parts.append(f"全程平均踏频 {avg_cad} RPM，踩踏节奏保持相对稳定。")
-    if hr.get("has_heart_rate") and hr.get("avg_hr_bpm") is not None:
-        summary_parts.append(f"平均心率 {hr['avg_hr_bpm']} 次/分，心肺输出与当前巡航速度基本匹配。")
-    summary = "".join(summary_parts)
+        if coast_pct is not None:
+            sent_2 = f"全程均踏频 {avg_cad} RPM、滑行占 {float(coast_pct):.1f}%，踩踏节奏与输出控制有明确优化空间。"
+        else:
+            sent_2 = f"全程均踏频 {avg_cad} RPM，结合当前路线起伏整体输出保持在可控范围内。"
+    elif hr.get("has_heart_rate") and hr.get("avg_hr_bpm") is not None:
+        sent_2 = f"平均心率 {hr['avg_hr_bpm']} 次/分，心肺消耗与当前巡航速度基本匹配，体能余量清晰。"
+    else:
+        sent_2 = f"停顿占比 {pause_pct:.1f}%，整体巡航节奏连贯稳定，适合继续打磨持续输出能力。"
+    summary = _sanitize_plain_chinese_text(sent_1 + sent_2)
 
-    # Highlight 1: 配速与路况（含踏频深度点评）
+    insights: list[dict[str, Any]] = []
+
+    # Insight 1: 踏频发力（有踏频）或 配速效率（无踏频）
     if isinstance(cadence, dict) and cadence.get("has_cadence"):
         avg_cad = cadence.get("avg_cadence_rpm")
         max_cad = cadence.get("max_cadence_rpm")
         climb_cad = cadence.get("climb_avg_cadence_rpm")
         flat_cad = cadence.get("flat_avg_cadence_rpm")
         coast_pct = cadence.get("coasting_zero_cadence_pct")
-        h1_parts = [f"配速与路况：移动均速 {avg_speed:.1f} km/h，停顿占比 {pause_pct:.1f}%"]
-        if avg_cad is not None:
-            cad_seg = f"均踏频 {avg_cad} RPM"
-            if max_cad is not None:
-                cad_seg += f"（峰值 {max_cad} RPM）"
-            h1_parts.append(cad_seg)
-        if climb_cad is not None and flat_cad is not None:
-            h1_parts.append(f"爬坡均踏频 {climb_cad} RPM 对比平路 {flat_cad} RPM")
-        elif coast_pct is not None:
-            h1_parts.append(f"有效踩踏外滑行占 {coast_pct:.1f}%")
-        highlight_1 = "，".join(h1_parts) + "。"
-    else:
-        highlight_1 = f"配速与路况：全程移动均速 {avg_speed:.1f} km/h，停顿占比 {pause_pct:.1f}%，累计爬升 {elev_gain:.0f} 米，整体巡航节奏保持平稳。"
+        zones = cadence.get("cadence_zones_pct") or {}
+        low_pct = float(zones.get("low_heavy_lt70") or 0.0)
 
-    # Highlight 2: 心肺与恢复
-    if hr.get("has_heart_rate") and hr.get("avg_hr_bpm") is not None:
-        h2 = f"心肺与恢复：平均心率 {hr['avg_hr_bpm']} 次/分，最高 {hr.get('max_hr_bpm') or hr['avg_hr_bpm']} 次/分"
-        if recovery.get("has_recovery_data") and recovery.get("drop_1m_bpm") is not None:
-            h2 += f"，结束 1 分钟心率回落 {recovery['drop_1m_bpm']} 次/分，恢复表现{recovery.get('recovery_status') or '平稳'}。"
+        if (climb_cad is not None and climb_cad < 70) or low_pct >= 35.0 or (avg_cad is not None and avg_cad < 70):
+            ins1_headline = "爬坡偏重齿比注意护膝" if climb_cad is not None and climb_cad < 70 else "重齿比占比偏高需提转速"
+            ins1_tone = "orange"
         else:
-            h2 += "，整体心肺负荷可控，体能留有一定余量。"
-    else:
-        h2 = f"心肺与恢复：本次未采集心率数据，按 {dist_km:.1f} 公里与 {avg_speed:.1f} km/h 的巡航负荷判断整体消耗较为可控。"
+            ins1_headline = "踏频分布稳健发力连贯"
+            ins1_tone = "green"
 
-    # Highlight 3: 近期趋势 / 体能与输出
+        detail_parts = [f"移动均速 {avg_speed:.1f} km/h，停顿占 {pause_pct:.1f}%"]
+        if avg_cad is not None:
+            seg = f"均踏频 {avg_cad} RPM"
+            if max_cad is not None:
+                seg += f"、峰值 {max_cad} RPM"
+            detail_parts.append(seg)
+        if climb_cad is not None and flat_cad is not None:
+            detail_parts.append(f"爬坡踏频 {climb_cad} RPM 明显低于平路 {flat_cad} RPM，上坡偏向重齿比硬踩")
+        elif coast_pct is not None:
+            detail_parts.append(f"有效踩踏外滑行占 {float(coast_pct):.1f}%，路口或下坡溜车特征明显")
+        insights.append(
+            {
+                "category": "踏频发力",
+                "headline": ins1_headline,
+                "metric": f"{avg_cad} RPM" if avg_cad is not None else f"{avg_speed:.1f} km/h",
+                "metricLabel": "平均踏频" if avg_cad is not None else "移动均速",
+                "detail": "，".join(detail_parts) + "。",
+                "tone": ins1_tone,
+            }
+        )
+    else:
+        speed_diff_pct = half_splits.get("speed_diff_pct")
+        first_spd = half_splits.get("first_half_speed_kmh")
+        second_spd = half_splits.get("second_half_speed_kmh")
+        if speed_diff_pct is not None and first_spd is not None and second_spd is not None:
+            diff_kmh = round(float(second_spd) - float(first_spd), 1)
+            sign = "+" if diff_kmh > 0 else ""
+            if float(speed_diff_pct) > 2.0:
+                ins1_headline, ins1_tone = "后半程提速配速控制稳健", "green"
+            elif float(speed_diff_pct) < -2.0:
+                ins1_headline, ins1_tone = "后半程掉速体能略显吃紧", "orange"
+            else:
+                ins1_headline, ins1_tone = "前后半程配速分配均匀", "blue"
+            ins1_metric = f"{sign}{diff_kmh:.1f} km/h"
+            ins1_label = "后半程变化"
+            ins1_detail = (
+                f"前半程均速 {float(first_spd):.1f} km/h，后半程 {float(second_spd):.1f} km/h，"
+                f"停顿占 {pause_pct:.1f}%，整体巡航节奏与路况衔接清晰。"
+            )
+        else:
+            ins1_headline = "启停偏多影响巡航连贯性" if pause_pct >= 20.0 else "巡航速度保持稳定连贯"
+            ins1_tone = "orange" if pause_pct >= 20.0 else "blue"
+            ins1_metric = f"{avg_speed:.1f} km/h"
+            ins1_label = "移动均速"
+            ins1_detail = f"全程移动均速 {avg_speed:.1f} km/h，停顿占比 {pause_pct:.1f}%，累计爬升 {elev_gain:.0f} 米，节奏控制较为平稳。"
+        insights.append(
+            {
+                "category": "配速效率",
+                "headline": ins1_headline,
+                "metric": ins1_metric,
+                "metricLabel": ins1_label,
+                "detail": ins1_detail,
+                "tone": ins1_tone,
+            }
+        )
+
+    # Insight 2: 心肺恢复
+    if hr.get("has_heart_rate") and hr.get("avg_hr_bpm") is not None:
+        avg_hr = int(hr["avg_hr_bpm"])
+        max_hr_val = int(hr.get("max_hr_bpm") or avg_hr)
+        avg_hr_pct = hr.get("avg_hr_pct_of_max")
+        pct_text = f"（最大心率 {float(avg_hr_pct):.1f}%）" if avg_hr_pct is not None else ""
+        if recovery.get("has_recovery_data") and recovery.get("drop_1m_bpm") is not None:
+            drop_1m = int(recovery["drop_1m_bpm"])
+            rec_status = recovery.get("recovery_status") or "正常"
+            ins2_headline = "骑后心率回落迅速状态好" if drop_1m >= 25 else ("心率回落偏慢需关注恢复" if drop_1m < 12 else "心肺负荷可控恢复正常")
+            ins2_metric = f"-{drop_1m} 次/分"
+            ins2_label = "1分钟回落"
+            ins2_tone = "green" if drop_1m >= 25 else ("orange" if drop_1m < 12 else "blue")
+            ins2_detail = (
+                f"全程平均心率 {avg_hr} 次/分{pct_text}、最高 {max_hr_val} 次/分，"
+                f"结束后 1 分钟心率回落 {drop_1m} 次/分，属于{rec_status}。"
+            )
+        else:
+            ins2_headline = "心率偏高有氧压迫明显" if load_level in {"偏高", "高强度"} else "心肺负荷克制留有余量"
+            ins2_metric = f"{avg_hr} 次/分"
+            ins2_label = "平均心率"
+            ins2_tone = "orange" if load_level in {"偏高", "高强度"} else "blue"
+            ins2_detail = f"全程平均心率 {avg_hr} 次/分{pct_text}、最高 {max_hr_val} 次/分，心肺输出与配速基本匹配，整体强度在可控区间。"
+        insights.append(
+            {
+                "category": "心肺恢复",
+                "headline": ins2_headline,
+                "metric": ins2_metric,
+                "metricLabel": ins2_label,
+                "detail": ins2_detail,
+                "tone": ins2_tone,
+            }
+        )
+    else:
+        insights.append(
+            {
+                "category": "心肺负荷",
+                "headline": "未录心率按里程评估负荷",
+                "metric": f"{dist_km:.1f} 公里",
+                "metricLabel": "本场里程",
+                "detail": f"本次未采集心率数据，按 {dist_km:.1f} 公里里程、{avg_speed:.1f} km/h 均速与 {elev_gain:.0f} 米爬升综合看，体感负荷属于{load_level}水平。",
+                "tone": "neutral",
+            }
+        )
+
+    # Insight 3: 近期趋势 或 功率输出
     if baseline.get("has_sufficient_baseline") and baseline.get("avg_distance_30d_km") is not None:
         cnt_7d = int(baseline.get("ride_count_7d") or 0)
         km_7d = float(baseline.get("total_distance_7d_km") or 0.0)
-        highlight_3 = f"近期趋势：近 7 天累计骑行 {cnt_7d} 次共 {km_7d:.1f} 公里，对比近 30 天平均单次 {baseline['avg_distance_30d_km']:.1f} 公里保持稳定骑行频率。"
-    else:
-        avg_pwr = ride.get("avg_power_w")
-        if avg_pwr is not None:
-            highlight_3 = f"体能与输出：本次估算平均功率 {int(round(float(avg_pwr)))} W，结合里程与爬升表现输出连贯，适合继续积累有氧底子。"
+        vs_dist = baseline.get("vs_30d_distance_pct")
+        if vs_dist is not None:
+            r_pct = int(round(float(vs_dist)))
+            sign = "+" if r_pct > 0 else ""
+            ins3_metric = f"{sign}{r_pct}%"
+            ins3_headline = "单次里程高于近30天均值" if r_pct > 5 else ("单次距离短于近期常态" if r_pct < -5 else "骑行量与近30天基线持平")
+            ins3_tone = "green" if r_pct >= 0 else "blue"
         else:
-            highlight_3 = f"体能与输出：本次完成 {dist_km:.1f} 公里骑行，节奏控制平稳，后续继续积累记录即可建立近 30 天对比基线。"
+            ins3_metric = f"{km_7d:.1f} 公里"
+            ins3_headline = "近7天骑行频次保持稳定"
+            ins3_tone = "blue"
+        insights.append(
+            {
+                "category": "近期趋势",
+                "headline": ins3_headline,
+                "metric": ins3_metric,
+                "metricLabel": "较近30天",
+                "detail": f"近 7 天累计骑行 {cnt_7d} 次共 {km_7d:.1f} 公里，对比近 30 天单次均值 {float(baseline['avg_distance_30d_km']):.1f} 公里，训练节奏保持连贯。",
+                "tone": ins3_tone,
+            }
+        )
+    else:
+        p2w = ride.get("power_to_weight_w_per_kg")
+        avg_pwr = ride.get("avg_power_w")
+        work_kj = ride.get("mechanical_work_kj")
+        if p2w is not None and avg_pwr is not None:
+            work_seg = f"、总机械功 {float(work_kj):.0f} kJ" if work_kj is not None else ""
+            insights.append(
+                {
+                    "category": "功率输出",
+                    "headline": "输出连贯功重比表现平稳",
+                    "metric": f"{float(p2w):.2f} W/kg",
+                    "metricLabel": "平均功重比",
+                    "detail": f"本次估算平均功率 {int(round(float(avg_pwr)))} W（功重比 {float(p2w):.2f} W/kg{work_seg}），整体踩踏发力连贯，适合继续积累耐力底子。",
+                    "tone": "green" if float(p2w) >= 2.0 else "blue",
+                }
+            )
+        elif avg_pwr is not None:
+            insights.append(
+                {
+                    "category": "功率输出",
+                    "headline": "估算功率输出整体平顺",
+                    "metric": f"{int(round(float(avg_pwr)))} W",
+                    "metricLabel": "平均功率",
+                    "detail": f"本次估算平均功率 {int(round(float(avg_pwr)))} W，结合里程与爬升表现输出稳定，继续积累记录即可建立近 30 天个人基线。",
+                    "tone": "blue",
+                }
+            )
+        else:
+            insights.append(
+                {
+                    "category": "体能输出",
+                    "headline": "节奏稳定正在建立个人基线",
+                    "metric": f"{dist_km:.1f} 公里",
+                    "metricLabel": "有效里程",
+                    "detail": f"本次完成 {dist_km:.1f} 公里骑行，节奏控制平稳，后续再积累 2 次有效骑行即可解锁近 30 天纵向对比。",
+                    "tone": "neutral",
+                }
+            )
 
-    # Advice（结合踏频齿比与护膝建议）
+    # Next Ride Target & Advice（紧贴踏频与强度，带具体数字）
     if isinstance(cadence, dict) and cadence.get("has_cadence"):
         avg_cad = cadence.get("avg_cadence_rpm")
         climb_cad = cadence.get("climb_avg_cadence_rpm")
         zones = cadence.get("cadence_zones_pct") or {}
         low_pct = float(zones.get("low_heavy_lt70") or 0.0)
         if (avg_cad is not None and avg_cad < 72) or (climb_cad is not None and climb_cad < 68) or low_pct >= 35.0:
-            advice = "下次骑行尤其在爬坡或逆风段可提前退一两档轻齿比，把踏频稳在 78 到 88 RPM，减轻膝关节压力并提升后程续航。"
+            next_target = {"title": "下次骑行目标", "target": "爬坡稳住 78–85 RPM", "tone": "orange"}
+            advice = "下次尤其在爬坡或逆风段提前退一两档轻齿比，把转速拉到 78 到 85 RPM，减少膝关节剪切力并保住后程续航。"
         elif avg_cad is not None and avg_cad > 95:
-            advice = "当前踩踏转速偏轻快，下次巡航时可尝试稍加重一档齿比稳在 85 到 92 RPM，兼顾巡航速度与心率稳定。"
+            next_target = {"title": "下次骑行目标", "target": "平路巡航稳在 85–92 RPM", "tone": "blue"}
+            advice = "当前转速偏轻快，下次平路巡航可加重一档齿比将踏频压在 85 到 92 RPM，在控制心率的前提下提升巡航效率。"
         else:
-            advice = "踏频与齿比配合较为合理，下次可选红绿灯更少的路段保持 80 到 90 RPM 连续踩踏，进一步拉高巡航效率。"
+            next_target = {"title": "下次骑行目标", "target": "保持 80–90 RPM 连续巡航", "tone": "green"}
+            advice = "齿比与转速配合合理，下次可选红绿灯更少的路段维持 80 到 90 RPM 连续踩踏，减少无谓滑行来拉高均速。"
     else:
         if load_level in {"偏高", "高强度"}:
-            advice = "本次强度偏高，骑后注意及时补水拉伸，接下来 1 天可安排轻松恢复骑或充分休息后再继续拉练。"
+            target_hr = max(125, int(round((hr.get("avg_hr_bpm") or 145) - 10)))
+            next_target = {"title": "下次骑行目标", "target": f"恢复骑心率压在 {target_hr} 次/分内", "tone": "blue"}
+            advice = "本次强度偏高，骑后及时补水并做下肢拉伸，隔天安排 30 到 45 分钟轻松恢复骑排酸后再上强度。"
         else:
-            advice = "本次骑行负荷适中，下次可选红绿灯更少的连续路段稳住巡航节奏，状态合适时可随时继续出门骑行。"
+            target_speed = round(max(18.0, avg_speed + 1.0), 1)
+            next_target = {"title": "下次骑行目标", "target": f"连续巡航 40 分钟稳住 {target_speed:.1f} km/h", "tone": "orange"}
+            advice = "本次负荷轻松且留有余量，下次挑红绿灯更少的路段拉长连续巡航时段，把均速顺势抬升约 1 km/h 即可。"
 
+    cleaned_insights = [
+        {
+            "category": _sanitize_plain_chinese_text(item["category"]),
+            "headline": _sanitize_plain_chinese_text(item["headline"]),
+            "metric": _sanitize_plain_chinese_text(item["metric"]),
+            "metricLabel": _sanitize_plain_chinese_text(item["metricLabel"]),
+            "detail": _sanitize_plain_chinese_text(item["detail"]),
+            "tone": _sanitize_insight_tone(item["tone"], allow_red=True, default="neutral"),
+        }
+        for item in insights[:3]
+    ]
     return {
         "tag": _sanitize_report_tag(tag),
-        "summary": _sanitize_plain_chinese_text(summary),
-        "highlights": [
-            _sanitize_plain_chinese_text(highlight_1),
-            _sanitize_plain_chinese_text(h2),
-            _sanitize_plain_chinese_text(highlight_3),
-        ],
+        "summary": summary,
+        "insights": cleaned_insights,
+        "highlights": _insights_to_highlights(cleaned_insights),
+        "nextRideTarget": {
+            "title": _sanitize_plain_chinese_text(next_target["title"]),
+            "target": _sanitize_plain_chinese_text(next_target["target"]),
+            "tone": _sanitize_insight_tone(next_target["tone"], allow_red=False, default="orange"),
+        },
         "advice": _sanitize_plain_chinese_text(advice),
     }
 
@@ -3527,7 +4030,7 @@ async def _invoke_llm_once(
     """完全无状态单轮请求（仅 [system, user]，严禁跨用户或跨骑行复用对话历史）。"""
     endpoint = f"{api_base}/chat/completions"
     user_prompt = (
-        "请根据下面这次骑行数据 JSON，按黄金篇幅与 3 条带小标题洞察返回中文分析（仅输出 JSON）：\n"
+        "请根据下面这次骑行遥测 JSON，严格按 v4 结构化格式返回中文分析（含 tag、summary、3 条 insights、nextRideTarget、advice；仅输出 JSON）：\n"
         f"{features_json_str}"
     )
 
@@ -3586,7 +4089,7 @@ async def _invoke_llm_once(
     if not isinstance(content, str) or not content.strip():
         raise ValueError(f"Upstream LLM returned empty message content ({model_name})")
 
-    return _parse_and_validate_llm_report_v2(content)
+    return _parse_and_validate_llm_report_v4(content)
 
 
 async def generate_ride_analysis_with_llm(
@@ -3889,7 +4392,7 @@ def _read_cached_v2_analysis(
     if not _analysis_context_fingerprint_matches(cached_fp, expected_context_fingerprint):
         return None
     try:
-        parsed = _parse_cached_v2_report_json(str(cached_row["report_json"]))
+        parsed = _parse_cached_v4_report_json(str(cached_row["report_json"]))
         return RideAnalysisReportResponse(
             rideId=ride_id,
             userId=user_id,
@@ -3897,7 +4400,9 @@ def _read_cached_v2_analysis(
             tag=parsed["tag"],
             tagTone=parsed["tagTone"],
             summary=parsed["summary"],
+            insights=[RideAnalysisInsightModel(**item) for item in parsed["insights"]],
             highlights=parsed["highlights"],
+            nextRideTarget=RideAnalysisNextTargetModel(**parsed["nextRideTarget"]),
             advice=parsed["advice"],
             visual=RideAnalysisVisualModel(**parsed["visual"]),
             rideUpdatedAt=ride_updated_at,
@@ -3908,7 +4413,7 @@ def _read_cached_v2_analysis(
         )
     except Exception:
         logger.warning(
-            "Invalid cached v2 report JSON for user=%s ride=%s; regenerating",
+            "Invalid cached v4 report JSON for user=%s ride=%s; regenerating",
             user_id,
             ride_id,
         )
@@ -4473,12 +4978,26 @@ class RideAnalysisScheduler:
             assert llm_features is not None and visual_payload is not None and tag_tone is not None
 
             llm_report, used_model = await generate_ride_analysis_with_llm(llm_features)
+            insights_list = llm_report.get("insights")
+            if not isinstance(insights_list, list) or len(insights_list) < 3:
+                raise ValueError("Generated LLM report missing 3 structured v4 insights")
+            insights_list = insights_list[:3]
+            next_target = llm_report.get("nextRideTarget")
+            if not isinstance(next_target, dict) or not next_target.get("target"):
+                raise ValueError("Generated LLM report missing v4 nextRideTarget")
+            highlights_list = llm_report.get("highlights")
+            if not isinstance(highlights_list, list) or len(highlights_list) < 3:
+                highlights_list = _insights_to_highlights(insights_list)
+            highlights_list = highlights_list[:3]
+
             generated_at = utc_now_iso()
             stored_payload = {
                 "tag": llm_report["tag"],
                 "tagTone": tag_tone,
                 "summary": llm_report["summary"],
-                "highlights": llm_report["highlights"],
+                "insights": insights_list,
+                "highlights": highlights_list,
+                "nextRideTarget": next_target,
                 "advice": llm_report["advice"],
                 "visual": visual_payload,
             }
@@ -4508,7 +5027,9 @@ class RideAnalysisScheduler:
                 tag=llm_report["tag"],
                 tagTone=tag_tone,
                 summary=llm_report["summary"],
-                highlights=llm_report["highlights"],
+                insights=[RideAnalysisInsightModel(**item) for item in insights_list],
+                highlights=highlights_list,
+                nextRideTarget=RideAnalysisNextTargetModel(**next_target),
                 advice=llm_report["advice"],
                 visual=RideAnalysisVisualModel(**visual_payload),
                 rideUpdatedAt=ride_updated_at,
@@ -8143,6 +8664,258 @@ async def admin_generate_ride_analysis(
         detail=f"force={force},cached={report.cached},model={report.model}",
     )
     return report
+
+
+BATCH_REGENERATE_MAX_CONCURRENCY = 2
+
+
+class AdminBatchRegenerateRequest(BaseModel):
+    userId: str | None = None
+    onlyOutdated: bool = True
+
+
+class AdminBatchRegenerateStatusResponse(BaseModel):
+    running: bool
+    total: int
+    completed: int
+    succeeded: int
+    failed: int
+    currentUserId: str | None = None
+    lastError: str | None = None
+    startedAt: str | None = None
+    finishedAt: str | None = None
+    onlyOutdated: bool = True
+    targetUserId: str | None = None
+
+
+class AdminBatchAnalysisManager:
+    """受控后台批量 AI 报告重刷管理器：单任务互斥防并发、上限 2 并发保护上游限流、不阻塞前台详情请求。"""
+
+    def __init__(self) -> None:
+        self._task: asyncio.Task[None] | None = None
+        self._running: bool = False
+        self._total: int = 0
+        self._completed: int = 0
+        self._succeeded: int = 0
+        self._failed: int = 0
+        self._current_user_id: str | None = None
+        self._last_error: str | None = None
+        self._started_at: str | None = None
+        self._finished_at: str | None = None
+        self._only_outdated: bool = True
+        self._target_user_id: str | None = None
+
+    def get_status(self) -> AdminBatchRegenerateStatusResponse:
+        return AdminBatchRegenerateStatusResponse(
+            running=self._running,
+            total=self._total,
+            completed=self._completed,
+            succeeded=self._succeeded,
+            failed=self._failed,
+            currentUserId=self._current_user_id,
+            lastError=self._last_error,
+            startedAt=self._started_at,
+            finishedAt=self._finished_at,
+            onlyOutdated=self._only_outdated,
+            targetUserId=self._target_user_id,
+        )
+
+    @staticmethod
+    def _collect_targets_sync(
+        target_user_id: str | None,
+        only_outdated: bool,
+    ) -> tuple[str | None, list[tuple[str, str]]]:
+        normalized_uid: str | None = None
+        if target_user_id is not None and target_user_id.strip():
+            paths = ensure_existing_user_paths(target_user_id.strip())
+            normalized_uid = paths.user_id
+            user_ids = [paths.user_id]
+        else:
+            user_ids = list_existing_user_ids()
+
+        targets: list[tuple[str, str]] = []
+        for uid in user_ids:
+            paths = get_user_storage_paths(uid)
+            if not paths.db_path.exists():
+                continue
+            with get_user_db(paths) as conn:
+                if only_outdated:
+                    rows = conn.execute(
+                        """
+                        SELECT r.id
+                        FROM rides r
+                        LEFT JOIN ride_ai_reports rep ON rep.ride_id = r.id
+                        WHERE NOT (r.total_distance < 50.0 AND r.moving_time < 15.0)
+                          AND (
+                              rep.ride_id IS NULL
+                              OR COALESCE(rep.schema_version, 0) < ?
+                              OR rep.ride_updated_at != r.updated_at
+                              OR rep.model = ?
+                          )
+                        ORDER BY r.start_date DESC, r.id ASC;
+                        """,
+                        (REPORT_SCHEMA_VERSION, RULE_FALLBACK_MODEL_NAME),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT r.id
+                        FROM rides r
+                        WHERE NOT (r.total_distance < 50.0 AND r.moving_time < 15.0)
+                        ORDER BY r.start_date DESC, r.id ASC;
+                        """
+                    ).fetchall()
+                for row in rows:
+                    targets.append((uid, str(row["id"])))
+        return normalized_uid, targets
+
+    async def start(
+        self,
+        *,
+        user_id: str | None,
+        only_outdated: bool,
+    ) -> AdminBatchRegenerateStatusResponse:
+        if self._running or (self._task is not None and not self._task.done()):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Batch AI analysis regeneration is already running",
+            )
+        if not get_llm_api_key():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Ride analysis service is not configured (missing LLM_API_KEY)",
+            )
+
+        normalized_uid, targets = await asyncio.to_thread(
+            self._collect_targets_sync,
+            user_id,
+            only_outdated,
+        )
+        now_iso = utc_now_iso()
+        self._total = len(targets)
+        self._completed = 0
+        self._succeeded = 0
+        self._failed = 0
+        self._last_error = None
+        self._started_at = now_iso
+        self._only_outdated = only_outdated
+        self._target_user_id = normalized_uid
+
+        if not targets:
+            self._running = False
+            self._current_user_id = None
+            self._finished_at = now_iso
+            await asyncio.to_thread(
+                append_admin_audit_log,
+                "batch_regenerate_ai_reports",
+                target_user_id=normalized_uid,
+                detail=f"onlyOutdated={only_outdated},total=0",
+            )
+            return self.get_status()
+
+        self._running = True
+        self._finished_at = None
+        self._current_user_id = targets[0][0]
+        await asyncio.to_thread(
+            append_admin_audit_log,
+            "batch_regenerate_ai_reports",
+            target_user_id=normalized_uid,
+            detail=f"onlyOutdated={only_outdated},total={len(targets)}",
+        )
+        self._task = asyncio.create_task(self._run_batch(targets))
+        return self.get_status()
+
+    async def _run_batch(self, targets: list[tuple[str, str]]) -> None:
+        _analysis_scheduler._ensure_loop_primitives()
+        sem = asyncio.Semaphore(BATCH_REGENERATE_MAX_CONCURRENCY)
+
+        async def _process_one(uid: str, rid: str) -> None:
+            async with sem:
+                self._current_user_id = uid
+                try:
+                    await _analysis_scheduler._generate_analysis_core(
+                        user_id=uid,
+                        ride_id=rid,
+                        is_foreground=False,
+                        force=True,
+                        max_hr=None,
+                        rest_hr=None,
+                        bike_type=None,
+                        post_workout_recovery=None,
+                    )
+                    self._succeeded += 1
+                    self._completed += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._failed += 1
+                    self._completed += 1
+                    self._last_error = _sanitize_llm_error_text(
+                        f"{uid}/{rid[:8]}: {type(exc).__name__}: {exc}"
+                    )
+                    logger.warning(
+                        "Batch AI regeneration failed for user=%s ride=%s: %s",
+                        uid,
+                        rid,
+                        self._last_error,
+                    )
+
+        try:
+            await asyncio.gather(*(_process_one(uid, rid) for uid, rid in targets))
+        except asyncio.CancelledError:
+            self._last_error = "Batch task cancelled"
+            raise
+        finally:
+            self._running = False
+            self._current_user_id = None
+            self._finished_at = utc_now_iso()
+
+    async def stop(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._task = None
+        self._running = False
+        self._current_user_id = None
+
+
+_batch_regen_manager = AdminBatchAnalysisManager()
+
+
+@app.post(
+    "/api/admin/analysis/regenerate-all",
+    response_model=AdminBatchRegenerateStatusResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+async def admin_batch_regenerate_analysis(
+    body: AdminBatchRegenerateRequest | None = None,
+    userId: Annotated[str | None, Query(description="Optional single userId scope")] = None,
+    onlyOutdated: Annotated[bool | None, Query(description="Only regenerate schema_version < current or missing")] = None,
+) -> AdminBatchRegenerateStatusResponse:
+    eff_user_id = body.userId if (body is not None and body.userId is not None) else userId
+    if onlyOutdated is not None:
+        eff_only_outdated = onlyOutdated
+    elif body is not None:
+        eff_only_outdated = body.onlyOutdated
+    else:
+        eff_only_outdated = True
+
+    return await _batch_regen_manager.start(
+        user_id=eff_user_id,
+        only_outdated=eff_only_outdated,
+    )
+
+
+@app.get(
+    "/api/admin/analysis/regenerate-status",
+    response_model=AdminBatchRegenerateStatusResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+async def admin_batch_regenerate_status() -> AdminBatchRegenerateStatusResponse:
+    return _batch_regen_manager.get_status()
 
 
 # MARK: - Admin Web UI Static Hosting (/admin)
