@@ -413,6 +413,25 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         )
     }
 
+    /// 返回仅刷新 `rideUpdatedAt` 的报告副本（用于仅修改标题或补全地名时保留本地 AI 分析缓存）。
+    func withRideUpdatedAt(_ newRideUpdatedAt: Date) -> RideAnalysisReport {
+        RideAnalysisReport(
+            rideID: rideID,
+            userID: userID,
+            schemaVersion: schemaVersion,
+            tag: tag,
+            tagTone: tagTone,
+            summary: summary,
+            highlights: highlights,
+            advice: advice,
+            visual: visual,
+            rideUpdatedAt: newRideUpdatedAt,
+            generatedAt: generatedAt,
+            model: model,
+            contextFingerprint: contextFingerprint
+        )
+    }
+
     /// 校验当前缓存报告是否与本地骑行记录的 `updatedAt` 版本匹配（按 UTC 整秒对齐，避免 SwiftData 亚秒误差）。
     func matches(rideUpdatedAt targetDate: Date) -> Bool {
         Self.canonicalSecondStamp(rideUpdatedAt) == Self.canonicalSecondStamp(targetDate)

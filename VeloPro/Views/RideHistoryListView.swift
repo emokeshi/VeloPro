@@ -554,29 +554,32 @@ struct RideHistoryListView: View {
         derivedCache.attemptedLocationRideIDs.insert(rideID)
         derivedCache.locationRetryCooldownUntil.removeValue(forKey: rideID)
 
-        guard !ride.isDeleted, ride.modelContext != nil else { return }
-        if (ride.locationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty {
-            ride.locationName = cleaned
-            try? modelContext.save()
-        }
+        _ = await RideLocationPersistenceCoordinator.persistAndSyncLocationName(
+            cleaned,
+            for: ride,
+            modelContext: modelContext,
+            settings: settingsStore.settings,
+            syncService: syncService
+        )
     }
 
     // MARK: - 下拉双向同步与联动删除
 
     private func performPullToRefreshSync() async {
         derivedCache.locationRetryCooldownUntil.removeAll()
-        let settings = settingsStore.settings
+        let initialSettings = settingsStore.settings
         _ = await HealthKitRideImportService.shared.importNewRidesIfAuthorized(
             modelContext: modelContext,
-            settings: settings,
+            settings: initialSettings,
             ignoreCooldown: true,
-            triggerBackgroundSync: !settings.hasConfiguredServer,
+            triggerBackgroundSync: !initialSettings.hasConfiguredServer,
             onSettingsCalibrated: { updated in
                 settingsStore.settings = updated
             }
         )
 
-        guard settings.hasConfiguredServer else {
+        let latestSettings = settingsStore.settings
+        guard latestSettings.hasConfiguredServer else {
             syncBannerMessage = nil
             return
         }
@@ -585,15 +588,20 @@ struct RideHistoryListView: View {
         do {
             let summary = try await syncService.syncAll(
                 modelContext: modelContext,
-                settings: settings
+                settings: latestSettings,
+                forceFullSync: false,
+                onRemoteProfileMerged: { merged in
+                    settingsStore.applySynchronizedProfile(merged)
+                }
             )
             if summary.failedCount > 0 {
                 syncBannerMessage = "部分活动同步失败"
             }
             let recentRides = Array(rides.prefix(12))
             let service = analysisService
+            let finalSettings = settingsStore.settings
             Task(priority: .utility) { @MainActor in
-                await service.prefetchRecentReports(for: recentRides, settings: settings)
+                await service.prefetchRecentReports(for: recentRides, settings: finalSettings)
             }
         } catch RideSyncError.unauthorized {
             syncBannerMessage = "同步失败：同步凭据无效"

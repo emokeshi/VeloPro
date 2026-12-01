@@ -355,6 +355,26 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         await cacheStore.delete(for: rideID, userID: activeUserID)
     }
 
+    /// 仅在修改标题或逆地理编码补全地名时对齐本地 AI 报告缓存的 `rideUpdatedAt`，避免无谓销毁有效缓存。
+    func rebindCachedReportUpdatedAt(for rideID: UUID, to newUpdatedAt: Date) async {
+        let activeUserID = identityStore.currentUserID()
+        if let inMemory = memoryCachedReport(for: rideID, userID: activeUserID),
+           inMemory.userID == activeUserID,
+           inMemory.schemaVersion == RideAnalysisReport.currentSchemaVersion {
+            let rebound = inMemory.withRideUpdatedAt(newUpdatedAt)
+            storeInMemoryCache(rebound, userID: activeUserID)
+            try? await cacheStore.save(rebound, for: activeUserID)
+            return
+        }
+        if let onDisk = await cacheStore.load(for: rideID, userID: activeUserID),
+           onDisk.userID == activeUserID,
+           onDisk.schemaVersion == RideAnalysisReport.currentSchemaVersion {
+            let rebound = onDisk.withRideUpdatedAt(newUpdatedAt)
+            storeInMemoryCache(rebound, userID: activeUserID)
+            try? await cacheStore.save(rebound, for: activeUserID)
+        }
+    }
+
     func clearCachedReportsForCurrentUser() async {
         let activeUserID = identityStore.currentUserID()
         await clearCachedReports(forUserID: activeUserID)

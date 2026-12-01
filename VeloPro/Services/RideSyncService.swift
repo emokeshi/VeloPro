@@ -7,6 +7,129 @@ import Foundation
 import SwiftData
 import Synchronization
 
+/// 用户档案（`UserProfile`）双向同步冲突裁决与字段合并纯逻辑（`nonisolated Sendable`，便于独立单测）。
+/// 规则：
+/// - 基于 `updatedAt`（1 秒容差）裁决新旧：远端更新时合并远端档案到本地，本地更新或远端缺字段时推给服务端；
+/// - 踏频传感器仅单向上报只读状态摘要，合并远端档案时绝不反向覆盖手机本地绑定的 `pairedCadenceSensor`（含 `peripheralUUID`）。
+nonisolated enum RideUserProfileMerger: Sendable {
+    static let timestampEqualityToleranceSeconds: TimeInterval = 1.0
+
+    enum Resolution: Sendable, Equatable {
+        case pullRemote(RideSettings)
+        case pushLocal
+        case upToDate
+    }
+
+    /// 将远端 `RemoteUserProfile` 合并进本地 `RideSettings`（保留本地 BLE 踏频绑定 UUID 与本地偏好，不反向覆盖设备绑定）。
+    static func applyRemoteProfile(
+        _ remoteProfile: RemoteUserProfile,
+        to settings: RideSettings
+    ) -> (settings: RideSettings, didChange: Bool) {
+        var updated = settings
+        var didChange = false
+
+        if let maxHr = remoteProfile.maxHr,
+           (100...230).contains(maxHr),
+           updated.maxHeartRate != maxHr {
+            updated.maxHeartRate = maxHr
+            didChange = true
+        }
+        if let restHr = remoteProfile.restHr,
+           (HeartRateBaselineCalibrator.minValidRestingHeartRate...HeartRateBaselineCalibrator.maxValidRestingHeartRate).contains(restHr),
+           restHr < updated.maxHeartRate - 10,
+           updated.restingHeartRate != restHr {
+            updated.restingHeartRate = restHr
+            didChange = true
+        }
+        if let maxLocked = remoteProfile.maxHrLocked,
+           updated.isMaxHeartRateLockedManually != maxLocked {
+            updated.isMaxHeartRateLockedManually = maxLocked
+            didChange = true
+        }
+        if let restLocked = remoteProfile.restHrLocked,
+           updated.isRestingHeartRateLockedManually != restLocked {
+            updated.isRestingHeartRateLockedManually = restLocked
+            didChange = true
+        }
+        if let rawBike = remoteProfile.bikeType,
+           let parsedBike = BikeType(rawValue: rawBike.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+           updated.bikeType != parsedBike {
+            updated.applyBikeTypeDefaults(parsedBike)
+            didChange = true
+        }
+        if let riderWeight = remoteProfile.riderWeightKg,
+           riderWeight.isFinite,
+           (30.0...200.0).contains(riderWeight),
+           abs(updated.riderWeightKg - riderWeight) >= 0.05 {
+            updated.riderWeightKg = riderWeight
+            didChange = true
+        }
+        if let bikeWeight = remoteProfile.bikeWeightKg,
+           bikeWeight.isFinite,
+           (3.0...50.0).contains(bikeWeight),
+           abs(updated.bikeWeightKg - bikeWeight) >= 0.05 {
+            updated.bikeWeightKg = bikeWeight
+            didChange = true
+        }
+        if let remoteUpdatedAt = remoteProfile.updatedAt {
+            let localStamp = updated.profileUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
+            let remoteStamp = Int64(remoteUpdatedAt.timeIntervalSince1970.rounded())
+            if localStamp != remoteStamp {
+                updated.profileUpdatedAt = remoteUpdatedAt
+                didChange = true
+            }
+        }
+        return (updated, didChange)
+    }
+
+    /// 裁决本地档案与远端档案的双向同步方向。
+    static func resolve(
+        local: RideSettings,
+        remote: RemoteUserProfile?,
+        localNeedsSync: Bool
+    ) -> Resolution {
+        guard let remote else {
+            return localNeedsSync ? .pushLocal : .upToDate
+        }
+
+        if !remote.hasPersistedRemoteProfile {
+            return .pushLocal
+        }
+
+        if let remoteUpdatedAt = remote.updatedAt {
+            if let localUpdatedAt = local.profileUpdatedAt {
+                let delta = remoteUpdatedAt.timeIntervalSince(localUpdatedAt)
+                if delta > timestampEqualityToleranceSeconds {
+                    let merged = applyRemoteProfile(remote, to: local)
+                    return .pullRemote(merged.settings)
+                }
+                if delta < -timestampEqualityToleranceSeconds {
+                    return .pushLocal
+                }
+                // 两者时间戳近似相等：若远端缺少核心车种/体重字段或本地签名尚未同步，则补推本地
+                if remote.isMissingCoreVehicleOrWeightFields || localNeedsSync {
+                    return .pushLocal
+                }
+                return .upToDate
+            } else {
+                // 本地无 profileUpdatedAt（例如换新机或老版本首次升级）：
+                // 若远端已有完整档案则优先拉取合并；若远端缺少车种/体重字段则把本地完整档案补推上去
+                if !remote.isMissingCoreVehicleOrWeightFields {
+                    let merged = applyRemoteProfile(remote, to: local)
+                    return .pullRemote(merged.settings)
+                }
+                return .pushLocal
+            }
+        }
+
+        // 远端无 updatedAt（兼容旧版服务端）：若缺核心字段或本地需要同步则推送
+        if remote.isMissingCoreVehicleOrWeightFields || localNeedsSync {
+            return .pushLocal
+        }
+        return .upToDate
+    }
+}
+
 /// 个人服务器双向云端同步实现（支持注入自定义 `URLSession`、`TrackFileStoreProtocol` 与 `UserDefaults` 以便单元测试）。
 nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     static let shared = RideSyncService()
@@ -113,7 +236,14 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     private static func profileSyncSignature(for settings: RideSettings) -> String {
         let rider = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), settings.riderWeightKg)
         let bike = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), settings.bikeWeightKg)
-        return "\(settings.maxHeartRate)|\(settings.restingHeartRate)|\(settings.bikeType.rawValue)|\(rider)|\(bike)"
+        let maxLocked = settings.isMaxHeartRateLockedManually ? "1" : "0"
+        let restLocked = settings.isRestingHeartRateLockedManually ? "1" : "0"
+        let sensorName = settings.pairedCadenceSensor?.name ?? ""
+        let sensorBattery = settings.pairedCadenceSensor?.lastBatteryLevel.map(String.init) ?? ""
+        let sensorBatteryAt = settings.pairedCadenceSensor?.lastBatteryUpdatedAt.map {
+            String(Int64($0.timeIntervalSince1970.rounded()))
+        } ?? ""
+        return "\(settings.maxHeartRate)|\(settings.restingHeartRate)|\(maxLocked)|\(restLocked)|\(settings.bikeType.rawValue)|\(rider)|\(bike)|\(sensorName)|\(sensorBattery)|\(sensorBatteryAt)"
     }
 
     func needsUserProfileSync(settings: RideSettings) -> Bool {
@@ -222,7 +352,12 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
 
     @MainActor
     func syncAll(modelContext: ModelContext, settings: RideSettings) async throws -> RideSyncSummary {
-        try await syncAll(modelContext: modelContext, settings: settings, forceFullSync: false)
+        try await syncAll(
+            modelContext: modelContext,
+            settings: settings,
+            forceFullSync: false,
+            onRemoteProfileMerged: nil
+        )
     }
 
     @MainActor
@@ -230,6 +365,21 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         modelContext: ModelContext,
         settings: RideSettings,
         forceFullSync: Bool
+    ) async throws -> RideSyncSummary {
+        try await syncAll(
+            modelContext: modelContext,
+            settings: settings,
+            forceFullSync: forceFullSync,
+            onRemoteProfileMerged: nil
+        )
+    }
+
+    @MainActor
+    func syncAll(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        forceFullSync: Bool,
+        onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)?
     ) async throws -> RideSyncSummary {
         guard settings.hasConfiguredServer else {
             throw RideSyncError.invalidServerURL
@@ -332,10 +482,11 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         // 双向同步云端 HealthKit 忽略名单（先推送离线新增的本地忽略 UUID，再拉取合并云端墓碑）
         await syncIgnoredHealthKitUUIDs(settings: settings)
 
-        // 若本地生理/车型档案尚未与云端对齐（如离线修改过），静默补传一次
-        if needsUserProfileSync(settings: settings) {
-            _ = await syncUserProfile(settings: settings)
-        }
+        // 双向合并用户档案（基于 updatedAt 裁决：远端更新时拉回合并，本地更新或远端缺字段时推送上云）
+        let effectiveSettings = await reconcileUserProfile(
+            settings: settings,
+            onRemoteProfileMerged: onRemoteProfileMerged
+        )
 
         let activeUserID = identityStore.currentUserID()
 
@@ -352,7 +503,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             path: "api/rides",
             method: "GET",
             queryItems: queryItems,
-            settings: settings
+            settings: effectiveSettings
         )
         let (listData, listResponse) = try await performRequest(listRequest)
         guard (200..<300).contains(listResponse.statusCode) else {
@@ -376,7 +527,8 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
 
         var localByID = Dictionary(uniqueKeysWithValues: localRides.map { ($0.id, $0) })
         var downloadedCount = 0
-        var updatedRideIDs: [UUID] = []
+        var metricUpdatedRideIDs: [UUID] = []
+        var metadataOnlyRebinds: [(rideID: UUID, updatedAt: Date)] = []
         var staleTrackInvalidations: [(rideID: UUID, previousPath: String, canonicalPath: String)] = []
 
         for remote in remoteRides {
@@ -387,6 +539,23 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 if existing.syncStatus == .synced, remote.updatedAt > existing.updatedAt {
                     let previousTrackPath = existing.trackFileRelativePath
                     let canonicalTrackPath = trackStore.relativePath(for: remote.id)
+                    let remoteAvgHR = remote.averageHeartRate.flatMap { $0 > 0 ? $0 : nil }
+                    let remoteMaxHR = remote.maxHeartRate.flatMap { $0 > 0 ? $0 : nil }
+                    let remoteAvgCad = remote.averageCadence.flatMap { $0 > 0 ? $0 : nil }
+                    let remoteMaxCad = remote.maxCadence.flatMap { $0 > 0 ? $0 : nil }
+                    let remoteZones = HeartRateZoneCodec.normalize(remote.heartRateZoneSeconds)
+                    let localZones = HeartRateZoneCodec.normalize(existing.heartRateZoneSeconds)
+
+                    let didTrackOrMetricsChange = Self.hasMetricOrTrackDifference(
+                        local: existing,
+                        localZones: localZones,
+                        remote: remote,
+                        remoteAvgHR: remoteAvgHR,
+                        remoteMaxHR: remoteMaxHR,
+                        remoteAvgCad: remoteAvgCad,
+                        remoteMaxCad: remoteMaxCad,
+                        remoteZones: remoteZones
+                    )
 
                     existing.title = remote.title
                     existing.locationName = remote.locationName ?? existing.locationName
@@ -403,21 +572,28 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                     existing.maxPower = remote.maxPower
                     existing.normalizedPowerWatts = remote.normalizedPowerWatts
                     existing.activeCalories = remote.activeCalories
-                    existing.averageHeartRate = remote.averageHeartRate.flatMap { $0 > 0 ? $0 : nil }
-                    existing.maxHeartRate = remote.maxHeartRate.flatMap { $0 > 0 ? $0 : nil }
-                    existing.averageCadence = remote.averageCadence.flatMap { $0 > 0 ? $0 : nil }
-                    existing.maxCadence = remote.maxCadence.flatMap { $0 > 0 ? $0 : nil }
-                    existing.heartRateZoneSeconds = HeartRateZoneCodec.normalize(remote.heartRateZoneSeconds)
+                    existing.averageHeartRate = remoteAvgHR
+                    existing.maxHeartRate = remoteMaxHR
+                    existing.averageCadence = remoteAvgCad
+                    existing.maxCadence = remoteMaxCad
+                    existing.heartRateZoneSeconds = remoteZones
                     existing.trackPointCount = max(0, remote.trackPointCount)
-                    existing.trackFileRelativePath = canonicalTrackPath
+                    if didTrackOrMetricsChange {
+                        existing.trackFileRelativePath = canonicalTrackPath
+                    }
                     existing.healthKitWorkoutUUID = remote.healthKitWorkoutUUID ?? existing.healthKitWorkoutUUID
                     existing.updatedAt = remote.updatedAt
                     existing.syncedAt = remote.syncedAt
                     existing.serverId = remote.serverId
-                    updatedRideIDs.append(remote.id)
-                    staleTrackInvalidations.append(
-                        (rideID: remote.id, previousPath: previousTrackPath, canonicalPath: canonicalTrackPath)
-                    )
+
+                    if didTrackOrMetricsChange {
+                        metricUpdatedRideIDs.append(remote.id)
+                        staleTrackInvalidations.append(
+                            (rideID: remote.id, previousPath: previousTrackPath, canonicalPath: canonicalTrackPath)
+                        )
+                    } else {
+                        metadataOnlyRebinds.append((rideID: remote.id, updatedAt: remote.updatedAt))
+                    }
                 }
             } else {
                 let restored = RideRecord(
@@ -432,8 +608,8 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                     totalElevationLoss: remote.totalElevationLoss,
                     averageMovingSpeed: remote.averageMovingSpeed,
                     maxSpeed: remote.maxSpeed,
-                    averageHeartRate: remote.averageHeartRate,
-                    maxHeartRate: remote.maxHeartRate,
+                    averageHeartRate: remote.averageHeartRate.flatMap { $0 > 0 ? $0 : nil },
+                    maxHeartRate: remote.maxHeartRate.flatMap { $0 > 0 ? $0 : nil },
                     averagePower: remote.averagePower,
                     maxPower: remote.maxPower,
                     normalizedPowerWatts: remote.normalizedPowerWatts,
@@ -473,11 +649,22 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             if analysisCacheStore === RideAnalysisCacheStore.shared {
                 await RideAnalysisService.shared.clearCachedReports(forUserID: activeUserID)
             }
-        } else if !updatedRideIDs.isEmpty {
-            for rideID in updatedRideIDs {
+        } else {
+            for rideID in metricUpdatedRideIDs {
                 await analysisCacheStore.delete(for: rideID, userID: activeUserID)
                 if analysisCacheStore === RideAnalysisCacheStore.shared {
                     await RideAnalysisService.shared.deleteCachedReport(for: rideID)
+                }
+            }
+            for item in metadataOnlyRebinds {
+                if let cached = await analysisCacheStore.load(for: item.rideID, userID: activeUserID) {
+                    try? await analysisCacheStore.save(cached.withRideUpdatedAt(item.updatedAt), for: activeUserID)
+                }
+                if analysisCacheStore === RideAnalysisCacheStore.shared {
+                    await RideAnalysisService.shared.rebindCachedReportUpdatedAt(
+                        for: item.rideID,
+                        to: item.updatedAt
+                    )
                 }
             }
         }
@@ -495,6 +682,85 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             downloadedCount: downloadedCount,
             failedCount: failedCount
         )
+    }
+
+    /// 双向合并本地与远端用户档案（先拉取比较 `updatedAt`，远端较新时合并本地并回调，本地较新或远端缺字段时主动推送）。
+    @MainActor
+    func reconcileUserProfile(
+        settings: RideSettings,
+        onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)? = nil
+    ) async -> RideSettings {
+        guard settings.hasConfiguredServer else { return settings }
+        let activeUserID = normalizedUserID()
+        let remoteProfile = await fetchUserProfile(settings: settings)
+        let localNeedsSync = needsUserProfileSync(settings: settings)
+
+        switch RideUserProfileMerger.resolve(
+            local: settings,
+            remote: remoteProfile,
+            localNeedsSync: localNeedsSync
+        ) {
+        case .pullRemote(let merged):
+            recordSyncedUserProfile(merged, for: activeUserID)
+            onRemoteProfileMerged?(merged)
+            return merged
+        case .pushLocal:
+            _ = await syncUserProfile(settings: settings)
+            return settings
+        case .upToDate:
+            recordSyncedUserProfile(settings, for: activeUserID)
+            return settings
+        }
+    }
+
+    private static func hasMetricOrTrackDifference(
+        local: RideRecord,
+        localZones: [String: TimeInterval],
+        remote: RemoteRideSummary,
+        remoteAvgHR: Int?,
+        remoteMaxHR: Int?,
+        remoteAvgCad: Int?,
+        remoteMaxCad: Int?,
+        remoteZones: [String: TimeInterval]
+    ) -> Bool {
+        func approxEqual(_ a: Double, _ b: Double, eps: Double = 1e-2) -> Bool {
+            abs(a - b) <= eps
+        }
+        func approxEqualOpt(_ a: Double?, _ b: Double?, eps: Double = 1e-2) -> Bool {
+            switch (a, b) {
+            case (nil, nil): return true
+            case let (x?, y?): return abs(x - y) <= eps
+            default: return false
+            }
+        }
+        guard abs(local.startDate.timeIntervalSince(remote.startDate)) <= 1.0,
+              abs(local.endDate.timeIntervalSince(remote.endDate)) <= 1.0,
+              approxEqual(local.totalDistance, remote.totalDistance, eps: 0.5),
+              approxEqual(local.movingTime, remote.movingTime, eps: 0.5),
+              approxEqual(local.elapsedTime, remote.elapsedTime, eps: 0.5),
+              approxEqual(local.totalElevationGain, remote.totalElevationGain, eps: 0.5),
+              approxEqual(local.totalElevationLoss, remote.totalElevationLoss, eps: 0.5),
+              approxEqual(local.averageMovingSpeed, remote.averageMovingSpeed, eps: 0.05),
+              approxEqual(local.maxSpeed, remote.maxSpeed, eps: 0.05),
+              local.averageHeartRate == remoteAvgHR,
+              local.maxHeartRate == remoteMaxHR,
+              approxEqualOpt(local.averagePower, remote.averagePower, eps: 0.5),
+              approxEqualOpt(local.maxPower, remote.maxPower, eps: 0.5),
+              approxEqualOpt(local.normalizedPowerWatts, remote.normalizedPowerWatts, eps: 0.5),
+              approxEqual(local.activeCalories, remote.activeCalories, eps: 0.5),
+              local.averageCadence == remoteAvgCad,
+              local.maxCadence == remoteMaxCad,
+              local.trackPointCount == max(0, remote.trackPointCount) else {
+            return true
+        }
+        for zone in HeartRateZone.allCases {
+            let lv = localZones[zone.rawValue] ?? 0
+            let rv = remoteZones[zone.rawValue] ?? 0
+            if abs(lv - rv) > 0.5 {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - 按需拉取轨迹并缓存
@@ -547,6 +813,33 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         }
     }
 
+    func updateRemoteLocationName(
+        rideID: UUID,
+        locationName: String,
+        updatedAt: Date,
+        settings: RideSettings
+    ) async -> Bool {
+        guard settings.hasConfiguredServer else { return false }
+        let cleaned = locationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return false }
+
+        do {
+            let body = try makeEncoder().encode(
+                LocationNameUpdateRequestBody(locationName: cleaned, updatedAt: updatedAt)
+            )
+            let request = try makeRequest(
+                path: "api/rides/\(rideID.uuidString)",
+                method: "PATCH",
+                settings: settings,
+                body: body
+            )
+            let (_, response) = try await performRequest(request)
+            return (200..<300).contains(response.statusCode)
+        } catch {
+            return false
+        }
+    }
+
     func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool {
         await deleteRemoteRideWithStatus(rideID: rideID, settings: settings) == .deleted
     }
@@ -555,13 +848,20 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         guard settings.hasConfiguredServer else { return false }
         let activeUserID = normalizedUserID()
         do {
+            let sensor = settings.pairedCadenceSensor
             let body = try makeEncoder().encode(
                 UserProfileSyncRequestBody(
                     maxHr: settings.maxHeartRate,
                     restHr: settings.restingHeartRate,
+                    maxHrLocked: settings.isMaxHeartRateLockedManually,
+                    restHrLocked: settings.isRestingHeartRateLockedManually,
                     bikeType: settings.bikeType.rawValue,
                     riderWeightKg: settings.riderWeightKg,
-                    bikeWeightKg: settings.bikeWeightKg
+                    bikeWeightKg: settings.bikeWeightKg,
+                    cadenceSensorName: sensor?.name,
+                    cadenceSensorBattery: sensor?.lastBatteryLevel,
+                    cadenceSensorBatteryUpdatedAt: sensor?.lastBatteryUpdatedAt,
+                    updatedAt: settings.profileUpdatedAt ?? Date()
                 )
             )
             let request = try makeRequest(
@@ -870,6 +1170,11 @@ private nonisolated struct TitleUpdateRequestBody: Encodable, Sendable {
     let updatedAt: Date
 }
 
+private nonisolated struct LocationNameUpdateRequestBody: Encodable, Sendable {
+    let locationName: String
+    let updatedAt: Date
+}
+
 private nonisolated struct IgnoredHealthKitRequestBody: Encodable, Sendable {
     let uuids: [String]
 }
@@ -881,7 +1186,96 @@ private nonisolated struct IgnoredHealthKitListResponse: Decodable, Sendable {
 private nonisolated struct UserProfileSyncRequestBody: Encodable, Sendable {
     let maxHr: Int
     let restHr: Int
+    let maxHrLocked: Bool
+    let restHrLocked: Bool
     let bikeType: String
     let riderWeightKg: Double
     let bikeWeightKg: Double
+    let cadenceSensorName: String?
+    let cadenceSensorBattery: Int?
+    let cadenceSensorBatteryUpdatedAt: Date?
+    let updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case maxHr, restHr, maxHrLocked, restHrLocked
+        case bikeType, riderWeightKg, bikeWeightKg
+        case cadenceSensorName, cadenceSensorBattery, cadenceSensorBatteryUpdatedAt
+        case updatedAt
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(maxHr, forKey: .maxHr)
+        try container.encode(restHr, forKey: .restHr)
+        try container.encode(maxHrLocked, forKey: .maxHrLocked)
+        try container.encode(restHrLocked, forKey: .restHrLocked)
+        try container.encode(bikeType, forKey: .bikeType)
+        try container.encode(riderWeightKg, forKey: .riderWeightKg)
+        try container.encode(bikeWeightKg, forKey: .bikeWeightKg)
+        // 显式编码 null，确保解绑踏频传感器时服务端能够清空旧只读摘要，而非保留脏设备名
+        try container.encode(cadenceSensorName, forKey: .cadenceSensorName)
+        try container.encode(cadenceSensorBattery, forKey: .cadenceSensorBattery)
+        try container.encode(cadenceSensorBatteryUpdatedAt, forKey: .cadenceSensorBatteryUpdatedAt)
+        try container.encode(updatedAt, forKey: .updatedAt)
+    }
+}
+
+/// 逆地理编码补全 `locationName` 后的本地持久化 + 轻量云端回传协调器（供列表页与详情页共用，便于单测）。
+@MainActor
+enum RideLocationPersistenceCoordinator {
+    @discardableResult
+    static func persistAndSyncLocationName(
+        _ rawLocationName: String,
+        for ride: RideRecord,
+        modelContext: ModelContext,
+        settings: RideSettings,
+        syncService: any RideSyncServiceProtocol,
+        analysisService: RideAnalysisService? = RideAnalysisService.shared,
+        now: Date = Date()
+    ) async -> Bool {
+        let cleaned = rawLocationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return false }
+        guard !ride.isDeleted, ride.modelContext != nil else { return false }
+        guard (ride.locationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty else {
+            return false
+        }
+
+        ride.locationName = cleaned
+        ride.updatedAt = now
+        let shouldSyncRemotely = ride.syncStatus != .localOnly
+            && !RideRecord.shouldExcludeFromCloudSync(
+                totalDistance: ride.totalDistance,
+                movingTime: ride.movingTime,
+                trackPointCount: ride.trackPointCount
+            )
+        if ride.syncStatus == .synced && shouldSyncRemotely {
+            ride.syncStatus = .pendingUpload
+        }
+        try? modelContext.save()
+
+        let rideID = ride.id
+        if let analysisService {
+            await analysisService.rebindCachedReportUpdatedAt(for: rideID, to: now)
+        }
+
+        guard shouldSyncRemotely, settings.hasConfiguredServer else {
+            return true
+        }
+
+        let synced = await syncService.updateRemoteLocationName(
+            rideID: rideID,
+            locationName: cleaned,
+            updatedAt: now,
+            settings: settings
+        )
+        if synced,
+           !ride.isDeleted,
+           ride.modelContext != nil,
+           ride.updatedAt == now {
+            ride.syncStatus = .synced
+            ride.syncedAt = Date()
+            try? modelContext.save()
+        }
+        return true
+    }
 }

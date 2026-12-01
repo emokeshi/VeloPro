@@ -303,9 +303,14 @@ def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 max_hr INTEGER,
                 rest_hr INTEGER,
+                max_hr_locked INTEGER NOT NULL DEFAULT 0,
+                rest_hr_locked INTEGER NOT NULL DEFAULT 0,
                 bike_type TEXT,
                 rider_weight_kg REAL,
                 bike_weight_kg REAL,
+                cadence_sensor_name TEXT,
+                cadence_sensor_battery INTEGER,
+                cadence_sensor_battery_updated_at TEXT,
                 updated_at TEXT NOT NULL
             );
             """
@@ -313,10 +318,28 @@ def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
         profile_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(user_profile);").fetchall()
         }
+        if "bike_type" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN bike_type TEXT;")
         if "rider_weight_kg" not in profile_columns:
             conn.execute("ALTER TABLE user_profile ADD COLUMN rider_weight_kg REAL;")
         if "bike_weight_kg" not in profile_columns:
             conn.execute("ALTER TABLE user_profile ADD COLUMN bike_weight_kg REAL;")
+        if "max_hr_locked" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN max_hr_locked INTEGER NOT NULL DEFAULT 0;")
+        if "rest_hr_locked" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN rest_hr_locked INTEGER NOT NULL DEFAULT 0;")
+        if "cadence_sensor_name" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN cadence_sensor_name TEXT;")
+        if "cadence_sensor_battery" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN cadence_sensor_battery INTEGER;")
+        if "cadence_sensor_battery_updated_at" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN cadence_sensor_battery_updated_at TEXT;")
+        if "updated_at" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN updated_at TEXT;")
+            conn.execute(
+                "UPDATE user_profile SET updated_at = ? WHERE updated_at IS NULL OR updated_at = '';",
+                (utc_now_iso(),),
+            )
         conn.commit()
     return paths
 
@@ -663,7 +686,8 @@ class RideSummaryResponse(BaseModel):
 
 
 class RideTitleUpdateRequest(BaseModel):
-    title: str
+    title: str | None = None
+    locationName: str | None = None
     updatedAt: datetime | None = None
 
 
@@ -1152,33 +1176,52 @@ def update_ride_title(
 ) -> RideSummaryResponse:
     paths = ensure_user_storage_ready(user_id)
     normalized_id = normalize_ride_id(ride_id)
-    cleaned_title = body.title.strip()
-    if not cleaned_title:
+    fields = body.model_fields_set
+    updates: dict[str, Any] = {}
+
+    if "title" in fields:
+        cleaned_title = (body.title or "").strip()
+        if not cleaned_title:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Title cannot be empty",
+            )
+        updates["title"] = cleaned_title
+
+    if "locationName" in fields:
+        cleaned_location = body.locationName.strip() if isinstance(body.locationName, str) else ""
+        updates["location_name"] = cleaned_location or None
+
+    if not updates:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Title cannot be empty",
+            detail="Either title or locationName must be provided",
         )
 
     updated_at_str = (
         format_iso8601_utc(body.updatedAt) if body.updatedAt else utc_now_iso()
     )
     synced_at_str = utc_now_iso()
+    updates["updated_at"] = updated_at_str
+    updates["synced_at"] = synced_at_str
 
     with get_user_db(paths) as conn:
+        set_sql = ", ".join(f"{col} = ?" for col in updates.keys())
         cursor = conn.execute(
-            """
-            UPDATE rides
-            SET title = ?, updated_at = ?, synced_at = ?
-            WHERE id = ?;
-            """,
-            (cleaned_title, updated_at_str, synced_at_str, normalized_id),
+            f"UPDATE rides SET {set_sql} WHERE id = ?;",
+            (*updates.values(), normalized_id),
         )
-        conn.commit()
         if cursor.rowcount == 0:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Ride not found",
             )
+        # 仅更新标题或逆地理编码地名时同步推进 AI 缓存的 ride_updated_at，绝不无谓销毁已有报告
+        conn.execute(
+            "UPDATE ride_ai_reports SET ride_updated_at = ? WHERE ride_id = ?;",
+            (updated_at_str, normalized_id),
+        )
+        conn.commit()
         row = conn.execute(
             "SELECT * FROM rides WHERE id = ?;",
             (normalized_id,),
@@ -1298,9 +1341,35 @@ def clear_ignored_healthkit_uuids(
 class UserProfileSyncRequest(BaseModel):
     maxHr: int | None = None
     restHr: int | None = None
+    maxHrLocked: bool | None = None
+    restHrLocked: bool | None = None
     bikeType: str | None = None
     riderWeightKg: float | None = None
     bikeWeightKg: float | None = None
+    cadenceSensorName: str | None = None
+    cadenceSensorBattery: int | None = None
+    cadenceSensorBatteryUpdatedAt: datetime | None = None
+    updatedAt: datetime | None = None
+
+
+def _profile_api_dict(profile: dict[str, Any], *, include_status: bool = False) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "maxHr": profile["max_hr"],
+        "restHr": profile["rest_hr"],
+        "maxHrLocked": bool(profile.get("max_hr_locked", False)),
+        "restHrLocked": bool(profile.get("rest_hr_locked", False)),
+        "bikeType": profile["bike_type"],
+        "riderWeightKg": profile["rider_weight_kg"],
+        "bikeWeightKg": profile["bike_weight_kg"],
+        "cadenceSensorName": profile.get("cadence_sensor_name"),
+        "cadenceSensorBattery": profile.get("cadence_sensor_battery"),
+        "cadenceSensorBatteryUpdatedAt": profile.get("cadence_sensor_battery_updated_at"),
+        "hasCustomHr": profile["has_custom_hr"],
+        "updatedAt": profile.get("updated_at"),
+    }
+    if include_status:
+        payload["status"] = "ok"
+    return payload
 
 
 @app.get(
@@ -1310,18 +1379,11 @@ class UserProfileSyncRequest(BaseModel):
 def get_user_profile(
     user_id: Annotated[str, Depends(resolve_user_id)],
 ) -> dict[str, Any]:
-    """读取当前用户的生理心率、车型与人车重量档案（向后兼容旧库默认 70 + 9 = 79 kg）。"""
+    """读取当前用户的生理心率（含锁定态）、车型、人车重量与踏频传感器只读状态摘要档案。"""
     paths = ensure_user_storage_ready(user_id)
     with get_user_db(paths) as conn:
         profile = _load_user_profile(conn)
-    return {
-        "maxHr": profile["max_hr"],
-        "restHr": profile["rest_hr"],
-        "bikeType": profile["bike_type"],
-        "riderWeightKg": profile["rider_weight_kg"],
-        "bikeWeightKg": profile["bike_weight_kg"],
-        "hasCustomHr": profile["has_custom_hr"],
-    }
+    return _profile_api_dict(profile)
 
 
 @app.put(
@@ -1332,26 +1394,37 @@ def sync_user_profile(
     body: UserProfileSyncRequest,
     user_id: Annotated[str, Depends(resolve_user_id)],
 ) -> dict[str, Any]:
-    """同步客户端自适应校准后的心率基准、车型与体重/车重参数（内置静息心率 38..85 生理护栏）。"""
+    """同步客户端自适应校准或手动设置后的完整 UserProfile 档案（100% 向后兼容旧版缺省字段载荷）。"""
     paths = ensure_user_storage_ready(user_id)
+    fields = body.model_fields_set
+    updated_at_iso = (
+        format_iso8601_utc(body.updatedAt)
+        if body.updatedAt is not None
+        else None
+    )
+    sensor_bat_updated_iso = (
+        format_iso8601_utc(body.cadenceSensorBatteryUpdatedAt)
+        if body.cadenceSensorBatteryUpdatedAt is not None
+        else None
+    )
     with get_user_db(paths) as conn:
         profile = _upsert_user_profile(
             conn,
             max_hr=body.maxHr,
             rest_hr=body.restHr,
+            max_hr_locked=body.maxHrLocked,
+            rest_hr_locked=body.restHrLocked,
             bike_type=body.bikeType,
             rider_weight_kg=body.riderWeightKg,
             bike_weight_kg=body.bikeWeightKg,
+            cadence_sensor_name=body.cadenceSensorName,
+            cadence_sensor_battery=body.cadenceSensorBattery,
+            cadence_sensor_battery_updated_at=sensor_bat_updated_iso,
+            updated_at=updated_at_iso,
+            fields_set=fields,
         )
     schedule_rolling_backup_if_needed(paths)
-    return {
-        "status": "ok",
-        "maxHr": profile["max_hr"],
-        "restHr": profile["rest_hr"],
-        "bikeType": profile["bike_type"],
-        "riderWeightKg": profile["rider_weight_kg"],
-        "bikeWeightKg": profile["bike_weight_kg"],
-    }
+    return _profile_api_dict(profile, include_status=True)
 
 
 @app.delete(
@@ -2240,6 +2313,36 @@ def _sanitize_profile_inputs(
     return clean_max_hr, clean_rest_hr, clean_bike_type
 
 
+def _sanitize_cadence_sensor_name(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    return cleaned[:80]
+
+
+def _sanitize_cadence_sensor_battery(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        num = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return None
+    if 0 <= num <= 100:
+        return num
+    return None
+
+
+def _sanitize_iso_timestamp(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return parse_iso8601_utc(raw)
+    except ValueError:
+        return None
+
+
 def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
     row = conn.execute(
         "SELECT * FROM user_profile WHERE id = 1;"
@@ -2247,7 +2350,9 @@ def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
     row_keys = row.keys() if row is not None else ()
     stored_max = int(row["max_hr"]) if row is not None and row["max_hr"] is not None else None
     stored_rest = int(row["rest_hr"]) if row is not None and row["rest_hr"] is not None else None
-    stored_bike = str(row["bike_type"]) if row is not None and row["bike_type"] else None
+    stored_max_locked = bool(row["max_hr_locked"]) if row is not None and "max_hr_locked" in row_keys and row["max_hr_locked"] is not None else False
+    stored_rest_locked = bool(row["rest_hr_locked"]) if row is not None and "rest_hr_locked" in row_keys and row["rest_hr_locked"] is not None else False
+    stored_bike = str(row["bike_type"]) if row is not None and "bike_type" in row_keys and row["bike_type"] else None
     stored_rider_wt = (
         _sanitize_weight_value(row["rider_weight_kg"], lower=30.0, upper=200.0)
         if row is not None and "rider_weight_kg" in row_keys
@@ -2256,6 +2361,26 @@ def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
     stored_bike_wt = (
         _sanitize_weight_value(row["bike_weight_kg"], lower=3.0, upper=50.0)
         if row is not None and "bike_weight_kg" in row_keys
+        else None
+    )
+    stored_sensor_name = (
+        _sanitize_cadence_sensor_name(row["cadence_sensor_name"])
+        if row is not None and "cadence_sensor_name" in row_keys
+        else None
+    )
+    stored_sensor_bat = (
+        _sanitize_cadence_sensor_battery(row["cadence_sensor_battery"])
+        if row is not None and "cadence_sensor_battery" in row_keys
+        else None
+    )
+    stored_sensor_bat_at = (
+        _sanitize_iso_timestamp(row["cadence_sensor_battery_updated_at"])
+        if row is not None and "cadence_sensor_battery_updated_at" in row_keys
+        else None
+    )
+    stored_updated_at = (
+        _sanitize_iso_timestamp(row["updated_at"])
+        if row is not None and "updated_at" in row_keys
         else None
     )
 
@@ -2271,11 +2396,17 @@ def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
     return {
         "max_hr": effective_max,
         "rest_hr": effective_rest,
+        "max_hr_locked": stored_max_locked,
+        "rest_hr_locked": stored_rest_locked,
         "bike_type": clean_bike,
         "rider_weight_kg": stored_rider_wt,
         "bike_weight_kg": stored_bike_wt,
         "total_mass_kg": round(eff_rider_wt + eff_bike_wt, 1),
+        "cadence_sensor_name": stored_sensor_name,
+        "cadence_sensor_battery": stored_sensor_bat,
+        "cadence_sensor_battery_updated_at": stored_sensor_bat_at,
         "has_custom_hr": (clean_max is not None or clean_rest is not None),
+        "updated_at": stored_updated_at,
     }
 
 
@@ -2283,13 +2414,24 @@ def _upsert_user_profile(
     conn: sqlite3.Connection,
     max_hr: int | None = None,
     rest_hr: int | None = None,
+    max_hr_locked: bool | None = None,
+    rest_hr_locked: bool | None = None,
     bike_type: str | None = None,
     rider_weight_kg: float | None = None,
     bike_weight_kg: float | None = None,
+    cadence_sensor_name: str | None = None,
+    cadence_sensor_battery: int | None = None,
+    cadence_sensor_battery_updated_at: str | None = None,
+    updated_at: str | None = None,
+    fields_set: set[str] | None = None,
 ) -> dict[str, Any]:
     clean_max, clean_rest, clean_bike = _sanitize_profile_inputs(max_hr, rest_hr, bike_type)
     clean_rider_wt = _sanitize_weight_value(rider_weight_kg, lower=30.0, upper=200.0)
     clean_bike_wt = _sanitize_weight_value(bike_weight_kg, lower=3.0, upper=50.0)
+    clean_sensor_name = _sanitize_cadence_sensor_name(cadence_sensor_name)
+    clean_sensor_bat = _sanitize_cadence_sensor_battery(cadence_sensor_battery)
+    clean_sensor_bat_at = _sanitize_iso_timestamp(cadence_sensor_battery_updated_at)
+    clean_updated_at = _sanitize_iso_timestamp(updated_at)
 
     existing = conn.execute(
         "SELECT * FROM user_profile WHERE id = 1;"
@@ -2299,7 +2441,9 @@ def _upsert_user_profile(
     existing_max = int(existing["max_hr"]) if existing is not None and existing["max_hr"] is not None else None
     existing_rest_raw = int(existing["rest_hr"]) if existing is not None and existing["rest_hr"] is not None else None
     _, existing_rest_clean, _ = _sanitize_profile_inputs(None, existing_rest_raw, None)
-    existing_bike = str(existing["bike_type"]) if existing is not None and existing["bike_type"] else None
+    existing_max_locked = bool(existing["max_hr_locked"]) if existing is not None and "max_hr_locked" in existing_keys and existing["max_hr_locked"] is not None else False
+    existing_rest_locked = bool(existing["rest_hr_locked"]) if existing is not None and "rest_hr_locked" in existing_keys and existing["rest_hr_locked"] is not None else False
+    existing_bike = str(existing["bike_type"]) if existing is not None and "bike_type" in existing_keys and existing["bike_type"] else None
     existing_rider_wt = (
         _sanitize_weight_value(existing["rider_weight_kg"], lower=30.0, upper=200.0)
         if existing is not None and "rider_weight_kg" in existing_keys
@@ -2310,37 +2454,137 @@ def _upsert_user_profile(
         if existing is not None and "bike_weight_kg" in existing_keys
         else None
     )
+    existing_sensor_name = (
+        _sanitize_cadence_sensor_name(existing["cadence_sensor_name"])
+        if existing is not None and "cadence_sensor_name" in existing_keys
+        else None
+    )
+    existing_sensor_bat = (
+        _sanitize_cadence_sensor_battery(existing["cadence_sensor_battery"])
+        if existing is not None and "cadence_sensor_battery" in existing_keys
+        else None
+    )
+    existing_sensor_bat_at = (
+        _sanitize_iso_timestamp(existing["cadence_sensor_battery_updated_at"])
+        if existing is not None and "cadence_sensor_battery_updated_at" in existing_keys
+        else None
+    )
+    existing_updated_at = (
+        _sanitize_iso_timestamp(existing["updated_at"])
+        if existing is not None and "updated_at" in existing_keys
+        else None
+    )
 
     merged_max = clean_max if clean_max is not None else existing_max
     merged_rest = clean_rest if clean_rest is not None else existing_rest_clean
+    merged_max_locked = bool(max_hr_locked) if max_hr_locked is not None else existing_max_locked
+    merged_rest_locked = bool(rest_hr_locked) if rest_hr_locked is not None else existing_rest_locked
     merged_bike = clean_bike if clean_bike is not None else existing_bike
     merged_rider_wt = clean_rider_wt if clean_rider_wt is not None else existing_rider_wt
     merged_bike_wt = clean_bike_wt if clean_bike_wt is not None else existing_bike_wt
 
+    if fields_set is not None and "cadenceSensorName" in fields_set:
+        merged_sensor_name = clean_sensor_name
+    else:
+        merged_sensor_name = clean_sensor_name if clean_sensor_name is not None else existing_sensor_name
+
+    if fields_set is not None and "cadenceSensorBattery" in fields_set:
+        merged_sensor_bat = clean_sensor_bat
+    else:
+        merged_sensor_bat = clean_sensor_bat if clean_sensor_bat is not None else existing_sensor_bat
+
+    if fields_set is not None and "cadenceSensorBatteryUpdatedAt" in fields_set:
+        merged_sensor_bat_at = clean_sensor_bat_at
+    else:
+        merged_sensor_bat_at = clean_sensor_bat_at if clean_sensor_bat_at is not None else existing_sensor_bat_at
+
+    if merged_sensor_name is None and fields_set is not None and "cadenceSensorName" in fields_set:
+        merged_sensor_bat = None
+        merged_sensor_bat_at = None
+
     if merged_max is not None and merged_rest is not None and merged_rest >= merged_max - 10:
         merged_rest = min(FALLBACK_REST_HR, merged_max - 20)
 
-    if (
-        clean_max is not None
-        or clean_rest is not None
-        or clean_bike is not None
-        or clean_rider_wt is not None
-        or clean_bike_wt is not None
-        or (existing_rest_raw is not None and existing_rest_raw != existing_rest_clean)
+    has_incoming_input = any(
+        val is not None
+        for val in (
+            clean_max,
+            clean_rest,
+            max_hr_locked,
+            rest_hr_locked,
+            clean_bike,
+            clean_rider_wt,
+            clean_bike_wt,
+            clean_sensor_name,
+            clean_sensor_bat,
+            clean_sensor_bat_at,
+        )
+    ) or bool(
+        fields_set
+        and fields_set.intersection(
+            {"cadenceSensorName", "cadenceSensorBattery", "cadenceSensorBatteryUpdatedAt"}
+        )
+    )
+
+    did_values_change = (
+        existing is None
+        or merged_max != existing_max
+        or merged_rest != existing_rest_raw
+        or merged_max_locked != existing_max_locked
+        or merged_rest_locked != existing_rest_locked
+        or merged_bike != existing_bike
+        or merged_rider_wt != existing_rider_wt
+        or merged_bike_wt != existing_bike_wt
+        or merged_sensor_name != existing_sensor_name
+        or merged_sensor_bat != existing_sensor_bat
+        or merged_sensor_bat_at != existing_sensor_bat_at
+    )
+    has_newer_explicit_stamp = (
+        clean_updated_at is not None
+        and (existing_updated_at is None or clean_updated_at > existing_updated_at)
+    )
+
+    if (has_incoming_input and (did_values_change or has_newer_explicit_stamp)) or (
+        existing_rest_raw is not None and existing_rest_raw != existing_rest_clean
     ):
+        final_updated_at = clean_updated_at or utc_now_iso()
+        if existing_updated_at and final_updated_at < existing_updated_at and did_values_change:
+            final_updated_at = utc_now_iso()
         conn.execute(
             """
-            INSERT INTO user_profile (id, max_hr, rest_hr, bike_type, rider_weight_kg, bike_weight_kg, updated_at)
-            VALUES (1, ?, ?, ?, ?, ?, ?)
+            INSERT INTO user_profile (
+                id, max_hr, rest_hr, max_hr_locked, rest_hr_locked,
+                bike_type, rider_weight_kg, bike_weight_kg,
+                cadence_sensor_name, cadence_sensor_battery, cadence_sensor_battery_updated_at,
+                updated_at
+            )
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 max_hr = excluded.max_hr,
                 rest_hr = excluded.rest_hr,
+                max_hr_locked = excluded.max_hr_locked,
+                rest_hr_locked = excluded.rest_hr_locked,
                 bike_type = excluded.bike_type,
                 rider_weight_kg = excluded.rider_weight_kg,
                 bike_weight_kg = excluded.bike_weight_kg,
+                cadence_sensor_name = excluded.cadence_sensor_name,
+                cadence_sensor_battery = excluded.cadence_sensor_battery,
+                cadence_sensor_battery_updated_at = excluded.cadence_sensor_battery_updated_at,
                 updated_at = excluded.updated_at;
             """,
-            (merged_max, merged_rest, merged_bike, merged_rider_wt, merged_bike_wt, utc_now_iso()),
+            (
+                merged_max,
+                merged_rest,
+                1 if merged_max_locked else 0,
+                1 if merged_rest_locked else 0,
+                merged_bike,
+                merged_rider_wt,
+                merged_bike_wt,
+                merged_sensor_name,
+                merged_sensor_bat,
+                merged_sensor_bat_at,
+                final_updated_at,
+            ),
         )
         conn.commit()
 
@@ -2823,11 +3067,28 @@ def compute_ride_analysis_features(
     )
 
     bike_type_cn = BIKE_TYPE_CN_MAP.get(profile_bike_type) if profile_bike_type else None
+    eff_rider_weight_kg = (
+        float(profile["rider_weight_kg"])
+        if profile.get("rider_weight_kg") is not None
+        else DEFAULT_RIDER_WEIGHT_KG
+    )
+    eff_bike_weight_kg = (
+        float(profile["bike_weight_kg"])
+        if profile.get("bike_weight_kg") is not None
+        else DEFAULT_BIKE_WEIGHT_KG
+    )
+    eff_total_mass_kg = float(profile.get("total_mass_kg") or round(eff_rider_weight_kg + eff_bike_weight_kg, 1))
     llm_features: dict[str, Any] = {
         "rider_profile": {
-            "bike_type_cn": bike_type_cn,
+            "bike_type": profile_bike_type or "road",
+            "bike_type_cn": bike_type_cn or BIKE_TYPE_CN_MAP["road"],
+            "rider_weight_kg": round(eff_rider_weight_kg, 1),
+            "bike_weight_kg": round(eff_bike_weight_kg, 1),
+            "total_mass_kg": round(eff_total_mass_kg, 1),
             "max_hr_setting": profile_max_hr,
             "rest_hr_setting": profile_rest_hr,
+            "max_hr_locked": bool(profile.get("max_hr_locked", False)),
+            "rest_hr_locked": bool(profile.get("rest_hr_locked", False)),
         },
         "load_level": load_label,
         "ride": {
@@ -5312,13 +5573,31 @@ def _recompute_ride_metrics(
     )
     has_power_data = any(p > 0.0 for p in despiked_powers)
 
+    effective_powers = despiked_powers
+    if not has_power_data:
+        # 轨迹缺少预存功率时，真实采用用户同步的车型（Crr/CdA）与人车总重估算物理功率（同步保持 0 RPM 门控）
+        est_powers = _estimate_track_powers_martin1998(
+            points,
+            bike_type=bike_type,
+            total_mass_kg=total_mass_kg,
+            segment_breaks=breaks,
+        )
+        if any(p > 0.0 for p in est_powers):
+            effective_powers = est_powers
+            work_joules, active_power_duration = _compute_mechanical_work(
+                points,
+                effective_powers,
+                segment_breaks=breaks,
+            )
+            has_power_data = True
+
     if has_power_data:
         if active_power_duration > 0.0:
             raw_avg_power = work_joules / active_power_duration
         else:
-            raw_avg_power = sum(despiked_powers) / len(despiked_powers)
+            raw_avg_power = sum(effective_powers) / len(effective_powers)
         sustained_peak_power = _compute_3s_sustained_peak(
-            despiked_powers,
+            effective_powers,
             timestamps,
             gap_threshold_seconds=60.0,
             window_duration=3.0,
@@ -5326,13 +5605,13 @@ def _recompute_ride_metrics(
         )
         per_second_powers = _expand_moving_powers_per_second(
             points,
-            despiked_powers,
+            effective_powers,
             segment_breaks=breaks,
         )
         raw_np = (
             _compute_normalized_power(per_second_powers)
             if per_second_powers
-            else _compute_normalized_power(despiked_powers)
+            else _compute_normalized_power(effective_powers)
         )
         average_power, normalized_power, max_power = _enforce_power_invariants(
             raw_avg_power,
@@ -5809,8 +6088,16 @@ class AdminSessionResponse(BaseModel):
 class AdminUserProfileModel(BaseModel):
     maxHr: int
     restHr: int
+    maxHrLocked: bool = False
+    restHrLocked: bool = False
     bikeType: str | None = None
+    riderWeightKg: float | None = None
+    bikeWeightKg: float | None = None
+    cadenceSensorName: str | None = None
+    cadenceSensorBattery: int | None = None
+    cadenceSensorBatteryUpdatedAt: str | None = None
     hasCustomHr: bool = False
+    updatedAt: str | None = None
 
 
 class AdminUserDetail(BaseModel):
@@ -5838,7 +6125,11 @@ class AdminUserPatchRequest(BaseModel):
     tagColor: str | None = None
     maxHr: int | None = None
     restHr: int | None = None
+    maxHrLocked: bool | None = None
+    restHrLocked: bool | None = None
     bikeType: str | None = None
+    riderWeightKg: float | None = None
+    bikeWeightKg: float | None = None
 
 
 class AdminRideSummaryItem(RideSummaryResponse):
@@ -5967,8 +6258,16 @@ def _build_admin_user_detail(user_id: str, meta_map: dict[str, dict[str, str]] |
     profile_dict: dict[str, Any] = {
         "max_hr": DEFAULT_MAX_HR,
         "rest_hr": DEFAULT_REST_HR,
+        "max_hr_locked": False,
+        "rest_hr_locked": False,
         "bike_type": None,
+        "rider_weight_kg": None,
+        "bike_weight_kg": None,
+        "cadence_sensor_name": None,
+        "cadence_sensor_battery": None,
+        "cadence_sensor_battery_updated_at": None,
         "has_custom_hr": False,
+        "updated_at": None,
     }
 
     if paths.db_path.exists():
@@ -6023,8 +6322,16 @@ def _build_admin_user_detail(user_id: str, meta_map: dict[str, dict[str, str]] |
         userProfile=AdminUserProfileModel(
             maxHr=int(profile_dict["max_hr"]),
             restHr=int(profile_dict["rest_hr"]),
+            maxHrLocked=bool(profile_dict.get("max_hr_locked", False)),
+            restHrLocked=bool(profile_dict.get("rest_hr_locked", False)),
             bikeType=profile_dict["bike_type"],
+            riderWeightKg=profile_dict.get("rider_weight_kg"),
+            bikeWeightKg=profile_dict.get("bike_weight_kg"),
+            cadenceSensorName=profile_dict.get("cadence_sensor_name"),
+            cadenceSensorBattery=profile_dict.get("cadence_sensor_battery"),
+            cadenceSensorBatteryUpdatedAt=profile_dict.get("cadence_sensor_battery_updated_at"),
             hasCustomHr=bool(profile_dict["has_custom_hr"]),
+            updatedAt=profile_dict.get("updated_at"),
         ),
         ignoredHealthKitCount=ignored_hk_count,
         aiReportCount=ai_report_count,
@@ -6118,6 +6425,16 @@ def admin_list_users() -> AdminUsersListResponse:
     return AdminUsersListResponse(users=users)
 
 
+@app.get(
+    "/api/admin/users/{user_id}",
+    response_model=AdminUserDetail,
+    dependencies=[Depends(verify_admin_auth)],
+)
+def admin_get_user(user_id: str) -> AdminUserDetail:
+    paths = ensure_existing_user_paths(user_id)
+    return _build_admin_user_detail(paths.user_id)
+
+
 @app.patch(
     "/api/admin/users/{user_id}",
     response_model=AdminUserDetail,
@@ -6137,7 +6454,16 @@ def admin_patch_user(
             tag_color=body.tagColor if "tagColor" in fields else None,
         )
 
-    if any(k in fields for k in ("maxHr", "restHr", "bikeType")):
+    profile_patch_fields = (
+        "maxHr",
+        "restHr",
+        "maxHrLocked",
+        "restHrLocked",
+        "bikeType",
+        "riderWeightKg",
+        "bikeWeightKg",
+    )
+    if any(k in fields for k in profile_patch_fields):
         if "maxHr" in fields and body.maxHr is not None and not (100 <= body.maxHr <= 230):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="maxHr must be between 100 and 230")
         if "restHr" in fields and body.restHr is not None and not (MIN_VALID_REST_HR <= body.restHr <= MAX_VALID_REST_HR):
@@ -6145,6 +6471,18 @@ def admin_patch_user(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"restHr must be between {MIN_VALID_REST_HR} and {MAX_VALID_REST_HR}",
             )
+        if "riderWeightKg" in fields and body.riderWeightKg is not None:
+            if not math.isfinite(body.riderWeightKg) or not (30.0 <= body.riderWeightKg <= 200.0):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="riderWeightKg must be between 30.0 and 200.0",
+                )
+        if "bikeWeightKg" in fields and body.bikeWeightKg is not None:
+            if not math.isfinite(body.bikeWeightKg) or not (3.0 <= body.bikeWeightKg <= 50.0):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="bikeWeightKg must be between 3.0 and 50.0",
+                )
         cleaned_bike: str | None = None
         if "bikeType" in fields and body.bikeType is not None and body.bikeType.strip():
             candidate = body.bikeType.strip().lower()
@@ -6157,15 +6495,72 @@ def admin_patch_user(
 
         with get_user_db(paths) as conn:
             existing = conn.execute(
-                "SELECT max_hr, rest_hr, bike_type FROM user_profile WHERE id = 1;"
+                "SELECT * FROM user_profile WHERE id = 1;"
             ).fetchone()
+            existing_keys = existing.keys() if existing is not None else ()
             cur_max = int(existing["max_hr"]) if existing and existing["max_hr"] is not None else None
             cur_rest = int(existing["rest_hr"]) if existing and existing["rest_hr"] is not None else None
-            cur_bike = str(existing["bike_type"]) if existing and existing["bike_type"] else None
+            cur_max_locked = bool(existing["max_hr_locked"]) if existing and "max_hr_locked" in existing_keys and existing["max_hr_locked"] is not None else False
+            cur_rest_locked = bool(existing["rest_hr_locked"]) if existing and "rest_hr_locked" in existing_keys and existing["rest_hr_locked"] is not None else False
+            cur_bike = str(existing["bike_type"]) if existing and "bike_type" in existing_keys and existing["bike_type"] else None
+            cur_rider_wt = (
+                _sanitize_weight_value(existing["rider_weight_kg"], lower=30.0, upper=200.0)
+                if existing and "rider_weight_kg" in existing_keys
+                else None
+            )
+            cur_bike_wt = (
+                _sanitize_weight_value(existing["bike_weight_kg"], lower=3.0, upper=50.0)
+                if existing and "bike_weight_kg" in existing_keys
+                else None
+            )
+            cur_sensor_name = (
+                _sanitize_cadence_sensor_name(existing["cadence_sensor_name"])
+                if existing and "cadence_sensor_name" in existing_keys
+                else None
+            )
+            cur_sensor_bat = (
+                _sanitize_cadence_sensor_battery(existing["cadence_sensor_battery"])
+                if existing and "cadence_sensor_battery" in existing_keys
+                else None
+            )
+            cur_sensor_bat_at = (
+                _sanitize_iso_timestamp(existing["cadence_sensor_battery_updated_at"])
+                if existing and "cadence_sensor_battery_updated_at" in existing_keys
+                else None
+            )
+            cur_updated_at = (
+                _sanitize_iso_timestamp(existing["updated_at"])
+                if existing and "updated_at" in existing_keys
+                else None
+            )
 
             new_max = body.maxHr if "maxHr" in fields else cur_max
             new_rest = body.restHr if "restHr" in fields else cur_rest
+            if "maxHrLocked" in fields and body.maxHrLocked is not None:
+                new_max_locked = bool(body.maxHrLocked)
+            elif "maxHr" in fields and body.maxHr is not None:
+                new_max_locked = True
+            else:
+                new_max_locked = cur_max_locked
+
+            if "restHrLocked" in fields and body.restHrLocked is not None:
+                new_rest_locked = bool(body.restHrLocked)
+            elif "restHr" in fields and body.restHr is not None:
+                new_rest_locked = True
+            else:
+                new_rest_locked = cur_rest_locked
+
             new_bike = cleaned_bike if "bikeType" in fields else cur_bike
+            new_rider_wt = (
+                round(float(body.riderWeightKg), 1)
+                if "riderWeightKg" in fields and body.riderWeightKg is not None
+                else (None if "riderWeightKg" in fields else cur_rider_wt)
+            )
+            new_bike_wt = (
+                round(float(body.bikeWeightKg), 1)
+                if "bikeWeightKg" in fields and body.bikeWeightKg is not None
+                else (None if "bikeWeightKg" in fields else cur_bike_wt)
+            )
 
             eff_max = new_max if new_max is not None else DEFAULT_MAX_HR
             eff_rest = new_rest if new_rest is not None else DEFAULT_REST_HR
@@ -6175,17 +6570,44 @@ def admin_patch_user(
                     detail="restHr must be at least 10 bpm lower than maxHr",
                 )
 
+            bumped_updated_at = (
+                _bump_updated_at_iso(cur_updated_at) if cur_updated_at else utc_now_iso()
+            )
             conn.execute(
                 """
-                INSERT INTO user_profile (id, max_hr, rest_hr, bike_type, updated_at)
-                VALUES (1, ?, ?, ?, ?)
+                INSERT INTO user_profile (
+                    id, max_hr, rest_hr, max_hr_locked, rest_hr_locked,
+                    bike_type, rider_weight_kg, bike_weight_kg,
+                    cadence_sensor_name, cadence_sensor_battery, cadence_sensor_battery_updated_at,
+                    updated_at
+                )
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     max_hr = excluded.max_hr,
                     rest_hr = excluded.rest_hr,
+                    max_hr_locked = excluded.max_hr_locked,
+                    rest_hr_locked = excluded.rest_hr_locked,
                     bike_type = excluded.bike_type,
+                    rider_weight_kg = excluded.rider_weight_kg,
+                    bike_weight_kg = excluded.bike_weight_kg,
+                    cadence_sensor_name = excluded.cadence_sensor_name,
+                    cadence_sensor_battery = excluded.cadence_sensor_battery,
+                    cadence_sensor_battery_updated_at = excluded.cadence_sensor_battery_updated_at,
                     updated_at = excluded.updated_at;
                 """,
-                (new_max, new_rest, new_bike, utc_now_iso()),
+                (
+                    new_max,
+                    new_rest,
+                    1 if new_max_locked else 0,
+                    1 if new_rest_locked else 0,
+                    new_bike,
+                    new_rider_wt,
+                    new_bike_wt,
+                    cur_sensor_name,
+                    cur_sensor_bat,
+                    cur_sensor_bat_at,
+                    bumped_updated_at,
+                ),
             )
             conn.commit()
         schedule_rolling_backup_if_needed(paths)
@@ -6488,10 +6910,16 @@ def admin_patch_ride(
             f"UPDATE rides SET {set_sql} WHERE id = ?;",
             (*updates.values(), normalized_id),
         )
-        # Invalidate stale AI report cache when metrics/dates change
+        # Invalidate stale AI report cache only when metrics/dates change;
+        # for title/locationName-only edits, sync ride_updated_at so valid AI reports stay cached.
         metric_fields_changed = bool(fields - {"title", "locationName"})
         if metric_fields_changed:
             conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (normalized_id,))
+        else:
+            conn.execute(
+                "UPDATE ride_ai_reports SET ride_updated_at = ? WHERE ride_id = ?;",
+                (new_updated_at, normalized_id),
+            )
         conn.commit()
         updated_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (normalized_id,)).fetchone()
 

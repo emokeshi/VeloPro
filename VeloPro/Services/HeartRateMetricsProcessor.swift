@@ -849,7 +849,8 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
     static let minPhysiologicalMaxHeartRate: Int = 140
     static let maxPhysiologicalMaxHeartRate: Int = 215
     static let sustainedWindowSeconds: TimeInterval = 5.0
-    static let maxAdjacentGapSeconds: TimeInterval = 15.0
+    /// 兼容常规 1–5s 实时心率与外部导入/手表 15–45s 稀疏心率采样，防止有效高心率冲刺因采样间隔略超 15s 被整段丢弃。
+    static let maxAdjacentGapSeconds: TimeInterval = 45.0
     static let minActiveToRestingMargin: Int = 15
     static let activeMovingSpeedThresholdMetersPerSecond: Double = 0.5
 
@@ -1079,13 +1080,17 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
             updated.riderWeightKg = bodyMassKg
         }
 
-        if !updated.isMaxHeartRateLockedManually,
-           let estimatedMaxHR = profile.estimatedMaxHeartRate {
-            let targetMaxHR = min(
-                max(estimatedMaxHR, updated.observedPeakHeartRate ?? 0),
-                maxPhysiologicalMaxHeartRate
-            )
-            updated.maxHeartRate = targetMaxHR
+        if !updated.isMaxHeartRateLockedManually {
+            if let estimatedMaxHR = profile.estimatedMaxHeartRate {
+                let targetMaxHR = min(
+                    max(estimatedMaxHR, updated.observedPeakHeartRate ?? 0),
+                    maxPhysiologicalMaxHeartRate
+                )
+                updated.maxHeartRate = targetMaxHR
+            } else if let observedPeak = updated.observedPeakHeartRate,
+                      observedPeak > updated.maxHeartRate {
+                updated.maxHeartRate = min(observedPeak, maxPhysiologicalMaxHeartRate)
+            }
         }
 
         if !updated.isRestingHeartRateLockedManually {
@@ -1105,6 +1110,39 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
             didChangeHeartRateBounds: didChangeBounds,
             observedSustainedPeak: nil,
             observedSustainedLowestActive: nil
+        )
+    }
+
+    /// 批量基于历史有效骑行轨迹执行一次性回溯自适应校准（严格尊重手动锁定，绝不覆盖用户手动锁定值）。
+    static func calibrateFromHistoricalRides(
+        settings: RideSettings,
+        trackPointSets: [[TrackPoint]]
+    ) -> HeartRateBaselineCalibrationResult {
+        var current = settings
+        var highestPeak: Int?
+        var lowestActive: Int?
+
+        for points in trackPointSets where points.count >= 2 {
+            let step = calibrate(settings: current, trackPoints: points)
+            if step.didChange {
+                current = step.settings
+            }
+            if let peak = step.observedSustainedPeak {
+                highestPeak = highestPeak.map { max($0, peak) } ?? peak
+            }
+            if let lowest = step.observedSustainedLowestActive {
+                lowestActive = lowestActive.map { min($0, lowest) } ?? lowest
+            }
+        }
+
+        let didChangeBounds = current.maxHeartRate != settings.maxHeartRate
+            || current.restingHeartRate != settings.restingHeartRate
+        return HeartRateBaselineCalibrationResult(
+            settings: current,
+            didChange: current != settings,
+            didChangeHeartRateBounds: didChangeBounds,
+            observedSustainedPeak: highestPeak,
+            observedSustainedLowestActive: lowestActive
         )
     }
 

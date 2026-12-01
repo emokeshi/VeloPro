@@ -551,19 +551,23 @@ final class CyclingSessionManager {
             }
         }
 
-        // 自适应心率基线校准：检查连续 >= 5 秒实测峰值突破与稳态最低活跃心率反证，并自动同步最新阈值
+        // 自适应心率基线校准：检查连续 >= 5 秒实测峰值突破与稳态最低活跃心率反证，并自动推进时间戳同步最新阈值
         let calibration = HeartRateBaselineCalibrator.calibrate(
             settings: currentSettings,
             trackPoints: finalTrackPoints
         )
         if calibration.didChange {
-            currentSettings = calibration.settings
-            onSettingsCalibrated?(calibration.settings)
+            var calibratedSettings = calibration.settings
+            if calibration.didChangeHeartRateBounds {
+                calibratedSettings.profileUpdatedAt = endDate
+            }
+            currentSettings = calibratedSettings
+            onSettingsCalibrated?(calibratedSettings)
             if calibration.didChangeHeartRateBounds {
                 resolvedZoneSeconds = HeartRateZoneAnalyzer.resolveZoneSeconds(
                     persisted: [:],
                     trackPoints: finalTrackPoints,
-                    settings: calibration.settings
+                    settings: calibratedSettings
                 )
             }
         }
@@ -933,6 +937,25 @@ final class CyclingSessionManager {
         )
         let initialSyncStatus: RideSyncStatus = isTooShortForCloud ? .localOnly : .pendingUpload
         let checkpointCadence = CadenceMetricsProcessor.summarize(trackPoints: audited.trackPoints)
+        let checkpointCalibration = HeartRateBaselineCalibrator.calibrate(
+            settings: checkpoint.settings,
+            trackPoints: audited.trackPoints
+        )
+        var finalCheckpointSettings = checkpoint.settings
+        var checkpointZoneSeconds = checkpoint.heartRateStats.zoneSeconds
+        if checkpointCalibration.didChange {
+            finalCheckpointSettings = checkpointCalibration.settings
+            if checkpointCalibration.didChangeHeartRateBounds {
+                finalCheckpointSettings.profileUpdatedAt = endDate
+                checkpointZoneSeconds = HeartRateZoneAnalyzer.resolveZoneSeconds(
+                    persisted: [:],
+                    trackPoints: audited.trackPoints,
+                    settings: finalCheckpointSettings
+                )
+            }
+            currentSettings = finalCheckpointSettings
+            onSettingsCalibrated?(finalCheckpointSettings)
+        }
 
         let record = RideRecord(
             id: checkpoint.rideID,
@@ -952,7 +975,7 @@ final class CyclingSessionManager {
             maxPower: checkpointPower.maxPower,
             normalizedPowerWatts: checkpointPower.normalizedPower,
             activeCalories: max(0, checkpoint.powerStats.activeCalories),
-            heartRateZoneSeconds: checkpoint.heartRateStats.zoneSeconds,
+            heartRateZoneSeconds: checkpointZoneSeconds,
             trackFileRelativePath: relativePath,
             trackPointCount: audited.trackPoints.count,
             healthKitWorkoutUUID: savedHealthKitWorkoutUUID,
@@ -968,15 +991,24 @@ final class CyclingSessionManager {
         needsCheckpointTrackLogReset = true
         try? await checkpointStore.clearCheckpoint()
 
-        let settings = checkpoint.settings
+        let settings = finalCheckpointSettings
+        let shouldSyncProfile = checkpointCalibration.didChangeHeartRateBounds
         if !isTooShortForCloud, settings.enableAutoSync, settings.hasConfiguredServer {
             let service = syncService
             pendingSyncEffectTask = Task { @MainActor in
+                if shouldSyncProfile {
+                    _ = await service.syncUserProfile(settings: settings)
+                }
                 _ = await service.upload(
                     ride: record,
                     trackPoints: audited.trackPoints,
                     settings: settings
                 )
+            }
+        } else if shouldSyncProfile, settings.hasConfiguredServer {
+            let service = syncService
+            pendingSyncEffectTask = Task { @MainActor in
+                _ = await service.syncUserProfile(settings: settings)
             }
         }
 

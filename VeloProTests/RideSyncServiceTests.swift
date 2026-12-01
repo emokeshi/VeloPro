@@ -2217,4 +2217,411 @@ struct RideSyncServiceTests {
 
         MockHTTPStubStore.shared.clear()
     }
+
+    @Test("UserProfile 全字段双向同步按 updatedAt 裁决新旧，合并远端车种/体重/心率锁定态且不覆盖本地踏频 UUID")
+    @MainActor
+    func syncAllPerformsBidirectionalUserProfileReconciliationByUpdatedAt() async throws {
+        let context = try makeInMemoryModelContext()
+        let service = makeMockedService()
+
+        let tOld = Date(timeIntervalSince1970: 1_765_100_000)
+        let tNew = tOld.addingTimeInterval(120)
+        let tNewerLocal = tNew.addingTimeInterval(120)
+        let iso = ISO8601DateFormatter()
+
+        // 场景 1：远端 updatedAt 晚于本地（如 /admin 修改了车种、体重与心率锁定态），syncAll 拉取合并到本地且保留本地 BLE UUID
+        var localSettings = baseSettings
+        localSettings.applyBikeTypeDefaults(.road)
+        localSettings.riderWeightKg = 70.0
+        localSettings.bikeWeightKg = 9.0
+        localSettings.maxHeartRate = 190
+        localSettings.restingHeartRate = 60
+        localSettings.isMaxHeartRateLockedManually = false
+        localSettings.isRestingHeartRateLockedManually = false
+        localSettings.profileUpdatedAt = tOld
+        localSettings.pairedCadenceSensor = CadenceSensorBinding(
+            peripheralUUID: "LOCAL-UUID-KEEP-ME",
+            name: "XOSS ARENA",
+            lastBatteryLevel: 85,
+            lastBatteryUpdatedAt: tOld
+        )
+
+        let remoteNewerProfileJSON: [String: Any] = [
+            "maxHr": 186,
+            "restHr": 52,
+            "maxHrLocked": true,
+            "restHrLocked": false,
+            "bikeType": "mountain",
+            "riderWeightKg": 88.0,
+            "bikeWeightKg": 13.5,
+            "cadenceSensorName": "OTHER-DEVICE-SHOULD-NOT-OVERWRITE-UUID",
+            "cadenceSensorBattery": 50,
+            "hasCustomHr": true,
+            "updatedAt": iso.string(from: tNew),
+        ]
+        let remoteProfileData = try JSONSerialization.data(withJSONObject: remoteNewerProfileJSON)
+        let putCountMutex = Mutex<Int>(0)
+
+        MockHTTPStubStore.shared.reset { request, _ in
+            let method = request.httpMethod ?? ""
+            let path = request.url?.path ?? ""
+            if method == "GET", path == "/api/ignored-healthkit" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"uuids":[]}"#.utf8))
+            }
+            if method == "GET", path == "/api/user/profile" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), remoteProfileData)
+            }
+            if method == "PUT", path == "/api/user/profile" {
+                putCountMutex.withLock { $0 += 1 }
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"status":"ok"}"#.utf8))
+            }
+            if method == "GET", path == "/api/rides" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data("[]".utf8))
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        var mergedFromRemote: RideSettings?
+        _ = try await service.syncAll(
+            modelContext: context,
+            settings: localSettings,
+            forceFullSync: false,
+            onRemoteProfileMerged: { merged in
+                mergedFromRemote = merged
+            }
+        )
+
+        let merged = try #require(mergedFromRemote)
+        #expect(merged.bikeType == .mountain)
+        #expect(merged.rollingResistanceCoefficient == BikeType.mountain.defaultRollingResistance)
+        #expect(merged.dragAreaCdA == BikeType.mountain.defaultDragArea)
+        #expect(merged.riderWeightKg == 88.0)
+        #expect(merged.bikeWeightKg == 13.5)
+        #expect(merged.maxHeartRate == 186)
+        #expect(merged.restingHeartRate == 52)
+        #expect(merged.isMaxHeartRateLockedManually == true)
+        #expect(merged.isRestingHeartRateLockedManually == false)
+        // 绝不反向覆盖手机本地绑定的 BLE 踏频传感器 UUID
+        #expect(merged.pairedCadenceSensor?.peripheralUUID == "LOCAL-UUID-KEEP-ME")
+        #expect(putCountMutex.withLock { $0 } == 0)
+
+        // 场景 2：本地 updatedAt 晚于远端（如手机离线修改车种/体重/心率锁定态），syncAll 主动推给服务端而非被远端旧值冲掉
+        var newerLocal = merged
+        newerLocal.applyBikeTypeDefaults(.gravel)
+        newerLocal.riderWeightKg = 74.5
+        newerLocal.bikeWeightKg = 9.5
+        newerLocal.isRestingHeartRateLockedManually = true
+        newerLocal.profileUpdatedAt = tNewerLocal
+
+        let capturedPutBody = Mutex<Data?>(nil)
+        MockHTTPStubStore.shared.reset { request, body in
+            let method = request.httpMethod ?? ""
+            let path = request.url?.path ?? ""
+            if method == "GET", path == "/api/ignored-healthkit" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"uuids":[]}"#.utf8))
+            }
+            if method == "GET", path == "/api/user/profile" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), remoteProfileData)
+            }
+            if method == "PUT", path == "/api/user/profile" {
+                capturedPutBody.withLock { $0 = body }
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"status":"ok"}"#.utf8))
+            }
+            if method == "GET", path == "/api/rides" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data("[]".utf8))
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        var unexpectedMerge = false
+        _ = try await service.syncAll(
+            modelContext: context,
+            settings: newerLocal,
+            forceFullSync: false,
+            onRemoteProfileMerged: { _ in unexpectedMerge = true }
+        )
+        #expect(unexpectedMerge == false)
+
+        let bodyData = try #require(capturedPutBody.withLock { $0 })
+        let putJSON = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        #expect((putJSON["bikeType"] as? String) == "gravel")
+        #expect((putJSON["riderWeightKg"] as? Double) == 74.5)
+        #expect((putJSON["bikeWeightKg"] as? Double) == 9.5)
+        #expect((putJSON["maxHrLocked"] as? Bool) == true)
+        #expect((putJSON["restHrLocked"] as? Bool) == true)
+        #expect((putJSON["cadenceSensorName"] as? String) == "XOSS ARENA")
+        #expect((putJSON["cadenceSensorBattery"] as? Int) == 85)
+        #expect((putJSON["updatedAt"] as? String) != nil)
+
+        MockHTTPStubStore.shared.clear()
+    }
+
+    @Test("逆地理编码补全 locationName 后推进时间戳、保留本地 AI 缓存并通过 PATCH 轻量同步上云")
+    @MainActor
+    func resolvedLocationNamePersistsRebindsAICacheAndSyncsRemotely() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "VeloProLocationSyncTest-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let identity = StubUserIdentityStore(userID: "u_locsync00001")
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempDir)
+        let trackStore = InMemorySyncTrackStore()
+        let service = makeMockedService(
+            trackStore: trackStore,
+            identityStore: identity,
+            analysisCacheStore: cacheStore
+        )
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let analysisService = RideAnalysisService(
+            session: URLSession(configuration: config),
+            cacheStore: cacheStore,
+            trackStore: trackStore,
+            syncService: service,
+            identityStore: identity
+        )
+
+        let context = try makeInMemoryModelContext()
+        let rideID = UUID()
+        let t0 = Date(timeIntervalSince1970: 1_765_200_000)
+        let tLoc = t0.addingTimeInterval(300)
+
+        let record = RideRecord(
+            id: rideID,
+            title: "清晨骑行",
+            startDate: t0,
+            endDate: t0.addingTimeInterval(1800),
+            totalDistance: 12_500,
+            movingTime: 1_700,
+            elapsedTime: 1_800,
+            totalElevationGain: 45,
+            averageMovingSpeed: 7.35,
+            maxSpeed: 10.8,
+            trackFileRelativePath: trackStore.relativePath(for: rideID),
+            trackPointCount: 60,
+            syncStatus: .synced,
+            serverId: rideID.uuidString,
+            updatedAt: t0.addingTimeInterval(1800),
+            syncedAt: t0.addingTimeInterval(1805),
+            locationName: nil
+        )
+        context.insert(record)
+        try context.save()
+
+        // 预置本地 v3 AI 分析缓存
+        let cachedReport = RideAnalysisReport(
+            rideID: rideID,
+            userID: identity.currentUserID(),
+            schemaVersion: RideAnalysisReport.currentSchemaVersion,
+            tag: "有氧巡航",
+            summary: "配速平稳。",
+            highlights: ["配速稳", "心率稳", "路况顺"],
+            advice: "保持轻松节奏。",
+            visual: RideAnalysisVisual(),
+            rideUpdatedAt: record.updatedAt,
+            generatedAt: record.updatedAt,
+            model: "glm-4.7-flash"
+        )
+        try await cacheStore.save(cachedReport, for: identity.currentUserID())
+
+        let patchBodyMutex = Mutex<Data?>(nil)
+        MockHTTPStubStore.shared.reset { request, body in
+            if request.httpMethod == "PATCH",
+               request.url?.path == "/api/rides/\(rideID.uuidString)" {
+                patchBodyMutex.withLock { $0 = body }
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data("{}".utf8))
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        let didPersist = await RideLocationPersistenceCoordinator.persistAndSyncLocationName(
+            "滨湖区, 中国",
+            for: record,
+            modelContext: context,
+            settings: baseSettings,
+            syncService: service,
+            analysisService: analysisService,
+            now: tLoc
+        )
+        #expect(didPersist == true)
+        #expect(record.locationName == "滨湖区, 中国")
+        #expect(record.updatedAt == tLoc)
+        #expect(record.syncStatus == .synced)
+
+        // 验证发出了 PATCH /api/rides/{id} 携带 locationName 与 updatedAt
+        let patchData = try #require(patchBodyMutex.withLock { $0 })
+        let patchJSON = try #require(try JSONSerialization.jsonObject(with: patchData) as? [String: Any])
+        #expect((patchJSON["locationName"] as? String) == "滨湖区, 中国")
+        #expect((patchJSON["updatedAt"] as? String) != nil)
+
+        // 验证本地 AI 缓存已被无缝对齐新时间戳而未丢失
+        let reboundReport = await analysisService.loadCachedReport(for: record, settings: baseSettings)
+        #expect(reboundReport != nil)
+        #expect(reboundReport?.matches(rideUpdatedAt: tLoc) == true)
+
+        // 离线场景：PATCH 失败时保持 .pendingUpload 以便下次联网自动回传
+        let offlineRideID = UUID()
+        let offlineRecord = RideRecord(
+            id: offlineRideID,
+            title: "离线地名骑行",
+            startDate: t0,
+            endDate: t0.addingTimeInterval(1200),
+            totalDistance: 8_000,
+            movingTime: 1_150,
+            elapsedTime: 1_200,
+            totalElevationGain: 25,
+            averageMovingSpeed: 6.95,
+            maxSpeed: 9.8,
+            trackFileRelativePath: trackStore.relativePath(for: offlineRideID),
+            trackPointCount: 40,
+            syncStatus: .synced,
+            serverId: offlineRideID.uuidString,
+            updatedAt: t0.addingTimeInterval(1200),
+            locationName: nil
+        )
+        context.insert(offlineRecord)
+        try context.save()
+
+        MockHTTPStubStore.shared.reset { request, _ in
+            (Self.makeHTTPResponse(url: request.url!, statusCode: 503), Data())
+        }
+
+        _ = await RideLocationPersistenceCoordinator.persistAndSyncLocationName(
+            "徐汇区, 中国",
+            for: offlineRecord,
+            modelContext: context,
+            settings: baseSettings,
+            syncService: service,
+            analysisService: analysisService,
+            now: tLoc
+        )
+        #expect(offlineRecord.locationName == "徐汇区, 中国")
+        #expect(offlineRecord.syncStatus == .pendingUpload)
+
+        MockHTTPStubStore.shared.clear()
+    }
+
+    @Test("云端仅修改标题或地名时，syncAll 保留本地轨迹文件并无损对齐 AI 报告缓存时间戳")
+    @MainActor
+    func syncAllMetadataOnlyRemoteUpdatePreservesTrackAndRebindsAICache() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "VeloProMetaSyncTest-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let identity = StubUserIdentityStore(userID: "u_metasync0001")
+        let trackStore = InMemorySyncTrackStore()
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempDir)
+        let service = makeMockedService(
+            trackStore: trackStore,
+            identityStore: identity,
+            analysisCacheStore: cacheStore
+        )
+        let context = try makeInMemoryModelContext()
+
+        let rideID = UUID()
+        let start = Date(timeIntervalSince1970: 1_765_300_000)
+        let end = start.addingTimeInterval(1800)
+        let remoteUpdatedAt = end.addingTimeInterval(120)
+        let points = makeSampleTrackPoints(start: start)
+        let trackPath = try await trackStore.saveTrackPoints(points, for: rideID)
+
+        let localRide = RideRecord(
+            id: rideID,
+            title: "旧标题",
+            startDate: start,
+            endDate: end,
+            totalDistance: 12_000,
+            movingTime: 1_700,
+            elapsedTime: 1_800,
+            totalElevationGain: 50,
+            totalElevationLoss: 45,
+            averageMovingSpeed: 7.06,
+            maxSpeed: 11.2,
+            averageHeartRate: 145,
+            maxHeartRate: 168,
+            averagePower: 185,
+            maxPower: 310,
+            normalizedPowerWatts: 192,
+            activeCalories: 350,
+            heartRateZoneSeconds: ["Z1": 100, "Z2": 1200, "Z3": 400, "Z4": 0, "Z5": 0],
+            trackFileRelativePath: trackPath,
+            trackPointCount: points.count,
+            syncStatus: .synced,
+            serverId: rideID.uuidString,
+            updatedAt: end,
+            syncedAt: end,
+            locationName: nil
+        )
+        context.insert(localRide)
+        try context.save()
+
+        let cachedReport = RideAnalysisReport(
+            rideID: rideID,
+            userID: identity.currentUserID(),
+            schemaVersion: RideAnalysisReport.currentSchemaVersion,
+            tag: "稳态巡航",
+            summary: "输出稳定。",
+            highlights: ["配速稳", "心率稳", "路况顺"],
+            advice: "保持节奏。",
+            visual: RideAnalysisVisual(),
+            rideUpdatedAt: end,
+            generatedAt: end,
+            model: "glm-4.7-flash"
+        )
+        try await cacheStore.save(cachedReport, for: identity.currentUserID())
+
+        let remoteSummary = RemoteRideSummary(
+            id: rideID,
+            serverId: rideID.uuidString,
+            title: "后台新标题",
+            startDate: start,
+            endDate: end,
+            totalDistance: 12_000,
+            movingTime: 1_700,
+            elapsedTime: 1_800,
+            totalElevationGain: 50,
+            totalElevationLoss: 45,
+            averageMovingSpeed: 7.06,
+            maxSpeed: 11.2,
+            averageHeartRate: 145,
+            maxHeartRate: 168,
+            averagePower: 185,
+            maxPower: 310,
+            normalizedPowerWatts: 192,
+            activeCalories: 350,
+            heartRateZoneSeconds: ["Z1": 100, "Z2": 1200, "Z3": 400, "Z4": 0, "Z5": 0],
+            trackPointCount: points.count,
+            healthKitWorkoutUUID: nil,
+            updatedAt: remoteUpdatedAt,
+            syncedAt: remoteUpdatedAt,
+            locationName: "无锡滨湖"
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let listData = try encoder.encode([remoteSummary])
+
+        MockHTTPStubStore.shared.reset { request, _ in
+            let path = request.url?.path ?? ""
+            if path == "/api/ignored-healthkit" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"uuids":[]}"#.utf8))
+            }
+            if path == "/api/rides" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), listData)
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        _ = try await service.syncAll(modelContext: context, settings: baseSettings)
+
+        #expect(localRide.title == "后台新标题")
+        #expect(localRide.locationName == "无锡滨湖")
+        #expect(await trackStore.containsTrack(for: rideID) == true)
+        let rebound = await cacheStore.load(for: rideID, userID: identity.currentUserID())
+        #expect(rebound != nil)
+        #expect(rebound?.matches(rideUpdatedAt: remoteUpdatedAt) == true)
+
+        MockHTTPStubStore.shared.clear()
+    }
 }

@@ -4,6 +4,8 @@
 //
 
 import Foundation
+import SwiftData
+import Synchronization
 import Testing
 @testable import VeloPro
 
@@ -457,5 +459,215 @@ struct HeartRateMetricsProcessorTests {
             from: [54.0, 56.0, 62.0, 78.0, 84.0, 92.0, 103.0]
         )
         #expect(quartileRest == 56)
+    }
+
+    @Test("自适应心率校准支持 HealthKit 静息心率更新、稀疏采样持续峰值回溯，且严格尊重手动锁定")
+    func adaptiveCalibrationSupportsHealthKitAndSparsePeaksWhileRespectingManualLocks() {
+        // 1. 未锁定时：HealthKit 年龄 Tanaka + 静息心率更新
+        let initial = RideSettings(maxHeartRate: 190, restingHeartRate: 60)
+        let bodyProfile = HealthKitBodyProfile(bodyMassKg: 72.0, ageYears: 30, restingHeartRate: 51)
+        let afterProfile = HeartRateBaselineCalibrator.applyBodyProfile(bodyProfile, to: initial)
+        #expect(afterProfile.didChange == true)
+        #expect(afterProfile.didChangeHeartRateBounds == true)
+        #expect(afterProfile.settings.maxHeartRate == 187) // 208 - 0.7 * 30 = 187
+        #expect(afterProfile.settings.restingHeartRate == 51)
+        #expect(afterProfile.settings.riderWeightKg == 72.0)
+
+        // 2. 外部导入/手表 25 秒稀疏采样的持续高心率（196 -> 195 -> 196）不再因 >15s 间隔被误丢弃，单点 210 毛刺仍被拦截
+        let sparseTrack: [TrackPoint] = [
+            TrackPoint(timestamp: date(at: 0), latitude: 31.23, longitude: 121.47, altitude: 10, horizontalAccuracy: 5, speed: 8.0, heartRate: 148),
+            TrackPoint(timestamp: date(at: 25), latitude: 31.2305, longitude: 121.47, altitude: 10, horizontalAccuracy: 5, speed: 8.0, heartRate: 168),
+            TrackPoint(timestamp: date(at: 50), latitude: 31.231, longitude: 121.47, altitude: 10, horizontalAccuracy: 5, speed: 8.0, heartRate: 196),
+            TrackPoint(timestamp: date(at: 75), latitude: 31.232, longitude: 121.47, altitude: 10, horizontalAccuracy: 5, speed: 8.0, heartRate: 195),
+            TrackPoint(timestamp: date(at: 100), latitude: 31.233, longitude: 121.47, altitude: 10, horizontalAccuracy: 5, speed: 8.0, heartRate: 196),
+            TrackPoint(timestamp: date(at: 125), latitude: 31.2335, longitude: 121.47, altitude: 10, horizontalAccuracy: 5, speed: 8.0, heartRate: 168),
+            TrackPoint(timestamp: date(at: 150), latitude: 31.234, longitude: 121.47, altitude: 10, horizontalAccuracy: 5, speed: 8.0, heartRate: 145),
+        ]
+        let spikeTrack: [TrackPoint] = [
+            TrackPoint(timestamp: date(at: 0), latitude: 31.23, longitude: 121.47, altitude: 10, horizontalAccuracy: 5, speed: 7.0, heartRate: 140),
+            TrackPoint(timestamp: date(at: 1), latitude: 31.2301, longitude: 121.47, altitude: 10, horizontalAccuracy: 5, speed: 7.0, heartRate: 210),
+            TrackPoint(timestamp: date(at: 2), latitude: 31.2302, longitude: 121.47, altitude: 10, horizontalAccuracy: 5, speed: 7.0, heartRate: 142),
+            TrackPoint(timestamp: date(at: 6), latitude: 31.2306, longitude: 121.47, altitude: 10, horizontalAccuracy: 5, speed: 7.0, heartRate: 141),
+        ]
+
+        let batchResult = HeartRateBaselineCalibrator.calibrateFromHistoricalRides(
+            settings: afterProfile.settings,
+            trackPointSets: [spikeTrack, sparseTrack]
+        )
+        #expect(batchResult.didChangeHeartRateBounds == true)
+        #expect(batchResult.settings.maxHeartRate == 195)
+        #expect(batchResult.settings.observedPeakHeartRate == 195)
+
+        // 3. 再次收到仅含年龄的 HealthKit 档案时，实测高最大心率 195 绝不被 Tanaka 187 回调
+        let reapplied = HeartRateBaselineCalibrator.applyBodyProfile(bodyProfile, to: batchResult.settings)
+        #expect(reapplied.settings.maxHeartRate == 195)
+        #expect(reapplied.settings.restingHeartRate == 51)
+
+        // 4. 手动锁定最大/静息心率后，无论是 HealthKit 档案还是更高实测峰值均绝不覆盖
+        var locked = RideSettings(
+            maxHeartRate: 180,
+            restingHeartRate: 58,
+            isMaxHeartRateLockedManually: true,
+            isRestingHeartRateLockedManually: true
+        )
+        let lockedBody = HeartRateBaselineCalibrator.applyBodyProfile(
+            HealthKitBodyProfile(bodyMassKg: 70.0, ageYears: 20, restingHeartRate: 46),
+            to: locked
+        )
+        #expect(lockedBody.settings.maxHeartRate == 180)
+        #expect(lockedBody.settings.restingHeartRate == 58)
+
+        locked = lockedBody.settings
+        let lockedRide = HeartRateBaselineCalibrator.calibrateFromHistoricalRides(
+            settings: locked,
+            trackPointSets: [sparseTrack]
+        )
+        #expect(lockedRide.settings.maxHeartRate == 180)
+        #expect(lockedRide.settings.restingHeartRate == 58)
+        #expect(lockedRide.didChangeHeartRateBounds == false)
+    }
+
+    @Test("RideSettingsStore 首次升级历史回溯校准更新心率基线，推进 profileUpdatedAt 并自动静默推送服务端")
+    @MainActor
+    func settingsStoreHistoricalCalibrationAndAutoSyncAdvancesTimestamp() async throws {
+        final class ProfileSpySyncService: RideSyncServiceProtocol, @unchecked Sendable {
+            let syncedSettings = Mutex<[RideSettings]>([])
+
+            func checkHealth(settings: RideSettings) async -> RideSyncHealthStatus { .healthy }
+            func uploadRide(_ payload: RideUploadPayload, settings: RideSettings) async throws -> RideSyncReceipt {
+                RideSyncReceipt(serverId: payload.id.uuidString, syncedAt: Date())
+            }
+            @MainActor func upload(ride: RideRecord, trackPoints: [TrackPoint], settings: RideSettings) async -> Bool { true }
+            @MainActor func syncAll(modelContext: ModelContext, settings: RideSettings) async throws -> RideSyncSummary {
+                RideSyncSummary(uploadedCount: 0, downloadedCount: 0, failedCount: 0)
+            }
+            @MainActor func fetchTracksIfNeeded(for ride: RideRecord, settings: RideSettings) async throws -> [TrackPoint] { [] }
+            func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool { true }
+            func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool { true }
+            func syncUserProfile(settings: RideSettings) async -> Bool {
+                syncedSettings.withLock { $0.append(settings) }
+                return true
+            }
+        }
+
+        actor StubHistoricalTrackStore: TrackFileStoreProtocol {
+            var tracks: [String: [TrackPoint]] = [:]
+            nonisolated func relativePath(for rideID: UUID) -> String { "VeloPro/Tracks/\(rideID.uuidString).json" }
+            nonisolated func resolveFileURL(relativePath: String) throws -> URL { URL(filePath: "/tmp/\(relativePath)") }
+            func saveTrackPoints(_ points: [TrackPoint], for rideID: UUID) async throws -> String {
+                let path = relativePath(for: rideID)
+                tracks[path] = points
+                return path
+            }
+            func loadTrackPoints(relativePath: String) async throws -> [TrackPoint] {
+                guard let pts = tracks[relativePath] else { throw TrackStorageError.fileNotFound(relativePath) }
+                return pts
+            }
+            func deleteTrackFile(relativePath: String) async throws { tracks.removeValue(forKey: relativePath) }
+        }
+
+        let suiteName = "VeloProTests.SettingsStoreCal.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let clock = Mutex<Date>(Date(timeIntervalSince1970: 1_765_000_000))
+        let spySync = ProfileSpySyncService()
+        let store = RideSettingsStore(
+            userDefaults: defaults,
+            syncService: spySync,
+            nowProvider: { clock.withLock { $0 } },
+            profileSyncDebounce: .zero,
+            autoSyncProfileOnChange: true
+        )
+
+        let schema = Schema([RideRecord.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)])
+        let context = ModelContext(container)
+        let trackStore = StubHistoricalTrackStore()
+
+        let rideID = UUID()
+        let historicalPoints: [TrackPoint] = (0...8).map { sec in
+            TrackPoint(
+                timestamp: date(at: TimeInterval(sec)),
+                latitude: 31.23 + Double(sec) * 0.0001,
+                longitude: 121.47,
+                altitude: 10,
+                horizontalAccuracy: 4,
+                speed: 8.5,
+                heartRate: sec <= 5 ? 198 : 70
+            )
+        }
+        let relPath = try await trackStore.saveTrackPoints(historicalPoints, for: rideID)
+        let record = RideRecord(
+            id: rideID,
+            title: "历史冲刺骑行",
+            startDate: date(at: 0),
+            endDate: date(at: 8),
+            totalDistance: 500,
+            movingTime: 60,
+            elapsedTime: 60,
+            totalElevationGain: 5,
+            averageMovingSpeed: 8.3,
+            maxSpeed: 10.0,
+            averageHeartRate: 165,
+            maxHeartRate: 198,
+            trackFileRelativePath: relPath,
+            trackPointCount: historicalPoints.count,
+            syncStatus: .synced,
+            updatedAt: date(at: 8)
+        )
+        context.insert(record)
+        try context.save()
+
+        let didCalibrate = await store.runHistoricalHeartRateCalibrationIfNeeded(
+            modelContext: context,
+            trackStore: trackStore
+        )
+        await store.flushPendingProfileSync()
+
+        #expect(didCalibrate == true)
+        #expect(store.settings.maxHeartRate == 198)
+        #expect(store.settings.hasCompletedHistoricalHeartRateCalibration == true)
+        #expect(store.settings.profileUpdatedAt == Date(timeIntervalSince1970: 1_765_000_000))
+        #expect(spySync.syncedSettings.withLock { $0.last?.maxHeartRate } == 198)
+
+        // 再次调用为幂等无操作
+        let secondRun = await store.runHistoricalHeartRateCalibrationIfNeeded(
+            modelContext: context,
+            trackStore: trackStore
+        )
+        #expect(secondRun == false)
+
+        // 修改车种、体重与踏频传感器均自动推进 profileUpdatedAt 并触发同步
+        let t2 = Date(timeIntervalSince1970: 1_765_000_120)
+        clock.withLock { $0 = t2 }
+        var updated = store.settings
+        updated.applyBikeTypeDefaults(.mountain)
+        updated.riderWeightKg = 84.5
+        updated.pairedCadenceSensor = CadenceSensorBinding(
+            peripheralUUID: "BLE-CAD-001",
+            name: "XOSS ARENA",
+            lastBatteryLevel: 91,
+            lastBatteryUpdatedAt: t2
+        )
+        store.settings = updated
+        await store.flushPendingProfileSync()
+
+        #expect(store.settings.profileUpdatedAt == t2)
+        let pushed = spySync.syncedSettings.withLock { $0.last }
+        #expect(pushed?.bikeType == .mountain)
+        #expect(pushed?.riderWeightKg == 84.5)
+        #expect(pushed?.pairedCadenceSensor?.name == "XOSS ARENA")
+        #expect(pushed?.pairedCadenceSensor?.lastBatteryLevel == 91)
+
+        // 远端合并写入 applySynchronizedProfile 不触发多余回推
+        let beforeCount = spySync.syncedSettings.withLock { $0.count }
+        var remoteMerged = store.settings
+        remoteMerged.bikeWeightKg = 11.5
+        remoteMerged.profileUpdatedAt = Date(timeIntervalSince1970: 1_765_000_300)
+        store.applySynchronizedProfile(remoteMerged)
+        await store.flushPendingProfileSync()
+        #expect(store.settings.bikeWeightKg == 11.5)
+        #expect(spySync.syncedSettings.withLock { $0.count } == beforeCount)
     }
 }

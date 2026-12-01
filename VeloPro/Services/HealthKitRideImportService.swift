@@ -328,6 +328,9 @@ final class HealthKitRideImportService {
             }
         }
         if calibratedSettings != settings {
+            if didChangeBounds {
+                calibratedSettings.profileUpdatedAt = nowProvider()
+            }
             onSettingsCalibrated?(calibratedSettings)
         }
 

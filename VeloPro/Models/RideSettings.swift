@@ -343,6 +343,10 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
     var physicsCalibrationVersion: Int
     /// 已绑定的 BLE 踏频传感器配置（未绑定或旧版设置 JSON 缺省时为 nil）。
     var pairedCadenceSensor: CadenceSensorBinding?
+    /// 本地用户档案（车种/体重/车重/心率基线/锁定态/踏频设备摘要）最后一次变更的 UTC 时间戳（双向同步冲突裁决依据）。
+    var profileUpdatedAt: Date?
+    /// 是否已完成过基于本地历史有效骑行的首次自适应心率回溯校准。
+    var hasCompletedHistoricalHeartRateCalibration: Bool
 
     static let userDefaultsKey = "com.aaron.VeloPro.rideSettings"
     static let currentPhysicsCalibrationVersion: Int = 2
@@ -372,7 +376,9 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         serverAPIKey: String = BuiltInServerConfig.apiKey,
         enableAutoSync: Bool = BuiltInServerConfig.defaultEnableAutoSync,
         physicsCalibrationVersion: Int = RideSettings.currentPhysicsCalibrationVersion,
-        pairedCadenceSensor: CadenceSensorBinding? = nil
+        pairedCadenceSensor: CadenceSensorBinding? = nil,
+        profileUpdatedAt: Date? = nil,
+        hasCompletedHistoricalHeartRateCalibration: Bool = false
     ) {
         self.riderWeightKg = riderWeightKg
         self.hasCustomRiderWeight = hasCustomRiderWeight
@@ -398,6 +404,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         self.enableAutoSync = enableAutoSync
         self.physicsCalibrationVersion = physicsCalibrationVersion
         self.pairedCadenceSensor = pairedCadenceSensor
+        self.profileUpdatedAt = profileUpdatedAt
+        self.hasCompletedHistoricalHeartRateCalibration = hasCompletedHistoricalHeartRateCalibration
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -426,6 +434,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         case enableAutoSync
         case physicsCalibrationVersion
         case pairedCadenceSensor
+        case profileUpdatedAt
+        case hasCompletedHistoricalHeartRateCalibration
     }
 
     init(from decoder: any Decoder) throws {
@@ -537,6 +547,14 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
             CadenceSensorBinding.self,
             forKey: .pairedCadenceSensor
         )
+        self.profileUpdatedAt = try container.decodeIfPresent(
+            Date.self,
+            forKey: .profileUpdatedAt
+        )
+        self.hasCompletedHistoricalHeartRateCalibration = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .hasCompletedHistoricalHeartRateCalibration
+        ) ?? false
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -565,6 +583,29 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         try container.encode(enableAutoSync, forKey: .enableAutoSync)
         try container.encode(physicsCalibrationVersion, forKey: .physicsCalibrationVersion)
         try container.encodeIfPresent(pairedCadenceSensor, forKey: .pairedCadenceSensor)
+        try container.encodeIfPresent(profileUpdatedAt, forKey: .profileUpdatedAt)
+        try container.encode(
+            hasCompletedHistoricalHeartRateCalibration,
+            forKey: .hasCompletedHistoricalHeartRateCalibration
+        )
+    }
+
+    /// 比较双端需要云同步的 `UserProfile` 核心字段是否一致（用于自动推进 `profileUpdatedAt` 与防抖上云）。
+    func hasSameSyncedProfile(as other: RideSettings) -> Bool {
+        guard bikeType == other.bikeType,
+              abs(riderWeightKg - other.riderWeightKg) < 0.05,
+              abs(bikeWeightKg - other.bikeWeightKg) < 0.05,
+              maxHeartRate == other.maxHeartRate,
+              restingHeartRate == other.restingHeartRate,
+              isMaxHeartRateLockedManually == other.isMaxHeartRateLockedManually,
+              isRestingHeartRateLockedManually == other.isRestingHeartRateLockedManually,
+              pairedCadenceSensor?.name == other.pairedCadenceSensor?.name,
+              pairedCadenceSensor?.lastBatteryLevel == other.pairedCadenceSensor?.lastBatteryLevel else {
+            return false
+        }
+        let lhsBatteryStamp = pairedCadenceSensor?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
+        let rhsBatteryStamp = other.pairedCadenceSensor?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
+        return lhsBatteryStamp == rhsBatteryStamp
     }
 
     /// 是否已配置有效的云端同步服务器地址。

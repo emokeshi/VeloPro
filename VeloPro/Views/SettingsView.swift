@@ -28,41 +28,9 @@ enum RideAccountSwitchCoordinator {
         _ remoteProfile: RemoteUserProfile,
         to settings: inout RideSettings
     ) -> Bool {
-        var didChange = false
-        if let maxHr = remoteProfile.maxHr,
-           (100...230).contains(maxHr),
-           settings.maxHeartRate != maxHr {
-            settings.maxHeartRate = maxHr
-            didChange = true
-        }
-        if let restHr = remoteProfile.restHr,
-           (HeartRateBaselineCalibrator.minValidRestingHeartRate...HeartRateBaselineCalibrator.maxValidRestingHeartRate).contains(restHr),
-           restHr < settings.maxHeartRate - 10,
-           settings.restingHeartRate != restHr {
-            settings.restingHeartRate = restHr
-            didChange = true
-        }
-        if let rawBike = remoteProfile.bikeType,
-           let parsedBike = BikeType(rawValue: rawBike.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
-           settings.bikeType != parsedBike {
-            settings.applyBikeTypeDefaults(parsedBike)
-            didChange = true
-        }
-        if let riderWeight = remoteProfile.riderWeightKg,
-           riderWeight.isFinite,
-           (30.0...200.0).contains(riderWeight),
-           abs(settings.riderWeightKg - riderWeight) >= 0.05 {
-            settings.riderWeightKg = riderWeight
-            didChange = true
-        }
-        if let bikeWeight = remoteProfile.bikeWeightKg,
-           bikeWeight.isFinite,
-           (3.0...50.0).contains(bikeWeight),
-           abs(settings.bikeWeightKg - bikeWeight) >= 0.05 {
-            settings.bikeWeightKg = bikeWeight
-            didChange = true
-        }
-        return didChange
+        let merged = RideUserProfileMerger.applyRemoteProfile(remoteProfile, to: settings)
+        settings = merged.settings
+        return merged.didChange
     }
 
     static func switchAccount(
@@ -107,21 +75,32 @@ enum RideAccountSwitchCoordinator {
         }
         syncService.clearIncrementalSyncCursor()
 
-        // 4. 若已配置服务器，先拉取新账号档案再执行 forceFullSync 全量拉取新账号数据与墓碑
+        // 4. 若已配置服务器，重置旧账号心率观测缓存，先拉取新账号档案再执行 forceFullSync 全量拉取新账号数据与墓碑
+        var resetSettings = settingsStore.settings
+        resetSettings.observedPeakHeartRate = nil
+        resetSettings.observedLowestActiveHeartRate = nil
+        resetSettings.profileUpdatedAt = nil
+        resetSettings.hasCompletedHistoricalHeartRateCalibration = false
+        settingsStore.applySynchronizedProfile(resetSettings)
+
         var didSyncRemotely = false
         var didApplyRemoteProfile = false
         if settingsStore.settings.hasConfiguredServer {
             if let remoteProfile = await syncService.fetchUserProfile(settings: settingsStore.settings) {
                 var updatedSettings = settingsStore.settings
                 if applyRemoteProfile(remoteProfile, to: &updatedSettings) {
-                    settingsStore.settings = updatedSettings
+                    settingsStore.applySynchronizedProfile(updatedSettings)
                     didApplyRemoteProfile = true
                 }
             }
             _ = try await syncService.syncAll(
                 modelContext: modelContext,
                 settings: settingsStore.settings,
-                forceFullSync: true
+                forceFullSync: true,
+                onRemoteProfileMerged: { merged in
+                    settingsStore.applySynchronizedProfile(merged)
+                    didApplyRemoteProfile = true
+                }
             )
             didSyncRemotely = true
         }
@@ -822,7 +801,10 @@ struct SettingsView: View {
                 let summary = try await service.syncAll(
                     modelContext: modelContext,
                     settings: latestSettings,
-                    forceFullSync: true
+                    forceFullSync: true,
+                    onRemoteProfileMerged: { merged in
+                        settingsStore.applySynchronizedProfile(merged)
+                    }
                 )
                 if summary.failedCount > 0 {
                     syncTransientIsHighlighted = true
@@ -1179,6 +1161,7 @@ private nonisolated struct CadenceCrankArmShape: Shape {
 // MARK: - 轻量二级页面：身体与车辆
 
 private struct BodyAndBikeSettingsView: View {
+    @Environment(\.modelContext) private var modelContext
     @Environment(RideSettingsStore.self) private var settingsStore
     let healthKitService: HealthKitWorkoutService
     let syncService: any RideSyncServiceProtocol
@@ -1218,7 +1201,6 @@ private struct BodyAndBikeSettingsView: View {
                             Button {
                                 HapticFeedback.light()
                                 settingsStore.settings.applyBikeTypeDefaults(bikeType)
-                                syncProfileInBackground(settingsStore.settings)
                             } label: {
                                 HStack {
                                     Text(bikeType.displayName)
@@ -1466,9 +1448,10 @@ private struct BodyAndBikeSettingsView: View {
             get: { clamp(settingsStore.settings.riderWeightKg, to: WeightLimits.riderRange) },
             set: { newValue in
                 let rounded = (clamp(newValue, to: WeightLimits.riderRange) * 2.0).rounded() / 2.0
-                settingsStore.settings.riderWeightKg = rounded
-                settingsStore.settings.hasCustomRiderWeight = true
-                syncProfileInBackground(settingsStore.settings)
+                var updated = settingsStore.settings
+                updated.riderWeightKg = rounded
+                updated.hasCustomRiderWeight = true
+                settingsStore.settings = updated
             }
         )
     }
@@ -1479,7 +1462,6 @@ private struct BodyAndBikeSettingsView: View {
             set: { newValue in
                 let rounded = (clamp(newValue, to: WeightLimits.bikeRange) * 2.0).rounded() / 2.0
                 settingsStore.settings.bikeWeightKg = rounded
-                syncProfileInBackground(settingsStore.settings)
             }
         )
     }
@@ -1496,7 +1478,6 @@ private struct BodyAndBikeSettingsView: View {
                     updated.restingHeartRate = max(HeartRateLimits.restingRange.lowerBound, clamped - 15)
                 }
                 settingsStore.settings = updated
-                syncProfileInBackground(updated)
             }
         )
     }
@@ -1510,7 +1491,6 @@ private struct BodyAndBikeSettingsView: View {
                 updated.restingHeartRate = min(clamped, max(HeartRateLimits.restingRange.lowerBound, updated.maxHeartRate - 15))
                 updated.isRestingHeartRateLockedManually = true
                 settingsStore.settings = updated
-                syncProfileInBackground(updated)
             }
         )
     }
@@ -1525,16 +1505,11 @@ private struct BodyAndBikeSettingsView: View {
         Task { @MainActor in
             let profile = await service.fetchBodyProfile()
             settingsStore.resetHeartRateCalibrationToAutomatic(bodyProfile: profile)
-            syncProfileInBackground(settingsStore.settings)
+            _ = await settingsStore.runHistoricalHeartRateCalibrationIfNeeded(
+                modelContext: modelContext,
+                force: true
+            )
             isResettingHeartRateCalibration = false
-        }
-    }
-
-    private func syncProfileInBackground(_ updated: RideSettings) {
-        guard updated.hasConfiguredServer else { return }
-        let service = syncService
-        Task {
-            _ = await service.syncUserProfile(settings: updated)
         }
     }
 

@@ -2059,6 +2059,392 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(charts_res.status_code, 200)
         self.assertIn('key: "cadence"', charts_res.text)
 
+    # 12. Full Bidirectional UserProfile, Physics Recompute & Location Sync Regression Tests
+    def test_legacy_user_profile_idempotent_column_migration(self) -> None:
+        legacy_user = "u_legacyprof01"
+        paths = server_main.get_user_storage_paths(legacy_user)
+        paths.root_dir.mkdir(parents=True, exist_ok=True)
+        paths.tracks_dir.mkdir(parents=True, exist_ok=True)
+        paths.backups_dir.mkdir(parents=True, exist_ok=True)
+
+        # Simulate a legacy SQLite DB whose user_profile table only has minimal old columns
+        with sqlite3.connect(paths.db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE user_profile (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    max_hr INTEGER,
+                    rest_hr INTEGER,
+                    bike_type TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO user_profile (id, max_hr, rest_hr, bike_type, updated_at)
+                VALUES (1, 188, 55, 'gravel', '2026-10-01T08:00:00Z');
+                """
+            )
+            conn.commit()
+
+        # Idempotent migration must add all new columns without losing legacy row data
+        server_main.ensure_user_storage_ready(legacy_user)
+        server_main.ensure_user_storage_ready(legacy_user)
+
+        with server_main.get_user_db(paths) as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(user_profile);").fetchall()}
+            for expected in (
+                "bike_type",
+                "rider_weight_kg",
+                "bike_weight_kg",
+                "max_hr_locked",
+                "rest_hr_locked",
+                "cadence_sensor_name",
+                "cadence_sensor_battery",
+                "cadence_sensor_battery_updated_at",
+                "updated_at",
+            ):
+                self.assertIn(expected, cols)
+
+            loaded = server_main._load_user_profile(conn)
+            self.assertEqual(loaded["max_hr"], 188)
+            self.assertEqual(loaded["rest_hr"], 55)
+            self.assertEqual(loaded["bike_type"], "gravel")
+            self.assertFalse(loaded["max_hr_locked"])
+            self.assertFalse(loaded["rest_hr_locked"])
+            self.assertIsNone(loaded["rider_weight_kg"])
+            self.assertIsNone(loaded["bike_weight_kg"])
+            self.assertEqual(loaded["updated_at"], "2026-10-01T08:00:00Z")
+
+    def test_user_profile_full_fields_roundtrip_and_admin_user_endpoints(self) -> None:
+        t_put = "2026-11-30T09:15:00Z"
+        t_bat = "2026-11-30T09:10:00Z"
+
+        put_res = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "maxHr": 193,
+                "restHr": 52,
+                "maxHrLocked": True,
+                "restHrLocked": False,
+                "bikeType": "mountain",
+                "riderWeightKg": 82.5,
+                "bikeWeightKg": 12.5,
+                "cadenceSensorName": "XOSS ARENA C5368",
+                "cadenceSensorBattery": 88,
+                "cadenceSensorBatteryUpdatedAt": t_bat,
+                "updatedAt": t_put,
+            },
+        )
+        self.assertEqual(put_res.status_code, 200, put_res.text)
+        put_body = put_res.json()
+        self.assertEqual(put_body["maxHr"], 193)
+        self.assertEqual(put_body["restHr"], 52)
+        self.assertTrue(put_body["maxHrLocked"])
+        self.assertFalse(put_body["restHrLocked"])
+        self.assertEqual(put_body["bikeType"], "mountain")
+        self.assertAlmostEqual(put_body["riderWeightKg"], 82.5)
+        self.assertAlmostEqual(put_body["bikeWeightKg"], 12.5)
+        self.assertEqual(put_body["cadenceSensorName"], "XOSS ARENA C5368")
+        self.assertEqual(put_body["cadenceSensorBattery"], 88)
+        self.assertEqual(put_body["cadenceSensorBatteryUpdatedAt"], t_bat)
+        self.assertEqual(put_body["updatedAt"], t_put)
+
+        # GET /api/user/profile returns identical complete contract
+        get_res = self.client.get("/api/user/profile", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(get_res.status_code, 200, get_res.text)
+        get_body = get_res.json()
+        for key in (
+            "maxHr",
+            "restHr",
+            "maxHrLocked",
+            "restHrLocked",
+            "bikeType",
+            "riderWeightKg",
+            "bikeWeightKg",
+            "cadenceSensorName",
+            "cadenceSensorBattery",
+            "cadenceSensorBatteryUpdatedAt",
+            "updatedAt",
+        ):
+            self.assertEqual(get_body[key], put_body[key])
+
+        # GET /api/admin/users/{id} returns full userProfile including bikeType, weights, lock states, and sensor summary
+        self._login_admin()
+        admin_get = self.client.get(f"/api/admin/users/{self.USER_A}")
+        self.assertEqual(admin_get.status_code, 200, admin_get.text)
+        admin_prof = admin_get.json()["userProfile"]
+        self.assertEqual(admin_prof["bikeType"], "mountain")
+        self.assertAlmostEqual(admin_prof["riderWeightKg"], 82.5)
+        self.assertAlmostEqual(admin_prof["bikeWeightKg"], 12.5)
+        self.assertTrue(admin_prof["maxHrLocked"])
+        self.assertFalse(admin_prof["restHrLocked"])
+        self.assertEqual(admin_prof["cadenceSensorName"], "XOSS ARENA C5368")
+        self.assertEqual(admin_prof["cadenceSensorBattery"], 88)
+        self.assertEqual(admin_prof["updatedAt"], t_put)
+
+        # PATCH /api/admin/users/{id} updates bikeType, weights, HR lock states while preserving sensor summary & bumping updatedAt
+        admin_patch = self.client.patch(
+            f"/api/admin/users/{self.USER_A}",
+            json={
+                "bikeType": "gravel",
+                "riderWeightKg": 76.0,
+                "bikeWeightKg": 10.0,
+                "maxHr": 191,
+                "maxHrLocked": False,
+                "restHr": 50,
+                "restHrLocked": True,
+            },
+        )
+        self.assertEqual(admin_patch.status_code, 200, admin_patch.text)
+        patched_prof = admin_patch.json()["userProfile"]
+        self.assertEqual(patched_prof["bikeType"], "gravel")
+        self.assertAlmostEqual(patched_prof["riderWeightKg"], 76.0)
+        self.assertAlmostEqual(patched_prof["bikeWeightKg"], 10.0)
+        self.assertEqual(patched_prof["maxHr"], 191)
+        self.assertFalse(patched_prof["maxHrLocked"])
+        self.assertEqual(patched_prof["restHr"], 50)
+        self.assertTrue(patched_prof["restHrLocked"])
+        self.assertEqual(patched_prof["cadenceSensorName"], "XOSS ARENA C5368")
+        self.assertEqual(patched_prof["cadenceSensorBattery"], 88)
+        self.assertGreater(patched_prof["updatedAt"], t_put)
+
+        # Explicit null sensor in PUT /api/user/profile clears sensor summary cleanly
+        unbind_res = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "maxHr": 191,
+                "restHr": 50,
+                "maxHrLocked": False,
+                "restHrLocked": True,
+                "bikeType": "gravel",
+                "riderWeightKg": 76.0,
+                "bikeWeightKg": 10.0,
+                "cadenceSensorName": None,
+                "cadenceSensorBattery": None,
+                "cadenceSensorBatteryUpdatedAt": None,
+            },
+        )
+        self.assertEqual(unbind_res.status_code, 200, unbind_res.text)
+        self.assertIsNone(unbind_res.json()["cadenceSensorName"])
+        self.assertIsNone(unbind_res.json()["cadenceSensorBattery"])
+
+    def test_backend_physics_recompute_and_ai_context_use_synced_bike_type_and_weights(self) -> None:
+        # User A: Mountain bike 90kg rider + 14kg bike = 104kg (Crr=0.0125, CdA=0.56)
+        res_a = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "maxHr": 188,
+                "restHr": 55,
+                "maxHrLocked": True,
+                "restHrLocked": False,
+                "bikeType": "mountain",
+                "riderWeightKg": 90.0,
+                "bikeWeightKg": 14.0,
+            },
+        )
+        self.assertEqual(res_a.status_code, 200, res_a.text)
+
+        # User B: Road bike 62kg rider + 8kg bike = 70kg (Crr=0.0060, CdA=0.42)
+        res_b = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_B),
+            json={
+                "maxHr": 194,
+                "restHr": 50,
+                "maxHrLocked": False,
+                "restHrLocked": False,
+                "bikeType": "road",
+                "riderWeightKg": 62.0,
+                "bikeWeightKg": 8.0,
+            },
+        )
+        self.assertEqual(res_b.status_code, 200, res_b.text)
+
+        # 1. Identical powerless track uploaded to both users and cropped -> recompute must use each user's synced bikeType & total mass
+        base_t = datetime(2026, 11, 29, 6, 0, 0, tzinfo=timezone.utc)
+        raw_pts = _make_track_points(
+            start_dt=base_t,
+            count=30,
+            step_seconds=2,
+            speed_mps=8.5,
+            alt_step=0.25,
+            power_watts=0.0,
+        )
+        for pt in raw_pts:
+            pt["estimatedPower"] = 0.0
+
+        payload_a = _make_ride_payload(title="山地车重算对比", start_dt=base_t, track_points=raw_pts, active_calories=0.0)
+        payload_a["averagePower"] = None
+        payload_a["maxPower"] = None
+        payload_a["normalizedPowerWatts"] = None
+        ride_a = self._upload_ride(self.USER_A, payload_a)
+
+        payload_b = _make_ride_payload(title="公路车重算对比", start_dt=base_t, track_points=raw_pts, active_calories=0.0)
+        payload_b["averagePower"] = None
+        payload_b["maxPower"] = None
+        payload_b["normalizedPowerWatts"] = None
+        ride_b = self._upload_ride(self.USER_B, payload_b)
+
+        self._login_admin()
+        crop_a = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/{ride_a}/crop",
+            json={"startIndex": 2, "endIndex": 27},
+        )
+        crop_b = self.client.post(
+            f"/api/admin/users/{self.USER_B}/rides/{ride_b}/crop",
+            json={"startIndex": 2, "endIndex": 27},
+        )
+        self.assertEqual(crop_a.status_code, 200, crop_a.text)
+        self.assertEqual(crop_b.status_code, 200, crop_b.text)
+
+        power_a = crop_a.json()["ride"]["averagePower"]
+        power_b = crop_b.json()["ride"]["averagePower"]
+        self.assertIsNotNone(power_a)
+        self.assertIsNotNone(power_b)
+        # Mountain 104kg vs Road 70kg at 8.5 m/s uphill must yield substantially higher power (> 80W difference)
+        self.assertGreater(power_a - power_b, 80.0)
+
+        # 2. Identical GPX imported to both users yields matching physics disparity
+        gpx_lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<gpx version="1.1" creator="VeloProTest" xmlns="http://www.topografix.com/GPX/1/1">',
+            "<trk><name>PhysicsParity</name><trkseg>",
+        ]
+        for pt in raw_pts:
+            gpx_lines.append(
+                f'<trkpt lat="{pt["latitude"]}" lon="{pt["longitude"]}"><ele>{pt["altitude"]}</ele><time>{pt["timestamp"]}</time></trkpt>'
+            )
+        gpx_lines.append("</trkseg></trk></gpx>")
+        gpx_xml = "\n".join(gpx_lines).encode("utf-8")
+
+        gpx_a = self.client.post(
+            f"/api/admin/users/{self.USER_A}/import-gpx",
+            files={"file": ("parity.gpx", gpx_xml, "application/gpx+xml")},
+        )
+        gpx_b = self.client.post(
+            f"/api/admin/users/{self.USER_B}/import-gpx",
+            files={"file": ("parity.gpx", gpx_xml, "application/gpx+xml")},
+        )
+        self.assertEqual(gpx_a.status_code, 200, gpx_a.text)
+        self.assertEqual(gpx_b.status_code, 200, gpx_b.text)
+        self.assertGreater(
+            gpx_a.json()["ride"]["averagePower"] - gpx_b.json()["ride"]["averagePower"],
+            80.0,
+        )
+
+        # 3. AI analysis feature context carries synced bikeType, riderWeightKg, bikeWeightKg, totalMassKg & HR locks
+        paths_a = server_main.get_user_storage_paths(self.USER_A)
+        with server_main.get_user_db(paths_a) as conn:
+            row_a = conn.execute("SELECT * FROM rides WHERE id = ?;", (ride_a,)).fetchone()
+            prof_a = server_main._load_user_profile(conn)
+            features_a, _, _ = server_main.compute_ride_analysis_features(
+                conn=conn,
+                ride_row=row_a,
+                raw_track_points=raw_pts,
+                user_profile=prof_a,
+            )
+        rider_profile_ctx = features_a["rider_profile"]
+        self.assertEqual(rider_profile_ctx["bike_type"], "mountain")
+        self.assertEqual(rider_profile_ctx["bike_type_cn"], "山地车")
+        self.assertAlmostEqual(rider_profile_ctx["rider_weight_kg"], 90.0)
+        self.assertAlmostEqual(rider_profile_ctx["bike_weight_kg"], 14.0)
+        self.assertAlmostEqual(rider_profile_ctx["total_mass_kg"], 104.0)
+        self.assertTrue(rider_profile_ctx["max_hr_locked"])
+        self.assertFalse(rider_profile_ctx["rest_hr_locked"])
+
+    def test_patch_ride_location_name_sync_preserves_cached_ai_report(self) -> None:
+        base_t = datetime(2026, 11, 29, 7, 0, 0, tzinfo=timezone.utc)
+        payload = _make_ride_payload(title="地名补传测试", location_name=None, start_dt=base_t)
+        ride_id = self._upload_ride(self.USER_A, payload)
+
+        # Seed a valid v3 AI report cache row matching the uploaded ride
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        with server_main.get_user_db(paths) as conn:
+            row = conn.execute("SELECT updated_at FROM rides WHERE id = ?;", (ride_id,)).fetchone()
+            orig_updated_at = str(row["updated_at"])
+            profile = server_main._load_user_profile(conn)
+            fp = server_main._build_analysis_context_fingerprint(profile)
+            cached_payload = {
+                "tag": "轻松巡航",
+                "tagTone": "green",
+                "summary": "节奏平稳。",
+                "highlights": ["配速稳", "心率稳", "路况顺"],
+                "advice": "保持恢复骑行。",
+                "visual": {
+                    "intensity_breakdown": None,
+                    "pace_comparison": None,
+                    "quick_stats": [{"label": "负荷", "value": "轻松", "tone": "green"}],
+                },
+            }
+            conn.execute(
+                """
+                INSERT INTO ride_ai_reports (
+                    ride_id, ride_updated_at, model, report_json, generated_at, schema_version, context_fingerprint
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    ride_id,
+                    orig_updated_at,
+                    "glm-4.7-flash",
+                    json.dumps(cached_payload, ensure_ascii=False),
+                    orig_updated_at,
+                    server_main.REPORT_SCHEMA_VERSION,
+                    fp,
+                ),
+            )
+            conn.commit()
+
+        # Client PATCHes locationName only -> GET /api/rides returns updated locationName AND cached AI report remains valid
+        new_ts = _iso(base_t + timedelta(hours=1))
+        patch_res = self.client.patch(
+            f"/api/rides/{ride_id}",
+            headers=self._sync_headers(self.USER_A),
+            json={"locationName": "滨湖区, 中国", "updatedAt": new_ts},
+        )
+        self.assertEqual(patch_res.status_code, 200, patch_res.text)
+        self.assertEqual(patch_res.json()["locationName"], "滨湖区, 中国")
+
+        list_res = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(list_res.status_code, 200)
+        listed = next(r for r in list_res.json() if r["id"] == ride_id)
+        self.assertEqual(listed["locationName"], "滨湖区, 中国")
+
+        with server_main.get_user_db(paths) as conn:
+            cached = server_main._read_cached_v2_analysis(
+                conn,
+                self.USER_A,
+                ride_id,
+                new_ts,
+                expected_context_fingerprint=fp,
+            )
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached.tag, "轻松巡航")
+
+        # Admin PATCHes title/locationName only -> AI report cache stays valid too
+        self._login_admin()
+        admin_patch = self.client.patch(
+            f"/api/admin/users/{self.USER_A}/rides/{ride_id}",
+            json={"title": "滨湖环湖骑行", "locationName": "无锡滨湖"},
+        )
+        self.assertEqual(admin_patch.status_code, 200, admin_patch.text)
+        admin_updated_at = admin_patch.json()["updatedAt"]
+        with server_main.get_user_db(paths) as conn:
+            cached_after_admin = server_main._read_cached_v2_analysis(
+                conn,
+                self.USER_A,
+                ride_id,
+                admin_updated_at,
+                expected_context_fingerprint=fp,
+            )
+        self.assertIsNotNone(cached_after_admin)
+        self.assertEqual(cached_after_admin.tag, "轻松巡航")
+
 
 if __name__ == "__main__":
     unittest.main()

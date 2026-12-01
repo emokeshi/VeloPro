@@ -838,10 +838,13 @@ struct RideDetailView: View {
             return
         }
 
-        if (ride.locationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty {
-            ride.locationName = resolved
-            try? modelContext.save()
-        }
+        _ = await RideLocationPersistenceCoordinator.persistAndSyncLocationName(
+            resolved,
+            for: ride,
+            modelContext: modelContext,
+            settings: settingsStore.settings,
+            syncService: syncService
+        )
     }
 
     private func exportGPX() async {
@@ -1913,21 +1916,24 @@ private struct RideDetailTitleRowView: View {
             try? modelContext.save()
 
             let settings = settingsStore.settings
-            if settings.hasConfiguredServer {
-                let rideID = ride.id
-                let service = syncService
-                Task { @MainActor in
-                    let synced = await service.updateRemoteTitle(
-                        rideID: rideID,
-                        title: trimmed,
-                        updatedAt: updateDate,
-                        settings: settings
-                    )
-                    if synced, ride.updatedAt == updateDate {
-                        ride.syncStatus = .synced
-                        ride.syncedAt = Date()
-                        try? modelContext.save()
-                    }
+            let rideID = ride.id
+            let service = syncService
+            Task { @MainActor in
+                await RideAnalysisService.shared.rebindCachedReportUpdatedAt(for: rideID, to: updateDate)
+                guard settings.hasConfiguredServer else { return }
+                let synced = await service.updateRemoteTitle(
+                    rideID: rideID,
+                    title: trimmed,
+                    updatedAt: updateDate,
+                    settings: settings
+                )
+                if synced,
+                   !ride.isDeleted,
+                   ride.modelContext != nil,
+                   ride.updatedAt == updateDate {
+                    ride.syncStatus = .synced
+                    ride.syncedAt = Date()
+                    try? modelContext.save()
                 }
             }
         }

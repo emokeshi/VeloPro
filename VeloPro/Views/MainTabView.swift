@@ -54,12 +54,13 @@ enum RideStartupSyncCoordinator {
     }
 
     /// 重装/空库首启顺序护栏：若已配置服务器且本地 SwiftData 为空，必须先完成一次云端全量拉取
-    /// （恢复历史骑行与 `ignored_healthkit_uuids` 墓碑），成功或确认离线后再触发 HealthKit 静默导入。
+    /// （恢复历史骑行、用户档案与 `ignored_healthkit_uuids` 墓碑），成功或确认离线后再触发 HealthKit 静默导入。
     @discardableResult
     static func runStartupCloudRestoreThenHealthKitImport(
         modelContext: ModelContext,
         settings: RideSettings,
         syncService: any RideSyncServiceProtocol,
+        onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)? = nil,
         importHealthKit: @MainActor () async -> Void
     ) async -> Bool {
         var didRunInitialCloudRestore = false
@@ -68,7 +69,8 @@ enum RideStartupSyncCoordinator {
             _ = try? await syncService.syncAll(
                 modelContext: modelContext,
                 settings: settings,
-                forceFullSync: true
+                forceFullSync: true,
+                onRemoteProfileMerged: onRemoteProfileMerged
             )
         }
         await importHealthKit()
@@ -87,6 +89,7 @@ enum RideStartupSyncCoordinator {
         cooldownSeconds: TimeInterval = foregroundAutoRetryCooldownSeconds,
         syncService: any RideSyncServiceProtocol,
         tombstoneStore: RideSyncTombstoneStore,
+        onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)? = nil,
         onMarkAttempted: (@MainActor (Date) -> Void)? = nil
     ) async -> Date? {
         guard isIdle, settings.hasConfiguredServer, settings.enableAutoSync else {
@@ -108,7 +111,8 @@ enum RideStartupSyncCoordinator {
         _ = try? await syncService.syncAll(
             modelContext: modelContext,
             settings: settings,
-            forceFullSync: false
+            forceFullSync: false,
+            onRemoteProfileMerged: onRemoteProfileMerged
         )
         return now
     }
@@ -132,6 +136,8 @@ struct MainTabView: View {
     @State private var isResolvingCheckpoint = false
     @State private var sceneActiveImportTask: Task<Void, Never>?
     @State private var lastAutoRetrySyncDate: Date?
+    @State private var lastBodyProfileRefreshDate: Date?
+    @State private var lastProfileReconcileDate: Date?
 
     init(
         syncService: any RideSyncServiceProtocol = RideSyncService.shared,
@@ -181,14 +187,20 @@ struct MainTabView: View {
 
             await checkPendingCheckpointIfNeeded()
             let didRunInitialFlow = await InitialPermissionCoordinator.shared.runIfNeeded {
-                await refreshBodyProfile()
+                await refreshBodyProfile(ignoreCooldown: true)
                 await runStartupCloudRestoreAndHealthKitImport()
             }
             if !didRunInitialFlow {
+                await refreshBodyProfile(ignoreCooldown: true)
                 await runStartupCloudRestoreAndHealthKitImport()
             }
             guard !Task.isCancelled else { return }
-            await triggerPendingAutoRetrySyncIfNeeded()
+            _ = await settingsStore.runHistoricalHeartRateCalibrationIfNeeded(modelContext: modelContext)
+            guard !Task.isCancelled else { return }
+            let didRunRetrySync = await triggerPendingAutoRetrySyncIfNeeded()
+            if !didRunRetrySync {
+                await reconcileUserProfileIfNeeded(ignoreCooldown: true)
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase == .active else { return }
@@ -196,9 +208,14 @@ struct MainTabView: View {
             sceneActiveImportTask = Task(priority: .utility) {
                 try? await Task.sleep(for: .milliseconds(450))
                 guard !Task.isCancelled else { return }
+                await refreshBodyProfile(ignoreCooldown: false)
+                guard !Task.isCancelled else { return }
                 await triggerSilentHealthKitImport()
                 guard !Task.isCancelled else { return }
-                await triggerPendingAutoRetrySyncIfNeeded()
+                let didRunRetrySync = await triggerPendingAutoRetrySyncIfNeeded()
+                if !didRunRetrySync {
+                    await reconcileUserProfileIfNeeded(ignoreCooldown: false)
+                }
             }
         }
         .alert(
@@ -270,22 +287,50 @@ struct MainTabView: View {
         }
     }
 
-    private func refreshBodyProfile() async {
+    private func refreshBodyProfile(ignoreCooldown: Bool = false) async {
+        let now = Date()
+        if !ignoreCooldown,
+           let lastRefresh = lastBodyProfileRefreshDate,
+           now.timeIntervalSince(lastRefresh) < 60.0 {
+            return
+        }
+        lastBodyProfileRefreshDate = now
         let profile = await HealthKitWorkoutService.shared.fetchBodyProfile()
-        settingsStore.applyHealthKitBodyProfile(profile)
+        _ = settingsStore.applyHealthKitBodyProfile(profile)
+    }
+
+    private func reconcileUserProfileIfNeeded(ignoreCooldown: Bool = false) async {
+        guard !isRiding, settingsStore.settings.hasConfiguredServer else { return }
+        let now = Date()
+        if !ignoreCooldown,
+           let lastReconcile = lastProfileReconcileDate,
+           now.timeIntervalSince(lastReconcile) < 60.0 {
+            return
+        }
+        lastProfileReconcileDate = now
+        _ = await syncService.reconcileUserProfile(
+            settings: settingsStore.settings,
+            onRemoteProfileMerged: { merged in
+                settingsStore.applySynchronizedProfile(merged)
+            }
+        )
     }
 
     private func runStartupCloudRestoreAndHealthKitImport() async {
         _ = await RideStartupSyncCoordinator.runStartupCloudRestoreThenHealthKitImport(
             modelContext: modelContext,
             settings: settingsStore.settings,
-            syncService: syncService
+            syncService: syncService,
+            onRemoteProfileMerged: { merged in
+                settingsStore.applySynchronizedProfile(merged)
+            }
         ) {
             await triggerSilentHealthKitImport()
         }
     }
 
-    private func triggerPendingAutoRetrySyncIfNeeded() async {
+    @discardableResult
+    private func triggerPendingAutoRetrySyncIfNeeded() async -> Bool {
         let attemptedAt = await RideStartupSyncCoordinator.triggerPendingAutoRetrySyncIfNeeded(
             modelContext: modelContext,
             settings: settingsStore.settings,
@@ -293,13 +338,19 @@ struct MainTabView: View {
             lastAttemptDate: lastAutoRetrySyncDate,
             syncService: syncService,
             tombstoneStore: tombstoneStore,
+            onRemoteProfileMerged: { merged in
+                settingsStore.applySynchronizedProfile(merged)
+            },
             onMarkAttempted: { timestamp in
                 lastAutoRetrySyncDate = timestamp
             }
         )
         if let attemptedAt {
             lastAutoRetrySyncDate = attemptedAt
+            lastProfileReconcileDate = attemptedAt
+            return true
         }
+        return false
     }
 
     private func triggerSilentHealthKitImport() async {

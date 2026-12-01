@@ -704,14 +704,64 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
     }
 }
 
-/// 服务端返回的用户生理与车辆档案快照（用于切换账号时同步恢复）。
+/// 服务端返回的用户生理、车辆与外设状态摘要档案快照（用于双向同步合并与切换账号恢复）。
 nonisolated struct RemoteUserProfile: Codable, Sendable, Equatable {
     let maxHr: Int?
     let restHr: Int?
+    let maxHrLocked: Bool?
+    let restHrLocked: Bool?
     let bikeType: String?
     let riderWeightKg: Double?
     let bikeWeightKg: Double?
+    let cadenceSensorName: String?
+    let cadenceSensorBattery: Int?
+    let cadenceSensorBatteryUpdatedAt: Date?
     let hasCustomHr: Bool?
+    let updatedAt: Date?
+
+    init(
+        maxHr: Int? = nil,
+        restHr: Int? = nil,
+        maxHrLocked: Bool? = nil,
+        restHrLocked: Bool? = nil,
+        bikeType: String? = nil,
+        riderWeightKg: Double? = nil,
+        bikeWeightKg: Double? = nil,
+        cadenceSensorName: String? = nil,
+        cadenceSensorBattery: Int? = nil,
+        cadenceSensorBatteryUpdatedAt: Date? = nil,
+        hasCustomHr: Bool? = nil,
+        updatedAt: Date? = nil
+    ) {
+        self.maxHr = maxHr
+        self.restHr = restHr
+        self.maxHrLocked = maxHrLocked
+        self.restHrLocked = restHrLocked
+        self.bikeType = bikeType
+        self.riderWeightKg = riderWeightKg
+        self.bikeWeightKg = bikeWeightKg
+        self.cadenceSensorName = cadenceSensorName
+        self.cadenceSensorBattery = cadenceSensorBattery
+        self.cadenceSensorBatteryUpdatedAt = cadenceSensorBatteryUpdatedAt
+        self.hasCustomHr = hasCustomHr
+        self.updatedAt = updatedAt
+    }
+
+    /// 远端是否实际存在已持久化过的档案数据（区别于空表默认值）。
+    var hasPersistedRemoteProfile: Bool {
+        updatedAt != nil
+            || hasCustomHr == true
+            || bikeType != nil
+            || riderWeightKg != nil
+            || bikeWeightKg != nil
+            || maxHrLocked == true
+            || restHrLocked == true
+    }
+
+    /// 远端是否缺少核心车辆或体重字段（旧版服务端/旧用户首推补齐用）。
+    var isMissingCoreVehicleOrWeightFields: Bool {
+        bikeType == nil || riderWeightKg == nil || bikeWeightKg == nil || updatedAt == nil
+    }
 }
 
 /// 离线优先个人服务器云端同步服务协议。
@@ -733,12 +783,31 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
     ) async throws -> RideSyncSummary
 
     @MainActor
+    func syncAll(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        forceFullSync: Bool,
+        onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)?
+    ) async throws -> RideSyncSummary
+
+    @MainActor
     func fetchTracksIfNeeded(for ride: RideRecord, settings: RideSettings) async throws -> [TrackPoint]
 
     func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool
+    func updateRemoteLocationName(
+        rideID: UUID,
+        locationName: String,
+        updatedAt: Date,
+        settings: RideSettings
+    ) async -> Bool
     func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool
     func syncUserProfile(settings: RideSettings) async -> Bool
     func fetchUserProfile(settings: RideSettings) async -> RemoteUserProfile?
+    @MainActor
+    func reconcileUserProfile(
+        settings: RideSettings,
+        onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)?
+    ) async -> RideSettings
     func needsUserProfileSync(settings: RideSettings) -> Bool
     func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings) async -> Bool
     func clearRemoteIgnoredHealthKitWorkoutUUIDs(settings: RideSettings) async -> Bool
@@ -762,12 +831,39 @@ extension RideSyncServiceProtocol {
         try await syncAll(modelContext: modelContext, settings: settings)
     }
 
+    @MainActor
+    func syncAll(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        forceFullSync: Bool,
+        onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)?
+    ) async throws -> RideSyncSummary {
+        try await syncAll(modelContext: modelContext, settings: settings, forceFullSync: forceFullSync)
+    }
+
+    nonisolated func updateRemoteLocationName(
+        rideID: UUID,
+        locationName: String,
+        updatedAt: Date,
+        settings: RideSettings
+    ) async -> Bool {
+        true
+    }
+
     nonisolated func syncUserProfile(settings: RideSettings) async -> Bool {
         true
     }
 
     nonisolated func fetchUserProfile(settings: RideSettings) async -> RemoteUserProfile? {
         nil
+    }
+
+    @MainActor
+    func reconcileUserProfile(
+        settings: RideSettings,
+        onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)?
+    ) async -> RideSettings {
+        settings
     }
 
     nonisolated func needsUserProfileSync(settings: RideSettings) -> Bool {

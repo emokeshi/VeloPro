@@ -862,6 +862,7 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         }
 
         var restingHeartRate: Int?
+        let bpmUnit = HKUnit.count().unitDivided(by: .minute())
         let thirtyDaysAgo = Date().addingTimeInterval(-30.0 * 24.0 * 3600.0)
         let restingHRPredicate = HKQuery.predicateForSamples(
             withStart: thirtyDaysAgo,
@@ -875,9 +876,27 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         )
         if let recentRestingSamples = try? await restingHRDescriptor.result(for: store),
            !recentRestingSamples.isEmpty {
-            let bpmUnit = HKUnit.count().unitDivided(by: .minute())
             let rawValues = recentRestingSamples.map { $0.quantity.doubleValue(for: bpmUnit) }
             restingHeartRate = HealthKitBodyProfile.sanitizedRestingHeartRate(from: rawValues)
+        }
+        // 若近 30 天无有效静息心率样本（如近期未夜间佩戴手表），回退拉取近 180 天内最新有效样本，避免永远卡在默认 60 bpm
+        if restingHeartRate == nil {
+            let halfYearAgo = Date().addingTimeInterval(-180.0 * 24.0 * 3600.0)
+            let fallbackPredicate = HKQuery.predicateForSamples(
+                withStart: halfYearAgo,
+                end: nil,
+                options: []
+            )
+            let fallbackDescriptor = HKSampleQueryDescriptor(
+                predicates: [.quantitySample(type: HKQuantityType(.restingHeartRate), predicate: fallbackPredicate)],
+                sortDescriptors: [SortDescriptor(\.endDate, order: .reverse)],
+                limit: 14
+            )
+            if let fallbackSamples = try? await fallbackDescriptor.result(for: store),
+               !fallbackSamples.isEmpty {
+                let rawValues = fallbackSamples.map { $0.quantity.doubleValue(for: bpmUnit) }
+                restingHeartRate = HealthKitBodyProfile.sanitizedRestingHeartRate(from: rawValues)
+            }
         }
 
         return HealthKitBodyProfile(
