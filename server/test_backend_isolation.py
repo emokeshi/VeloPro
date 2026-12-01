@@ -130,6 +130,12 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                 "ADMIN_SESSION_SECRET",
                 "ADMIN_LOGIN_FAIL_DELAY",
                 "LLM_API_KEY",
+                "LLM_API_BASE",
+                "LLM_MODEL",
+                "LLM_FALLBACK_MODEL",
+                "LLM_REQUEST_TIMEOUT_SECONDS",
+                "LLM_MAX_TOKENS",
+                "LLM_THINKING_MODE",
             )
         }
         os.environ["VELOPRO_DATA_DIR"] = str(self.data_dir)
@@ -137,7 +143,16 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         os.environ["ADMIN_PASSWORD"] = self.ADMIN_PW
         os.environ["ADMIN_SESSION_SECRET"] = "unit-test-session-secret-xyz"
         os.environ["ADMIN_LOGIN_FAIL_DELAY"] = "0.02"
-        os.environ.pop("LLM_API_KEY", None)
+        for k in (
+            "LLM_API_KEY",
+            "LLM_API_BASE",
+            "LLM_MODEL",
+            "LLM_FALLBACK_MODEL",
+            "LLM_REQUEST_TIMEOUT_SECONDS",
+            "LLM_MAX_TOKENS",
+            "LLM_THINKING_MODE",
+        ):
+            os.environ.pop(k, None)
 
         # Reset mutable global rate-limit & backup caches between tests
         server_main._admin_login_failures.clear()
@@ -2444,6 +2459,275 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             )
         self.assertIsNotNone(cached_after_admin)
         self.assertEqual(cached_after_admin.tag, "轻松巡航")
+
+    # 13. Multi-Provider LLM Client Hardening (Timeout, Token Budget, Thinking, 400 Retry & Fallback)
+    def test_llm_client_multi_provider_payload_timeout_and_max_tokens(self) -> None:
+        import asyncio
+        import httpx
+
+        valid_report_json = json.dumps(
+            {
+                "tag": "稳态有氧巡航",
+                "summary": "本次骑行整体配速分布均衡，平路巡航控制稳定，心肺区间落在高效有氧范围内，后程未见明显衰减。",
+                "highlights": [
+                    "配速与路况：平路巡航保持连贯，转弯与路口减速后提速果断，整体速度波动小。",
+                    "心肺与恢复：平均心率处于舒适有氧区间，强度分配克制，心率漂移幅度较低。",
+                    "近期趋势：与近期骑行基线相比节奏更加从容，适合作为周中耐力打底。",
+                ],
+                "advice": "下次可选择连续无红灯路段维持 80 到 90 RPM 踩踏，逐步延长稳态有氧巡航时间。",
+            },
+            ensure_ascii=False,
+        )
+
+        recorded_calls: list[dict[str, Any]] = []
+
+        class _FakeResponse:
+            def __init__(self, status_code: int, payload: dict[str, Any] | None = None, text: str = "") -> None:
+                self.status_code = status_code
+                self._payload = payload or {}
+                self.text = text or json.dumps(self._payload, ensure_ascii=False)
+
+            def json(self) -> dict[str, Any]:
+                return self._payload
+
+        class _FakeAsyncClient:
+            def __init__(self, *args: Any, timeout: Any = None, **kwargs: Any) -> None:
+                self._timeout = timeout
+
+            async def __aenter__(self) -> "_FakeAsyncClient":
+                return self
+
+            async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                return None
+
+            async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> _FakeResponse:
+                recorded_calls.append({"url": url, "timeout": self._timeout, "body": dict(json)})
+                return _FakeResponse(
+                    200,
+                    {"choices": [{"message": {"content": valid_report_json}}]},
+                )
+
+        orig_client = httpx.AsyncClient
+        httpx.AsyncClient = _FakeAsyncClient  # type: ignore[misc]
+        try:
+            # 1) DeepSeek endpoint: no Zhipu `thinking`, has `response_format`, max_tokens >= 2048, timeout respects env
+            os.environ["LLM_API_KEY"] = "test-deepseek-dummy-key"
+            os.environ["LLM_API_BASE"] = "https://api.deepseek.com/v1"
+            os.environ["LLM_MODEL"] = "deepseek-v4-pro"
+            os.environ["LLM_FALLBACK_MODEL"] = "deepseek-flash"
+            os.environ["LLM_REQUEST_TIMEOUT_SECONDS"] = "55"
+            os.environ.pop("LLM_MAX_TOKENS", None)
+            os.environ.pop("LLM_THINKING_MODE", None)
+
+            report, used_model = asyncio.run(
+                server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 25.0}})
+            )
+            self.assertEqual(used_model, "deepseek-v4-pro")
+            self.assertEqual(report["tag"], "稳态有氧巡航")
+            self.assertEqual(len(recorded_calls), 1)
+            call_ds = recorded_calls[-1]
+            self.assertEqual(call_ds["url"], "https://api.deepseek.com/v1/chat/completions")
+            self.assertEqual(call_ds["timeout"], 55.0)
+            self.assertNotIn("thinking", call_ds["body"])
+            self.assertEqual(call_ds["body"]["response_format"], {"type": "json_object"})
+            self.assertGreaterEqual(call_ds["body"]["max_tokens"], 2048)
+
+            # 2) Alibaba DashScope endpoint + custom LLM_MAX_TOKENS: never injects `thinking` even with LLM_THINKING_MODE=disabled
+            os.environ["LLM_API_BASE"] = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            os.environ["LLM_MODEL"] = "qwen3.8-max"
+            os.environ["LLM_MAX_TOKENS"] = "3072"
+            os.environ["LLM_THINKING_MODE"] = "disabled"
+            asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 30.0}}))
+            call_qwen = recorded_calls[-1]
+            self.assertNotIn("thinking", call_qwen["body"])
+            self.assertEqual(call_qwen["body"]["max_tokens"], 3072)
+            self.assertEqual(call_qwen["body"]["response_format"], {"type": "json_object"})
+
+            # 3) Zhipu endpoint with glm-5.3: default -> disabled, enabled -> enabled, omit -> omitted
+            os.environ["LLM_API_BASE"] = "https://open.bigmodel.cn/api/paas/v4"
+            os.environ["LLM_MODEL"] = "glm-5.3"
+            os.environ.pop("LLM_THINKING_MODE", None)
+            asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 20.0}}))
+            self.assertEqual(recorded_calls[-1]["body"].get("thinking"), {"type": "disabled"})
+
+            os.environ["LLM_THINKING_MODE"] = "enabled"
+            asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 20.0}}))
+            self.assertEqual(recorded_calls[-1]["body"].get("thinking"), {"type": "enabled"})
+
+            os.environ["LLM_THINKING_MODE"] = "omit"
+            asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 20.0}}))
+            self.assertNotIn("thinking", recorded_calls[-1]["body"])
+
+            # Non-thinking Zhipu model should not receive `thinking` by default
+            os.environ["LLM_MODEL"] = "glm-4-flash-250414"
+            os.environ.pop("LLM_THINKING_MODE", None)
+            asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 20.0}}))
+            self.assertNotIn("thinking", recorded_calls[-1]["body"])
+        finally:
+            httpx.AsyncClient = orig_client  # type: ignore[misc]
+
+    def test_llm_client_400_strips_unsupported_params_and_retries(self) -> None:
+        import asyncio
+        import httpx
+
+        valid_report_json = json.dumps(
+            {
+                "tag": "平路节奏骑行",
+                "summary": "平路巡航速度稳定，整体踩踏节奏流畅，心率曲线平缓，是一次完成度较高的常规训练。",
+                "highlights": [
+                    "配速与路况：全程均速稳定，路口停顿后衔接迅速。",
+                    "心肺与恢复：心率主要落在有氧区，体能消耗适中。",
+                    "近期趋势：保持当前训练频率有助于持续稳固耐力底子。",
+                ],
+                "advice": "下次可增加一段 15 分钟持续稳态巡航，进一步巩固有氧巡航能力。",
+            },
+            ensure_ascii=False,
+        )
+
+        sent_bodies: list[dict[str, Any]] = []
+
+        class _FakeResponse:
+            def __init__(self, status_code: int, payload: dict[str, Any] | None = None, text: str = "") -> None:
+                self.status_code = status_code
+                self._payload = payload or {}
+                self.text = text or json.dumps(self._payload, ensure_ascii=False)
+
+            def json(self) -> dict[str, Any]:
+                return self._payload
+
+        class _FakeAsyncClient:
+            def __init__(self, *args: Any, timeout: Any = None, **kwargs: Any) -> None:
+                self._timeout = timeout
+
+            async def __aenter__(self) -> "_FakeAsyncClient":
+                return self
+
+            async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                return None
+
+            async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> _FakeResponse:
+                sent_bodies.append(dict(json))
+                if "thinking" in json:
+                    return _FakeResponse(400, text='{"error":{"message":"Unsupported parameter: thinking"}}')
+                if "response_format" in json:
+                    return _FakeResponse(400, text='{"error":{"message":"response_format json_object is not supported"}}')
+                return _FakeResponse(200, {"choices": [{"message": {"content": valid_report_json}}]})
+
+        orig_client = httpx.AsyncClient
+        httpx.AsyncClient = _FakeAsyncClient  # type: ignore[misc]
+        try:
+            os.environ["LLM_API_KEY"] = "test-zhipu-dummy-key"
+            os.environ["LLM_API_BASE"] = "https://open.bigmodel.cn/api/paas/v4"
+            os.environ["LLM_MODEL"] = "glm-5.3"
+            os.environ["LLM_FALLBACK_MODEL"] = "glm-4-flash-250414"
+
+            report, used_model = asyncio.run(
+                server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 18.0}})
+            )
+            self.assertEqual(used_model, "glm-5.3")
+            self.assertEqual(report["tag"], "平路节奏骑行")
+            self.assertEqual(len(sent_bodies), 3)
+            self.assertIn("thinking", sent_bodies[0])
+            self.assertIn("response_format", sent_bodies[0])
+            self.assertNotIn("thinking", sent_bodies[1])
+            self.assertIn("response_format", sent_bodies[1])
+            self.assertNotIn("thinking", sent_bodies[2])
+            self.assertNotIn("response_format", sent_bodies[2])
+        finally:
+            httpx.AsyncClient = orig_client  # type: ignore[misc]
+
+    def test_llm_client_retries_transient_errors_and_falls_back_with_timeout_cap(self) -> None:
+        import asyncio
+        import httpx
+        from fastapi import HTTPException
+
+        valid_report_json = json.dumps(
+            {
+                "tag": "有氧耐力拉练",
+                "summary": "本次骑行距离与爬升搭配均衡，后程配速保持良好，有氧输出连贯稳定。",
+                "highlights": [
+                    "配速与路况：起伏路段配速衔接自然，下坡控车稳健。",
+                    "心肺与恢复：心率区间分布合理，高心率段占比可控。",
+                    "近期趋势：近期骑行强度稳步提升，耐力基础扎实。",
+                ],
+                "advice": "骑后注意补水与腿部拉伸，隔天安排轻松恢复骑即可。",
+            },
+            ensure_ascii=False,
+        )
+
+        attempt_log: list[tuple[str, float]] = []
+        mode = {"scenario": "timeout_then_ok"}
+
+        class _FakeResponse:
+            def __init__(self, status_code: int, payload: dict[str, Any] | None = None, text: str = "") -> None:
+                self.status_code = status_code
+                self._payload = payload or {}
+                self.text = text or json.dumps(self._payload, ensure_ascii=False)
+
+            def json(self) -> dict[str, Any]:
+                return self._payload
+
+        class _FakeAsyncClient:
+            def __init__(self, *args: Any, timeout: Any = None, **kwargs: Any) -> None:
+                self._timeout = float(timeout)
+
+            async def __aenter__(self) -> "_FakeAsyncClient":
+                return self
+
+            async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                return None
+
+            async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> _FakeResponse:
+                model_name = str(json["model"])
+                attempt_log.append((model_name, self._timeout))
+                if mode["scenario"] == "timeout_then_ok":
+                    if len(attempt_log) == 1:
+                        raise httpx.ReadTimeout("simulated transient timeout")
+                    return _FakeResponse(200, {"choices": [{"message": {"content": valid_report_json}}]})
+                if mode["scenario"] == "primary_503_fallback_ok":
+                    if model_name == "deepseek-v4-pro":
+                        return _FakeResponse(503, text="upstream overloaded")
+                    return _FakeResponse(200, {"choices": [{"message": {"content": valid_report_json}}]})
+                return _FakeResponse(502, text="bad gateway Bearer secret-token-123 sk-abcdef123456")
+
+        orig_client = httpx.AsyncClient
+        orig_backoff = server_main.LLM_RETRY_BACKOFF_SECONDS
+        httpx.AsyncClient = _FakeAsyncClient  # type: ignore[misc]
+        server_main.LLM_RETRY_BACKOFF_SECONDS = 0.0
+        try:
+            os.environ["LLM_API_KEY"] = "test-dummy-key"
+            os.environ["LLM_API_BASE"] = "https://api.deepseek.com/v1"
+            os.environ["LLM_MODEL"] = "deepseek-v4-pro"
+            os.environ["LLM_FALLBACK_MODEL"] = "deepseek-flash"
+            os.environ["LLM_REQUEST_TIMEOUT_SECONDS"] = "50"
+
+            # Scenario 1: transient timeout on primary -> retries primary once and succeeds
+            _, used_model = asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 22.0}}))
+            self.assertEqual(used_model, "deepseek-v4-pro")
+            self.assertEqual(attempt_log, [("deepseek-v4-pro", 50.0), ("deepseek-v4-pro", 50.0)])
+
+            # Scenario 2: primary returns 503 twice -> falls back to secondary with timeout capped at 30.0s
+            attempt_log.clear()
+            mode["scenario"] = "primary_503_fallback_ok"
+            _, used_model_fb = asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 22.0}}))
+            self.assertEqual(used_model_fb, "deepseek-flash")
+            self.assertEqual(
+                attempt_log,
+                [("deepseek-v4-pro", 50.0), ("deepseek-v4-pro", 50.0), ("deepseek-flash", 30.0)],
+            )
+
+            # Scenario 3: both primary and fallback fail -> raises 502 (never poisons cache), and sanitizer redacts secrets
+            attempt_log.clear()
+            mode["scenario"] = "all_fail"
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 22.0}}))
+            self.assertEqual(ctx.exception.status_code, 502)
+            sanitized = server_main._sanitize_llm_error_text("Bearer secret-token-123 sk-abcdef123456")
+            self.assertNotIn("secret-token-123", sanitized)
+            self.assertNotIn("sk-abcdef123456", sanitized)
+        finally:
+            httpx.AsyncClient = orig_client  # type: ignore[misc]
+            server_main.LLM_RETRY_BACKOFF_SECONDS = orig_backoff
 
 
 if __name__ == "__main__":

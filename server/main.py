@@ -51,6 +51,10 @@ DEFAULT_LLM_API_BASE = "https://open.bigmodel.cn/api/paas/v4"
 DEFAULT_LLM_MODEL = "glm-4.7-flash"
 DEFAULT_LLM_FALLBACK_MODEL = "glm-4-flash-250414"
 LLM_REQUEST_TIMEOUT_SECONDS = 45.0
+DEFAULT_LLM_FALLBACK_TIMEOUT_SECONDS = 30.0
+DEFAULT_LLM_MAX_TOKENS = 2048
+LLM_RETRY_BACKOFF_SECONDS = 1.5
+RULE_FALLBACK_MODEL_NAME = "rule-fallback"
 REPORT_SCHEMA_VERSION = 3
 DEFAULT_MAX_HR = 190
 DEFAULT_REST_HR = 60
@@ -1527,6 +1531,34 @@ def get_llm_model() -> str:
 
 def get_llm_fallback_model() -> str:
     return os.environ.get("LLM_FALLBACK_MODEL", "").strip() or DEFAULT_LLM_FALLBACK_MODEL
+
+
+def get_llm_request_timeout_seconds() -> float:
+    raw = os.environ.get("LLM_REQUEST_TIMEOUT_SECONDS", "").strip()
+    if raw:
+        parsed = _safe_float(raw)
+        if parsed is not None and parsed > 0:
+            return max(1.0, min(300.0, parsed))
+    return LLM_REQUEST_TIMEOUT_SECONDS
+
+
+def get_llm_max_tokens() -> int:
+    raw = os.environ.get("LLM_MAX_TOKENS", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return max(256, min(16384, parsed))
+        except ValueError:
+            pass
+    return DEFAULT_LLM_MAX_TOKENS
+
+
+def get_llm_thinking_mode() -> str:
+    raw = os.environ.get("LLM_THINKING_MODE", "").strip().lower()
+    if raw in {"disabled", "enabled", "omit"}:
+        return raw
+    return ""
 
 
 def _safe_float(value: Any) -> float | None:
@@ -3436,9 +3468,51 @@ def _build_rule_based_ride_analysis(llm_features: dict[str, Any]) -> dict[str, A
     }
 
 
+def _is_zhipu_endpoint(api_base: str) -> bool:
+    try:
+        hostname = (urllib.parse.urlparse(api_base).hostname or "").lower()
+    except Exception:
+        hostname = ""
+    return hostname == "bigmodel.cn" or hostname.endswith(".bigmodel.cn")
+
+
 def _model_supports_thinking_toggle(model_name: str) -> bool:
     lowered = model_name.lower()
-    return any(token in lowered for token in ("4.5", "4.6", "4.7", "glm-5", "z1"))
+    return lowered.startswith("glm-") and any(
+        token in lowered for token in ("4.5", "4.6", "4.7", "glm-5", "z1")
+    )
+
+
+def _resolve_thinking_payload(api_base: str, model_name: str) -> dict[str, str] | None:
+    """按端点与模型能力决定是否注入智谱专属 thinking 字段，避免向 DeepSeek/阿里百炼盲传导致 400。"""
+    mode = get_llm_thinking_mode()
+    if mode == "omit":
+        return None
+    is_zhipu = _is_zhipu_endpoint(api_base)
+    supports_toggle = _model_supports_thinking_toggle(model_name)
+    if mode in {"disabled", "enabled"}:
+        if is_zhipu or supports_toggle:
+            return {"type": mode}
+        return None
+    if supports_toggle:
+        return {"type": "disabled"}
+    return None
+
+
+def _sanitize_llm_error_text(raw_text: str, max_len: int = 300) -> str:
+    cleaned = re.sub(r"(?i)bearer\s+[a-z0-9._\-]+", "Bearer [REDACTED]", raw_text or "")
+    cleaned = re.sub(r"\bsk-[a-zA-Z0-9._\-]{8,}", "sk-[REDACTED]", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_len]
+
+
+def _is_retryable_llm_error(exc: Exception) -> bool:
+    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)):
+        return True
+    err_text = str(exc)
+    if "HTTP 429" in err_text or "1305" in err_text:
+        return True
+    return re.search(r"HTTP 5\d\d", err_text) is not None
 
 
 async def _invoke_llm_once(
@@ -3447,7 +3521,8 @@ async def _invoke_llm_once(
     api_key: str,
     model_name: str,
     features_json_str: str,
-    include_thinking_disabled: bool,
+    thinking_payload: dict[str, str] | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """完全无状态单轮请求（仅 [system, user]，严禁跨用户或跨骑行复用对话历史）。"""
     endpoint = f"{api_base}/chat/completions"
@@ -3463,10 +3538,11 @@ async def _invoke_llm_once(
             {"role": "user", "content": user_prompt},
         ],
         "temperature": 0.35,
-        "max_tokens": 800,
+        "max_tokens": max_tokens if max_tokens is not None else get_llm_max_tokens(),
+        "response_format": {"type": "json_object"},
     }
-    if include_thinking_disabled:
-        body["thinking"] = {"type": "disabled"}
+    if thinking_payload is not None:
+        body["thinking"] = thinking_payload
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -3474,13 +3550,30 @@ async def _invoke_llm_once(
     }
 
     response = await client.post(endpoint, headers=headers, json=body)
-    if response.status_code == 400 and include_thinking_disabled and "thinking" in response.text.lower():
-        body.pop("thinking", None)
+    for _ in range(2):
+        if response.status_code != 400:
+            break
+        err_lower = response.text.lower()
+        stripped = False
+        if "thinking" in body and "thinking" in err_lower:
+            body.pop("thinking", None)
+            stripped = True
+        if "response_format" in body and ("response_format" in err_lower or "json_object" in err_lower):
+            body.pop("response_format", None)
+            stripped = True
+        if not stripped:
+            break
+        logger.info(
+            "Upstream LLM HTTP 400 on %s; stripping unsupported parameter(s) and retrying (thinking=%s, response_format=%s)",
+            model_name,
+            "thinking" in body,
+            "response_format" in body,
+        )
         response = await client.post(endpoint, headers=headers, json=body)
 
     if response.status_code != 200:
         raise RuntimeError(
-            f"Upstream LLM HTTP {response.status_code} ({model_name}): {response.text[:300]}"
+            f"Upstream LLM HTTP {response.status_code} ({model_name}): {_sanitize_llm_error_text(response.text)}"
         )
 
     payload = response.json()
@@ -3516,12 +3609,12 @@ async def generate_ride_analysis_with_llm(
         candidate_models.append(fallback_model)
 
     last_error: Exception | None = None
-    has_fallback = len(candidate_models) > 1
-    primary_timeout = 24.0 if has_fallback else LLM_REQUEST_TIMEOUT_SECONDS
-    fallback_timeout = 20.0
+    primary_timeout = get_llm_request_timeout_seconds()
+    fallback_timeout = min(primary_timeout, DEFAULT_LLM_FALLBACK_TIMEOUT_SECONDS)
+    max_tokens = get_llm_max_tokens()
 
     for idx, model_name in enumerate(candidate_models):
-        include_thinking = idx == 0 or _model_supports_thinking_toggle(model_name)
+        thinking_payload = _resolve_thinking_payload(api_base, model_name)
         model_timeout = primary_timeout if idx == 0 else fallback_timeout
         max_attempts = 2 if idx == 0 else 1
         async with httpx.AsyncClient(timeout=model_timeout) as client:
@@ -3533,25 +3626,34 @@ async def generate_ride_analysis_with_llm(
                         api_key=api_key,
                         model_name=model_name,
                         features_json_str=features_json_str,
-                        include_thinking_disabled=include_thinking,
+                        thinking_payload=thinking_payload,
+                        max_tokens=max_tokens,
                     )
                     return report, model_name
                 except Exception as exc:
                     last_error = exc
-                    err_text = f"{type(exc).__name__}: {exc}"
-                    is_rate_limited = "HTTP 429" in err_text or "1305" in err_text
+                    err_text = _sanitize_llm_error_text(f"{type(exc).__name__}: {exc}")
+                    retryable = _is_retryable_llm_error(exc)
                     logger.warning(
-                        "LLM analysis generation failed on model %s (attempt %d/%d): %s",
+                        "LLM analysis generation failed on model %s (attempt %d/%d, timeout=%.1fs, retryable=%s): %s",
                         model_name,
                         attempt + 1,
                         max_attempts,
+                        model_timeout,
+                        retryable,
                         err_text,
                     )
-                    if is_rate_limited and attempt + 1 < max_attempts:
-                        await asyncio.sleep(1.2)
+                    if retryable and attempt + 1 < max_attempts:
+                        if LLM_RETRY_BACKOFF_SECONDS > 0:
+                            await asyncio.sleep(LLM_RETRY_BACKOFF_SECONDS)
                         continue
                     break
 
+    logger.error(
+        "All configured LLM models failed (%s); returning 502 so clients will retry and never lock in fallback cache (last_error=%s)",
+        ", ".join(candidate_models),
+        _sanitize_llm_error_text(f"{type(last_error).__name__}: {last_error}") if last_error else "UnknownError",
+    )
     raise HTTPException(
         status_code=status.HTTP_502_BAD_GATEWAY,
         detail=f"Upstream LLM analysis failed: {type(last_error).__name__ if last_error else 'UnknownError'}",
@@ -3778,6 +3880,8 @@ def _read_cached_v2_analysis(
     if cached_row is None:
         return None
     if int(cached_row["schema_version"] or 1) != REPORT_SCHEMA_VERSION:
+        return None
+    if str(cached_row["model"] or "").strip() == RULE_FALLBACK_MODEL_NAME:
         return None
     if str(cached_row["ride_updated_at"]) != ride_updated_at:
         return None
@@ -4380,17 +4484,19 @@ class RideAnalysisScheduler:
             }
             report_json_str = json.dumps(stored_payload, ensure_ascii=False)
 
-            # 写入缓存前检查用户目录与该骑行是否仍存在，防止已清空用户数据被后台任务回写
-            persisted = await asyncio.to_thread(
-                self._persist_analysis_report_sync,
-                paths=paths,
-                ride_id=ride_id,
-                ride_updated_at=ride_updated_at,
-                used_model=used_model,
-                report_json_str=report_json_str,
-                generated_at=generated_at,
-                expected_fingerprint=expected_fingerprint,
-            )
+            # 写入缓存前检查用户目录与该骑行是否仍存在，防止已清空用户数据被后台任务回写；规则兜底结果不落盘永久缓存
+            persisted = False
+            if used_model != RULE_FALLBACK_MODEL_NAME:
+                persisted = await asyncio.to_thread(
+                    self._persist_analysis_report_sync,
+                    paths=paths,
+                    ride_id=ride_id,
+                    ride_updated_at=ride_updated_at,
+                    used_model=used_model,
+                    report_json_str=report_json_str,
+                    generated_at=generated_at,
+                    expected_fingerprint=expected_fingerprint,
+                )
 
             if persisted:
                 schedule_rolling_backup_if_needed(paths)

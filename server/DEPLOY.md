@@ -57,18 +57,53 @@ ADMIN_SESSION_SECRET=请替换为随机签名密钥
 # 可选：管理后台登录失败退避秒数
 # ADMIN_LOGIN_FAIL_DELAY=1.0
 
-# 3. AI 骑行分析（Schema v3）智谱模型配置（未配置 LLM_API_KEY 时自动降级离线规则生成）
-LLM_API_KEY=请替换为智谱开放平台API密钥
+# 3. AI 骑行分析（Schema v3，OpenAI 兼容协议，支持按需切换主/备模型）
+LLM_API_KEY=请替换为对应平台的API密钥
 LLM_API_BASE=https://open.bigmodel.cn/api/paas/v4
 LLM_MODEL=glm-4.7-flash
 LLM_FALLBACK_MODEL=glm-4-flash-250414
 LLM_MAX_CONCURRENCY=2
+# 可选调优参数（默认值已适配长报告与跨平台兼容）
+# LLM_REQUEST_TIMEOUT_SECONDS=45
+# LLM_MAX_TOKENS=2048
+# LLM_THINKING_MODE=disabled   # 仅对智谱思考模型生效：disabled / enabled / omit
 
 # 4. 可选：数据根目录（Docker Compose 内默认 /app/data，对应宿主机 ./data）
 # VELOPRO_DATA_DIR=/app/data
 EOF
 chmod 600 /opt/velopro-server/.env
 ```
+
+### 常用 OpenAI 兼容模型配置参考（按需替换第 3 节）
+
+- **DeepSeek**：
+  ```bash
+  LLM_API_BASE=https://api.deepseek.com/v1
+  LLM_API_KEY=请替换为DeepSeek_API密钥
+  LLM_MODEL=deepseek-v4-pro
+  LLM_FALLBACK_MODEL=deepseek-flash
+  LLM_REQUEST_TIMEOUT_SECONDS=45
+  LLM_MAX_TOKENS=2048
+  ```
+- **智谱商业版（BigModel）**：
+  ```bash
+  LLM_API_BASE=https://open.bigmodel.cn/api/paas/v4
+  LLM_API_KEY=请替换为智谱商业版API密钥
+  LLM_MODEL=glm-5.3
+  LLM_FALLBACK_MODEL=glm-4.7-flash
+  LLM_REQUEST_TIMEOUT_SECONDS=45
+  LLM_MAX_TOKENS=2048
+  LLM_THINKING_MODE=disabled
+  ```
+- **阿里百炼（DashScope OpenAI 兼容模式）**：
+  ```bash
+  LLM_API_BASE=https://dashscope.aliyuncs.com/compatible-mode/v1
+  LLM_API_KEY=请替换为阿里百炼API密钥
+  LLM_MODEL=qwen3.8-max
+  LLM_FALLBACK_MODEL=qwen-plus
+  LLM_REQUEST_TIMEOUT_SECONDS=45
+  LLM_MAX_TOKENS=2048
+  ```
 
 ---
 
