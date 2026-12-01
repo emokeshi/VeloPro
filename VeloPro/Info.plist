@@ -21,6 +21,8 @@
 	<string>用于在骑行过程中记录高精度轨迹与速度</string>
 	<key>NSMotionUsageDescription</key>
 	<string>用于结合气压计计算精确爬升与坡度</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>VeloPro 需要将生成的骑行海报保存到您的相册。</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIBackgroundModes</key>

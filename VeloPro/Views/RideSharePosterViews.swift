@@ -1,0 +1,1293 @@
+//
+//  RideSharePosterViews.swift
+//  VeloPro
+//
+//  骑行海报工坊 6 套瑞士杂志级实底成品海报视图：
+//  - 严格基于固定逻辑基准画布尺寸渲染（4:5 为 400×500，9:16 为 360×640），
+//    外层可等比缩放预览，并直接输入 ImageRenderer(scale: 3.0) 输出 1200×1500 / 1080×1920 像素级一致超清图
+//  - 严格遵守 VeloPro 材质色板（纸白 #F4F3EE / 碳黑 #0B0B0D / 唯一品牌橙 #FC4C02）、
+//    凝缩等宽大数字（.fontWidth(.condensed) + .monospacedDigit()）、零 Emoji、零紫星霓虹、零嵌套小灰盒
+//
+
+import CoreGraphics
+import SwiftUI
+import UIKit
+
+// MARK: - 固定静态海报材质色板（脱离系统深浅模式动态漂移，保证 ImageRenderer 导出 100% 稳定）
+
+private enum PosterPalette {
+    static let paperCanvas = Color(red: 244.0 / 255.0, green: 243.0 / 255.0, blue: 238.0 / 255.0)
+    static let carbonCanvas = Color(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0)
+    static let graphiteCard = Color(red: 22.0 / 255.0, green: 22.0 / 255.0, blue: 26.0 / 255.0)
+    static let darkroomGlow = Color(red: 34.0 / 255.0, green: 34.0 / 255.0, blue: 40.0 / 255.0)
+    static let inkPrimary = Color(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0)
+    static let inkSecondary = Color(red: 107.0 / 255.0, green: 106.0 / 255.0, blue: 102.0 / 255.0)
+    static let lightPrimary = Color(red: 245.0 / 255.0, green: 245.0 / 255.0, blue: 247.0 / 255.0)
+    static let lightSecondary = Color(red: 148.0 / 255.0, green: 148.0 / 255.0, blue: 155.0 / 255.0)
+    static let cyclingOrange = Color(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0)
+
+    static func surfaceBackground(for tone: RideShareSurfaceTone) -> Color {
+        switch tone {
+        case .paperLight: paperCanvas
+        case .carbonDark: carbonCanvas
+        }
+    }
+
+    static func primaryText(for tone: RideShareSurfaceTone) -> Color {
+        switch tone {
+        case .paperLight: inkPrimary
+        case .carbonDark: lightPrimary
+        }
+    }
+
+    static func secondaryText(for tone: RideShareSurfaceTone) -> Color {
+        switch tone {
+        case .paperLight: inkSecondary
+        case .carbonDark: lightSecondary
+        }
+    }
+
+    static func hairline(for tone: RideShareSurfaceTone) -> Color {
+        switch tone {
+        case .paperLight: inkPrimary.opacity(0.11)
+        case .carbonDark: Color.white.opacity(0.14)
+        }
+    }
+
+    static func elevationFill(for tone: RideShareSurfaceTone) -> Color {
+        switch tone {
+        case .paperLight: inkPrimary.opacity(0.08)
+        case .carbonDark: Color.white.opacity(0.10)
+        }
+    }
+
+    static func elevationStroke(for tone: RideShareSurfaceTone) -> Color {
+        switch tone {
+        case .paperLight: inkPrimary.opacity(0.32)
+        case .carbonDark: Color.white.opacity(0.36)
+        }
+    }
+}
+
+// MARK: - 统一海报画布入口（基准逻辑尺寸，直接供预览与 ImageRenderer 共享）
+
+/// 统一骑行海报逻辑基准画布视图（严格按 `400×500` 或 `360×640` 布局）。
+struct RideSharePosterCanvasView: View {
+    let payload: RideSharePosterPayload
+    let configuration: RideSharePosterConfiguration
+    let mapImage: UIImage?
+    let userPhoto: UIImage?
+
+    init(
+        payload: RideSharePosterPayload,
+        configuration: RideSharePosterConfiguration,
+        mapImage: UIImage? = nil,
+        userPhoto: UIImage? = nil
+    ) {
+        self.payload = payload
+        self.configuration = configuration
+        self.mapImage = mapImage
+        self.userPhoto = userPhoto
+    }
+
+    var body: some View {
+        let canvasSize = configuration.aspectRatio.canvasSize
+
+        Group {
+            switch configuration.template {
+            case .satelliteEditorial:
+                SatelliteEditorialPosterView(
+                    payload: payload,
+                    configuration: configuration,
+                    mapImage: mapImage,
+                    canvasSize: canvasSize
+                )
+            case .midnightMinimalMap:
+                MidnightMinimalMapPosterView(
+                    payload: payload,
+                    configuration: configuration,
+                    mapImage: mapImage,
+                    canvasSize: canvasSize
+                )
+            case .paperPrint:
+                PaperPrintPosterView(
+                    payload: payload,
+                    configuration: configuration,
+                    canvasSize: canvasSize
+                )
+            case .trackPoster:
+                TrackPosterView(
+                    payload: payload,
+                    configuration: configuration,
+                    mapImage: mapImage,
+                    canvasSize: canvasSize
+                )
+            case .editorialReceipt:
+                EditorialReceiptPosterView(
+                    payload: payload,
+                    configuration: configuration,
+                    canvasSize: canvasSize
+                )
+            case .photoStory:
+                PhotoStoryPosterView(
+                    payload: payload,
+                    configuration: configuration,
+                    userPhoto: userPhoto,
+                    canvasSize: canvasSize
+                )
+            }
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height)
+        .clipped()
+    }
+}
+
+/// 等比缩放预览容器：将固定基准画布无损缩放至任意预览尺寸，保证预览与 `@3x` 导出零排版偏差。
+struct RideSharePosterScaledPreview: View {
+    let payload: RideSharePosterPayload
+    let configuration: RideSharePosterConfiguration
+    let mapImage: UIImage?
+    let userPhoto: UIImage?
+
+    init(
+        payload: RideSharePosterPayload,
+        configuration: RideSharePosterConfiguration,
+        mapImage: UIImage? = nil,
+        userPhoto: UIImage? = nil
+    ) {
+        self.payload = payload
+        self.configuration = configuration
+        self.mapImage = mapImage
+        self.userPhoto = userPhoto
+    }
+
+    var body: some View {
+        let baseSize = configuration.aspectRatio.canvasSize
+
+        GeometryReader { proxy in
+            let scale = min(
+                proxy.size.width / max(baseSize.width, 1),
+                proxy.size.height / max(baseSize.height, 1)
+            )
+            RideSharePosterCanvasView(
+                payload: payload,
+                configuration: configuration,
+                mapImage: mapImage,
+                userPhoto: userPhoto
+            )
+            .scaleEffect(scale)
+            .frame(width: proxy.size.width, height: proxy.size.height)
+        }
+        .aspectRatio(configuration.aspectRatio.widthToHeightRatio, contentMode: .fit)
+    }
+}
+
+// MARK: - 模板 1：航拍大片（.satelliteEditorial）
+
+private struct SatelliteEditorialPosterView: View {
+    let payload: RideSharePosterPayload
+    let configuration: RideSharePosterConfiguration
+    let mapImage: UIImage?
+    let canvasSize: CGSize
+
+    private var isStory: Bool {
+        configuration.aspectRatio == .story9x16
+    }
+
+    var body: some View {
+        let metrics = configuration.resolvedMetrics(for: payload, limit: 3)
+        let horizontalPadding: CGFloat = isStory ? 22 : 24
+
+        ZStack {
+            // 1. 全出血无文字纯卫星底图（离线或无轨迹时降级为碳黑精密矢量轨迹底）
+            if let mapImage {
+                Image(uiImage: mapImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: canvasSize.width, height: canvasSize.height)
+                    .clipped()
+            } else {
+                PosterDarkFallbackBackdrop(
+                    geometry: payload.routeGeometry,
+                    routeInsets: EdgeInsets(
+                        top: isStory ? 96 : 68,
+                        leading: 34,
+                        bottom: isStory ? 224 : 176,
+                        trailing: 34
+                    )
+                )
+            }
+
+            // 2. 顶部轻压暗 + 底部丝滑杂志暗角蒙版
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.42),
+                        Color.black.opacity(0.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: canvasSize.height * 0.18)
+
+                Spacer(minLength: 0)
+
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.black.opacity(0.0), location: 0.0),
+                        .init(color: Color.black.opacity(0.48), location: 0.42),
+                        .init(color: Color.black.opacity(0.86), location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: canvasSize.height * (isStory ? 0.44 : 0.48))
+            }
+
+            // 3. 排版层：右上极简字标 + 左下标题/区县日期 + 三列凝缩大数字
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .center) {
+                    HStack(spacing: 6) {
+                        Rectangle()
+                            .fill(PosterPalette.cyclingOrange)
+                            .frame(width: 2.5, height: 11)
+                        Text(payload.dateText)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .monospacedDigit()
+                            .tracking(1.1)
+                            .foregroundStyle(Color.white.opacity(0.82))
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if configuration.showsWatermark {
+                        PosterBrandWordmark(color: Color.white.opacity(0.92), accentDot: true)
+                    }
+                }
+                .padding(.top, isStory ? 30 : 22)
+                .padding(.horizontal, horizontalPadding)
+
+                Spacer(minLength: 0)
+
+                VStack(alignment: .leading, spacing: isStory ? 12 : 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(payload.title)
+                            .font(.system(size: isStory ? 24 : 25, weight: .bold))
+                            .foregroundStyle(PosterPalette.lightPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.68)
+
+                        Text(payload.metaLine)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .tracking(0.6)
+                            .foregroundStyle(Color.white.opacity(0.72))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                    }
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.18))
+                        .frame(height: 0.5)
+
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        ForEach(metrics) { item in
+                            PosterMetricColumn(
+                                item: item,
+                                valueSize: isStory ? 25 : 27,
+                                unitSize: 11.5,
+                                labelSize: 9.5,
+                                valueColor: PosterPalette.lightPrimary,
+                                unitColor: Color.white.opacity(0.68),
+                                labelColor: Color.white.opacity(0.62)
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(.horizontal, horizontalPadding)
+                .padding(.bottom, isStory ? 34 : 24)
+            }
+        }
+    }
+}
+
+// MARK: - 模板 2：午夜路网（.midnightMinimalMap）
+
+private struct MidnightMinimalMapPosterView: View {
+    let payload: RideSharePosterPayload
+    let configuration: RideSharePosterConfiguration
+    let mapImage: UIImage?
+    let canvasSize: CGSize
+
+    private var isStory: Bool {
+        configuration.aspectRatio == .story9x16
+    }
+
+    var body: some View {
+        let metrics = configuration.resolvedMetrics(for: payload, limit: 4)
+        let horizontalPadding: CGFloat = isStory ? 20 : 22
+
+        ZStack {
+            if let mapImage {
+                Image(uiImage: mapImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: canvasSize.width, height: canvasSize.height)
+                    .clipped()
+            } else {
+                PosterDarkFallbackBackdrop(
+                    geometry: payload.routeGeometry,
+                    routeInsets: EdgeInsets(
+                        top: isStory ? 114 : 88,
+                        leading: 32,
+                        bottom: isStory ? 176 : 138,
+                        trailing: 32
+                    )
+                )
+            }
+
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [
+                        PosterPalette.carbonCanvas.opacity(0.82),
+                        PosterPalette.carbonCanvas.opacity(0.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: canvasSize.height * 0.24)
+
+                Spacer(minLength: 0)
+
+                LinearGradient(
+                    stops: [
+                        .init(color: PosterPalette.carbonCanvas.opacity(0.0), location: 0.0),
+                        .init(color: PosterPalette.carbonCanvas.opacity(0.84), location: 0.45),
+                        .init(color: PosterPalette.carbonCanvas.opacity(0.96), location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: canvasSize.height * (isStory ? 0.30 : 0.34))
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                // 顶部极简标题与日期字标
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(payload.metaLine)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .monospacedDigit()
+                            .tracking(0.8)
+                            .foregroundStyle(PosterPalette.lightSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+
+                        Text(payload.title)
+                            .font(.system(size: isStory ? 18 : 19, weight: .bold))
+                            .foregroundStyle(PosterPalette.lightPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if configuration.showsWatermark {
+                        PosterBrandWordmark(color: PosterPalette.lightPrimary, accentDot: true)
+                            .padding(.top, 2)
+                    }
+                }
+                .padding(.top, isStory ? 30 : 22)
+                .padding(.horizontal, horizontalPadding)
+
+                Spacer(minLength: 0)
+
+                // 底部四项紧凑等宽指标条
+                VStack(spacing: isStory ? 12 : 10) {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.16))
+                        .frame(height: 0.5)
+
+                    HStack(alignment: .center, spacing: 0) {
+                        ForEach(Array(metrics.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 {
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.12))
+                                    .frame(width: 0.5, height: 30)
+                                    .padding(.horizontal, 6)
+                            }
+                            PosterMetricColumn(
+                                item: item,
+                                useCompactLabel: true,
+                                valueSize: isStory ? 20 : 22,
+                                unitSize: 10,
+                                labelSize: 9,
+                                valueColor: PosterPalette.lightPrimary,
+                                unitColor: PosterPalette.lightSecondary,
+                                labelColor: PosterPalette.lightSecondary
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(.horizontal, horizontalPadding)
+                .padding(.bottom, isStory ? 32 : 22)
+            }
+        }
+    }
+}
+
+// MARK: - 模板 3：纸白藏书票（.paperPrint）
+
+private struct PaperPrintPosterView: View {
+    let payload: RideSharePosterPayload
+    let configuration: RideSharePosterConfiguration
+    let canvasSize: CGSize
+
+    private var tone: RideShareSurfaceTone {
+        configuration.surfaceTone
+    }
+
+    private var isStory: Bool {
+        configuration.aspectRatio == .story9x16
+    }
+
+    var body: some View {
+        let metrics = configuration.resolvedMetrics(for: payload, limit: 3)
+        let primary = PosterPalette.primaryText(for: tone)
+        let secondary = PosterPalette.secondaryText(for: tone)
+        let hairline = PosterPalette.hairline(for: tone)
+        let outerPadding: CGFloat = isStory ? 24 : 26
+
+        ZStack {
+            PosterPalette.surfaceBackground(for: tone)
+
+            VStack(alignment: .leading, spacing: 0) {
+                // 顶部杂志页眉
+                HStack(alignment: .center) {
+                    Text(payload.metaLine)
+                        .font(.system(size: 10, weight: .medium))
+                        .monospacedDigit()
+                        .tracking(0.8)
+                        .foregroundStyle(secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+
+                    Spacer(minLength: 8)
+
+                    if configuration.showsWatermark {
+                        PosterBrandWordmark(color: primary, accentDot: true)
+                    }
+                }
+
+                Rectangle()
+                    .fill(hairline)
+                    .frame(height: 0.5)
+                    .padding(.top, 10)
+                    .padding(.bottom, isStory ? 14 : 11)
+
+                // 骑行主标题
+                Text(payload.title)
+                    .font(.system(size: isStory ? 22 : 21, weight: .bold))
+                    .foregroundStyle(primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.70)
+
+                // 超大留白锐利矢量轨迹（完全零地图干扰）
+                PosterVectorRouteView(
+                    geometry: payload.routeGeometry,
+                    lineWidth: isStory ? 3.5 : 3.3,
+                    strokeColor: PosterPalette.cyclingOrange,
+                    casingColor: nil,
+                    startFillColor: primary,
+                    endFillColor: PosterPalette.cyclingOrange,
+                    ringColor: PosterPalette.surfaceBackground(for: tone)
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: isStory ? 268 : 196)
+                .padding(.vertical, isStory ? 18 : 12)
+
+                // 精致低饱和海拔剖面剪影
+                VStack(alignment: .leading, spacing: 5) {
+                    PosterElevationSilhouetteView(
+                        profile: payload.elevationProfile,
+                        fillColor: PosterPalette.elevationFill(for: tone),
+                        strokeColor: PosterPalette.elevationStroke(for: tone)
+                    )
+                    .frame(height: isStory ? 44 : 36)
+
+                    HStack {
+                        Text("海拔剖面")
+                            .font(.system(size: 9, weight: .medium))
+                            .tracking(0.8)
+                            .foregroundStyle(secondary)
+
+                        Spacer(minLength: 8)
+
+                        Text("爬升 \(Int(payload.elevationGainMeters.rounded())) m")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .monospacedDigit()
+                            .tracking(0.4)
+                            .foregroundStyle(secondary)
+                    }
+                }
+                .padding(.bottom, isStory ? 18 : 14)
+
+                Rectangle()
+                    .fill(hairline)
+                    .frame(height: 0.5)
+                    .padding(.bottom, isStory ? 16 : 12)
+
+                // 底部三列杂志大号核心数字
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    ForEach(metrics) { item in
+                        PosterMetricColumn(
+                            item: item,
+                            valueSize: isStory ? 26 : 27,
+                            unitSize: 11.5,
+                            labelSize: 9.5,
+                            valueColor: primary,
+                            unitColor: secondary,
+                            labelColor: secondary
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
+                Spacer(minLength: 0)
+
+                // 极简底部版权与时间归档行
+                HStack {
+                    Text("\(payload.dateText) · \(payload.timeText)")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .monospacedDigit()
+                        .tracking(0.8)
+                        .foregroundStyle(secondary.opacity(0.82))
+
+                    Spacer(minLength: 8)
+
+                    Text(payload.archivalTag)
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .tracking(0.8)
+                        .foregroundStyle(secondary.opacity(0.76))
+                }
+            }
+            .padding(.horizontal, outerPadding)
+            .padding(.top, isStory ? 30 : 24)
+            .padding(.bottom, isStory ? 28 : 20)
+        }
+    }
+}
+
+// MARK: - 模板 4：黑橙赛道（.trackPoster）
+
+private struct TrackPosterView: View {
+    let payload: RideSharePosterPayload
+    let configuration: RideSharePosterConfiguration
+    let mapImage: UIImage?
+    let canvasSize: CGSize
+
+    private var isStory: Bool {
+        configuration.aspectRatio == .story9x16
+    }
+
+    var body: some View {
+        let metrics = configuration.resolvedMetrics(for: payload, limit: 3)
+        let horizontalPadding: CGFloat = isStory ? 22 : 24
+        let cardHeight: CGFloat = isStory ? 316 : 248
+
+        ZStack {
+            // 1. 哑光碳黑质感底
+            PosterPalette.carbonCanvas
+
+            // 2. 锐利 `#FC4C02` 几何斜切赛道色带（零模糊、零发光）
+            TrackDiagonalSlashShape()
+                .fill(PosterPalette.cyclingOrange)
+                .frame(width: canvasSize.width, height: canvasSize.height)
+
+            VStack(alignment: .leading, spacing: 0) {
+                // 顶栏
+                HStack(alignment: .center) {
+                    Text(payload.metaLine)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .monospacedDigit()
+                        .tracking(0.8)
+                        .foregroundStyle(PosterPalette.lightPrimary.opacity(0.82))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.80)
+
+                    Spacer(minLength: 8)
+
+                    if configuration.showsWatermark {
+                        PosterBrandWordmark(color: PosterPalette.lightPrimary, accentDot: false)
+                    }
+                }
+                .padding(.top, isStory ? 30 : 22)
+
+                Spacer(minLength: isStory ? 20 : 14)
+
+                // 居中大圆角无字地图卡（无地图时优雅展示深石墨矢量轨迹卡）
+                ZStack {
+                    if let mapImage {
+                        Image(uiImage: mapImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: canvasSize.width - horizontalPadding * 2, height: cardHeight)
+                            .clipped()
+                    } else {
+                        ZStack {
+                            PosterPalette.graphiteCard
+                            PosterSubtleTechnicalGrid()
+                                .stroke(Color.white.opacity(0.05), lineWidth: 0.5)
+                            PosterVectorRouteView(
+                                geometry: payload.routeGeometry,
+                                lineWidth: 3.4,
+                                strokeColor: PosterPalette.cyclingOrange,
+                                casingColor: PosterPalette.carbonCanvas.opacity(0.75),
+                                startFillColor: PosterPalette.lightPrimary,
+                                endFillColor: PosterPalette.cyclingOrange,
+                                ringColor: PosterPalette.graphiteCard
+                            )
+                            .padding(24)
+                        }
+                        .frame(width: canvasSize.width - horizontalPadding * 2, height: cardHeight)
+                    }
+                }
+                .frame(width: canvasSize.width - horizontalPadding * 2, height: cardHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                }
+
+                Spacer(minLength: isStory ? 24 : 16)
+
+                // 下方标题与核心三列数据
+                VStack(alignment: .leading, spacing: isStory ? 12 : 10) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Rectangle()
+                            .fill(PosterPalette.cyclingOrange)
+                            .frame(width: 24, height: 2.5)
+                        Text(payload.timeText)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .monospacedDigit()
+                            .tracking(0.9)
+                            .foregroundStyle(PosterPalette.lightSecondary)
+                    }
+
+                    Text(payload.title)
+                        .font(.system(size: isStory ? 23 : 22, weight: .bold))
+                        .foregroundStyle(PosterPalette.lightPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.70)
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.12))
+                        .frame(height: 0.5)
+
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        ForEach(metrics) { item in
+                            PosterMetricColumn(
+                                item: item,
+                                valueSize: isStory ? 25 : 26,
+                                unitSize: 11,
+                                labelSize: 9.5,
+                                valueColor: PosterPalette.lightPrimary,
+                                unitColor: PosterPalette.lightSecondary,
+                                labelColor: PosterPalette.lightSecondary
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(.bottom, isStory ? 34 : 24)
+            }
+            .padding(.horizontal, horizontalPadding)
+        }
+    }
+}
+
+// MARK: - 模板 5：骑行小票（.editorialReceipt）
+
+private struct EditorialReceiptPosterView: View {
+    let payload: RideSharePosterPayload
+    let configuration: RideSharePosterConfiguration
+    let canvasSize: CGSize
+
+    private var tone: RideShareSurfaceTone {
+        configuration.surfaceTone
+    }
+
+    private var isStory: Bool {
+        configuration.aspectRatio == .story9x16
+    }
+
+    var body: some View {
+        let metrics = configuration.resolvedMetrics(for: payload, limit: 6)
+        let primary = PosterPalette.primaryText(for: tone)
+        let secondary = PosterPalette.secondaryText(for: tone)
+        let hairline = PosterPalette.hairline(for: tone)
+        let outerPadding: CGFloat = isStory ? 26 : 28
+
+        ZStack {
+            PosterPalette.surfaceBackground(for: tone)
+
+            VStack(alignment: .leading, spacing: 0) {
+                // 小票报头
+                HStack(alignment: .firstTextBaseline) {
+                    if configuration.showsWatermark {
+                        PosterBrandWordmark(color: primary, accentDot: true)
+                    } else {
+                        Text("骑行记录")
+                            .font(.system(size: 11, weight: .bold))
+                            .tracking(1.6)
+                            .foregroundStyle(primary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Text(payload.archivalTag)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .tracking(0.8)
+                        .foregroundStyle(secondary)
+                }
+
+                // 复古双细线
+                VStack(spacing: 2) {
+                    Rectangle().fill(primary.opacity(0.32)).frame(height: 0.75)
+                    Rectangle().fill(hairline).frame(height: 0.5)
+                }
+                .padding(.top, 9)
+                .padding(.bottom, isStory ? 16 : 12)
+
+                // 标题与日期地名
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(payload.title)
+                        .font(.system(size: isStory ? 19 : 18, weight: .bold))
+                        .foregroundStyle(primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.72)
+
+                    Text(payload.metaLine)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .tracking(0.6)
+                        .foregroundStyle(secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
+
+                // 居中橙色矢量路线印记
+                PosterVectorRouteView(
+                    geometry: payload.routeGeometry,
+                    lineWidth: 2.9,
+                    strokeColor: PosterPalette.cyclingOrange,
+                    casingColor: nil,
+                    startFillColor: primary,
+                    endFillColor: PosterPalette.cyclingOrange,
+                    ringColor: PosterPalette.surfaceBackground(for: tone)
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: isStory ? 174 : 114)
+                .padding(.vertical, isStory ? 20 : 12)
+
+                PosterDottedLineShape()
+                    .stroke(
+                        secondary.opacity(0.42),
+                        style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [1.0, 3.6])
+                    )
+                    .frame(height: 1)
+                    .padding(.bottom, isStory ? 18 : 12)
+
+                // 复古等宽点状引导线指标清单（最多 6 项）
+                VStack(spacing: isStory ? 14 : 10) {
+                    ForEach(metrics) { item in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(item.label)
+                                .font(.system(size: isStory ? 12.5 : 12, weight: .medium))
+                                .tracking(0.4)
+                                .foregroundStyle(secondary)
+                                .fixedSize(horizontal: true, vertical: false)
+
+                            PosterDottedLineShape()
+                                .stroke(
+                                    secondary.opacity(0.35),
+                                    style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [1.0, 4.0])
+                                )
+                                .frame(height: 1)
+                                .alignmentGuide(.firstTextBaseline) { d in d[.bottom] + 2 }
+
+                            Text(item.formattedInline)
+                                .font(.system(size: isStory ? 16 : 15, weight: .bold))
+                                .fontWidth(.condensed)
+                                .monospacedDigit()
+                                .foregroundStyle(primary)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 12)
+
+                // 小票底栏
+                PosterDottedLineShape()
+                    .stroke(
+                        secondary.opacity(0.42),
+                        style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [1.0, 3.6])
+                    )
+                    .frame(height: 1)
+                    .padding(.bottom, 10)
+
+                HStack(alignment: .center) {
+                    Text("\(payload.dateText) \(payload.timeText)")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .tracking(0.6)
+                        .foregroundStyle(secondary)
+
+                    Spacer(minLength: 8)
+
+                    if configuration.showsWatermark {
+                        Text("VELOPRO")
+                            .font(.system(size: 10, weight: .bold))
+                            .fontWidth(.condensed)
+                            .tracking(2.2)
+                            .foregroundStyle(primary.opacity(0.75))
+                    }
+                }
+            }
+            .padding(.horizontal, outerPadding)
+            .padding(.top, isStory ? 32 : 24)
+            .padding(.bottom, isStory ? 30 : 22)
+        }
+    }
+}
+
+// MARK: - 模板 6：照片封面（.photoStory）
+
+private struct PhotoStoryPosterView: View {
+    let payload: RideSharePosterPayload
+    let configuration: RideSharePosterConfiguration
+    let userPhoto: UIImage?
+    let canvasSize: CGSize
+
+    private var isStory: Bool {
+        configuration.aspectRatio == .story9x16
+    }
+
+    var body: some View {
+        let metrics = configuration.resolvedMetrics(for: payload, limit: 3)
+        let horizontalPadding: CGFloat = isStory ? 22 : 24
+
+        ZStack {
+            // 1. 实拍骑行照（未选图时优雅回落深邃哑光碳黑暗房底）
+            if let userPhoto {
+                Image(uiImage: userPhoto)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: canvasSize.width, height: canvasSize.height)
+                    .scaleEffect(configuration.clampedPhotoScale)
+                    .offset(configuration.safePhotoOffset)
+                    .frame(width: canvasSize.width, height: canvasSize.height)
+                    .clipped()
+            } else {
+                ZStack {
+                    PosterPalette.carbonCanvas
+                    RadialGradient(
+                        colors: [
+                            PosterPalette.darkroomGlow.opacity(0.85),
+                            PosterPalette.carbonCanvas,
+                        ],
+                        center: UnitPoint(x: 0.5, y: 0.34),
+                        startRadius: 12,
+                        endRadius: canvasSize.height * 0.62
+                    )
+                    PosterSubtleTechnicalGrid()
+                        .stroke(Color.white.opacity(0.035), lineWidth: 0.5)
+                }
+            }
+
+            // 2. 上轻下重电影感暗角蒙版
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.45),
+                        Color.black.opacity(0.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: canvasSize.height * 0.18)
+
+                Spacer(minLength: 0)
+
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.black.opacity(0.0), location: 0.0),
+                        .init(color: Color.black.opacity(0.48), location: 0.42),
+                        .init(color: Color.black.opacity(0.88), location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: canvasSize.height * (isStory ? 0.44 : 0.48))
+            }
+
+            // 3. 排版层：顶部极简日期与字标 + 底部左侧大数字 / 右侧悬浮精巧橙色轨迹
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .center) {
+                    Text(payload.metaLine)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .monospacedDigit()
+                        .tracking(0.8)
+                        .foregroundStyle(Color.white.opacity(0.84))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.80)
+
+                    Spacer(minLength: 8)
+
+                    if configuration.showsWatermark {
+                        PosterBrandWordmark(color: Color.white.opacity(0.94), accentDot: true)
+                    }
+                }
+                .padding(.top, isStory ? 30 : 22)
+                .padding(.horizontal, horizontalPadding)
+
+                Spacer(minLength: 0)
+
+                HStack(alignment: .bottom, spacing: 14) {
+                    // 左侧标题与三项凝缩大数字
+                    VStack(alignment: .leading, spacing: isStory ? 12 : 10) {
+                        Text(payload.title)
+                            .font(.system(size: isStory ? 22 : 21, weight: .bold))
+                            .foregroundStyle(PosterPalette.lightPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.70)
+
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            ForEach(metrics) { item in
+                                PosterMetricColumn(
+                                    item: item,
+                                    useCompactLabel: true,
+                                    valueSize: isStory ? 23 : 24,
+                                    unitSize: 10.5,
+                                    labelSize: 9,
+                                    valueColor: PosterPalette.lightPrimary,
+                                    unitColor: Color.white.opacity(0.70),
+                                    labelColor: Color.white.opacity(0.62)
+                                )
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    // 右侧悬浮精巧橙色轨迹（零底框，直接悬浮在暗角之上）
+                    if payload.routeGeometry.hasDrawablePath {
+                        PosterVectorRouteView(
+                            geometry: payload.routeGeometry,
+                            lineWidth: 2.6,
+                            strokeColor: PosterPalette.cyclingOrange,
+                            casingColor: Color.black.opacity(0.55),
+                            startFillColor: Color.white,
+                            endFillColor: PosterPalette.cyclingOrange,
+                            ringColor: Color.black.opacity(0.85),
+                            showsEndpoints: true
+                        )
+                        .frame(width: isStory ? 80 : 86, height: isStory ? 80 : 86)
+                    }
+                }
+                .padding(.horizontal, horizontalPadding)
+                .padding(.bottom, isStory ? 34 : 24)
+            }
+        }
+    }
+}
+
+// MARK: - 共享视觉构件（纯字母字标、凝缩大数字列、矢量轨迹与海拔剪影）
+
+/// 凝缩大字距纯字母 `VELOPRO` 字标。
+private struct PosterBrandWordmark: View {
+    let color: Color
+    let accentDot: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if accentDot {
+                Rectangle()
+                    .fill(PosterPalette.cyclingOrange)
+                    .frame(width: 4.5, height: 4.5)
+            }
+            Text("VELOPRO")
+                .font(.system(size: 11.5, weight: .heavy))
+                .fontWidth(.condensed)
+                .tracking(2.8)
+                .foregroundStyle(color)
+        }
+    }
+}
+
+/// 海报单列指标排版：小字距追踪标签 + 凝缩等宽大数字与克制单位。
+private struct PosterMetricColumn: View {
+    let item: RideShareMetricItem
+    var useCompactLabel: Bool = false
+    let valueSize: CGFloat
+    let unitSize: CGFloat
+    let labelSize: CGFloat
+    let valueColor: Color
+    let unitColor: Color
+    let labelColor: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(useCompactLabel ? item.compactLabel : item.label)
+                .font(.system(size: labelSize, weight: .medium))
+                .tracking(0.6)
+                .foregroundStyle(labelColor)
+                .lineLimit(1)
+
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(item.value)
+                    .font(.system(size: valueSize, weight: .bold))
+                    .fontWidth(.condensed)
+                    .monospacedDigit()
+                    .foregroundStyle(valueColor)
+
+                if let unit = item.unit, !unit.isEmpty {
+                    Text(unit)
+                        .font(.system(size: unitSize, weight: .medium))
+                        .foregroundStyle(unitColor)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.68)
+        }
+    }
+}
+
+/// 等比居中矢量骑行轨迹视图（严格保持 `cos(lat)` 真实比例，支持无地图回退与纯矢量藏书票）。
+private struct PosterVectorRouteView: View {
+    let geometry: RideShareRouteGeometry
+    let lineWidth: CGFloat
+    let strokeColor: Color
+    let casingColor: Color?
+    let startFillColor: Color
+    let endFillColor: Color
+    let ringColor: Color
+    var showsEndpoints: Bool = true
+
+    var body: some View {
+        Canvas { context, size in
+            guard size.width > 4, size.height > 4 else { return }
+
+            let inset = max(lineWidth * 1.8, 6.0)
+            let drawableRect = CGRect(
+                x: inset,
+                y: inset,
+                width: max(1, size.width - inset * 2),
+                height: max(1, size.height - inset * 2)
+            )
+
+            if geometry.hasDrawablePath {
+                let mapped = mapNormalizedPoints(geometry: geometry, into: drawableRect)
+                guard mapped.count >= 2 else { return }
+
+                var path = Path()
+                path.move(to: mapped[0])
+                for index in 1..<mapped.count {
+                    path.addLine(to: mapped[index])
+                }
+
+                if let casingColor {
+                    context.stroke(
+                        path,
+                        with: .color(casingColor),
+                        style: StrokeStyle(lineWidth: lineWidth + 2.2, lineCap: .round, lineJoin: .round)
+                    )
+                }
+
+                context.stroke(
+                    path,
+                    with: .color(strokeColor),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
+                )
+
+                if showsEndpoints, let first = mapped.first, let last = mapped.last {
+                    drawEndpoint(in: &context, at: first, outerRadius: max(3.6, lineWidth * 1.25), innerRadius: max(1.8, lineWidth * 0.62), innerColor: startFillColor)
+                    drawEndpoint(in: &context, at: last, outerRadius: max(4.2, lineWidth * 1.4), innerRadius: max(2.3, lineWidth * 0.78), innerColor: endFillColor)
+                }
+            } else if geometry.isSinglePoint {
+                let center = CGPoint(x: drawableRect.midX, y: drawableRect.midY)
+                drawEndpoint(in: &context, at: center, outerRadius: 5.5, innerRadius: 3.0, innerColor: endFillColor)
+            }
+        }
+    }
+
+    private func mapNormalizedPoints(
+        geometry: RideShareRouteGeometry,
+        into rect: CGRect
+    ) -> [CGPoint] {
+        // 取出几何体在 [0, 1] 内的真实包围盒，再按统一比例铺满 rect，确保宽长/竖长轨迹都饱满且绝不变形
+        let normW = max(geometry.normalizedWidth, 1e-6)
+        let normH = max(geometry.normalizedHeight, 1e-6)
+        let minNormX = (1.0 - geometry.normalizedWidth) * 0.5
+        let minNormY = (1.0 - geometry.normalizedHeight) * 0.5
+
+        let uniformScale = min(rect.width / normW, rect.height / normH)
+        let fittedWidth = normW * uniformScale
+        let fittedHeight = normH * uniformScale
+        let originX = rect.minX + (rect.width - fittedWidth) * 0.5
+        let originY = rect.minY + (rect.height - fittedHeight) * 0.5
+
+        return geometry.points.map { pt in
+            CGPoint(
+                x: originX + (pt.x - minNormX) * uniformScale,
+                y: originY + (pt.y - minNormY) * uniformScale
+            )
+        }
+    }
+
+    private func drawEndpoint(
+        in context: inout GraphicsContext,
+        at center: CGPoint,
+        outerRadius: CGFloat,
+        innerRadius: CGFloat,
+        innerColor: Color
+    ) {
+        let outerRect = CGRect(
+            x: center.x - outerRadius,
+            y: center.y - outerRadius,
+            width: outerRadius * 2,
+            height: outerRadius * 2
+        )
+        let innerRect = CGRect(
+            x: center.x - innerRadius,
+            y: center.y - innerRadius,
+            width: innerRadius * 2,
+            height: innerRadius * 2
+        )
+        context.fill(Path(ellipseIn: outerRect), with: .color(ringColor))
+        context.fill(Path(ellipseIn: innerRect), with: .color(innerColor))
+    }
+}
+
+/// 低饱和杂志海拔剖面剪影视图（用于 `.paperPrint`）。
+private struct PosterElevationSilhouetteView: View {
+    let profile: RideShareElevationProfile
+    let fillColor: Color
+    let strokeColor: Color
+
+    var body: some View {
+        Canvas { context, size in
+            guard size.width > 4, size.height > 4 else { return }
+
+            if profile.isDrawable {
+                let mapped: [CGPoint] = profile.points.map { pt in
+                    CGPoint(
+                        x: pt.x * size.width,
+                        y: size.height - pt.y * size.height
+                    )
+                }
+
+                var ridgePath = Path()
+                ridgePath.move(to: mapped[0])
+                for index in 1..<mapped.count {
+                    ridgePath.addLine(to: mapped[index])
+                }
+
+                var areaPath = ridgePath
+                if let last = mapped.last, let first = mapped.first {
+                    areaPath.addLine(to: CGPoint(x: last.x, y: size.height))
+                    areaPath.addLine(to: CGPoint(x: first.x, y: size.height))
+                    areaPath.closeSubpath()
+                }
+
+                context.fill(areaPath, with: .color(fillColor))
+                context.stroke(
+                    ridgePath,
+                    with: .color(strokeColor),
+                    style: StrokeStyle(lineWidth: 1.1, lineCap: .round, lineJoin: .round)
+                )
+            } else {
+                // 无海拔数据时绘制一条克制平缓基线
+                var baseline = Path()
+                let y = size.height * 0.72
+                baseline.move(to: CGPoint(x: 0, y: y))
+                baseline.addLine(to: CGPoint(x: size.width, y: y))
+                context.stroke(
+                    baseline,
+                    with: .color(strokeColor.opacity(0.5)),
+                    style: StrokeStyle(lineWidth: 0.9, lineCap: .round)
+                )
+            }
+        }
+    }
+}
+
+/// 无地图快照或离线状态下的碳黑精密矢量轨迹兜底背景。
+private struct PosterDarkFallbackBackdrop: View {
+    let geometry: RideShareRouteGeometry
+    let routeInsets: EdgeInsets
+
+    var body: some View {
+        ZStack {
+            PosterPalette.carbonCanvas
+            PosterSubtleTechnicalGrid()
+                .stroke(Color.white.opacity(0.045), lineWidth: 0.5)
+            PosterVectorRouteView(
+                geometry: geometry,
+                lineWidth: 3.4,
+                strokeColor: PosterPalette.cyclingOrange,
+                casingColor: PosterPalette.carbonCanvas.opacity(0.8),
+                startFillColor: PosterPalette.lightPrimary,
+                endFillColor: PosterPalette.cyclingOrange,
+                ringColor: PosterPalette.carbonCanvas
+            )
+            .padding(routeInsets)
+        }
+    }
+}
+
+/// 极克制测绘坐标细格底纹（仅用于离线无地图回退与无图暗房画布）。
+private nonisolated struct PosterSubtleTechnicalGrid: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let step: CGFloat = 44
+        var x = step
+        while x < rect.width {
+            path.move(to: CGPoint(x: x, y: 0))
+            path.addLine(to: CGPoint(x: x, y: rect.height))
+            x += step
+        }
+        var y = step
+        while y < rect.height {
+            path.move(to: CGPoint(x: 0, y: y))
+            path.addLine(to: CGPoint(x: rect.width, y: y))
+            y += step
+        }
+        return path
+    }
+}
+
+/// `.trackPoster` 黑橙赛道几何斜切色带。
+private nonisolated struct TrackDiagonalSlashShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.width * 0.52, y: 0))
+        path.addLine(to: CGPoint(x: rect.width, y: 0))
+        path.addLine(to: CGPoint(x: rect.width, y: rect.height * 0.34))
+        path.addLine(to: CGPoint(x: rect.width * 0.14, y: rect.height * 0.62))
+        path.addLine(to: CGPoint(x: 0, y: rect.height * 0.62))
+        path.addLine(to: CGPoint(x: 0, y: rect.height * 0.44))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// `.editorialReceipt` 锐利水平点状引导线。
+private nonisolated struct PosterDottedLineShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: 0, y: rect.midY))
+        path.addLine(to: CGPoint(x: rect.width, y: rect.midY))
+        return path
+    }
+}
