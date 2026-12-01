@@ -292,6 +292,161 @@ nonisolated enum RideRouteMapGeometry: Sendable {
     }
 }
 
+/// 详情页轨迹地图相机自动拟合状态机（`nonisolated Sendable`，与平台解耦便于全量单测）：
+/// - 轨迹为空时绝不提前锁定拟合签名，确保异步轨迹点到位后必触发首次拟合；
+/// - 地图容器尺寸为 `.zero` 或高德原生引擎尚未触发 `mapInitComplete` 时保持待拟合挂起，待布局就绪及初始化完成后补齐权威居中缩放，彻底杜绝停在北京/默认坐标；
+/// - 用户主动拖拽或缩放地图后自动放弃待执行自动归中，不与用户手势对抗。
+nonisolated struct RideRouteMapFitStateMachine: Equatable, Sendable {
+    enum FitAction: Equatable, Sendable {
+        case fit(animated: Bool)
+    }
+
+    private(set) var lastRequestedGeometryKey: String = ""
+    private(set) var lastCommittedGeometryKey: String = ""
+    private(set) var lastHandledRefitTrigger: Int = 0
+    private(set) var hasPendingFit: Bool = false
+    private(set) var pendingFitAnimated: Bool = false
+    private(set) var isMapInitialized: Bool = false
+    private(set) var hasUserInteractedSincePendingFit: Bool = false
+
+    static func isValidBounds(_ size: CGSize) -> Bool {
+        size.width.isFinite && size.height.isFinite && size.width > 20 && size.height > 20
+    }
+
+    /// SwiftUI 状态刷新入口（轨迹变更、空转非空、显式重置或尺寸变更）。
+    mutating func syncInput(
+        geometryKey: String,
+        hasCoordinates: Bool,
+        refitTrigger: Int,
+        boundsSize: CGSize
+    ) -> FitAction? {
+        guard hasCoordinates else {
+            hasPendingFit = false
+            pendingFitAnimated = false
+            return nil
+        }
+
+        let boundsReady = Self.isValidBounds(boundsSize)
+        let geometryChanged = lastRequestedGeometryKey != geometryKey
+        let explicitRefit = lastHandledRefitTrigger != refitTrigger
+
+        if geometryChanged {
+            lastRequestedGeometryKey = geometryKey
+            lastHandledRefitTrigger = refitTrigger
+            hasUserInteractedSincePendingFit = false
+
+            if boundsReady {
+                if isMapInitialized {
+                    lastCommittedGeometryKey = geometryKey
+                    hasPendingFit = false
+                    pendingFitAnimated = false
+                    return .fit(animated: false)
+                } else {
+                    // 引擎尚未 mapInitComplete：先做一次无动画尽力定位，同时保留 pending 待 mapInitComplete 后权威补齐
+                    hasPendingFit = true
+                    pendingFitAnimated = false
+                    return .fit(animated: false)
+                }
+            } else {
+                hasPendingFit = true
+                pendingFitAnimated = false
+                return nil
+            }
+        }
+
+        if explicitRefit {
+            lastHandledRefitTrigger = refitTrigger
+            hasUserInteractedSincePendingFit = false
+            let shouldAnimate = lastCommittedGeometryKey == geometryKey && isMapInitialized
+
+            if boundsReady {
+                if isMapInitialized {
+                    lastCommittedGeometryKey = geometryKey
+                    hasPendingFit = false
+                    pendingFitAnimated = false
+                    return .fit(animated: shouldAnimate)
+                } else {
+                    hasPendingFit = true
+                    pendingFitAnimated = false
+                    return .fit(animated: false)
+                }
+            } else {
+                hasPendingFit = true
+                pendingFitAnimated = shouldAnimate
+                return nil
+            }
+        }
+
+        if hasPendingFit,
+           !hasUserInteractedSincePendingFit,
+           boundsReady,
+           isMapInitialized {
+            lastCommittedGeometryKey = geometryKey
+            hasPendingFit = false
+            let animated = pendingFitAnimated
+            pendingFitAnimated = false
+            return .fit(animated: animated)
+        }
+
+        return nil
+    }
+
+    /// 原生容器 `layoutSubviews` 首次获得有效宽高或尺寸变化回调。
+    mutating func layoutBoundsDidChange(
+        to boundsSize: CGSize,
+        hasCoordinates: Bool
+    ) -> FitAction? {
+        guard hasCoordinates,
+              Self.isValidBounds(boundsSize),
+              !hasUserInteractedSincePendingFit else {
+            return nil
+        }
+
+        let needsFit = hasPendingFit || (!lastRequestedGeometryKey.isEmpty && lastCommittedGeometryKey != lastRequestedGeometryKey)
+        guard needsFit else { return nil }
+
+        if isMapInitialized {
+            lastCommittedGeometryKey = lastRequestedGeometryKey
+            hasPendingFit = false
+            let animated = pendingFitAnimated
+            pendingFitAnimated = false
+            return .fit(animated: animated)
+        } else {
+            hasPendingFit = true
+            return .fit(animated: false)
+        }
+    }
+
+    /// 高德 `MAMapViewDelegate.mapInitComplete(_:)` 回调：在此之后坐标系与投影矩阵完全就绪。
+    mutating func mapDidFinishInit(
+        boundsSize: CGSize,
+        hasCoordinates: Bool
+    ) -> FitAction? {
+        isMapInitialized = true
+        guard hasCoordinates,
+              Self.isValidBounds(boundsSize),
+              !hasUserInteractedSincePendingFit else {
+            return nil
+        }
+
+        let needsFit = hasPendingFit || (!lastRequestedGeometryKey.isEmpty && lastCommittedGeometryKey != lastRequestedGeometryKey)
+        guard needsFit else { return nil }
+
+        lastCommittedGeometryKey = lastRequestedGeometryKey
+        hasPendingFit = false
+        let animated = pendingFitAnimated
+        pendingFitAnimated = false
+        return .fit(animated: animated)
+    }
+
+    /// 用户主动拖动或缩放地图：放弃尚未执行的自动拟合，避免与用户交互对抗。
+    mutating func userDidInteractWithMap() {
+        hasUserInteractedSincePendingFit = true
+        hasPendingFit = false
+        pendingFitAnimated = false
+    }
+}
+
 #if !canImport(MAMapKit)
 @MainActor
 private final class MapCameraStateBox {
@@ -331,6 +486,7 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
     let is3DEnabled: Bool
     let playbackModel: RideRoutePlaybackModel
     let scrubCoordinate: CLLocationCoordinate2D?
+    let viewportSize: CGSize
     let visibleTopInset: CGFloat
     let visibleBottomInset: CGFloat
     let refitTrigger: Int
@@ -339,25 +495,43 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
         Coordinator()
     }
 
-    func makeUIView(context: Context) -> MAMapView {
-        let mapView = AmapMapStyleHelper.makeConfiguredMapView(interactive: true)
+    func makeUIView(context: Context) -> VeloAmapLayoutObservingContainerView {
+        let initialFrame: CGRect = RideRouteMapFitStateMachine.isValidBounds(viewportSize)
+            ? CGRect(origin: .zero, size: viewportSize)
+            : .zero
+        let mapView = AmapMapStyleHelper.makeConfiguredMapView(
+            interactive: true,
+            initialFrame: initialFrame
+        )
         mapView.delegate = context.coordinator
+        let container = VeloAmapLayoutObservingContainerView(
+            mapView: mapView,
+            initialFrame: initialFrame
+        )
         context.coordinator.mapView = mapView
         context.coordinator.latestScrubCoordinate = scrubCoordinate
         context.coordinator.attachPlaybackModel(playbackModel)
+        container.onBoundsSizeDidChange = { [weak coordinator = context.coordinator] newSize in
+            coordinator?.handleBoundsDidChange(to: newSize)
+        }
         AmapMapStyleHelper.applyAppearance(
             to: mapView,
             colorScheme: colorScheme,
             isSatelliteEnabled: isSatelliteEnabled,
             is3DEnabled: is3DEnabled
         )
-        return mapView
+        return container
     }
 
-    func updateUIView(_ mapView: MAMapView, context: Context) {
+    func updateUIView(_ containerView: VeloAmapLayoutObservingContainerView, context: Context) {
+        let mapView = containerView.mapView
         let coordinator = context.coordinator
         coordinator.mapView = mapView
         coordinator.latestScrubCoordinate = scrubCoordinate
+        coordinator.latestCoordinates = smoothedCoords
+        coordinator.latestTopInset = visibleTopInset
+        coordinator.latestBottomInset = visibleBottomInset
+        coordinator.latestIs3DEnabled = is3DEnabled
         coordinator.attachPlaybackModel(playbackModel)
 
         AmapMapStyleHelper.applyAppearance(
@@ -388,39 +562,20 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             scrubCoordinate: scrubCoordinate
         )
 
-        // 首次加载或几何变化时自动居中拟合；用户点击重置按钮时平滑拟合
-        let geometryChanged = coordinator.lastFittedGeometryKey != geometryKey && !smoothedCoords.isEmpty
-        let explicitRefit = coordinator.lastHandledRefitTrigger != refitTrigger && !smoothedCoords.isEmpty
-        if geometryChanged {
-            coordinator.lastFittedGeometryKey = geometryKey
-            coordinator.lastHandledRefitTrigger = refitTrigger
-            coordinator.scheduleFitRoute(
-                on: mapView,
-                coordinates: smoothedCoords,
-                topInset: visibleTopInset,
-                bottomInset: visibleBottomInset,
-                is3DEnabled: is3DEnabled,
-                animated: false
-            )
-        } else if explicitRefit {
-            coordinator.lastHandledRefitTrigger = refitTrigger
-            coordinator.scheduleFitRoute(
-                on: mapView,
-                coordinates: smoothedCoords,
-                topInset: visibleTopInset,
-                bottomInset: visibleBottomInset,
-                is3DEnabled: is3DEnabled,
-                animated: true
-            )
-        } else if coordinator.pendingInitialFit, !smoothedCoords.isEmpty, mapView.bounds.width > 20, mapView.bounds.height > 20 {
-            coordinator.scheduleFitRoute(
-                on: mapView,
-                coordinates: smoothedCoords,
-                topInset: visibleTopInset,
-                bottomInset: visibleBottomInset,
-                is3DEnabled: is3DEnabled,
-                animated: false
-            )
+        // 通过确定性拟合状态机调度居中缩放（覆盖空转非空、bounds 从 .zero 就绪及 mapInitComplete 延迟就绪）
+        let effectiveBoundsSize = RideRouteMapFitStateMachine.isValidBounds(mapView.bounds.size)
+            ? mapView.bounds.size
+            : containerView.bounds.size
+        if let action = coordinator.fitMachine.syncInput(
+            geometryKey: geometryKey,
+            hasCoordinates: !smoothedCoords.isEmpty,
+            refitTrigger: refitTrigger,
+            boundsSize: effectiveBoundsSize
+        ) {
+            switch action {
+            case .fit(let animated):
+                coordinator.applyRouteFit(on: mapView, animated: animated)
+            }
         }
 
         if coordinator.last3DEnabled != is3DEnabled {
@@ -432,7 +587,8 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
         }
     }
 
-    static func dismantleUIView(_ uiView: MAMapView, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: VeloAmapLayoutObservingContainerView, coordinator: Coordinator) {
+        uiView.onBoundsSizeDidChange = nil
         coordinator.detachPlaybackModel()
         coordinator.mapView = nil
         coordinator.casingOverlay = nil
@@ -441,17 +597,19 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
         coordinator.endAnnotation = nil
         coordinator.playbackAnnotation = nil
         coordinator.scrubAnnotation = nil
-        AmapMapStyleHelper.teardown(mapView: uiView)
+        AmapMapStyleHelper.teardown(mapView: uiView.mapView)
     }
 
     @MainActor
     final class Coordinator: NSObject, MAMapViewDelegate {
         weak var mapView: MAMapView?
         var lastOverlayKey: String = ""
-        var lastFittedGeometryKey: String = ""
-        var lastHandledRefitTrigger: Int = 0
         var last3DEnabled: Bool?
-        var pendingInitialFit: Bool = false
+        var fitMachine = RideRouteMapFitStateMachine()
+        var latestCoordinates: [CLLocationCoordinate2D] = []
+        var latestTopInset: CGFloat = 0
+        var latestBottomInset: CGFloat = 0
+        var latestIs3DEnabled: Bool = false
         var latestScrubCoordinate: CLLocationCoordinate2D?
 
         var casingOverlay: VeloStyledPolyline?
@@ -610,48 +768,52 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             }
         }
 
-        func scheduleFitRoute(
-            on mapView: MAMapView,
-            coordinates: [CLLocationCoordinate2D],
-            topInset: CGFloat,
-            bottomInset: CGFloat,
-            is3DEnabled: Bool,
-            animated: Bool
-        ) {
-            guard let mapRect = AmapMapStyleHelper.boundingMapRect(for: coordinates) else { return }
-
-            let applyFit: (MAMapView) -> Void = { [weak self] view in
-                guard let self else { return }
-                guard view.bounds.width > 20, view.bounds.height > 20 else {
-                    self.pendingInitialFit = true
-                    return
-                }
-                self.pendingInitialFit = false
-                let insets = RideRouteMapGeometry.clampedEdgePadding(
-                    for: view.bounds.size,
-                    topInset: topInset,
-                    bottomInset: bottomInset
-                )
-                view.setVisibleMapRect(mapRect, edgePadding: insets, animated: animated)
-                if is3DEnabled {
-                    let degree: CGFloat = view.zoomLevel >= 16.0
-                        ? AmapMapConfiguration.defaultLive3DCameraDegree
-                        : AmapMapConfiguration.defaultDetail3DCameraDegree
-                    view.setCameraDegree(degree, animated: animated, duration: 0.34)
-                } else if view.cameraDegree > 0.1 || view.rotationDegree > 0.1 {
-                    view.setCameraDegree(0, animated: animated, duration: 0.30)
-                    view.setRotationDegree(0, animated: animated, duration: 0.30)
+        func handleBoundsDidChange(to newSize: CGSize) {
+            guard let mapView else { return }
+            if let action = fitMachine.layoutBoundsDidChange(
+                to: newSize,
+                hasCoordinates: !latestCoordinates.isEmpty
+            ) {
+                switch action {
+                case .fit(let animated):
+                    applyRouteFit(on: mapView, animated: animated)
                 }
             }
+        }
 
-            if mapView.bounds.width > 20, mapView.bounds.height > 20 {
-                applyFit(mapView)
-            } else {
-                pendingInitialFit = true
-                DispatchQueue.main.async { [weak mapView] in
-                    guard let mapView else { return }
-                    applyFit(mapView)
+        func handleMapInitComplete(on mapView: MAMapView) {
+            if let action = fitMachine.mapDidFinishInit(
+                boundsSize: mapView.bounds.size,
+                hasCoordinates: !latestCoordinates.isEmpty
+            ) {
+                switch action {
+                case .fit(let animated):
+                    applyRouteFit(on: mapView, animated: animated)
                 }
+            }
+        }
+
+        func applyRouteFit(on mapView: MAMapView, animated: Bool) {
+            guard RideRouteMapFitStateMachine.isValidBounds(mapView.bounds.size),
+                  let mapRect = AmapMapStyleHelper.boundingMapRect(for: latestCoordinates) else {
+                return
+            }
+
+            let insets = RideRouteMapGeometry.clampedEdgePadding(
+                for: mapView.bounds.size,
+                topInset: latestTopInset,
+                bottomInset: latestBottomInset
+            )
+            mapView.setVisibleMapRect(mapRect, edgePadding: insets, animated: animated)
+            let duration: CFTimeInterval = animated ? 0.34 : 0.0
+            if latestIs3DEnabled {
+                let degree: CGFloat = mapView.zoomLevel >= 16.0
+                    ? AmapMapConfiguration.defaultLive3DCameraDegree
+                    : AmapMapConfiguration.defaultDetail3DCameraDegree
+                mapView.setCameraDegree(degree, animated: animated, duration: duration)
+            } else if mapView.cameraDegree > 0.1 || mapView.rotationDegree > 0.1 {
+                mapView.setCameraDegree(0, animated: animated, duration: duration)
+                mapView.setRotationDegree(0, animated: animated, duration: duration)
             }
         }
 
@@ -668,6 +830,27 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
         }
 
         // MARK: - MAMapViewDelegate（严格并发隔离）
+
+        nonisolated func mapInitComplete(_ mapView: MAMapView!) {
+            guard let mapView else { return }
+            MainActor.assumeIsolated {
+                self.handleMapInitComplete(on: mapView)
+            }
+        }
+
+        nonisolated func mapView(_ mapView: MAMapView!, mapWillMoveByUser wasUserAction: Bool) {
+            guard wasUserAction else { return }
+            MainActor.assumeIsolated {
+                self.fitMachine.userDidInteractWithMap()
+            }
+        }
+
+        nonisolated func mapView(_ mapView: MAMapView!, mapWillZoomByUser wasUserAction: Bool) {
+            guard wasUserAction else { return }
+            MainActor.assumeIsolated {
+                self.fitMachine.userDidInteractWithMap()
+            }
+        }
 
         nonisolated func mapView(_ mapView: MAMapView!, rendererFor overlay: (any MAOverlay)!) -> MAOverlayRenderer! {
             guard let overlay else { return nil }
@@ -769,7 +952,7 @@ struct RideRouteMapView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            if isLoading {
+            if isLoading || (!trackPoints.isEmpty && lastGeometryKey != geometryKey) {
                 loadingPlaceholder
             } else if cachedGradient.samples.isEmpty {
                 emptyPlaceholder
@@ -800,6 +983,13 @@ struct RideRouteMapView: View {
             guard !cachedSmoothedCoords.isEmpty else { return }
             fitRoute(animated: true)
         }
+        .onChange(of: viewportSize) { oldSize, newSize in
+            if !RideRouteMapFitStateMachine.isValidBounds(oldSize),
+               RideRouteMapFitStateMachine.isValidBounds(newSize),
+               !cachedSmoothedCoords.isEmpty {
+                fitRoute(animated: false)
+            }
+        }
         .onChange(of: is3DEnabled) { _, newValue in
             apply3DCameraTransition(enabled: newValue)
         }
@@ -822,6 +1012,7 @@ struct RideRouteMapView: View {
             is3DEnabled: is3DEnabled,
             playbackModel: playbackModel,
             scrubCoordinate: selectedScrubCoordinate,
+            viewportSize: viewportSize,
             visibleTopInset: visibleTopInset,
             visibleBottomInset: visibleBottomInset,
             refitTrigger: refitTrigger

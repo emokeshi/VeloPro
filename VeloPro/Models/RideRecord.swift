@@ -386,8 +386,32 @@ nonisolated protocol TrackFileStoreProtocol: Sendable {
     func deleteTrackFile(relativePath: String) async throws
 }
 
-/// 轨迹点切片 JSON 日期编解码策略（输出保留小数秒的 ISO-8601，解码向下兼容旧版整秒 ISO-8601）。
+/// 轨迹点切片 JSON 日期编解码策略（输出保留小数秒的 ISO-8601，解码向下兼容旧版整秒与多精度小数秒 ISO-8601）。
 nonisolated enum TrackDateCoding: Sendable {
+    static func parseISO8601Date(_ rawString: String) -> Date? {
+        let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let fractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+        if let date = try? fractionalStyle.parse(trimmed) {
+            return date
+        }
+
+        let legacyStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+        if let date = try? legacyStyle.parse(trimmed) {
+            return date
+        }
+
+        // 兜底兼容任意位数小数秒与显式时区偏移（如服务端或外部工具生成的微秒 ISO-8601）
+        let fallbackFormatter = ISO8601DateFormatter()
+        fallbackFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fallbackFormatter.date(from: trimmed) {
+            return date
+        }
+        fallbackFormatter.formatOptions = [.withInternetDateTime]
+        return fallbackFormatter.date(from: trimmed)
+    }
+
     static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .custom { date, encoder in
@@ -404,13 +428,7 @@ nonisolated enum TrackDateCoding: Sendable {
             let container = try decoder.singleValueContainer()
             let rawString = try container.decode(String.self)
 
-            let fractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
-            if let date = try? fractionalStyle.parse(rawString) {
-                return date
-            }
-
-            let legacyStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
-            if let date = try? legacyStyle.parse(rawString) {
+            if let date = Self.parseISO8601Date(rawString) {
                 return date
             }
 

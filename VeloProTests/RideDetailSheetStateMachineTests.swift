@@ -9,6 +9,7 @@
 //
 
 import CoreGraphics
+import Foundation
 import Testing
 @testable import VeloPro
 
@@ -357,5 +358,103 @@ struct RideDetailSheetStateMachineTests {
 
         // 半开态下再点拖拽条为空操作
         #expect(machine.tapCollapsedHeader(isGestureCurrentlyAlive: false) == nil)
+    }
+
+    @Test("RideRouteMapFitStateMachine 空轨迹转异步到达、bounds 从 .zero 就绪及 mapInitComplete 后必触发权威居中拟合")
+    func routeMapFitStateMachineHandlesEmptyToAsyncBoundsZeroAndMapInitComplete() {
+        var fitMachine = RideRouteMapFitStateMachine()
+
+        // 1. 初始空轨迹：绝不提前锁定拟合签名
+        let emptyAction = fitMachine.syncInput(
+            geometryKey: "0-0-0.0-0.0",
+            hasCoordinates: false,
+            refitTrigger: 0,
+            boundsSize: .zero
+        )
+        #expect(emptyAction == nil)
+        #expect(fitMachine.lastCommittedGeometryKey.isEmpty)
+
+        // 2. 异步轨迹到达，但此时容器 bounds 仍为 .zero：挂起待拟合，绝不提前标记已提交
+        let zeroBoundsAction = fitMachine.syncInput(
+            geometryKey: "1-500-100.0-900.0",
+            hasCoordinates: true,
+            refitTrigger: 0,
+            boundsSize: .zero
+        )
+        #expect(zeroBoundsAction == nil)
+        #expect(fitMachine.hasPendingFit == true)
+        #expect(fitMachine.lastCommittedGeometryKey.isEmpty)
+
+        // 3. 容器首次 layoutSubviews 获得真实尺寸（尚在 mapInitComplete 之前）：先做尽力无动画定位，并保留 pending
+        let layoutAction = fitMachine.layoutBoundsDidChange(
+            to: CGSize(width: 402, height: 874),
+            hasCoordinates: true
+        )
+        #expect(layoutAction == .fit(animated: false))
+        #expect(fitMachine.hasPendingFit == true)
+
+        // 4. 高德 mapInitComplete 回调触发：执行权威居中缩放并锁定已提交签名
+        let initCompleteAction = fitMachine.mapDidFinishInit(
+            boundsSize: CGSize(width: 402, height: 874),
+            hasCoordinates: true
+        )
+        #expect(initCompleteAction == .fit(animated: false))
+        #expect(fitMachine.hasPendingFit == false)
+        #expect(fitMachine.lastCommittedGeometryKey == "1-500-100.0-900.0")
+
+        // 5. 后续相同输入幂等不重复缩放；显式 refitTrigger 递增则平滑动画重拟合
+        let idempotentAction = fitMachine.syncInput(
+            geometryKey: "1-500-100.0-900.0",
+            hasCoordinates: true,
+            refitTrigger: 0,
+            boundsSize: CGSize(width: 402, height: 874)
+        )
+        #expect(idempotentAction == nil)
+
+        let refitAction = fitMachine.syncInput(
+            geometryKey: "1-500-100.0-900.0",
+            hasCoordinates: true,
+            refitTrigger: 1,
+            boundsSize: CGSize(width: 402, height: 874)
+        )
+        #expect(refitAction == .fit(animated: true))
+
+        // 6. 用户手动拖动地图后，尚未执行的挂起自动拟合应自动放弃，不与用户抢视角
+        var userOverrideMachine = RideRouteMapFitStateMachine()
+        _ = userOverrideMachine.syncInput(
+            geometryKey: "1-300-10.0-500.0",
+            hasCoordinates: true,
+            refitTrigger: 0,
+            boundsSize: CGSize(width: 402, height: 874)
+        )
+        userOverrideMachine.userDidInteractWithMap()
+        #expect(
+            userOverrideMachine.mapDidFinishInit(
+                boundsSize: CGSize(width: 402, height: 874),
+                hasCoordinates: true
+            ) == nil
+        )
+    }
+
+    @Test("RideDetailTitleEditGuard 在抽屉拖拽活跃期及松手 250ms 冷却期内严格拦截误触编辑，冷却后正常允许点击")
+    func titleEditGuardBlocksAccidentalTriggersDuringAndImmediatelyAfterDrag() {
+        var guardState = RideDetailTitleEditGuard()
+        let t0 = Date(timeIntervalSince1970: 1_764_620_000)
+
+        // 静止初始态允许编辑
+        #expect(guardState.canBeginTitleEdit(at: t0) == true)
+
+        // 拖拽进行中严格拦截
+        guardState.dragBegan()
+        #expect(guardState.canBeginTitleEdit(at: t0.addingTimeInterval(0.05)) == false)
+
+        // 松手瞬间及 250ms 冷却期内继续拦截残余抬手事件
+        let endTime = t0.addingTimeInterval(0.20)
+        guardState.dragEnded(at: endTime)
+        #expect(guardState.canBeginTitleEdit(at: endTime) == false)
+        #expect(guardState.canBeginTitleEdit(at: endTime.addingTimeInterval(0.24)) == false)
+
+        // 超过 250ms 后恢复正常允许主动点击编辑
+        #expect(guardState.canBeginTitleEdit(at: endTime.addingTimeInterval(0.26)) == true)
     }
 }

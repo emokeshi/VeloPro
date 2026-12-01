@@ -2624,4 +2624,225 @@ struct RideSyncServiceTests {
 
         MockHTTPStubStore.shared.clear()
     }
+
+    @Test("fetchTracksIfNeeded 兼容毫秒/微秒小数秒与整秒 ISO-8601，并发按 rideID 合并去重，并在本地空轨文件损坏时从云端恢复")
+    @MainActor
+    func fetchTracksIfNeededDecodesFractionalSecondsDeduplicatesAndRecoversEmptyLocalTrack() async throws {
+        let trackStore = InMemorySyncTrackStore()
+        let service = makeMockedService(trackStore: trackStore)
+        let rideID = UUID()
+
+        // 模拟本地存在损坏的空轨迹文件，但元数据声明有 3 个轨迹点
+        _ = try await trackStore.saveTrackPoints([], for: rideID)
+        let trackPath = trackStore.relativePath(for: rideID)
+
+        let tracksJSON = """
+        [
+            {
+                "timestamp": "2026-12-01T10:20:30.250Z",
+                "latitude": 31.5501,
+                "longitude": 120.2601,
+                "altitude": 14.0,
+                "horizontalAccuracy": 4.0,
+                "speed": 7.8,
+                "heartRate": 142,
+                "estimatedPower": 190.0,
+                "grade": 0.5,
+                "distanceFromStart": 0.0
+            },
+            {
+                "timestamp": "2026-12-01T10:20:31.123456+00:00",
+                "latitude": 31.5502,
+                "longitude": 120.2602,
+                "altitude": 14.2,
+                "horizontalAccuracy": 4.0,
+                "speed": 8.0,
+                "heartRate": 144,
+                "estimatedPower": 195.0,
+                "grade": 0.6,
+                "distanceFromStart": 8.0
+            },
+            {
+                "timestamp": "2026-12-01T10:20:32Z",
+                "latitude": 31.5503,
+                "longitude": 120.2603,
+                "altitude": 14.4,
+                "horizontalAccuracy": 4.0,
+                "speed": 8.2,
+                "heartRate": 146,
+                "estimatedPower": 200.0,
+                "grade": 0.7,
+                "distanceFromStart": 16.0
+            }
+        ]
+        """
+
+        let requestCount = Mutex<Int>(0)
+        MockHTTPStubStore.shared.reset { request, _ in
+            let path = request.url?.path ?? ""
+            if path == "/api/rides/\(rideID.uuidString)/tracks" {
+                requestCount.withLock { $0 += 1 }
+                Thread.sleep(forTimeInterval: 0.05)
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(tracksJSON.utf8))
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        // 模拟列表缩略图与详情页同时并发拉取同一条轨迹：应合并为 1 次 HTTP 请求
+        async let firstCall = service.fetchTracksIfNeeded(
+            rideID: rideID,
+            trackRelativePath: trackPath,
+            expectedPointCount: 3,
+            settings: baseSettings
+        )
+        async let secondCall = service.fetchTracksIfNeeded(
+            rideID: rideID,
+            trackRelativePath: trackPath,
+            expectedPointCount: 3,
+            settings: baseSettings
+        )
+        let (pointsA, pointsB) = try await (firstCall, secondCall)
+
+        #expect(pointsA.count == 3)
+        #expect(pointsB.count == 3)
+        #expect(requestCount.withLock { $0 } == 1)
+        #expect(abs(pointsA[1].timestamp.timeIntervalSince(pointsA[0].timestamp) - 0.873456) < 0.01)
+        #expect(abs(pointsA[2].timestamp.timeIntervalSince(pointsA[0].timestamp) - 1.75) < 0.01)
+
+        // 落盘后再次读取应直接命中本地缓存，不再请求网络
+        let thirdCall = try await service.fetchTracksIfNeeded(
+            rideID: rideID,
+            trackRelativePath: trackPath,
+            expectedPointCount: 3,
+            settings: baseSettings
+        )
+        #expect(thirdCall.count == 3)
+        #expect(requestCount.withLock { $0 } == 1)
+
+        MockHTTPStubStore.shared.clear()
+    }
+
+    @Test("syncAll 远端仅更新衍生指标（功率/卡路里/心率区间）而轨迹几何未变时，保留本地完好轨迹文件并仅失效 AI 缓存")
+    @MainActor
+    func syncAllDerivedMetricOnlyUpdatePreservesIntactLocalTrackFile() async throws {
+        let trackStore = InMemorySyncTrackStore()
+        let identity = StubUserIdentityStore(userID: "u_metricpreserve")
+        let tempReportsDir = FileManager.default.temporaryDirectory
+            .appending(path: "VeloProMetricPreserve-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempReportsDir) }
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempReportsDir)
+        let service = makeMockedService(
+            trackStore: trackStore,
+            identityStore: identity,
+            analysisCacheStore: cacheStore
+        )
+        let context = try makeInMemoryModelContext()
+
+        let rideID = UUID()
+        let start = Date(timeIntervalSince1970: 1_764_610_000)
+        let end = start.addingTimeInterval(1_800)
+        let remoteUpdatedAt = end.addingTimeInterval(120)
+        let points = makeSampleTrackPoints(start: start)
+        let trackPath = try await trackStore.saveTrackPoints(points, for: rideID)
+
+        let localRide = RideRecord(
+            id: rideID,
+            title: "太湖晨骑",
+            startDate: start,
+            endDate: end,
+            totalDistance: 12_000,
+            movingTime: 1_700,
+            elapsedTime: 1_800,
+            totalElevationGain: 50,
+            totalElevationLoss: 45,
+            averageMovingSpeed: 7.06,
+            maxSpeed: 11.2,
+            averageHeartRate: 145,
+            maxHeartRate: 168,
+            averagePower: 180,
+            maxPower: 300,
+            normalizedPowerWatts: 188,
+            activeCalories: 340,
+            heartRateZoneSeconds: ["Z1": 100, "Z2": 1_200, "Z3": 400, "Z4": 0, "Z5": 0],
+            trackFileRelativePath: trackPath,
+            trackPointCount: points.count,
+            syncStatus: .synced,
+            serverId: rideID.uuidString,
+            updatedAt: end,
+            syncedAt: end,
+            locationName: "无锡滨湖"
+        )
+        context.insert(localRide)
+        try context.save()
+
+        let cachedReport = RideAnalysisReport(
+            rideID: rideID,
+            userID: identity.currentUserID(),
+            schemaVersion: RideAnalysisReport.currentSchemaVersion,
+            tag: "稳态巡航",
+            summary: "旧档案估算。",
+            highlights: ["配速稳", "心率稳", "路况顺"],
+            advice: "保持节奏。",
+            visual: RideAnalysisVisual(),
+            rideUpdatedAt: end,
+            generatedAt: end,
+            model: "glm-4.7-flash"
+        )
+        try await cacheStore.save(cachedReport, for: identity.currentUserID())
+
+        // 模拟服务端修改体重/最大心率后重算功率与心率区间，但轨迹起止时间/距离/移动时间/点数完全不变
+        let remoteSummary = RemoteRideSummary(
+            id: rideID,
+            serverId: rideID.uuidString,
+            title: "太湖晨骑",
+            startDate: start,
+            endDate: end,
+            totalDistance: 12_000,
+            movingTime: 1_700,
+            elapsedTime: 1_800,
+            totalElevationGain: 50,
+            totalElevationLoss: 45,
+            averageMovingSpeed: 7.06,
+            maxSpeed: 11.2,
+            averageHeartRate: 145,
+            maxHeartRate: 168,
+            averagePower: 196,
+            maxPower: 325,
+            normalizedPowerWatts: 204,
+            activeCalories: 372,
+            heartRateZoneSeconds: ["Z1": 80, "Z2": 1_100, "Z3": 520, "Z4": 0, "Z5": 0],
+            trackPointCount: points.count,
+            healthKitWorkoutUUID: nil,
+            updatedAt: remoteUpdatedAt,
+            syncedAt: remoteUpdatedAt,
+            locationName: "无锡滨湖"
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let listData = try encoder.encode([remoteSummary])
+
+        MockHTTPStubStore.shared.reset { request, _ in
+            let path = request.url?.path ?? ""
+            if path == "/api/ignored-healthkit" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(#"{"uuids":[]}"#.utf8))
+            }
+            if path == "/api/rides" {
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), listData)
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        _ = try await service.syncAll(modelContext: context, settings: baseSettings)
+
+        // 衍生指标已更新
+        #expect(localRide.averagePower == 196)
+        #expect(localRide.activeCalories == 372)
+        #expect(localRide.heartRateZoneSeconds["Z3"] == 520)
+        // 轨迹几何未变：绝不误删本地完好轨迹文件！
+        #expect(await trackStore.containsTrack(for: rideID) == true)
+        // AI 分析缓存因衍生指标变化仍正确失效
+        #expect(await cacheStore.load(for: rideID, userID: identity.currentUserID()) == nil)
+
+        MockHTTPStubStore.shared.clear()
+    }
 }

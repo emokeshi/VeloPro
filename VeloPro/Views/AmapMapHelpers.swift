@@ -451,14 +451,55 @@ nonisolated final class VeloGradientMultiPolyline: MAMultiPolyline {
     }
 }
 
+/// 监听真实 `layoutSubviews` 尺寸变化的高德地图容器视图（避免 SwiftUI 首次 `updateUIView` 时 `bounds == .zero` 导致相机拟合永久漏掉）。
+@MainActor
+final class VeloAmapLayoutObservingContainerView: UIView {
+    let mapView: MAMapView
+    var onBoundsSizeDidChange: ((CGSize) -> Void)?
+    private var lastReportedSize: CGSize = .zero
+
+    init(mapView: MAMapView, initialFrame: CGRect = .zero) {
+        self.mapView = mapView
+        super.init(frame: initialFrame)
+        backgroundColor = .clear
+        mapView.frame = bounds
+        mapView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(mapView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if mapView.frame != bounds {
+            mapView.frame = bounds
+        }
+        let currentSize = bounds.size
+        guard currentSize.width.isFinite,
+              currentSize.height.isFinite,
+              currentSize.width > 20,
+              currentSize.height > 20,
+              currentSize != lastReportedSize else {
+            return
+        }
+        lastReportedSize = currentSize
+        onBoundsSizeDidChange?(currentSize)
+    }
+}
+
 // MARK: - 共享高德地图外观、标注、渲染器与视口工具
 
 @MainActor
 enum AmapMapStyleHelper {
-    static func makeConfiguredMapView(interactive: Bool) -> MAMapView {
+    static func makeConfiguredMapView(
+        interactive: Bool,
+        initialFrame: CGRect = .zero
+    ) -> MAMapView {
         AmapMapInitializer.initializeIfNeeded()
 
-        let mapView = MAMapView(frame: .zero)
+        let mapView = MAMapView(frame: initialFrame)
         mapView.showsUserLocation = false
         mapView.isShowTraffic = false
         mapView.showsCompass = false
@@ -575,21 +616,29 @@ enum AmapMapStyleHelper {
         var minY = Double.infinity
         var maxX = -Double.infinity
         var maxY = -Double.infinity
+        var minLat = Double.infinity
+        var maxLat = -Double.infinity
 
         for coord in valid {
             let pt = MAMapPointForCoordinate(coord)
+            guard pt.x.isFinite, pt.y.isFinite else { continue }
             minX = min(minX, pt.x)
             minY = min(minY, pt.y)
             maxX = max(maxX, pt.x)
             maxY = max(maxY, pt.y)
+            minLat = min(minLat, coord.latitude)
+            maxLat = max(maxLat, coord.latitude)
         }
 
         guard minX.isFinite, minY.isFinite, maxX.isFinite, maxY.isFinite else {
             return nil
         }
 
-        let centerLat = valid.first?.latitude ?? 31.5
-        let minExtentPoints = 320.0 * MAMapPointsPerMeterAtLatitude(centerLat)
+        let rawMidLat = (minLat.isFinite && maxLat.isFinite) ? (minLat + maxLat) * 0.5 : (valid.first?.latitude ?? 31.5)
+        let clampedMidLat = min(max(rawMidLat, -85.0), 85.0)
+        let pointsPerMeter = MAMapPointsPerMeterAtLatitude(clampedMidLat)
+        let safePointsPerMeter = (pointsPerMeter.isFinite && pointsPerMeter > 0) ? pointsPerMeter : 10.0
+        let minExtentPoints = 320.0 * safePointsPerMeter
         var width = maxX - minX
         var height = maxY - minY
         var originX = minX

@@ -340,6 +340,121 @@ struct UIAndMemoryPerformanceTests {
         #expect(normalPadding.bottom > normalPadding.top)
     }
 
+    @Test("RideRouteSnapshotStore 本地轨迹缺失时自动触发云端补拉并渲染缓存，消除缩略图永久灰屏")
+    func snapshotStoreBackfillsMissingLocalTrackRemotelyAndCachesResult() async throws {
+        let notificationCenter = NotificationCenter()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "VeloProSnapshotBackfill-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let renderCalls = Mutex<Int>(0)
+        let store = RideRouteSnapshotStore(
+            notificationCenter: notificationCenter,
+            snapshotsDirectory: tempDir,
+            maxMemoryEntries: 8,
+            routeRenderer: { _, _, _, _ in
+                renderCalls.withLock { $0 += 1 }
+                return Self.makeTinyTestImage()
+            }
+        )
+
+        let rideID = UUID()
+        let updatedAt = Date(timeIntervalSince1970: 1_764_500_000)
+        let remoteFetchCalls = Mutex<Int>(0)
+        let samplePoints = [
+            TrackPoint(timestamp: updatedAt, latitude: 31.5400, longitude: 120.2650, altitude: 12, horizontalAccuracy: 5, speed: 7.0, distanceFromStart: 0),
+            TrackPoint(timestamp: updatedAt.addingTimeInterval(5), latitude: 31.5415, longitude: 120.2670, altitude: 13, horizontalAccuracy: 5, speed: 8.0, distanceFromStart: 250),
+        ]
+
+        // 本地 FailingTrackFileStoreStub 模拟重装/同步后本地轨缺失：必须通过 remoteTrackFetcher 补拉并渲染成功
+        let image = await store.snapshot(
+            for: rideID,
+            updatedAt: updatedAt,
+            trackRelativePath: "VeloPro/Tracks/\(rideID.uuidString).json",
+            trackStore: FailingTrackFileStoreStub(),
+            size: CGSize(width: 360, height: 196),
+            scale: 2.0,
+            isDarkMode: false,
+            remoteTrackFetcher: {
+                remoteFetchCalls.withLock { $0 += 1 }
+                return samplePoints
+            }
+        )
+
+        #expect(image != nil)
+        #expect(remoteFetchCalls.withLock { $0 } == 1)
+        #expect(renderCalls.withLock { $0 } == 1)
+        #expect(store.cachedSnapshotIfAvailable(for: rideID, updatedAt: updatedAt, isDarkMode: false) != nil)
+
+        // 纯元数据 updatedAt 递增重绑后，内存与磁盘快照直接无损延续
+        let renamedAt = updatedAt.addingTimeInterval(60)
+        await store.rebindSnapshotsUpdatedAt(for: rideID, from: updatedAt, to: renamedAt)
+        #expect(store.cachedSnapshotIfAvailable(for: rideID, updatedAt: renamedAt, isDarkMode: false) != nil)
+        let renamedDiskURL = try #require(
+            RideRouteSnapshotStore.cacheFileURL(for: rideID, updatedAt: renamedAt, isDarkMode: false, in: tempDir)
+        )
+        #expect(FileManager.default.fileExists(atPath: renamedDiskURL.path(percentEncoded: false)) == true)
+    }
+
+    @Test("RideRouteSnapshotStore 渲染瞬时失败或滚动取消绝不写负缓存，再次滑回立即正常恢复")
+    func snapshotStoreDoesNotNegativeCacheTransientFailureOrCancellation() async throws {
+        let notificationCenter = NotificationCenter()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "VeloProSnapshotRetry-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let attemptCounter = Mutex<Int>(0)
+        let store = RideRouteSnapshotStore(
+            notificationCenter: notificationCenter,
+            snapshotsDirectory: tempDir,
+            maxMemoryEntries: 8,
+            routeRenderer: { _, _, _, _ in
+                let attempt = attemptCounter.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                // 首次模拟网络波动失败返回 nil，第二次恢复正常
+                return attempt == 1 ? nil : Self.makeTinyTestImage()
+            }
+        )
+
+        let rideID = UUID()
+        let updatedAt = Date(timeIntervalSince1970: 1_764_510_000)
+        let samplePoints = [
+            TrackPoint(timestamp: updatedAt, latitude: 31.5400, longitude: 120.2650, altitude: 12, horizontalAccuracy: 5, speed: 7.0, distanceFromStart: 0),
+            TrackPoint(timestamp: updatedAt.addingTimeInterval(5), latitude: 31.5415, longitude: 120.2670, altitude: 13, horizontalAccuracy: 5, speed: 8.0, distanceFromStart: 250),
+        ]
+
+        let firstTry = await store.snapshot(
+            for: rideID,
+            updatedAt: updatedAt,
+            trackRelativePath: "missing.json",
+            trackStore: FailingTrackFileStoreStub(),
+            size: CGSize(width: 360, height: 196),
+            scale: 2.0,
+            isDarkMode: false,
+            remoteTrackFetcher: { samplePoints }
+        )
+        #expect(firstTry == nil)
+        #expect(store.cachedSnapshotIfAvailable(for: rideID, updatedAt: updatedAt, isDarkMode: false) == nil)
+
+        let secondTry = await store.snapshot(
+            for: rideID,
+            updatedAt: updatedAt,
+            trackRelativePath: "missing.json",
+            trackStore: FailingTrackFileStoreStub(),
+            size: CGSize(width: 360, height: 196),
+            scale: 2.0,
+            isDarkMode: false,
+            remoteTrackFetcher: { samplePoints }
+        )
+        #expect(secondTry != nil)
+        #expect(attemptCounter.withLock { $0 } == 2)
+        #expect(store.cachedSnapshotIfAvailable(for: rideID, updatedAt: updatedAt, isDarkMode: false) != nil)
+    }
+
     private static func makeTinyTestImage() -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0

@@ -156,6 +156,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     private let analysisCacheStore: RideAnalysisCacheStore
     private nonisolated(unsafe) let userDefaults: UserDefaults
     private let lastSyncState: Mutex<[String: Date?]>
+    private let inFlightTrackFetches: Mutex<[UUID: (token: UUID, task: Task<[TrackPoint], Error>)]>
 
     static func makeDefaultSession() -> URLSession {
         let configuration = URLSessionConfiguration.default
@@ -179,6 +180,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         self.analysisCacheStore = analysisCacheStore
         self.userDefaults = userDefaults
         self.lastSyncState = Mutex([:])
+        self.inFlightTrackFetches = Mutex([:])
     }
 
     private func normalizedUserID(_ raw: String? = nil) -> String {
@@ -529,6 +531,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         var downloadedCount = 0
         var metricUpdatedRideIDs: [UUID] = []
         var metadataOnlyRebinds: [(rideID: UUID, updatedAt: Date)] = []
+        var snapshotUpdatedAtRebinds: [(rideID: UUID, previousUpdatedAt: Date, updatedAt: Date)] = []
         var staleTrackInvalidations: [(rideID: UUID, previousPath: String, canonicalPath: String)] = []
 
         for remote in remoteRides {
@@ -537,6 +540,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             }
             if let existing = localByID[remote.id] {
                 if existing.syncStatus == .synced, remote.updatedAt > existing.updatedAt {
+                    let previousUpdatedAt = existing.updatedAt
                     let previousTrackPath = existing.trackFileRelativePath
                     let canonicalTrackPath = trackStore.relativePath(for: remote.id)
                     let remoteAvgHR = remote.averageHeartRate.flatMap { $0 > 0 ? $0 : nil }
@@ -546,7 +550,13 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                     let remoteZones = HeartRateZoneCodec.normalize(remote.heartRateZoneSeconds)
                     let localZones = HeartRateZoneCodec.normalize(existing.heartRateZoneSeconds)
 
-                    let didTrackOrMetricsChange = Self.hasMetricOrTrackDifference(
+                    // 仅当轨迹几何本身发生变化（起止时间/里程/移动时间/点数变更，如远端裁剪或合并）时才失效本地轨迹与缩略图；
+                    // 纯元数据改动（标题/地名）或纯衍生指标重算（功率/卡路里/心率区间）绝不无故删除完好的本地轨迹文件。
+                    let didTrackGeometryChange = Self.hasTrackGeometryDifference(
+                        local: existing,
+                        remote: remote
+                    )
+                    let didMetricsChange = didTrackGeometryChange || Self.hasDerivedMetricDifference(
                         local: existing,
                         localZones: localZones,
                         remote: remote,
@@ -578,7 +588,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                     existing.maxCadence = remoteMaxCad
                     existing.heartRateZoneSeconds = remoteZones
                     existing.trackPointCount = max(0, remote.trackPointCount)
-                    if didTrackOrMetricsChange {
+                    if didTrackGeometryChange {
                         existing.trackFileRelativePath = canonicalTrackPath
                     }
                     existing.healthKitWorkoutUUID = remote.healthKitWorkoutUUID ?? existing.healthKitWorkoutUUID
@@ -586,11 +596,19 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                     existing.syncedAt = remote.syncedAt
                     existing.serverId = remote.serverId
 
-                    if didTrackOrMetricsChange {
-                        metricUpdatedRideIDs.append(remote.id)
+                    if didTrackGeometryChange {
                         staleTrackInvalidations.append(
                             (rideID: remote.id, previousPath: previousTrackPath, canonicalPath: canonicalTrackPath)
                         )
+                    } else if RideRouteSnapshotStore.versionTimestamp(for: previousUpdatedAt)
+                        != RideRouteSnapshotStore.versionTimestamp(for: remote.updatedAt) {
+                        snapshotUpdatedAtRebinds.append(
+                            (rideID: remote.id, previousUpdatedAt: previousUpdatedAt, updatedAt: remote.updatedAt)
+                        )
+                    }
+
+                    if didMetricsChange {
+                        metricUpdatedRideIDs.append(remote.id)
                     } else {
                         metadataOnlyRebinds.append((rideID: remote.id, updatedAt: remote.updatedAt))
                     }
@@ -642,6 +660,14 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 try? await trackStore.deleteTrackFile(relativePath: item.canonicalPath)
             }
             await RideRouteSnapshotStore.shared.removeSnapshots(for: item.rideID)
+        }
+
+        for item in snapshotUpdatedAtRebinds {
+            await RideRouteSnapshotStore.shared.rebindSnapshotsUpdatedAt(
+                for: item.rideID,
+                from: item.previousUpdatedAt,
+                to: item.updatedAt
+            )
         }
 
         if forceFullSync {
@@ -713,7 +739,24 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         }
     }
 
-    private static func hasMetricOrTrackDifference(
+    /// 判定远端同步记录的轨迹几何本身是否发生实质变更（例如远端裁剪或合并）。
+    /// 仅当起止时间、里程、移动时间或轨迹点数发生变化时返回 `true`。
+    static func hasTrackGeometryDifference(
+        local: RideRecord,
+        remote: RemoteRideSummary
+    ) -> Bool {
+        guard abs(local.startDate.timeIntervalSince(remote.startDate)) <= 1.0,
+              abs(local.endDate.timeIntervalSince(remote.endDate)) <= 1.0,
+              abs(local.totalDistance - remote.totalDistance) <= 0.5,
+              abs(local.movingTime - remote.movingTime) <= 0.5,
+              local.trackPointCount == max(0, remote.trackPointCount) else {
+            return true
+        }
+        return false
+    }
+
+    /// 判定衍生运动指标（速度/爬升/心率/功率/卡路里/踏频/心率区间）是否发生变化，用于决定是否失效 AI 分析缓存。
+    private static func hasDerivedMetricDifference(
         local: RideRecord,
         localZones: [String: TimeInterval],
         remote: RemoteRideSummary,
@@ -733,11 +776,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             default: return false
             }
         }
-        guard abs(local.startDate.timeIntervalSince(remote.startDate)) <= 1.0,
-              abs(local.endDate.timeIntervalSince(remote.endDate)) <= 1.0,
-              approxEqual(local.totalDistance, remote.totalDistance, eps: 0.5),
-              approxEqual(local.movingTime, remote.movingTime, eps: 0.5),
-              approxEqual(local.elapsedTime, remote.elapsedTime, eps: 0.5),
+        guard approxEqual(local.elapsedTime, remote.elapsedTime, eps: 0.5),
               approxEqual(local.totalElevationGain, remote.totalElevationGain, eps: 0.5),
               approxEqual(local.totalElevationLoss, remote.totalElevationLoss, eps: 0.5),
               approxEqual(local.averageMovingSpeed, remote.averageMovingSpeed, eps: 0.05),
@@ -749,8 +788,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
               approxEqualOpt(local.normalizedPowerWatts, remote.normalizedPowerWatts, eps: 0.5),
               approxEqual(local.activeCalories, remote.activeCalories, eps: 0.5),
               local.averageCadence == remoteAvgCad,
-              local.maxCadence == remoteMaxCad,
-              local.trackPointCount == max(0, remote.trackPointCount) else {
+              local.maxCadence == remoteMaxCad else {
             return true
         }
         for zone in HeartRateZone.allCases {
@@ -765,28 +803,88 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
 
     // MARK: - 按需拉取轨迹并缓存
 
-    @MainActor
-    func fetchTracksIfNeeded(for ride: RideRecord, settings: RideSettings) async throws -> [TrackPoint] {
-        if let localPoints = try? await trackStore.loadTrackPoints(relativePath: ride.trackFileRelativePath) {
+    func fetchTracksIfNeeded(
+        rideID: UUID,
+        trackRelativePath: String,
+        expectedPointCount: Int,
+        settings: RideSettings
+    ) async throws -> [TrackPoint] {
+        let canonicalPath = trackStore.relativePath(for: rideID)
+
+        if !trackRelativePath.isEmpty,
+           let localPoints = try? await trackStore.loadTrackPoints(relativePath: trackRelativePath),
+           (!localPoints.isEmpty || expectedPointCount == 0) {
             return localPoints
         }
 
-        let request = try makeRequest(
-            path: "api/rides/\(ride.id.uuidString)/tracks",
-            method: "GET",
-            settings: settings
-        )
-        let (data, response) = try await performRequest(request)
-        guard (200..<300).contains(response.statusCode) else {
-            throw RideSyncError.httpError(statusCode: response.statusCode)
+        if canonicalPath != trackRelativePath,
+           let canonicalPoints = try? await trackStore.loadTrackPoints(relativePath: canonicalPath),
+           (!canonicalPoints.isEmpty || expectedPointCount == 0) {
+            return canonicalPoints
         }
 
-        let points = try makeDecoder().decode([TrackPoint].self, from: data)
-        let savedPath = try await trackStore.saveTrackPoints(points, for: ride.id)
+        guard settings.hasConfiguredServer else {
+            throw RideSyncError.invalidServerURL
+        }
+
+        // 按 rideID 合并并发拉取，防止列表缩略图与详情页同时请求同一条轨迹产生重复流量与写盘竞争
+        let fetchTask: Task<[TrackPoint], Error> = inFlightTrackFetches.withLock { tasks in
+            if let existing = tasks[rideID] {
+                return existing.task
+            }
+            let token = UUID()
+            let created = Task<[TrackPoint], Error> { [self] in
+                defer {
+                    self.inFlightTrackFetches.withLock { active in
+                        if active[rideID]?.token == token {
+                            active.removeValue(forKey: rideID)
+                        }
+                    }
+                }
+                let request = try self.makeRequest(
+                    path: "api/rides/\(rideID.uuidString)/tracks",
+                    method: "GET",
+                    settings: settings
+                )
+                let (data, response) = try await self.performRequest(request)
+                guard (200..<300).contains(response.statusCode) else {
+                    throw RideSyncError.httpError(statusCode: response.statusCode)
+                }
+
+                // 统一使用支持整秒与毫秒/微秒小数秒 ISO-8601 的 TrackDateCoding 解码器
+                let points = try TrackDateCoding.makeDecoder().decode([TrackPoint].self, from: data)
+                _ = try await self.trackStore.saveTrackPoints(points, for: rideID)
+                return points
+            }
+            tasks[rideID] = (token: token, task: created)
+            return created
+        }
+
+        return try await fetchTask.value
+    }
+
+    @MainActor
+    func fetchTracksIfNeeded(for ride: RideRecord, settings: RideSettings) async throws -> [TrackPoint] {
+        let points = try await fetchTracksIfNeeded(
+            rideID: ride.id,
+            trackRelativePath: ride.trackFileRelativePath,
+            expectedPointCount: ride.trackPointCount,
+            settings: settings
+        )
+        let canonicalPath = trackStore.relativePath(for: ride.id)
         if !ride.isDeleted, ride.modelContext != nil {
-            ride.trackFileRelativePath = savedPath
-            ride.trackPointCount = points.count
-            try? ride.modelContext?.save()
+            var didChange = false
+            if ride.trackFileRelativePath != canonicalPath {
+                ride.trackFileRelativePath = canonicalPath
+                didChange = true
+            }
+            if ride.trackPointCount != points.count {
+                ride.trackPointCount = points.count
+                didChange = true
+            }
+            if didChange {
+                try? ride.modelContext?.save()
+            }
         }
         return points
     }
@@ -1149,10 +1247,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     }
 
     private static func parseISO8601Date(_ string: String) -> Date? {
-        if let date = try? Date(string, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) {
-            return date
-        }
-        return try? Date(string, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: false))
+        TrackDateCoding.parseISO8601Date(string)
     }
 }
 
@@ -1240,6 +1335,7 @@ enum RideLocationPersistenceCoordinator {
             return false
         }
 
+        let previousUpdatedAt = ride.updatedAt
         ride.locationName = cleaned
         ride.updatedAt = now
         let shouldSyncRemotely = ride.syncStatus != .localOnly
@@ -1254,6 +1350,11 @@ enum RideLocationPersistenceCoordinator {
         try? modelContext.save()
 
         let rideID = ride.id
+        await RideRouteSnapshotStore.shared.rebindSnapshotsUpdatedAt(
+            for: rideID,
+            from: previousUpdatedAt,
+            to: now
+        )
         if let analysisService {
             await analysisService.rebindCachedReportUpdatedAt(for: rideID, to: now)
         }

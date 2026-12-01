@@ -793,6 +793,13 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
     @MainActor
     func fetchTracksIfNeeded(for ride: RideRecord, settings: RideSettings) async throws -> [TrackPoint]
 
+    func fetchTracksIfNeeded(
+        rideID: UUID,
+        trackRelativePath: String,
+        expectedPointCount: Int,
+        settings: RideSettings
+    ) async throws -> [TrackPoint]
+
     func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool
     func updateRemoteLocationName(
         rideID: UUID,
@@ -848,6 +855,15 @@ extension RideSyncServiceProtocol {
         settings: RideSettings
     ) async -> Bool {
         true
+    }
+
+    nonisolated func fetchTracksIfNeeded(
+        rideID: UUID,
+        trackRelativePath: String,
+        expectedPointCount: Int,
+        settings: RideSettings
+    ) async throws -> [TrackPoint] {
+        []
     }
 
     nonisolated func syncUserProfile(settings: RideSettings) async -> Bool {

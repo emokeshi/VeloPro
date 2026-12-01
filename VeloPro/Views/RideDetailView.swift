@@ -430,6 +430,50 @@ private final class RideDetailScrubState {
     }
 }
 
+/// 标题编辑防拖拽误触纯逻辑守卫（`nonisolated Sendable`，支持单元测试）：
+/// 拖拽活跃期及松手后短冷却窗口内（250ms）拒绝响应标题编辑按钮的残余抬手点击。
+nonisolated struct RideDetailTitleEditGuard: Equatable, Sendable {
+    static let postDragCooldownSeconds: TimeInterval = 0.25
+
+    private(set) var isSheetDragging: Bool = false
+    private(set) var lastDragEndedAt: Date?
+
+    mutating func dragBegan() {
+        isSheetDragging = true
+    }
+
+    mutating func dragEnded(at now: Date = Date()) {
+        isSheetDragging = false
+        lastDragEndedAt = now
+    }
+
+    func canBeginTitleEdit(at now: Date = Date()) -> Bool {
+        guard !isSheetDragging else { return false }
+        if let lastDragEndedAt, now.timeIntervalSince(lastDragEndedAt) < Self.postDragCooldownSeconds {
+            return false
+        }
+        return true
+    }
+}
+
+/// 非观察型交互守卫盒：供 120Hz 抽屉手势写入拖拽起止时间戳，零 SwiftUI 视图刷新开销。
+@MainActor
+private final class RideDetailInteractionGuardBox {
+    private var titleEditGuard = RideDetailTitleEditGuard()
+
+    func markDragBegan() {
+        titleEditGuard.dragBegan()
+    }
+
+    func markDragEnded(at now: Date = Date()) {
+        titleEditGuard.dragEnded(at: now)
+    }
+
+    func canBeginTitleEdit(at now: Date = Date()) -> Bool {
+        titleEditGuard.canBeginTitleEdit(at: now)
+    }
+}
+
 /// 非观察型 `ScrollView` 实时偏移盒：供 `onScrollGeometryChange` 120Hz 写入，零 SwiftUI 视图刷新开销。
 @MainActor
 private final class RideDetailScrollMetricsBox {
@@ -473,6 +517,7 @@ struct RideDetailView: View {
     @State private var committedSheetDetent: RideDetailSheetDetent = .medium
     @State private var safeInsets = EdgeInsets()
     @State private var titleEditResetTrigger = 0
+    @State private var interactionGuard = RideDetailInteractionGuardBox()
 
     // GPX 导出与裁剪弹窗
     @State private var isExportingGPX = false
@@ -593,6 +638,7 @@ struct RideDetailView: View {
                             is3DEnabled: $is3DEnabled,
                             playbackModel: playbackModel,
                             scrubState: scrubState,
+                            interactionGuard: interactionGuard,
                             isExportingGPX: isExportingGPX,
                             canCropRoute: !isLoadingTrack && analytics.trackPoints.count >= 4,
                             canExportGPX: !isLoadingTrack && !analytics.trackPoints.isEmpty,
@@ -647,6 +693,7 @@ struct RideDetailView: View {
                                 syncService: syncService,
                                 analysisService: analysisService,
                                 titleEditResetTrigger: titleEditResetTrigger,
+                                interactionGuard: interactionGuard,
                                 onRefreshPostWorkoutRecovery: {
                                     await refreshPostWorkoutHeartRateRecoveryIfMissing()
                                 },
@@ -716,6 +763,8 @@ struct RideDetailView: View {
         playbackModel.stop()
 
         let relativePath = ride.trackFileRelativePath
+        let canonicalPath = trackStore.relativePath(for: ride.id)
+        let expectedTrackCount = ride.trackPointCount
         let store = trackStore
         let settings = settingsStore.settings
         let persistedZoneSeconds = ride.heartRateZoneSeconds
@@ -729,11 +778,22 @@ struct RideDetailView: View {
         let persistedAverageCadence = ride.averageCadence
         let persistedMaxCadence = ride.maxCadence
 
-        var loadedPoints = await Task.detached(priority: .userInitiated) {
-            try? await store.loadTrackPoints(relativePath: relativePath)
+        var loadedPoints = await Task.detached(priority: .userInitiated) { () -> [TrackPoint]? in
+            if !relativePath.isEmpty,
+               let points = try? await store.loadTrackPoints(relativePath: relativePath),
+               (!points.isEmpty || expectedTrackCount == 0) {
+                return points
+            }
+            if canonicalPath != relativePath,
+               let points = try? await store.loadTrackPoints(relativePath: canonicalPath),
+               (!points.isEmpty || expectedTrackCount == 0) {
+                return points
+            }
+            return nil
         }.value
 
-        if loadedPoints == nil, settings.hasConfiguredServer {
+        let needsRemoteFetch = loadedPoints == nil || (loadedPoints?.isEmpty == true && expectedTrackCount > 0)
+        if needsRemoteFetch, settings.hasConfiguredServer {
             do {
                 loadedPoints = try await syncService.fetchTracksIfNeeded(
                     for: ride,
@@ -936,6 +996,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
     @Binding var is3DEnabled: Bool
     let playbackModel: RideRoutePlaybackModel
     let scrubState: RideDetailScrubState
+    let interactionGuard: RideDetailInteractionGuardBox
 
     let isExportingGPX: Bool
     let canCropRoute: Bool
@@ -1417,10 +1478,12 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                     isChartScrubbing: scrubState.isScrubbing
                 )
                 if didBeginDragging {
+                    interactionGuard.markDragBegan()
                     dismissKeyboardAndTitleEdit()
                 }
             }
             .onEnded { value in
+                let wasDragging = sheetMachine.isDragging
                 var nextMachine = sheetMachine
                 guard let outcome = nextMachine.dragEnded(
                     source: source,
@@ -1429,10 +1492,14 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                     totalHeight: totalHeight,
                     safeBottom: safeBottom
                 ) else {
+                    if wasDragging {
+                        interactionGuard.markDragEnded()
+                    }
                     sheetMachine = nextMachine
                     return
                 }
 
+                interactionGuard.markDragEnded()
                 if outcome.didChangeDetent {
                     HapticFeedback.light()
                 }
@@ -1444,13 +1511,18 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
     }
 
     private func handleExternalGestureCancellation(source: RideDetailSheetDragSource) {
+        let wasDragging = sheetMachine.isDragging
         var nextMachine = sheetMachine
         guard let outcome = nextMachine.cancelGestureExternally(source: source) else {
+            if wasDragging {
+                interactionGuard.markDragEnded()
+            }
             if nextMachine != sheetMachine {
                 sheetMachine = nextMachine
             }
             return
         }
+        interactionGuard.markDragEnded()
         withAnimation(RideDetailSheetStageMetrics.sheetSpringAnimation) {
             sheetMachine = nextMachine
         }
@@ -1623,6 +1695,7 @@ private struct RideDetailSheetContentView: View {
     let syncService: any RideSyncServiceProtocol
     let analysisService: any RideAnalysisServiceProtocol
     let titleEditResetTrigger: Int
+    let interactionGuard: RideDetailInteractionGuardBox
     let onRefreshPostWorkoutRecovery: @MainActor () async -> PostWorkoutHeartRateRecovery?
     let onSelectPoint: @MainActor (TrackPoint?) -> Void
 
@@ -1685,7 +1758,8 @@ private struct RideDetailSheetContentView: View {
             RideDetailTitleRowView(
                 ride: ride,
                 syncService: syncService,
-                resetTrigger: titleEditResetTrigger
+                resetTrigger: titleEditResetTrigger,
+                interactionGuard: interactionGuard
             )
             .padding(.horizontal, 4)
             .padding(.top, 10)
@@ -1828,6 +1902,7 @@ private struct RideDetailTitleRowView: View {
     let ride: RideRecord
     let syncService: any RideSyncServiceProtocol
     let resetTrigger: Int
+    let interactionGuard: RideDetailInteractionGuardBox
 
     @State private var isEditingTitle = false
     @State private var draftTitle = ""
@@ -1871,19 +1946,29 @@ private struct RideDetailTitleRowView: View {
                     .buttonStyle(.plain)
                 }
             } else {
-                Button {
-                    beginTitleEdit()
-                } label: {
+                // 标题正文纯展示不绑点击，避免抽屉高频上下拖拽误触；右侧保留克制独立的单色编辑图标按钮
+                HStack(alignment: .center, spacing: 8) {
                     Text(ride.title)
                         .font(.system(size: 26, weight: .bold))
                         .foregroundStyle(VeloPalette.primaryText)
                         .multilineTextAlignment(.leading)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
+
+                    Button {
+                        guard interactionGuard.canBeginTitleEdit() else { return }
+                        HapticFeedback.light()
+                        beginTitleEdit()
+                    } label: {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(VeloPalette.secondaryText.opacity(0.72))
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("编辑活动名称")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("编辑骑行标题：\(ride.title)")
             }
         }
         .onChange(of: resetTrigger) { _, _ in
@@ -1907,6 +1992,7 @@ private struct RideDetailTitleRowView: View {
     private func commitTitleEdit() {
         let trimmed = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty, trimmed != ride.title {
+            let previousUpdatedAt = ride.updatedAt
             let updateDate = Date()
             ride.title = trimmed
             ride.updatedAt = updateDate
@@ -1919,6 +2005,11 @@ private struct RideDetailTitleRowView: View {
             let rideID = ride.id
             let service = syncService
             Task { @MainActor in
+                await RideRouteSnapshotStore.shared.rebindSnapshotsUpdatedAt(
+                    for: rideID,
+                    from: previousUpdatedAt,
+                    to: updateDate
+                )
                 await RideAnalysisService.shared.rebindCachedReportUpdatedAt(for: rideID, to: updateDate)
                 guard settings.hasConfiguredServer else { return }
                 let synced = await service.updateRemoteTitle(

@@ -16,6 +16,23 @@ import SwiftUI
 import Synchronization
 import UIKit
 
+/// 包装 `MKMapSnapshotter` 以支持 Swift 6.4 严格并发下的跨任务取消（Apple 文档明确允许跨线程调用 `cancel()`）。
+private nonisolated final class SendableMapSnapshotterBox: @unchecked Sendable {
+    let snapshotter: MKMapSnapshotter
+
+    init(options: MKMapSnapshotter.Options) {
+        self.snapshotter = MKMapSnapshotter(options: options)
+    }
+
+    func start() async throws -> MKMapSnapshotter.Snapshot {
+        try await snapshotter.start()
+    }
+
+    func cancel() {
+        snapshotter.cancel()
+    }
+}
+
 /// 自动反注册 `NotificationCenter` 观察者的线程安全令牌（Swift 6.4 严格并发安全）。
 private nonisolated final class SnapshotNotificationObserverToken: @unchecked Sendable {
     private let center: NotificationCenter
@@ -92,25 +109,101 @@ private nonisolated final class SnapshotMemoryCache: Sendable {
     }
 }
 
+/// 支持协作式取消的有界并发门控（限制同时触发的云端补轨与 `MKMapSnapshotter` 数量，避免 XPC 节流或内存峰值）。
+private actor AsyncConcurrencyGate {
+    private let maxConcurrent: Int
+    private var runningCount: Int = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(maxConcurrent: Int) {
+        self.maxConcurrent = max(1, maxConcurrent)
+    }
+
+    func acquire() async -> Bool {
+        if Task.isCancelled {
+            return false
+        }
+        if runningCount < maxConcurrent {
+            runningCount += 1
+            return true
+        }
+
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if runningCount < maxConcurrent {
+                    runningCount += 1
+                    continuation.resume(returning: true)
+                    return
+                }
+                waiters.append((id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(id: waiterID)
+            }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let removed = waiters.remove(at: index)
+        removed.continuation.resume(returning: false)
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        runningCount = max(0, runningCount - 1)
+    }
+}
+
 /// 轨迹彩色快照内存与磁盘缓存管理器（Swift 6 严格并发安全）。
 /// - 监听 `UIApplication.didReceiveMemoryWarningNotification`，收到内存警告时立即清空内存位图 LRU 缓存，
 ///   同时完整保留 `crisp_v7` 磁盘缓存，防止长途骑行或浏览历史列表时被系统因内存峰值杀后台。
+/// - 内置云端补轨与 `MKMapSnapshotter` 双有界并发门控、按等待者计数的取消清理与瞬时失败重试，杜绝列表缩略图永久灰屏。
 actor RideRouteSnapshotStore {
+    typealias RouteSnapshotRenderer = @Sendable (ColoredRouteGradient, CGSize, CGFloat, Bool) async -> UIImage?
+
     static let shared = RideRouteSnapshotStore()
+
+    private struct InFlightEntry {
+        let token: UUID
+        let task: Task<UIImage?, Never>
+        var waiters: Int
+    }
 
     private let memoryCache: SnapshotMemoryCache
     private let snapshotsDirectoryOverride: URL?
     private let memoryWarningObserver: SnapshotNotificationObserverToken
-    private var inFlightTasks: [String: Task<UIImage?, Never>] = [:]
+    private let trackFetchGate: AsyncConcurrencyGate
+    private let snapshotRenderGate: AsyncConcurrencyGate
+    private let routeRenderer: RouteSnapshotRenderer
+    private var inFlightTasks: [String: InFlightEntry] = [:]
 
     init(
         notificationCenter: NotificationCenter = .default,
         snapshotsDirectory: URL? = nil,
-        maxMemoryEntries: Int = 48
+        maxMemoryEntries: Int = 48,
+        maxConcurrentTrackFetches: Int = 2,
+        maxConcurrentSnapshotRenders: Int = 2,
+        routeRenderer: @escaping RouteSnapshotRenderer = RideRouteSnapshotStore.renderColoredRouteSnapshot
     ) {
         let cache = SnapshotMemoryCache(maxEntries: maxMemoryEntries)
         self.memoryCache = cache
         self.snapshotsDirectoryOverride = snapshotsDirectory
+        self.trackFetchGate = AsyncConcurrencyGate(maxConcurrent: maxConcurrentTrackFetches)
+        self.snapshotRenderGate = AsyncConcurrencyGate(maxConcurrent: maxConcurrentSnapshotRenders)
+        self.routeRenderer = routeRenderer
 
         let observerToken = notificationCenter.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
@@ -233,7 +326,8 @@ actor RideRouteSnapshotStore {
         memoryCache.insert(image, forKey: key)
     }
 
-    /// 优先从内存/磁盘读取快照；未命中时在后台并发渲染并预先完成离屏位图解压，写入缓存并清理同活动旧时间戳文件。
+    /// 优先从内存/磁盘读取快照；若本地轨迹缺失且提供 `remoteTrackFetcher`，以受控并发自动向云端补拉并落盘后再渲染。
+    /// 任何取消或瞬时渲染失败均绝不写入负缓存，确保再次滑回或刷新后可立即恢复。
     func snapshot(
         for rideID: UUID,
         updatedAt: Date,
@@ -241,7 +335,8 @@ actor RideRouteSnapshotStore {
         trackStore: any TrackFileStoreProtocol,
         size: CGSize,
         scale: CGFloat,
-        isDarkMode: Bool
+        isDarkMode: Bool,
+        remoteTrackFetcher: (@Sendable () async -> [TrackPoint]?)? = nil
     ) async -> UIImage? {
         let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
 
@@ -250,60 +345,123 @@ actor RideRouteSnapshotStore {
             return cached
         }
 
-        if let existingTask = inFlightTasks[key] {
-            return await existingTask.value
+        let token: UUID
+        let task: Task<UIImage?, Never>
+        if var existing = inFlightTasks[key] {
+            existing.waiters += 1
+            inFlightTasks[key] = existing
+            token = existing.token
+            task = existing.task
+        } else {
+            let createdToken = UUID()
+            let directoryURL = effectiveSnapshotsDirectoryURL
+            let fetchGate = trackFetchGate
+            let renderGate = snapshotRenderGate
+            let renderer = routeRenderer
+
+            let createdTask = Task.detached(priority: .userInitiated) { () -> UIImage? in
+                guard !Task.isCancelled else { return nil }
+
+                // 1. 尝试读取当前时间戳磁盘缓存并在后台完成 PNG 位图预解压，杜绝主线程提交卡顿
+                if let diskImage = Self.loadFromDisk(
+                    rideID: rideID,
+                    updatedAt: updatedAt,
+                    isDarkMode: isDarkMode,
+                    scale: scale,
+                    in: directoryURL
+                ) {
+                    guard !Task.isCancelled else { return nil }
+                    return diskImage.preparingForDisplay() ?? diskImage
+                }
+
+                // 2. 读取本地轨迹切片（兼容旧路径与规范路径），缺失时按需以受控并发向云端补拉
+                var points: [TrackPoint]?
+                if !trackRelativePath.isEmpty,
+                   let loaded = try? await trackStore.loadTrackPoints(relativePath: trackRelativePath),
+                   loaded.count >= 2 {
+                    points = loaded
+                }
+                if points == nil {
+                    let canonicalPath = trackStore.relativePath(for: rideID)
+                    if canonicalPath != trackRelativePath,
+                       let loaded = try? await trackStore.loadTrackPoints(relativePath: canonicalPath),
+                       loaded.count >= 2 {
+                        points = loaded
+                    }
+                }
+                if points == nil, let remoteTrackFetcher {
+                    guard !Task.isCancelled else { return nil }
+                    let acquiredFetch = await fetchGate.acquire()
+                    guard acquiredFetch else { return nil }
+                    let fetched = await remoteTrackFetcher()
+                    await fetchGate.release()
+                    if let fetched, fetched.count >= 2 {
+                        points = fetched
+                    }
+                }
+
+                guard !Task.isCancelled, let validPoints = points, validPoints.count >= 2 else {
+                    return nil
+                }
+
+                let gradient = RouteColorizer.buildGradient(
+                    from: validPoints,
+                    mode: .speed,
+                    maxRoutePoints: 420
+                )
+                guard !Task.isCancelled, gradient.samples.count >= 2 else {
+                    return nil
+                }
+
+                // 3. 受控并发后台渲染底图并绘制白描边彩色渐变轨迹，避免并发冲击 MKMapSnapshotter
+                let acquiredRender = await renderGate.acquire()
+                guard acquiredRender else { return nil }
+                let rendered = await renderer(gradient, size, scale, isDarkMode)
+                await renderGate.release()
+
+                guard !Task.isCancelled, let rendered else {
+                    return nil
+                }
+
+                Self.saveToDisk(
+                    rendered,
+                    rideID: rideID,
+                    updatedAt: updatedAt,
+                    isDarkMode: isDarkMode,
+                    in: directoryURL
+                )
+                return rendered.preparingForDisplay() ?? rendered
+            }
+
+            inFlightTasks[key] = InFlightEntry(token: createdToken, task: createdTask, waiters: 1)
+            token = createdToken
+            task = createdTask
         }
 
-        let directoryURL = effectiveSnapshotsDirectoryURL
-        let task = Task.detached(priority: .userInitiated) { () -> UIImage? in
-            // 1. 尝试读取当前时间戳磁盘缓存并在后台完成 PNG 位图预解压，杜绝主线程提交卡顿
-            if let diskImage = Self.loadFromDisk(
-                rideID: rideID,
-                updatedAt: updatedAt,
-                isDarkMode: isDarkMode,
-                scale: scale,
-                in: directoryURL
-            ) {
-                return diskImage.preparingForDisplay() ?? diskImage
+        let releasedFlag = Mutex<Bool>(false)
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            let shouldRelease = releasedFlag.withLock { released in
+                if released { return false }
+                released = true
+                return true
             }
-
-            // 2. 读取本地轨迹切片
-            guard let points = try? await trackStore.loadTrackPoints(relativePath: trackRelativePath) else {
-                return nil
+            if shouldRelease {
+                Task {
+                    await self.finishWaiter(forKey: key, token: token, cancelled: true)
+                }
             }
-            guard !Task.isCancelled else { return nil }
-            let gradient = RouteColorizer.buildGradient(
-                from: points,
-                mode: .speed,
-                maxRoutePoints: 420
-            )
-            guard gradient.samples.count >= 2 else {
-                return nil
-            }
-
-            // 3. 后台生成底图并绘制白描边彩色渐变轨迹
-            guard let rendered = await Self.renderColoredRouteSnapshot(
-                gradient: gradient,
-                size: size,
-                scale: scale,
-                isDarkMode: isDarkMode
-            ) else {
-                return nil
-            }
-
-            Self.saveToDisk(
-                rendered,
-                rideID: rideID,
-                updatedAt: updatedAt,
-                isDarkMode: isDarkMode,
-                in: directoryURL
-            )
-            return rendered.preparingForDisplay() ?? rendered
         }
 
-        inFlightTasks[key] = task
-        let result = await task.value
-        inFlightTasks[key] = nil
+        let shouldRelease = releasedFlag.withLock { released in
+            if released { return false }
+            released = true
+            return true
+        }
+        if shouldRelease {
+            finishWaiter(forKey: key, token: token, cancelled: Task.isCancelled)
+        }
 
         if let result {
             let activePrefix = "\(rideID.uuidString)_u\(Self.versionTimestamp(for: updatedAt))_"
@@ -313,13 +471,56 @@ actor RideRouteSnapshotStore {
         return result
     }
 
+    private func finishWaiter(forKey key: String, token: UUID, cancelled: Bool) {
+        guard var entry = inFlightTasks[key], entry.token == token else {
+            return
+        }
+        entry.waiters = max(0, entry.waiters - 1)
+        if entry.waiters == 0 {
+            inFlightTasks.removeValue(forKey: key)
+            if cancelled {
+                entry.task.cancel()
+            }
+        } else {
+            inFlightTasks[key] = entry
+        }
+    }
+
+    /// 当仅发生标题/地名或非几何指标更新（轨迹未变）导致 `updatedAt` 递增时，原地重绑已有内存与磁盘快照缓存，避免无谓重绘与灰屏闪烁。
+    func rebindSnapshotsUpdatedAt(
+        for rideID: UUID,
+        from previousUpdatedAt: Date,
+        to updatedAt: Date
+    ) {
+        let oldStamp = Self.versionTimestamp(for: previousUpdatedAt)
+        let newStamp = Self.versionTimestamp(for: updatedAt)
+        guard oldStamp != newStamp else { return }
+
+        let directoryURL = effectiveSnapshotsDirectoryURL
+        for isDarkMode in [false, true] {
+            let oldKey = Self.cacheKey(for: rideID, updatedAt: previousUpdatedAt, isDarkMode: isDarkMode)
+            let newKey = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
+            if let cachedImage = memoryCache.image(forKey: oldKey) {
+                memoryCache.insert(cachedImage, forKey: newKey)
+                memoryCache.removeEntries { $0 == oldKey }
+            }
+
+            if let oldURL = Self.cacheFileURL(for: rideID, updatedAt: previousUpdatedAt, isDarkMode: isDarkMode, in: directoryURL),
+               let newURL = Self.cacheFileURL(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode, in: directoryURL),
+               FileManager.default.fileExists(atPath: oldURL.path(percentEncoded: false)),
+               !FileManager.default.fileExists(atPath: newURL.path(percentEncoded: false)) {
+                try? FileManager.default.moveItem(at: oldURL, to: newURL)
+            }
+        }
+    }
+
     /// 删除指定骑行活动的全部内存与磁盘快照缓存（覆盖任意历史时间戳与旧版本命名）。
     func removeSnapshots(for rideID: UUID) {
         let ridePrefix = "\(rideID.uuidString)_"
 
         let matchingTaskKeys = inFlightTasks.keys.filter { $0.hasPrefix(ridePrefix) }
         for taskKey in matchingTaskKeys {
-            inFlightTasks[taskKey]?.cancel()
+            inFlightTasks[taskKey]?.task.cancel()
             inFlightTasks[taskKey] = nil
         }
 
@@ -461,11 +662,31 @@ actor RideRouteSnapshotStore {
         mapConfig.showsTraffic = false
         options.preferredConfiguration = mapConfig
 
-        let snapshotter = MKMapSnapshotter(options: options)
-        guard let mapSnapshot = try? await snapshotter.start() else {
+        var resolvedMapSnapshot: MKMapSnapshotter.Snapshot?
+        for attempt in 0..<2 {
+            guard !Task.isCancelled else { return nil }
+            let snapshotterBox = SendableMapSnapshotterBox(options: options)
+            if let mapSnapshot = try? await withTaskCancellationHandler(
+                operation: {
+                    try await snapshotterBox.start()
+                },
+                onCancel: {
+                    snapshotterBox.cancel()
+                }
+            ) {
+                resolvedMapSnapshot = mapSnapshot
+                break
+            }
+            if Task.isCancelled {
+                return nil
+            }
+            if attempt == 0 {
+                try? await Task.sleep(for: .milliseconds(350))
+            }
+        }
+        guard !Task.isCancelled, let mapSnapshot = resolvedMapSnapshot else {
             return nil
         }
-        guard !Task.isCancelled else { return nil }
 
         let displayCoords = gradient.samples.map { ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate) }
         let smoothedCoords = RouteSmoothing.smooth(displayCoords)
@@ -658,6 +879,10 @@ struct RideMiniRoutePreview: View {
     let trackRelativePath: String
     let trackPointCount: Int
     let trackStore: any TrackFileStoreProtocol
+    var syncStatus: RideSyncStatus = .localOnly
+    var syncService: (any RideSyncServiceProtocol)? = nil
+    var settings: RideSettings? = nil
+    var retryToken: Int = 0
     var horizontalPadding: CGFloat = 20
     var cornerRadius: CGFloat = 14
     var height: CGFloat = 196
@@ -668,6 +893,7 @@ struct RideMiniRoutePreview: View {
     @State private var snapshotImage: UIImage?
     @State private var loadedSnapshotKey: String?
     @State private var loadState: LoadState = .idle
+    @State private var localRetryCount: Int = 0
 
     private enum LoadState {
         case idle
@@ -679,8 +905,12 @@ struct RideMiniRoutePreview: View {
         RideRouteSnapshotStore.versionTimestamp(for: updatedAt)
     }
 
+    private var canFetchRemotely: Bool {
+        syncStatus != .localOnly && syncService != nil && (settings?.hasConfiguredServer ?? false)
+    }
+
     private var taskKey: String {
-        "\(rideID.uuidString)-\(updatedAtStamp)-\(trackPointCount)-\(colorScheme == .dark ? "dark" : "light")"
+        "\(rideID.uuidString)-\(updatedAtStamp)-\(trackPointCount)-\(colorScheme == .dark ? "dark" : "light")-\(canFetchRemotely ? "c" : "l")-\(retryToken)-\(localRetryCount)"
     }
 
     private var borderColor: Color {
@@ -727,6 +957,12 @@ struct RideMiniRoutePreview: View {
             }
             .contentShape(shape)
             .padding(.horizontal, horizontalPadding)
+            .onAppear {
+                if resolvedImage == nil, loadState == .unavailable {
+                    loadState = .idle
+                    localRetryCount += 1
+                }
+            }
             .task(id: currentKey) {
                 await loadSnapshot(expectedKey: currentKey)
             }
@@ -757,6 +993,25 @@ struct RideMiniRoutePreview: View {
 
         let scale = max(1.0, displayScale)
         let targetSize = CGSize(width: 360, height: 196)
+        let remoteFetcher: (@Sendable () async -> [TrackPoint]?)? = {
+            guard syncStatus != .localOnly,
+                  let service = syncService,
+                  let activeSettings = settings,
+                  activeSettings.hasConfiguredServer else {
+                return nil
+            }
+            let targetRideID = rideID
+            let targetPath = trackRelativePath
+            let targetCount = trackPointCount
+            return {
+                try? await service.fetchTracksIfNeeded(
+                    rideID: targetRideID,
+                    trackRelativePath: targetPath,
+                    expectedPointCount: targetCount,
+                    settings: activeSettings
+                )
+            }
+        }()
 
         let image = await RideRouteSnapshotStore.shared.snapshot(
             for: rideID,
@@ -765,7 +1020,8 @@ struct RideMiniRoutePreview: View {
             trackStore: trackStore,
             size: targetSize,
             scale: scale,
-            isDarkMode: isDark
+            isDarkMode: isDark,
+            remoteTrackFetcher: remoteFetcher
         )
 
         guard !Task.isCancelled, taskKey == expectedKey else { return }

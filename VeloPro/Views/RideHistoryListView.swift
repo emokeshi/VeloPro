@@ -126,6 +126,7 @@ struct RideHistoryListView: View {
     @State private var syncBannerMessage: String?
     @State private var isSettingsSheetPresented = false
     @State private var derivedCache = RideHistoryDerivedCache()
+    @State private var snapshotRetryToken = 0
 
     init(
         navigationPath: Binding<[UUID]> = .constant([]),
@@ -194,6 +195,11 @@ struct RideHistoryListView: View {
         .sheet(isPresented: $isSettingsSheetPresented) {
             SettingsView(syncService: syncService)
                 .presentationBackground(VeloPalette.canvas)
+        }
+        .onChange(of: navigationPath.isEmpty) { wasEmpty, isEmpty in
+            if !wasEmpty && isEmpty {
+                snapshotRetryToken += 1
+            }
         }
         .task(id: prefetchTriggerKey) {
             let recentRides = Array(rides.prefix(12))
@@ -332,7 +338,7 @@ struct RideHistoryListView: View {
             feedMetricsRow(for: ride)
                 .padding(.top, 14)
 
-            // 卡片内齐平圆角路线缩略图（无有效轨迹时自动不占位，随 updatedAt 自动刷新）
+            // 卡片内齐平圆角路线缩略图（无有效轨迹时自动不占位，缺失本地轨迹时受控并发自动云端补拉，随 updatedAt 自动刷新）
             if ride.trackPointCount >= 2 {
                 RideMiniRoutePreview(
                     rideID: ride.id,
@@ -340,6 +346,10 @@ struct RideHistoryListView: View {
                     trackRelativePath: ride.trackFileRelativePath,
                     trackPointCount: ride.trackPointCount,
                     trackStore: trackStore,
+                    syncStatus: ride.syncStatus,
+                    syncService: syncService,
+                    settings: settingsStore.settings,
+                    retryToken: snapshotRetryToken,
                     horizontalPadding: 0,
                     cornerRadius: 14,
                     height: 184
@@ -597,6 +607,7 @@ struct RideHistoryListView: View {
             if summary.failedCount > 0 {
                 syncBannerMessage = "部分活动同步失败"
             }
+            snapshotRetryToken += 1
             let recentRides = Array(rides.prefix(12))
             let service = analysisService
             let finalSettings = settingsStore.settings
