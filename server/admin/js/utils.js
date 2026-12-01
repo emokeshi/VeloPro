@@ -102,77 +102,83 @@ export function formatWeightKg(val) {
   return num.toFixed(1);
 }
 
+const UTC8_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+function parseUtcIsoDate(isoStr) {
+  if (!isoStr) return null;
+  let normalized = String(isoStr).trim();
+  if (!normalized) return null;
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(normalized)) {
+    normalized = normalized.replace(" ", "T") + "Z";
+  }
+  const dt = new Date(normalized);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
+function getUtc8Parts(dt) {
+  const shifted = new Date(dt.getTime() + UTC8_OFFSET_MS);
+  return {
+    y: shifted.getUTCFullYear(),
+    m: String(shifted.getUTCMonth() + 1).padStart(2, "0"),
+    d: String(shifted.getUTCDate()).padStart(2, "0"),
+    hh: String(shifted.getUTCHours()).padStart(2, "0"),
+    mm: String(shifted.getUTCMinutes()).padStart(2, "0"),
+    ss: String(shifted.getUTCSeconds()).padStart(2, "0"),
+  };
+}
+
 export function formatDateTimeLocal(isoStr) {
-  if (!isoStr) return "--";
-  const dt = new Date(isoStr);
-  if (Number.isNaN(dt.getTime())) return "--";
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, "0");
-  const d = String(dt.getDate()).padStart(2, "0");
-  const hh = String(dt.getHours()).padStart(2, "0");
-  const mm = String(dt.getMinutes()).padStart(2, "0");
-  return `${y}-${m}-${d} ${hh}:${mm}`;
+  const dt = parseUtcIsoDate(isoStr);
+  if (!dt) return "--";
+  const p = getUtc8Parts(dt);
+  return `${p.y}-${p.m}-${p.d} ${p.hh}:${p.mm}`;
 }
 
 export function formatDateTimeCompact(isoStr) {
-  if (!isoStr) return "--";
-  const dt = new Date(isoStr);
-  if (Number.isNaN(dt.getTime())) return "--";
-  const nowYear = new Date().getFullYear();
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, "0");
-  const d = String(dt.getDate()).padStart(2, "0");
-  const hh = String(dt.getHours()).padStart(2, "0");
-  const mm = String(dt.getMinutes()).padStart(2, "0");
-  return y === nowYear ? `${m}-${d} ${hh}:${mm}` : `${y}-${m}-${d} ${hh}:${mm}`;
+  const dt = parseUtcIsoDate(isoStr);
+  if (!dt) return "--";
+  const nowYear = getUtc8Parts(new Date()).y;
+  const p = getUtc8Parts(dt);
+  return p.y === nowYear ? `${p.m}-${p.d} ${p.hh}:${p.mm}` : `${p.y}-${p.m}-${p.d} ${p.hh}:${p.mm}`;
 }
 
 export function formatDateRange(startIso, endIso) {
-  if (!startIso) return "--";
-  const s = new Date(startIso);
-  if (Number.isNaN(s.getTime())) return "--";
+  const s = parseUtcIsoDate(startIso);
+  if (!s) return "--";
   const startText = formatDateTimeLocal(startIso);
   if (!endIso) return startText;
-  const e = new Date(endIso);
-  if (Number.isNaN(e.getTime())) return startText;
-  const sameDay =
-    s.getFullYear() === e.getFullYear() &&
-    s.getMonth() === e.getMonth() &&
-    s.getDate() === e.getDate();
+  const e = parseUtcIsoDate(endIso);
+  if (!e) return startText;
+  const sp = getUtc8Parts(s);
+  const ep = getUtc8Parts(e);
+  const sameDay = sp.y === ep.y && sp.m === ep.m && sp.d === ep.d;
   if (sameDay) {
-    const hh = String(e.getHours()).padStart(2, "0");
-    const mm = String(e.getMinutes()).padStart(2, "0");
-    return `${startText} – ${hh}:${mm}`;
+    return `${startText} – ${ep.hh}:${ep.mm}`;
   }
   return `${startText} – ${formatDateTimeLocal(endIso)}`;
 }
 
 export function formatDateShort(isoStr) {
   if (!isoStr) return "暂无记录";
-  const dt = new Date(isoStr);
-  if (Number.isNaN(dt.getTime())) return "--";
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, "0");
-  const d = String(dt.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  const dt = parseUtcIsoDate(isoStr);
+  if (!dt) return "--";
+  const p = getUtc8Parts(dt);
+  return `${p.y}-${p.m}-${p.d}`;
 }
 
 export function toDatetimeLocalInputValue(isoStr) {
-  if (!isoStr) return "";
-  const dt = new Date(isoStr);
-  if (Number.isNaN(dt.getTime())) return "";
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, "0");
-  const d = String(dt.getDate()).padStart(2, "0");
-  const hh = String(dt.getHours()).padStart(2, "0");
-  const mm = String(dt.getMinutes()).padStart(2, "0");
-  const ss = String(dt.getSeconds()).padStart(2, "0");
-  return `${y}-${m}-${d}T${hh}:${mm}:${ss}`;
+  const dt = parseUtcIsoDate(isoStr);
+  if (!dt) return "";
+  const p = getUtc8Parts(dt);
+  return `${p.y}-${p.m}-${p.d}T${p.hh}:${p.mm}:${p.ss}`;
 }
 
 export function fromDatetimeLocalInputValue(val) {
   if (!val) return null;
-  const dt = new Date(val);
+  const trimmed = String(val).trim();
+  if (!trimmed) return null;
+  const withTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed) ? trimmed : `${trimmed}+08:00`;
+  const dt = new Date(withTz);
   if (Number.isNaN(dt.getTime())) return null;
   return dt.toISOString();
 }

@@ -3567,6 +3567,29 @@ def _insights_to_highlights(insights: list[dict[str, Any]]) -> list[str]:
     return highlights
 
 
+def _coerce_metric_text(raw_val: Any) -> str:
+    if raw_val is None or isinstance(raw_val, bool):
+        return ""
+    if isinstance(raw_val, int):
+        return str(raw_val)
+    if isinstance(raw_val, float):
+        if not math.isfinite(raw_val):
+            return ""
+        return f"{raw_val:g}"
+    return _sanitize_plain_chinese_text(raw_val)
+
+
+def _derive_fallback_next_ride_target(advice: str) -> str:
+    cleaned = _sanitize_plain_chinese_text(advice)
+    if not cleaned:
+        return ""
+    first_sentence = re.split(r"[。！？!?；;]+", cleaned)[0].strip("，,、:： ")
+    candidate = first_sentence or cleaned
+    if len(candidate) > 36:
+        candidate = candidate[:36].rstrip("，,、:： ")
+    return candidate
+
+
 def _parse_and_validate_llm_report_v4(raw_content: str) -> dict[str, Any]:
     cleaned = raw_content.strip()
     if cleaned.startswith("```"):
@@ -3607,7 +3630,8 @@ def _parse_and_validate_llm_report_v4(raw_content: str) -> dict[str, Any]:
         )
         if not headline or not detail:
             continue
-        metric = _sanitize_plain_chinese_text(item.get("metric") or item.get("value")) or "--"
+        raw_metric = item.get("metric") if item.get("metric") is not None else item.get("value")
+        metric = _coerce_metric_text(raw_metric) or "--"
         metric_label = (
             _sanitize_plain_chinese_text(item.get("metricLabel") or item.get("metric_label"))
             or "关键指标"
@@ -3628,7 +3652,12 @@ def _parse_and_validate_llm_report_v4(raw_content: str) -> dict[str, Any]:
         raise ValueError("LLM output insights list requires 3 valid structured items for v4")
     insights = insights[:3]
 
-    raw_target = parsed.get("nextRideTarget") or parsed.get("next_ride_target")
+    raw_target = (
+        parsed.get("nextRideTarget")
+        or parsed.get("next_ride_target")
+        or parsed.get("nextTarget")
+        or parsed.get("next_target")
+    )
     if isinstance(raw_target, str):
         target_text = _sanitize_plain_chinese_text(raw_target)
         next_ride_target = {
@@ -3637,9 +3666,16 @@ def _parse_and_validate_llm_report_v4(raw_content: str) -> dict[str, Any]:
             "tone": "orange",
         }
     elif isinstance(raw_target, dict):
-        target_title = _sanitize_plain_chinese_text(raw_target.get("title")) or "下次骑行目标"
+        target_title = _sanitize_plain_chinese_text(
+            raw_target.get("title") or raw_target.get("heading")
+        ) or "下次骑行目标"
         target_title = re.sub(r"[\s:：。！!？?]+", "", target_title)[:8] or "下次骑行目标"
-        target_text = _sanitize_plain_chinese_text(raw_target.get("target") or raw_target.get("text"))
+        target_text = _sanitize_plain_chinese_text(
+            raw_target.get("target")
+            or raw_target.get("text")
+            or raw_target.get("content")
+            or raw_target.get("goal")
+        )
         target_tone = _sanitize_insight_tone(raw_target.get("tone"), allow_red=False, default="orange")
         next_ride_target = {
             "title": target_title,
@@ -3647,10 +3683,14 @@ def _parse_and_validate_llm_report_v4(raw_content: str) -> dict[str, Any]:
             "tone": target_tone,
         }
     else:
-        raise ValueError("LLM output missing nextRideTarget for v4")
+        next_ride_target = {
+            "title": "下次骑行目标",
+            "target": "",
+            "tone": "orange",
+        }
 
     if not next_ride_target["target"]:
-        raise ValueError("LLM output nextRideTarget.target must be non-empty for v4")
+        next_ride_target["target"] = _derive_fallback_next_ride_target(advice)
 
     highlights = _insights_to_highlights(insights)
 
@@ -3979,6 +4019,14 @@ def _is_zhipu_endpoint(api_base: str) -> bool:
     return hostname == "bigmodel.cn" or hostname.endswith(".bigmodel.cn")
 
 
+def _is_deepseek_endpoint(api_base: str) -> bool:
+    try:
+        hostname = (urllib.parse.urlparse(api_base).hostname or "").lower()
+    except Exception:
+        hostname = ""
+    return hostname == "deepseek.com" or hostname.endswith(".deepseek.com")
+
+
 def _model_supports_thinking_toggle(model_name: str) -> bool:
     lowered = model_name.lower()
     return lowered.startswith("glm-") and any(
@@ -3987,14 +4035,15 @@ def _model_supports_thinking_toggle(model_name: str) -> bool:
 
 
 def _resolve_thinking_payload(api_base: str, model_name: str) -> dict[str, str] | None:
-    """按端点与模型能力决定是否注入智谱专属 thinking 字段，避免向 DeepSeek/阿里百炼盲传导致 400。"""
+    """按端点与模型能力决定是否注入 thinking 字段：智谱思考模型默认关闭，DeepSeek 端点在显式配置 LLM_THINKING_MODE 时透传。"""
     mode = get_llm_thinking_mode()
     if mode == "omit":
         return None
     is_zhipu = _is_zhipu_endpoint(api_base)
+    is_deepseek = _is_deepseek_endpoint(api_base)
     supports_toggle = _model_supports_thinking_toggle(model_name)
     if mode in {"disabled", "enabled"}:
-        if is_zhipu or supports_toggle:
+        if is_zhipu or is_deepseek or supports_toggle:
             return {"type": mode}
         return None
     if supports_toggle:
@@ -4087,7 +4136,16 @@ async def _invoke_llm_once(
     message = choices[0].get("message") or {}
     content = message.get("content")
     if not isinstance(content, str) or not content.strip():
-        raise ValueError(f"Upstream LLM returned empty message content ({model_name})")
+        finish_reason = choices[0].get("finish_reason")
+        reasoning_content = message.get("reasoning_content")
+        has_reasoning = isinstance(reasoning_content, str) and bool(reasoning_content.strip())
+        diag_bits: list[str] = []
+        if finish_reason:
+            diag_bits.append(f"finish_reason={finish_reason}")
+        if has_reasoning:
+            diag_bits.append("has_reasoning=True")
+        diag_suffix = f", {', '.join(diag_bits)}" if diag_bits else ""
+        raise ValueError(f"Upstream LLM returned empty message content ({model_name}{diag_suffix})")
 
     return _parse_and_validate_llm_report_v4(content)
 
@@ -4152,14 +4210,19 @@ async def generate_ride_analysis_with_llm(
                         continue
                     break
 
+    error_summary = (
+        _sanitize_llm_error_text(f"{type(last_error).__name__}: {last_error}", max_len=180)
+        if last_error
+        else "UnknownError"
+    )
     logger.error(
         "All configured LLM models failed (%s); returning 502 so clients will retry and never lock in fallback cache (last_error=%s)",
         ", ".join(candidate_models),
-        _sanitize_llm_error_text(f"{type(last_error).__name__}: {last_error}") if last_error else "UnknownError",
+        error_summary,
     )
     raise HTTPException(
         status_code=status.HTTP_502_BAD_GATEWAY,
-        detail=f"Upstream LLM analysis failed: {type(last_error).__name__ if last_error else 'UnknownError'}",
+        detail=f"Upstream LLM analysis failed: {error_summary}",
     )
 
 

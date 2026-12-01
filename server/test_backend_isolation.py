@@ -2584,6 +2584,121 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             os.environ.pop("LLM_THINKING_MODE", None)
             asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 20.0}}))
             self.assertNotIn("thinking", recorded_calls[-1]["body"])
+
+            # 4) DeepSeek endpoint with explicit LLM_THINKING_MODE=disabled/enabled/omit
+            os.environ["LLM_API_BASE"] = "https://api.deepseek.com/v1"
+            os.environ["LLM_MODEL"] = "deepseek-flash"
+            os.environ["LLM_THINKING_MODE"] = "disabled"
+            asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 20.0}}))
+            self.assertEqual(recorded_calls[-1]["body"].get("thinking"), {"type": "disabled"})
+
+            os.environ["LLM_THINKING_MODE"] = "enabled"
+            asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 20.0}}))
+            self.assertEqual(recorded_calls[-1]["body"].get("thinking"), {"type": "enabled"})
+
+            os.environ["LLM_THINKING_MODE"] = "omit"
+            asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 20.0}}))
+            self.assertNotIn("thinking", recorded_calls[-1]["body"])
+        finally:
+            httpx.AsyncClient = orig_client  # type: ignore[misc]
+
+    def test_deepseek_empty_content_502_detail_and_v4_lenient_parsing(self) -> None:
+        import asyncio
+        import httpx
+
+        # 1) Lenient v4 parsing: snake_case aliases, numeric metric (including 0), uppercase/unknown tone, empty target
+        lenient_raw = json.dumps(
+            {
+                "tag": "平路节奏",
+                "summary": "全程配速稳定，后半程心率控制得当，整体负荷适中。",
+                "insights": [
+                    {
+                        "category": "配速",
+                        "headline": "均速保持在目标区间",
+                        "metric": 24.5,
+                        "metric_label": "移动均速",
+                        "detail": "前后半程速度差控制在 2% 以内，节奏连贯。",
+                        "tone": "ORANGE",
+                    },
+                    {
+                        "category": "心率",
+                        "headline": "平均心率位于有氧区间",
+                        "metric": 148,
+                        "metric_label": "平均心率",
+                        "detail": "高强度占比很低，心肺压力可控。",
+                        "tone": "WEIRD_TONE",
+                    },
+                    {
+                        "category": "爬升",
+                        "headline": "平路路线零爬升波动",
+                        "metric": 0,
+                        "metric_label": "爬升米数",
+                        "detail": "全程以平路巡航为主，适合积累基础有氧。",
+                        "tone": "Blue",
+                    },
+                ],
+                "next_ride_target": {"title": "下次目标", "target": "", "tone": "red"},
+                "advice": "下次可增加 15 分钟有氧巡航并保持 82 RPM 踏频；注意补水。",
+            },
+            ensure_ascii=False,
+        )
+        parsed = server_main._parse_and_validate_llm_report_v4(lenient_raw)
+        self.assertEqual(parsed["insights"][0]["metric"], "24.5")
+        self.assertEqual(parsed["insights"][0]["metricLabel"], "移动均速")
+        self.assertEqual(parsed["insights"][0]["tone"], "orange")
+        self.assertEqual(parsed["insights"][1]["metric"], "148")
+        self.assertEqual(parsed["insights"][1]["tone"], "neutral")
+        self.assertEqual(parsed["insights"][2]["metric"], "0")
+        self.assertEqual(parsed["insights"][2]["tone"], "blue")
+        # Empty next_ride_target.target falls back cleanly to advice first clause, and red tone clamps to orange
+        self.assertEqual(parsed["nextRideTarget"]["tone"], "orange")
+        self.assertEqual(parsed["nextRideTarget"]["target"], "下次可增加 15 分钟有氧巡航并保持 82 RPM 踏频")
+
+        # 2) Thinking token exhaustion (empty content + reasoning_content + finish_reason=length) surfaces concrete detail in 502
+        class _EmptyContentResponse:
+            status_code = 200
+            text = ""
+
+            def json(self) -> dict[str, Any]:
+                return {
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "reasoning_content": "long chain of thought truncated at max_tokens...",
+                            },
+                        }
+                    ]
+                }
+
+        class _FakeEmptyAsyncClient:
+            def __init__(self, timeout: float = 30.0, **kwargs: Any) -> None:
+                self.timeout = timeout
+
+            async def __aenter__(self) -> "_FakeEmptyAsyncClient":
+                return self
+
+            async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                return None
+
+            async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> _EmptyContentResponse:
+                return _EmptyContentResponse()
+
+        orig_client = httpx.AsyncClient
+        httpx.AsyncClient = _FakeEmptyAsyncClient  # type: ignore[misc]
+        try:
+            os.environ["LLM_API_KEY"] = "test-deepseek-dummy-key"
+            os.environ["LLM_API_BASE"] = "https://api.deepseek.com/v1"
+            os.environ["LLM_MODEL"] = "deepseek-flash"
+            os.environ["LLM_FALLBACK_MODEL"] = "deepseek-flash"
+            with self.assertRaises(server_main.HTTPException) as ctx:
+                asyncio.run(server_main.generate_ride_analysis_with_llm({"ride": {"distance_km": 15.0}}))
+            self.assertEqual(ctx.exception.status_code, 502)
+            self.assertIn("empty message content", str(ctx.exception.detail))
+            self.assertIn("finish_reason=length", str(ctx.exception.detail))
+            self.assertIn("has_reasoning=True", str(ctx.exception.detail))
         finally:
             httpx.AsyncClient = orig_client  # type: ignore[misc]
 
@@ -2996,15 +3111,22 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertIn("配速效率：后半程提速且心率很稳", parsed["highlights"][0])
         self.assertEqual(parsed["nextRideTarget"]["target"], "爬坡稳住 78–85 RPM")
 
-        # Invalid payloads (missing insights or missing nextRideTarget) must raise ValueError
+        # Invalid payloads (missing insights) must raise ValueError
         with self.assertRaises(ValueError):
             server_main._parse_and_validate_llm_report_v4(
                 json.dumps({"tag": "测试", "summary": "总结", "highlights": ["a", "b", "c"], "advice": "建议"})
             )
-        with self.assertRaises(ValueError):
-            bad_no_target = json.loads(raw_valid)
-            bad_no_target.pop("nextRideTarget")
-            server_main._parse_and_validate_llm_report_v4(json.dumps(bad_no_target, ensure_ascii=False))
+
+        # Missing nextRideTarget must gracefully fall back from advice instead of failing the whole report
+        no_target_payload = json.loads(raw_valid)
+        no_target_payload.pop("nextRideTarget")
+        parsed_fallback_target = server_main._parse_and_validate_llm_report_v4(
+            json.dumps(no_target_payload, ensure_ascii=False)
+        )
+        self.assertEqual(parsed_fallback_target["nextRideTarget"]["title"], "下次骑行目标")
+        self.assertEqual(parsed_fallback_target["nextRideTarget"]["tone"], "orange")
+        self.assertTrue(parsed_fallback_target["nextRideTarget"]["target"])
+        self.assertIn("爬坡" if "爬坡" in no_target_payload["advice"] else "下次遇到", parsed_fallback_target["nextRideTarget"]["target"])
 
         # Rule-based fallback must produce 100% valid v4 JSON accepted by strict parser
         sample_features = {
