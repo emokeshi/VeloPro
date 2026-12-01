@@ -2,11 +2,11 @@
 //  RideAIReportSectionView.swift
 //  VeloPro
 //
-//  极简苹果编辑简报风格“骑行分析”卡片：
-//  - 卡片外复用 RideDetailSectionHeader（左对齐 20pt Bold“骑行分析” + 右侧极低调单色刷新按钮）
-//  - 纯单层 RideDetailCard（黑/灰单色高阶排版，零彩虹三栏、零机器词汇、零彩线进度条）
-//  - 顶部一行克制利落的 16pt Semibold 短标题 + 右侧可选极淡灰字精简对比副标签 + 15pt 通透自然总评
-//  - 底部极简“展开详细分析 / 收起”与 0.5pt 水平细线分隔的 3 条洞察与建议
+//  v4 运动仪器编辑简报风格“骑行分析”卡片（4 层视觉结构 + 克制一次性弹簧微动效）：
+//  1. 丝滑加载态：完整卡片骨架轮廓 + 遵循 accessibilityReduceMotion 的原生呼吸微光；
+//  2. 默认展示态：语义圆点定调标题 + 3 列无框 0.5pt 竖线速览条 + 精炼总评 + 较近 30 天双向零轴微条 & 强度分布 4 段细条；
+//  3. 流畅展开态：前后半程速度/心率对比双条 + 踏频效率 3 段细条 + 3 条结构化大数字洞察 + 品牌橙 2.5pt 竖线行动处方；
+//  4. 零嵌套灰盒、零 Emoji、零紫星与霓虹渐变、零持续高频重绘，严守 RideDetailView 120Hz 抽屉手势契约。
 //
 
 import Foundation
@@ -14,6 +14,7 @@ import SwiftUI
 
 struct RideAIReportSectionView: View {
     @Environment(RideSettingsStore.self) private var settingsStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let ride: RideRecord
     let analysisService: any RideAnalysisServiceProtocol
@@ -27,6 +28,9 @@ struct RideAIReportSectionView: View {
     @State private var isExpanded = false
     @State private var errorMessage: String?
     @State private var refreshFailedMessage: String?
+    @State private var hasAppearedVisuals = false
+    @State private var hasExpandedVisuals = false
+    @State private var isSkeletonPulsing = false
 
     @MainActor
     init(
@@ -48,7 +52,9 @@ struct RideAIReportSectionView: View {
     private var currentContextFingerprint: RideAnalysisContextFingerprint {
         RideAnalysisContextFingerprint(
             settings: settingsStore.settings,
-            postWorkoutRecovery: postWorkoutRecovery
+            postWorkoutRecovery: postWorkoutRecovery,
+            averageCadence: ride.averageCadence,
+            maxCadence: ride.maxCadence
         )
     }
 
@@ -82,7 +88,7 @@ struct RideAIReportSectionView: View {
         }
     }
 
-    // MARK: - 卡片外顶行：20pt Bold“骑行分析” + 右侧极低调单色刷新按钮
+    // MARK: - 卡片外顶行：20pt Bold“骑行分析” + 右侧单色刷新按钮
 
     private var headerRow: some View {
         RideDetailSectionHeader("骑行分析") {
@@ -113,44 +119,70 @@ struct RideAIReportSectionView: View {
         }
     }
 
-    // MARK: - 极简苹果编辑简报卡片正文
+    // MARK: - 语义色调映射（统一使用 VeloPro 既有低饱和语义色 + 唯一品牌橙 #FC4C02）
+
+    private func toneColor(_ tone: RideAnalysisTone, neutralFallback: Color = VeloPalette.secondaryText) -> Color {
+        switch tone {
+        case .orange:
+            return VeloPalette.cyclingOrange
+        case .green:
+            return VeloPalette.semanticCadence
+        case .blue:
+            return VeloPalette.semanticSpeed
+        case .red:
+            return VeloPalette.splitHeartRateText
+        case .neutral:
+            return neutralFallback
+        }
+    }
+
+    // MARK: - 第 2 层：默认展示态（定调顶行 + 3 列无框速览 + 精炼总评 + 核心微可视化）
 
     private func reportContent(_ report: RideAnalysisReport) -> some View {
         let headline = normalizedHeadline(from: report.tag)
-        let comparisonCaption = subtleComparisonCaption(from: report)
+        let quickStats = Array(report.visual.quickStats.prefix(3))
+        let hasExpandableContent = hasExpandableDetails(report)
 
         return VStack(alignment: .leading, spacing: 0) {
-            // 1. 顶部克制利落的纯主色短标题 + 右侧可选极淡灰字对比副标签
-            if !headline.isEmpty || comparisonCaption != nil {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    if !headline.isEmpty {
-                        Text(headline)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .layoutPriority(1)
-                    }
+            // 1. 顶行定调：6pt 语义状态圆点 + 17pt Bold 短标题
+            if !headline.isEmpty {
+                HStack(alignment: .center, spacing: 8) {
+                    Circle()
+                        .fill(toneColor(report.tagTone))
+                        .frame(width: 6, height: 6)
 
-                    Spacer(minLength: 8)
-
-                    if let comparisonCaption {
-                        Text(comparisonCaption)
-                            .font(.system(size: 12, weight: .regular))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    Text(headline)
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(VeloPalette.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.bottom, 10)
+                .padding(.bottom, quickStats.isEmpty ? 10 : 12)
             }
 
-            // 2. 15pt 舒适行距通透总评
+            // 2. 3 列无框等宽速览条（0.5pt 竖线自然分隔，绝不套灰盒）
+            if !quickStats.isEmpty {
+                quickStatsStrip(quickStats)
+                    .padding(.bottom, 12)
+            }
+
+            // 3. 核心总评（2 句精炼干货，15pt Regular 等宽数字）
             Text(report.summary)
                 .font(.system(size: 15, weight: .regular))
                 .monospacedDigit()
-                .foregroundStyle(.primary)
-                .lineSpacing(5.5)
+                .foregroundStyle(VeloPalette.primaryText)
+                .lineSpacing(5)
                 .fixedSize(horizontal: false, vertical: true)
+
+            // 4. 核心数据微可视化锚点（默认可见，入场一次性弹簧滑出）
+            if !report.visual.baselineDeltas.isEmpty {
+                baselineDeltasSection(report.visual.baselineDeltas)
+                    .padding(.top, 14)
+            }
+
+            if let breakdown = report.visual.intensityBreakdown, breakdown.total > 0 {
+                intensityBreakdownSection(breakdown)
+                    .padding(.top, 14)
+            }
 
             if let refreshFailedMessage {
                 HStack(spacing: 10) {
@@ -168,40 +200,59 @@ struct RideAIReportSectionView: View {
                         }
                     }
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(VeloPalette.primaryText)
                     .buttonStyle(.plain)
                 }
                 .padding(.top, 10)
             }
 
-            // 3. 极简展开/收起区（0.5pt 细线 + 黑/灰单色高阶排版）
-            if !report.highlights.isEmpty || !report.advice.isEmpty {
+            // 5. 第 3 层：流畅展开态（补充对比微图 + 3 条结构化干货洞察 + 行动处方）
+            if hasExpandableContent {
                 if isExpanded {
-                    expandedDetailsList(report)
+                    expandedDeepAnalysisSection(report)
                         .padding(.top, 14)
-                        .transition(.opacity)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .opacity.combined(with: .move(edge: .top))
+                        )
                 }
 
                 HairlineDivider(axis: .horizontal)
-                    .opacity(0.32)
-                    .padding(.top, isExpanded ? 0 : 14)
+                    .opacity(0.45)
+                    .padding(.top, isExpanded ? 4 : 14)
 
                 Button {
                     HapticFeedback.light()
-                    withAnimation(.easeInOut(duration: 0.22)) {
-                        isExpanded.toggle()
+                    let nextExpanded = !isExpanded
+                    if reduceMotion {
+                        isExpanded = nextExpanded
+                        hasExpandedVisuals = nextExpanded
+                    } else {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            isExpanded = nextExpanded
+                        }
+                        if nextExpanded {
+                            hasExpandedVisuals = false
+                            withAnimation(.spring(response: 0.56, dampingFraction: 0.84).delay(0.05)) {
+                                hasExpandedVisuals = true
+                            }
+                        } else {
+                            hasExpandedVisuals = false
+                        }
                     }
                 } label: {
                     HStack(alignment: .center, spacing: 8) {
-                        Text(isExpanded ? "收起" : "展开详细分析")
+                        Text(isExpanded ? "收起" : "展开深度分析")
                             .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VeloPalette.secondaryText)
 
                         Spacer(minLength: 8)
 
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        Image(systemName: "chevron.down")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VeloPalette.secondaryText)
+                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
                     }
                     .padding(.top, 12)
                     .padding(.bottom, 2)
@@ -210,9 +261,637 @@ struct RideAIReportSectionView: View {
                 .buttonStyle(.plain)
             }
         }
+        .onAppear {
+            triggerDefaultVisualEntrance()
+        }
+        .onChange(of: report.generatedAt) { _, _ in
+            triggerDefaultVisualEntrance(resetFirst: true)
+        }
     }
 
-    // MARK: - 标题与副标签提炼（兼容旧缓存，杜绝截断与多余标点）
+    private func triggerDefaultVisualEntrance(resetFirst: Bool = false) {
+        if reduceMotion {
+            hasAppearedVisuals = true
+            return
+        }
+        if resetFirst {
+            hasAppearedVisuals = false
+        }
+        guard !hasAppearedVisuals else { return }
+        withAnimation(.spring(response: 0.62, dampingFraction: 0.84)) {
+            hasAppearedVisuals = true
+        }
+    }
+
+    private func hasExpandableDetails(_ report: RideAnalysisReport) -> Bool {
+        !report.insights.isEmpty
+            || !report.highlights.isEmpty
+            || !report.advice.isEmpty
+            || report.nextRideTarget != nil
+            || report.visual.paceComparison != nil
+            || report.visual.cadenceVisual != nil
+    }
+
+    // MARK: - 3 列无框等宽速览条
+
+    private func quickStatsStrip(_ stats: [RideAnalysisQuickStat]) -> some View {
+        HStack(alignment: .center, spacing: 0) {
+            ForEach(Array(stats.enumerated()), id: \.element.id) { index, stat in
+                if index > 0 {
+                    HairlineDivider(axis: .vertical)
+                        .frame(height: 28)
+                        .opacity(0.7)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(stat.label)
+                        .font(.system(size: 11, weight: .regular))
+                        .tracking(0.6)
+                        .foregroundStyle(VeloPalette.secondaryText)
+                        .lineLimit(1)
+
+                    Text(stat.value)
+                        .font(.system(size: 15, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(VeloPalette.primaryText)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                        .contentTransition(.numericText())
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, index == 0 ? 0 : 12)
+                .padding(.trailing, index == stats.count - 1 ? 0 : 8)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: - 默认微可视化 A：较近 30 天双向零轴对比微条
+
+    private func baselineDeltasSection(_ deltas: [RideAnalysisBaselineDelta]) -> some View {
+        let scaleReference = RideAnalysisVisualGeometry.baselineScaleReference(for: deltas)
+        let progress: CGFloat = hasAppearedVisuals ? 1.0 : 0.0
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("较近 30 天")
+                .font(.system(size: 12, weight: .medium))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.secondaryText)
+
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(deltas) { delta in
+                    let direction = RideAnalysisVisualGeometry.resolvedBaselineDirection(for: delta)
+                    let fraction = RideAnalysisVisualGeometry.baselineDeltaFillFraction(
+                        deltaPct: delta.deltaPct,
+                        scaleReferencePct: scaleReference
+                    )
+                    let positiveColor: Color = delta.tone == .orange
+                        ? VeloPalette.cyclingOrange
+                        : (delta.tone == .red ? VeloPalette.splitHeartRateText : VeloPalette.semanticCadence)
+                    let negativeColor = VeloPalette.secondaryText.opacity(0.48)
+
+                    HStack(alignment: .center, spacing: 10) {
+                        Text(delta.label)
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundStyle(VeloPalette.secondaryText)
+                            .lineLimit(1)
+                            .frame(width: 34, alignment: .leading)
+
+                        GeometryReader { proxy in
+                            let totalWidth = max(1, proxy.size.width)
+                            let halfWidth = totalWidth * 0.5
+                            let fillWidth = halfWidth * CGFloat(fraction) * progress
+
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(VeloPalette.detailInnerSurface)
+                                    .frame(height: 5)
+
+                                switch direction {
+                                case .positive:
+                                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                        .fill(positiveColor)
+                                        .frame(width: max(0, fillWidth), height: 5)
+                                        .offset(x: halfWidth)
+                                case .negative:
+                                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                        .fill(negativeColor)
+                                        .frame(width: max(0, fillWidth), height: 5)
+                                        .offset(x: halfWidth - fillWidth)
+                                case .neutral:
+                                    Circle()
+                                        .fill(VeloPalette.secondaryText.opacity(0.55))
+                                        .frame(width: 5, height: 5)
+                                        .offset(x: halfWidth - 2.5)
+                                }
+
+                                Rectangle()
+                                    .fill(VeloPalette.hairline)
+                                    .frame(width: 1, height: 11)
+                                    .offset(x: halfWidth - 0.5)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        }
+                        .frame(height: 14)
+
+                        Text(delta.valueText)
+                            .font(.system(size: 13, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(
+                                direction == .positive
+                                    ? positiveColor
+                                    : VeloPalette.secondaryText
+                            )
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .contentTransition(.numericText())
+                            .frame(width: 78, alignment: .trailing)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+    }
+
+    // MARK: - 默认微可视化 B：强度分布圆角无缝 4 段细条（7pt）
+
+    private struct IntensitySegmentDescriptor: Identifiable {
+        let id: String
+        let title: String
+        let percent: Int
+        let minutes: Double?
+        let fraction: Double
+        let color: Color
+    }
+
+    private func intensityBreakdownSection(_ breakdown: RideAnalysisIntensityBreakdown) -> some View {
+        let fracs = RideAnalysisVisualGeometry.intensitySegmentFractions(for: breakdown)
+        let segments: [IntensitySegmentDescriptor] = [
+            IntensitySegmentDescriptor(
+                id: "recovery",
+                title: "恢复",
+                percent: breakdown.recovery,
+                minutes: breakdown.recoveryMinutes,
+                fraction: fracs.recovery,
+                color: VeloPalette.heartRateZoneColor(.z1)
+            ),
+            IntensitySegmentDescriptor(
+                id: "aerobic",
+                title: "有氧",
+                percent: breakdown.aerobic,
+                minutes: breakdown.aerobicMinutes,
+                fraction: fracs.aerobic,
+                color: VeloPalette.heartRateZoneColor(.z2)
+            ),
+            IntensitySegmentDescriptor(
+                id: "tempo",
+                title: "节奏",
+                percent: breakdown.tempo,
+                minutes: breakdown.tempoMinutes,
+                fraction: fracs.tempo,
+                color: VeloPalette.heartRateZoneColor(.z4)
+            ),
+            IntensitySegmentDescriptor(
+                id: "anaerobic",
+                title: "无氧",
+                percent: breakdown.anaerobic,
+                minutes: breakdown.anaerobicMinutes,
+                fraction: fracs.anaerobic,
+                color: VeloPalette.heartRateZoneColor(.z5)
+            ),
+        ].filter { $0.percent > 0 }
+
+        let progress: CGFloat = hasAppearedVisuals ? 1.0 : 0.0
+        let gridColumns = Array(repeating: GridItem(.flexible(minimum: 90), spacing: 10, alignment: .leading), count: 2)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("强度分布")
+                .font(.system(size: 12, weight: .medium))
+                .tracking(0.6)
+                .foregroundStyle(VeloPalette.secondaryText)
+
+            GeometryReader { proxy in
+                let totalWidth = max(1, proxy.size.width)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(VeloPalette.detailInnerSurface)
+                        .frame(height: 7)
+
+                    HStack(spacing: 0) {
+                        ForEach(segments) { seg in
+                            Rectangle()
+                                .fill(seg.color)
+                                .frame(width: totalWidth * CGFloat(seg.fraction) * progress, height: 7)
+                        }
+                    }
+                    .clipShape(Capsule())
+                }
+            }
+            .frame(height: 7)
+
+            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 5) {
+                ForEach(segments) { seg in
+                    HStack(alignment: .center, spacing: 5) {
+                        Circle()
+                            .fill(seg.color)
+                            .frame(width: 6, height: 6)
+
+                        if let minText = RideAnalysisVisualGeometry.formattedMinutesLabel(seg.minutes) {
+                            Text("\(seg.title) \(seg.percent)% · \(minText)")
+                                .font(.system(size: 12, weight: .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(VeloPalette.secondaryText)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        } else {
+                            Text("\(seg.title) \(seg.percent)%")
+                                .font(.system(size: 12, weight: .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(VeloPalette.secondaryText)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 第 3 层：展开深度分析（补充微图 + 3 条结构化洞察 + 行动处方）
+
+    private func expandedDeepAnalysisSection(_ report: RideAnalysisReport) -> some View {
+        let expandProgress: CGFloat = hasExpandedVisuals ? 1.0 : 0.0
+
+        return VStack(alignment: .leading, spacing: 0) {
+            // 1. 补充微图 A：前后半程双行横向对比进度条
+            if let pace = report.visual.paceComparison,
+               pace.firstHalfKmh > 0 || pace.secondHalfKmh > 0 {
+                HairlineDivider(axis: .horizontal)
+                    .opacity(0.4)
+
+                paceComparisonSection(pace, progress: expandProgress)
+                    .padding(.vertical, 13)
+            }
+
+            // 2. 补充微图 B：踏频效率 3 段圆角细条
+            if let cadence = report.visual.cadenceVisual,
+               cadence.avgRpm != nil || RideAnalysisVisualGeometry.cadenceZoneFractions(for: cadence) != nil {
+                HairlineDivider(axis: .horizontal)
+                    .opacity(0.4)
+
+                cadenceVisualSection(cadence, progress: expandProgress)
+                    .padding(.vertical, 13)
+            }
+
+            // 3. 3 条结构化干货洞察（缺省平滑降级为 parsedHighlights）
+            if !report.insights.isEmpty {
+                ForEach(report.insights) { insight in
+                    HairlineDivider(axis: .horizontal)
+                        .opacity(0.4)
+
+                    structuredInsightRow(insight)
+                        .padding(.vertical, 13)
+                }
+            } else {
+                ForEach(report.parsedHighlights) { item in
+                    HairlineDivider(axis: .horizontal)
+                        .opacity(0.4)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let subtitle = item.title {
+                            Text(subtitle)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(VeloPalette.secondaryText)
+                        }
+
+                        Text(item.body)
+                            .font(.system(size: 14, weight: .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(VeloPalette.primaryText)
+                            .lineSpacing(4.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 12)
+                }
+            }
+
+            // 4. 行动处方（左侧 2.5pt 品牌橙细竖线轻盈托起，无嵌套灰盒）
+            if report.nextRideTarget != nil || !report.advice.isEmpty {
+                HairlineDivider(axis: .horizontal)
+                    .opacity(0.4)
+
+                actionPrescriptionSection(
+                    nextTarget: report.nextRideTarget,
+                    advice: report.advice
+                )
+                .padding(.vertical, 13)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - 补充微图 A：前后半程速度与心率对比双条
+
+    private func paceComparisonSection(
+        _ pace: RideAnalysisPaceComparison,
+        progress: CGFloat
+    ) -> some View {
+        let fractions = RideAnalysisVisualGeometry.paceComparisonBarFractions(
+            firstHalfKmh: pace.firstHalfKmh,
+            secondHalfKmh: pace.secondHalfKmh
+        )
+        let secondIsFaster = pace.secondHalfKmh >= pace.firstHalfKmh
+        let firstValueText = formattedHalfMetric(speedKmh: pace.firstHalfKmh, hrBpm: pace.firstHalfHrBpm)
+        let secondValueText = formattedHalfMetric(speedKmh: pace.secondHalfKmh, hrBpm: pace.secondHalfHrBpm)
+        let hasHr = pace.firstHalfHrBpm != nil || pace.secondHalfHrBpm != nil
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("前后半程")
+                    .font(.system(size: 12, weight: .medium))
+                    .tracking(0.6)
+                    .foregroundStyle(VeloPalette.secondaryText)
+
+                Spacer(minLength: 8)
+
+                if !pace.label.isEmpty {
+                    Text(pace.label)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(VeloPalette.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                paceHalfRow(
+                    title: "前半程",
+                    fraction: fractions.first * Double(progress),
+                    barColor: VeloPalette.secondaryText.opacity(0.42),
+                    valueText: firstValueText,
+                    valueWidth: hasHr ? 132 : 72
+                )
+
+                paceHalfRow(
+                    title: "后半程",
+                    fraction: fractions.second * Double(progress),
+                    barColor: secondIsFaster ? VeloPalette.cyclingOrange : VeloPalette.semanticSpeed,
+                    valueText: secondValueText,
+                    valueWidth: hasHr ? 132 : 72
+                )
+            }
+        }
+    }
+
+    private func paceHalfRow(
+        title: String,
+        fraction: Double,
+        barColor: Color,
+        valueText: String,
+        valueWidth: CGFloat
+    ) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text(title)
+                .font(.system(size: 12.5, weight: .regular))
+                .foregroundStyle(VeloPalette.secondaryText)
+                .lineLimit(1)
+                .frame(width: 42, alignment: .leading)
+
+            GeometryReader { proxy in
+                let width = max(1, proxy.size.width)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(VeloPalette.detailInnerSurface)
+                        .frame(height: 6)
+
+                    Capsule()
+                        .fill(barColor)
+                        .frame(width: max(0, width * CGFloat(fraction)), height: 6)
+                }
+                .frame(maxHeight: .infinity, alignment: .center)
+            }
+            .frame(height: 14)
+
+            Text(valueText)
+                .font(.system(size: 12.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(VeloPalette.primaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.84)
+                .frame(width: valueWidth, alignment: .trailing)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func formattedHalfMetric(speedKmh: Double, hrBpm: Double?) -> String {
+        let speedStr = String(format: "%.1f km/h", max(0, speedKmh.isFinite ? speedKmh : 0))
+        if let hrBpm, hrBpm.isFinite, hrBpm > 0 {
+            return "\(speedStr) · \(Int(hrBpm.rounded())) 次/分"
+        }
+        return speedStr
+    }
+
+    // MARK: - 补充微图 B：踏频效率 3 段圆角细条
+
+    private func cadenceVisualSection(
+        _ cadence: RideAnalysisCadenceVisual,
+        progress: CGFloat
+    ) -> some View {
+        let zones = RideAnalysisVisualGeometry.cadenceZoneFractions(for: cadence)
+        let summaryParts: [String] = {
+            var parts: [String] = []
+            if let avg = cadence.avgRpm, avg > 0 {
+                parts.append("均 \(avg) RPM")
+            }
+            if let coast = cadence.coastingPct, coast.isFinite, coast >= 0 {
+                parts.append("滑行 \(Int(coast.rounded()))%")
+            }
+            return parts
+        }()
+
+        let lowColor = VeloPalette.statusAmber
+        let efficientColor = VeloPalette.semanticCadence
+        let highColor = VeloPalette.semanticSpeed
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("踏频效率")
+                    .font(.system(size: 12, weight: .medium))
+                    .tracking(0.6)
+                    .foregroundStyle(VeloPalette.secondaryText)
+
+                Spacer(minLength: 8)
+
+                if !summaryParts.isEmpty {
+                    Text(summaryParts.joined(separator: " · "))
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(VeloPalette.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+
+            if let zones {
+                GeometryReader { proxy in
+                    let totalWidth = max(1, proxy.size.width)
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(VeloPalette.detailInnerSurface)
+                            .frame(height: 7)
+
+                        HStack(spacing: 0) {
+                            if zones.lowHeavy > 0 {
+                                Rectangle()
+                                    .fill(lowColor)
+                                    .frame(width: totalWidth * CGFloat(zones.lowHeavy) * progress, height: 7)
+                            }
+                            if zones.efficient > 0 {
+                                Rectangle()
+                                    .fill(efficientColor)
+                                    .frame(width: totalWidth * CGFloat(zones.efficient) * progress, height: 7)
+                            }
+                            if zones.high > 0 {
+                                Rectangle()
+                                    .fill(highColor)
+                                    .frame(width: totalWidth * CGFloat(zones.high) * progress, height: 7)
+                            }
+                        }
+                        .clipShape(Capsule())
+                    }
+                }
+                .frame(height: 7)
+
+                HStack(alignment: .center, spacing: 14) {
+                    cadenceLegendItem(
+                        color: lowColor,
+                        label: "<70",
+                        percent: Int((zones.lowHeavy * 100.0).rounded())
+                    )
+                    cadenceLegendItem(
+                        color: efficientColor,
+                        label: "70–95",
+                        percent: Int((zones.efficient * 100.0).rounded())
+                    )
+                    cadenceLegendItem(
+                        color: highColor,
+                        label: ">95 RPM",
+                        percent: Int((zones.high * 100.0).rounded())
+                    )
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private func cadenceLegendItem(color: Color, label: String, percent: Int) -> some View {
+        HStack(alignment: .center, spacing: 5) {
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+
+            Text("\(label) \(percent)%")
+                .font(.system(size: 11.5, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(VeloPalette.secondaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+    }
+
+    // MARK: - 结构化单条干货洞察（左结论 + 右大数字 + 下方解读，无灰盒）
+
+    private func structuredInsightRow(_ insight: RideAnalysisInsight) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    if !insight.category.isEmpty {
+                        Text(insight.category)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .tracking(0.6)
+                            .foregroundStyle(VeloPalette.secondaryText)
+                    }
+
+                    Text(insight.headline)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(VeloPalette.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(insight.metric)
+                        .font(.system(size: 17, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(toneColor(insight.tone, neutralFallback: VeloPalette.primaryText))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+
+                    if !insight.metricLabel.isEmpty {
+                        Text(insight.metricLabel)
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(VeloPalette.secondaryText)
+                            .lineLimit(1)
+                    }
+                }
+                .layoutPriority(1)
+            }
+
+            if !insight.detail.isEmpty {
+                Text(insight.detail)
+                    .font(.system(size: 14, weight: .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(VeloPalette.primaryText.opacity(0.9))
+                    .lineSpacing(4.5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: - 行动处方（2.5pt 品牌橙竖线轻盈托起，零嵌套灰盒）
+
+    private func actionPrescriptionSection(
+        nextTarget: RideAnalysisNextRideTarget?,
+        advice: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let nextTarget, !nextTarget.target.isEmpty {
+                Text(nextTarget.title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .tracking(0.6)
+                    .foregroundStyle(VeloPalette.cyclingOrange)
+
+                Text(nextTarget.target)
+                    .font(.system(size: 15, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("行动建议")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .tracking(0.6)
+                    .foregroundStyle(VeloPalette.cyclingOrange)
+            }
+
+            if !advice.isEmpty {
+                Text(advice)
+                    .font(.system(size: 14, weight: .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(VeloPalette.primaryText.opacity(0.88))
+                    .lineSpacing(4.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 1)
+            }
+        }
+        .padding(.leading, 12)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(VeloPalette.cyclingOrange)
+                .frame(width: 2.5)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: - 标题清洗
 
     private func normalizedHeadline(from rawTag: String) -> String {
         let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -225,104 +904,63 @@ struct RideAIReportSectionView: View {
         return firstClause
     }
 
-    private func subtleComparisonCaption(from report: RideAnalysisReport) -> String? {
-        guard let stat = report.visual.quickStats.first(where: { item in
-            let label = item.label.trimmingCharacters(in: .whitespacesAndNewlines)
-            return label.contains("对比") || label.contains("30天") || label.contains("基准")
-        }) else {
-            return nil
-        }
-
-        let trimmed = stat.value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != "--" else { return nil }
-
-        let ignoredTokens = ["首条", "首次", "暂无", "无基线", "无对比", "停顿占比"]
-        if ignoredTokens.contains(where: { trimmed.contains($0) }) {
-            return nil
-        }
-
-        for prefix in ["距离 ", "里程 "] where trimmed.hasPrefix(prefix) {
-            let delta = String(trimmed.dropFirst(prefix.count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !delta.isEmpty {
-                return "较近30天 \(delta)"
-            }
-        }
-
-        return "较近30天 \(trimmed)"
-    }
-
-    // MARK: - 展开态：干净的 0.5pt 水平细线黑/灰单色列表
-
-    private func expandedDetailsList(_ report: RideAnalysisReport) -> some View {
-        let items = report.parsedHighlights
-
-        return VStack(alignment: .leading, spacing: 0) {
-            ForEach(items) { item in
-                HairlineDivider(axis: .horizontal)
-                    .opacity(0.32)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    if let subtitle = item.title {
-                        Text(subtitle)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Text(item.body)
-                        .font(.system(size: 14, weight: .regular))
-                        .monospacedDigit()
-                        .foregroundStyle(.primary)
-                        .lineSpacing(4.5)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.vertical, 12)
-            }
-
-            if !report.advice.isEmpty {
-                HairlineDivider(axis: .horizontal)
-                    .opacity(0.32)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("建议")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.secondary)
-
-                    Text(report.advice)
-                        .font(.system(size: 14, weight: .regular))
-                        .monospacedDigit()
-                        .foregroundStyle(.primary)
-                        .lineSpacing(4.5)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.vertical, 12)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    // MARK: - 未命中缓存时的极简简报骨架与低调失败重试
+    // MARK: - 第 1 层：丝滑加载态（呼吸微光骨架，遵循 accessibilityReduceMotion）
 
     private var loadingPlaceholderContent: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 10) {
+        let pulseOpacity: Double = reduceMotion ? 0.78 : (isSkeletonPulsing ? 0.45 : 0.95)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            // 标题骨架
+            HStack(alignment: .center, spacing: 8) {
+                Circle()
+                    .fill(VeloPalette.detailInnerSurface)
+                    .frame(width: 6, height: 6)
+
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(VeloPalette.detailInnerSurface)
-                    .frame(width: 104, height: 16)
-
-                Spacer(minLength: 8)
-
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(VeloPalette.detailInnerSurface)
-                    .frame(width: 72, height: 11)
+                    .frame(width: 116, height: 17)
             }
+            .opacity(pulseOpacity)
 
-            VStack(alignment: .leading, spacing: 8) {
-                placeholderLine(widthFactor: 0.96)
-                placeholderLine(widthFactor: 0.86)
-                placeholderLine(widthFactor: 0.64)
+            // 3 列无框速览骨架
+            HStack(alignment: .center, spacing: 0) {
+                ForEach(0..<3, id: \.self) { index in
+                    if index > 0 {
+                        HairlineDivider(axis: .vertical)
+                            .frame(height: 26)
+                            .opacity(0.55)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(VeloPalette.detailInnerSurface)
+                            .frame(width: 36, height: 9)
+
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(VeloPalette.detailInnerSurface)
+                            .frame(width: 58, height: 14)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, index == 0 ? 0 : 12)
+                }
             }
             .padding(.top, 14)
+            .opacity(pulseOpacity)
+
+            // 正文行骨架
+            VStack(alignment: .leading, spacing: 8) {
+                placeholderLine(widthFactor: 0.96)
+                placeholderLine(widthFactor: 0.88)
+                placeholderLine(widthFactor: 0.62)
+            }
+            .padding(.top, 14)
+            .opacity(pulseOpacity)
+
+            // 细进度条占位
+            Capsule()
+                .fill(VeloPalette.detailInnerSurface)
+                .frame(height: 7)
+                .padding(.top, 14)
+                .opacity(pulseOpacity)
 
             HStack(spacing: 7) {
                 ProgressView()
@@ -333,6 +971,18 @@ struct RideAIReportSectionView: View {
                     .foregroundStyle(.secondary)
             }
             .padding(.top, 12)
+        }
+        .onAppear {
+            guard !reduceMotion else {
+                isSkeletonPulsing = false
+                return
+            }
+            withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
+                isSkeletonPulsing = true
+            }
+        }
+        .onDisappear {
+            isSkeletonPulsing = false
         }
     }
 
@@ -361,12 +1011,12 @@ struct RideAIReportSectionView: View {
                 }
             }
             .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(.primary)
+            .foregroundStyle(VeloPalette.primaryText)
             .buttonStyle(.plain)
         }
     }
 
-    // MARK: - 双端缓存加载逻辑（v2 自动平滑刷新为 v3，支持透传训练后心率恢复）
+    // MARK: - 双端缓存加载逻辑（v3 自动淘汰平滑刷新为 v4，透传训练后心率恢复与踏频指纹）
 
     private func loadReport(
         forceRefresh: Bool,
@@ -385,9 +1035,11 @@ struct RideAIReportSectionView: View {
             if !shouldRefreshRecoveryIfNil {
                 let initialFingerprint = RideAnalysisContextFingerprint(
                     settings: settings,
-                    postWorkoutRecovery: postWorkoutRecovery
+                    postWorkoutRecovery: postWorkoutRecovery,
+                    averageCadence: ride.averageCadence,
+                    maxCadence: ride.maxCadence
                 )
-                // 若当前已有匹配用户、v3 版本、更新时间与生理上下文指纹的报告在内存中，直接保留避免任何闪烁
+                // 若当前已有匹配用户、v4 版本、更新时间与生理/踏频上下文指纹的报告在内存中，直接保留避免闪烁
                 if let current = report,
                    current.isValidCache(
                        forUserID: activeUserID,
@@ -396,7 +1048,7 @@ struct RideAIReportSectionView: View {
                    ) {
                     return
                 }
-                // 通过后台 actor 异步水合当前用户本地 v3 缓存（零主线程磁盘 I/O）
+                // 通过后台 actor 异步水合当前用户本地 v4 缓存（零主线程磁盘 I/O）
                 if let cached = await analysisService.loadCachedReport(
                     for: ride,
                     settings: settings,
@@ -461,10 +1113,16 @@ struct RideAIReportSectionView: View {
                 postWorkoutRecovery: effectiveRecovery
             )
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.22)) {
+            if reduceMotion {
                 report = fetched
                 errorMessage = nil
                 refreshFailedMessage = nil
+            } else {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    report = fetched
+                    errorMessage = nil
+                    refreshFailedMessage = nil
+                }
             }
         } catch is CancellationError {
             return

@@ -292,11 +292,11 @@ struct RideAnalysisServiceTests {
         )
     }
 
-    private func makeReportV3JSONData(
+    private func makeReportV4JSONData(
         rideID: UUID,
         userID: String = "u_analysis0001",
         rideUpdatedAt: Date,
-        schemaVersion: Int = 3,
+        schemaVersion: Int = 4,
         tag: String = "有氧耐力",
         tagTone: String = "green",
         summary: String = "这趟 23.93 公里均速 27.6 km/h，全程节奏拉得很顺，比近 30 天均距多跑出四成以上。心率主要落在有氧区间，后半程提速的同时心率几乎没飘，体能留有明显余量。",
@@ -308,10 +308,51 @@ struct RideAnalysisServiceTests {
         advice: String = "正常补水拉伸即可，明天腿感轻松的话可以安排半小时低心率放松骑，下一次长距离可继续保持这种前稳后顺的分配方式。",
         model: String = "glm-4.7-flash",
         cached: Bool = false,
-        contextFingerprint: String? = nil
+        contextFingerprint: String? = nil,
+        includeCadenceVisual: Bool = false
     ) throws -> Data {
         let updatedISO = RideAnalysisReport.canonicalSecondStamp(rideUpdatedAt)
         let generatedISO = RideAnalysisReport.canonicalSecondStamp(rideUpdatedAt.addingTimeInterval(30))
+        var visual: [String: Any] = [
+            "intensity_breakdown": [
+                "recovery": 8,
+                "aerobic": 56,
+                "tempo": 28,
+                "anaerobic": 8,
+                "recovery_minutes": 4.2,
+                "aerobic_minutes": 29.1,
+                "tempo_minutes": 14.6,
+                "anaerobic_minutes": 4.1,
+            ],
+            "pace_comparison": [
+                "first_half_kmh": 27.2,
+                "second_half_kmh": 28.0,
+                "label": "后程更快",
+                "first_half_hr_bpm": 146.0,
+                "second_half_hr_bpm": 150.0,
+                "speed_diff_pct": 2.9,
+            ],
+            "quick_stats": [
+                ["label": "负荷", "value": "适中", "tone": "green"],
+                ["label": "较30天距离", "value": "+42%", "tone": "green"],
+                ["label": "功重比", "value": "2.51 W/kg", "tone": "green"],
+            ],
+            "baseline_deltas": [
+                ["label": "距离", "value_text": "+42%", "delta_pct": 42.0, "direction": "positive", "tone": "green"],
+                ["label": "均速", "value_text": "+1.4 km/h", "delta_pct": 5.3, "direction": "positive", "tone": "green"],
+                ["label": "心率", "value_text": "-4 次/分", "delta_pct": -2.6, "direction": "negative", "tone": "blue"],
+            ],
+        ]
+        if includeCadenceVisual {
+            visual["cadence_visual"] = [
+                "avg_rpm": 84,
+                "max_rpm": 102,
+                "coasting_pct": 11.5,
+                "low_heavy_pct": 14.0,
+                "efficient_pct": 74.0,
+                "high_pct": 12.0,
+            ]
+        }
         var payload: [String: Any] = [
             "rideId": rideID.uuidString,
             "userId": userID,
@@ -319,26 +360,40 @@ struct RideAnalysisServiceTests {
             "tag": tag,
             "tagTone": tagTone,
             "summary": summary,
-            "highlights": highlights,
-            "advice": advice,
-            "visual": [
-                "intensity_breakdown": [
-                    "recovery": 8,
-                    "aerobic": 56,
-                    "tempo": 28,
-                    "anaerobic": 8,
+            "insights": [
+                [
+                    "category": "配速与路况",
+                    "headline": "后半程提速且心率稳定",
+                    "metric": "+0.8 km/h",
+                    "metricLabel": "后半程提速",
+                    "detail": "前半程 27.2 km/h、后半程提到 28.0 km/h，停顿占比只有 6.6%，平路巡航连贯度相当好。",
+                    "tone": "green",
                 ],
-                "pace_comparison": [
-                    "first_half_kmh": 27.2,
-                    "second_half_kmh": 28.0,
-                    "label": "后程更快",
+                [
+                    "category": "心肺与恢复",
+                    "headline": "有氧占比高且 1 分钟回落顺畅",
+                    "metric": "-24 次/分",
+                    "metricLabel": "1 分钟回落",
+                    "detail": "有氧与节奏区间占比超过八成，结束后 1 分钟心率从 139 降到 115，恢复正常。",
+                    "tone": "blue",
                 ],
-                "quick_stats": [
-                    ["label": "负荷", "value": "适中", "tone": "green"],
-                    ["label": "节奏", "value": "后程更快", "tone": "green"],
-                    ["label": "对比", "value": "距离 +42%", "tone": "green"],
+                [
+                    "category": "近期趋势",
+                    "headline": "里程较近 30 天明显拉长",
+                    "metric": "+42%",
+                    "metricLabel": "较近 30 天距离",
+                    "detail": "本次里程较近 30 天均值高出 42%，说明有氧底座正在稳步加厚且近 7 天负荷可控。",
+                    "tone": "orange",
                 ],
             ],
+            "highlights": highlights,
+            "nextRideTarget": [
+                "title": "下次骑行目标",
+                "target": "保持 82–90 RPM 连续稳态巡航 45 分钟",
+                "tone": "orange",
+            ],
+            "advice": advice,
+            "visual": visual,
             "rideUpdatedAt": updatedISO,
             "generatedAt": generatedISO,
             "model": model,
@@ -350,7 +405,7 @@ struct RideAnalysisServiceTests {
         return try JSONSerialization.data(withJSONObject: payload)
     }
 
-    @Test("拉取 v3 报告、解析 3 条带小标题洞察并透传 recovery_drop_1m 等恢复参数，二次拉取直接命中按用户分目录缓存")
+    @Test("拉取 v4 报告、解析结构化 insights 与 visual 并透传 recovery_drop_1m 等恢复参数，二次拉取直接命中按用户分目录缓存")
     @MainActor
     func fetchReportAndHitPerUserLocalCache() async throws {
         let tempDir = try makeTempDirectory()
@@ -362,10 +417,11 @@ struct RideAnalysisServiceTests {
         let rideID = UUID()
         let updatedAt = Date(timeIntervalSince1970: 1_795_500_123.789)
         let ride = makeSampleRide(id: rideID, updatedAt: updatedAt, syncStatus: .synced)
-        let responseData = try makeReportV3JSONData(
+        let responseData = try makeReportV4JSONData(
             rideID: rideID,
             userID: "u_analysis0001",
-            rideUpdatedAt: updatedAt
+            rideUpdatedAt: updatedAt,
+            includeCadenceVisual: true
         )
         let recovery = try #require(
             PostWorkoutHeartRateRecovery.build(
@@ -399,13 +455,20 @@ struct RideAnalysisServiceTests {
         )
         #expect(firstReport.rideID == rideID)
         #expect(firstReport.userID == "u_analysis0001")
-        #expect(firstReport.schemaVersion == 3)
+        #expect(firstReport.schemaVersion == 4)
         #expect(firstReport.tag == "有氧耐力")
         #expect(firstReport.tagTone == .green)
+        #expect(firstReport.insights.count == 3)
+        #expect(firstReport.insights[0].metric == "+0.8 km/h")
+        #expect(firstReport.nextRideTarget?.title == "下次骑行目标")
         #expect(firstReport.highlights.count == 3)
         #expect(firstReport.parsedHighlights.map(\.title) == ["配速与路况", "心肺与恢复", "近期趋势"])
         #expect(firstReport.parsedHighlights.allSatisfy { !$0.body.isEmpty })
         #expect(firstReport.visual.intensityBreakdown?.total == 100)
+        #expect(firstReport.visual.intensityBreakdown?.aerobicMinutes == 29.1)
+        #expect(firstReport.visual.paceComparison?.firstHalfHrBpm == 146.0)
+        #expect(firstReport.visual.baselineDeltas.count == 3)
+        #expect(firstReport.visual.cadenceVisual?.avgRpm == 84)
         #expect(firstReport.visual.quickStats.count == 3)
 
         let firstRequests = AnalysisMockHTTPStore.shared.recordedRequests()
@@ -460,13 +523,13 @@ struct RideAnalysisServiceTests {
 
         let userA = "u_useralpha001"
         let userB = "u_userbravo002"
-        let reportAData = try makeReportV3JSONData(
+        let reportAData = try makeReportV4JSONData(
             rideID: sharedRideID,
             userID: userA,
             rideUpdatedAt: updatedAt,
             tag: "用户A有氧"
         )
-        let reportBData = try makeReportV3JSONData(
+        let reportBData = try makeReportV4JSONData(
             rideID: sharedRideID,
             userID: userB,
             rideUpdatedAt: updatedAt,
@@ -524,7 +587,7 @@ struct RideAnalysisServiceTests {
         #expect(reloadedA?.userID == userA)
     }
 
-    @Test("旧版 v2 报告自动淘汰升级 v3，且顺手清理旧版扁平路径缓存")
+    @Test("旧版 v3 报告自动淘汰升级 v4，且顺手清理旧版扁平路径缓存")
     @MainActor
     func autoUpgradesV1CacheAndCleansLegacyFlatFiles() async throws {
         let tempDir = try makeTempDirectory()
@@ -538,30 +601,30 @@ struct RideAnalysisServiceTests {
         let updatedAt = Date(timeIntervalSince1970: 1_795_508_000)
         let ride = makeSampleRide(id: rideID, updatedAt: updatedAt, syncStatus: .synced)
 
-        // 构造旧版扁平文件 Reports/<ride_id>.json 与旧版 v2 用户文件
+        // 构造旧版扁平文件 Reports/<ride_id>.json 与旧版 v3 用户文件
         let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempDir)
         let reportsRoot = try cacheStore.reportsRootDirectoryURL()
         let userDir = try cacheStore.userDirectoryURL(for: userID)
         try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
 
         let legacyFlatFile = reportsRoot.appending(path: "\(rideID.uuidString).json")
-        let legacyV2Data = try makeReportV3JSONData(
-            rideID: rideID,
-            userID: userID,
-            rideUpdatedAt: updatedAt,
-            schemaVersion: 2,
-            tag: "旧版v2标签"
-        )
-        try legacyV2Data.write(to: legacyFlatFile)
-
-        let userV2File = try cacheStore.fileURL(for: rideID, userID: userID)
-        try legacyV2Data.write(to: userV2File)
-
-        let v3Data = try makeReportV3JSONData(
+        let legacyV3Data = try makeReportV4JSONData(
             rideID: rideID,
             userID: userID,
             rideUpdatedAt: updatedAt,
             schemaVersion: 3,
+            tag: "旧版v3标签"
+        )
+        try legacyV3Data.write(to: legacyFlatFile)
+
+        let userV3File = try cacheStore.fileURL(for: rideID, userID: userID)
+        try legacyV3Data.write(to: userV3File)
+
+        let v4Data = try makeReportV4JSONData(
+            rideID: rideID,
+            userID: userID,
+            rideUpdatedAt: updatedAt,
+            schemaVersion: 4,
             tag: "新版轻松巡航",
             tagTone: "blue"
         )
@@ -572,7 +635,7 @@ struct RideAnalysisServiceTests {
                 httpVersion: nil,
                 headerFields: ["Content-Type": "application/json"]
             )!
-            return (response, v3Data)
+            return (response, v4Data)
         }
 
         let service = makeService(
@@ -580,10 +643,10 @@ struct RideAnalysisServiceTests {
             identityStore: AnalysisStubIdentityStore(userID: userID)
         )
 
-        // 旧版 v2 不应命中缓存，应自动拉取并升级为 v3，同时清理旧扁平文件
+        // 旧版 v3 不应命中缓存，应自动拉取并升级为 v4，同时清理旧扁平文件
         #expect(service.cachedReportIfAvailable(for: ride) == nil)
         let upgraded = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
-        #expect(upgraded.schemaVersion == 3)
+        #expect(upgraded.schemaVersion == 4)
         #expect(upgraded.tag == "新版轻松巡航")
         #expect(AnalysisMockHTTPStore.shared.recordedRequests().count == 1)
         #expect(!FileManager.default.fileExists(atPath: legacyFlatFile.path(percentEncoded: false)))
@@ -633,7 +696,7 @@ struct RideAnalysisServiceTests {
         let preCachedReport = RideAnalysisReport(
             rideID: preCachedRide.id,
             userID: userID,
-            schemaVersion: 3,
+            schemaVersion: 4,
             tag: "已预缓存",
             tagTone: .blue,
             summary: "已经缓存过，不需要再拉一次。",
@@ -661,7 +724,7 @@ struct RideAnalysisServiceTests {
             let rideIDStr = components.count >= 2 ? components[components.count - 2] : ""
             let rideUUID = UUID(uuidString: rideIDStr) ?? UUID()
             let updatedAt = updatedAtByRideID[rideUUID.uuidString] ?? baseDate
-            let data = try makeReportV3JSONData(
+            let data = try makeReportV4JSONData(
                 rideID: rideUUID,
                 userID: userID,
                 rideUpdatedAt: updatedAt,
@@ -718,12 +781,12 @@ struct RideAnalysisServiceTests {
         let croppedUpdatedAt = initialUpdatedAt.addingTimeInterval(120)
         let ride = makeSampleRide(id: rideID, updatedAt: initialUpdatedAt, syncStatus: .synced)
 
-        let v1Data = try makeReportV3JSONData(
+        let v1Data = try makeReportV4JSONData(
             rideID: rideID,
             rideUpdatedAt: initialUpdatedAt,
             tag: "裁剪前有氧"
         )
-        let v2Data = try makeReportV3JSONData(
+        let v2Data = try makeReportV4JSONData(
             rideID: rideID,
             rideUpdatedAt: croppedUpdatedAt,
             tag: "裁剪后节奏"
@@ -773,8 +836,8 @@ struct RideAnalysisServiceTests {
         let updatedAt = Date(timeIntervalSince1970: 1_795_520_000)
         let ride = makeSampleRide(id: rideID, updatedAt: updatedAt, syncStatus: .synced)
 
-        let initialData = try makeReportV3JSONData(rideID: rideID, rideUpdatedAt: updatedAt, tag: "初版标签")
-        let refreshedData = try makeReportV3JSONData(rideID: rideID, rideUpdatedAt: updatedAt, tag: "重算新版")
+        let initialData = try makeReportV4JSONData(rideID: rideID, rideUpdatedAt: updatedAt, tag: "初版标签")
+        let refreshedData = try makeReportV4JSONData(rideID: rideID, rideUpdatedAt: updatedAt, tag: "重算新版")
 
         AnalysisMockHTTPStore.shared.reset { request in
             let response = HTTPURLResponse(
@@ -846,7 +909,7 @@ struct RideAnalysisServiceTests {
             for: rideID
         )
         let stubSync = AnalysisStubSyncService(shouldSucceedUpload: true)
-        let responseData = try makeReportV3JSONData(rideID: rideID, rideUpdatedAt: updatedAt)
+        let responseData = try makeReportV4JSONData(rideID: rideID, rideUpdatedAt: updatedAt)
 
         AnalysisMockHTTPStore.shared.reset { request in
             let response = HTTPURLResponse(
@@ -885,7 +948,7 @@ struct RideAnalysisServiceTests {
         )
         pendingMissingTrackRide.trackPointCount = 48
         let stubSync1 = AnalysisStubSyncService(shouldSucceedUpload: true)
-        let reportData = try makeReportV3JSONData(rideID: existingRemoteRideID, rideUpdatedAt: updatedAt)
+        let reportData = try makeReportV4JSONData(rideID: existingRemoteRideID, rideUpdatedAt: updatedAt)
 
         AnalysisMockHTTPStore.shared.reset { request in
             let response = HTTPURLResponse(
@@ -949,7 +1012,7 @@ struct RideAnalysisServiceTests {
         let tracklessRide = makeSampleRide(id: tracklessRideID, updatedAt: updatedAt, syncStatus: .pendingUpload)
         tracklessRide.trackPointCount = 0
         let stubSync4 = AnalysisStubSyncService(shouldSucceedUpload: true)
-        let tracklessReportData = try makeReportV3JSONData(rideID: tracklessRideID, rideUpdatedAt: updatedAt)
+        let tracklessReportData = try makeReportV4JSONData(rideID: tracklessRideID, rideUpdatedAt: updatedAt)
 
         AnalysisMockHTTPStore.shared.reset { request in
             let response = HTTPURLResponse(
@@ -1052,7 +1115,7 @@ struct RideAnalysisServiceTests {
             let components = request.url!.pathComponents
             let idStr = components.count >= 2 ? components[components.count - 2] : ""
             let rid = UUID(uuidString: idStr) ?? UUID()
-            let data = try makeReportV3JSONData(
+            let data = try makeReportV4JSONData(
                 rideID: rid,
                 rideUpdatedAt: updatedAtByID[rid.uuidString] ?? now,
                 tag: "已满窗预热"
@@ -1090,7 +1153,7 @@ struct RideAnalysisServiceTests {
         let ride = makeSampleRide(id: rideID, updatedAt: updatedAt, syncStatus: .synced)
 
         // 1. 先在恢复心率未就绪时拉取一次（rec=none）
-        let noRecoveryData = try makeReportV3JSONData(
+        let noRecoveryData = try makeReportV4JSONData(
             rideID: rideID,
             rideUpdatedAt: updatedAt,
             tag: "无恢复初版"
@@ -1127,7 +1190,7 @@ struct RideAnalysisServiceTests {
                 officialOneMinuteDropBpm: 24
             )
         )
-        let withRecoveryData = try makeReportV3JSONData(
+        let withRecoveryData = try makeReportV4JSONData(
             rideID: rideID,
             rideUpdatedAt: updatedAt,
             tag: "含恢复心率完整版"
@@ -1169,7 +1232,7 @@ struct RideAnalysisServiceTests {
         var updatedSettings = baseSettings
         updatedSettings.maxHeartRate = 196
         updatedSettings.restingHeartRate = 50
-        let baselineUpdatedData = try makeReportV3JSONData(
+        let baselineUpdatedData = try makeReportV4JSONData(
             rideID: rideID,
             rideUpdatedAt: updatedAt,
             tag: "新心率基线重算版"
@@ -1214,7 +1277,7 @@ struct RideAnalysisServiceTests {
         let diskReport = RideAnalysisReport(
             rideID: rideID,
             userID: userID,
-            schemaVersion: 3,
+            schemaVersion: 4,
             tag: "磁盘待水合报告",
             tagTone: .green,
             summary: "仅存于磁盘缓存的测试报告。",
@@ -1290,7 +1353,7 @@ struct RideAnalysisServiceTests {
             nowProvider: { now }
         )
 
-        let responseData = try makeReportV3JSONData(
+        let responseData = try makeReportV4JSONData(
             rideID: ride.id,
             userID: userID,
             rideUpdatedAt: ride.updatedAt,
@@ -1375,7 +1438,7 @@ struct RideAnalysisServiceTests {
             cacheDir: tempDir,
             identityStore: AnalysisStubIdentityStore(userID: userID)
         )
-        let backendData = try makeReportV3JSONData(
+        let backendData = try makeReportV4JSONData(
             rideID: ride.id,
             userID: userID,
             rideUpdatedAt: ride.updatedAt,
@@ -1407,5 +1470,210 @@ struct RideAnalysisServiceTests {
         #expect(AnalysisMockHTTPStore.shared.recordedRequests().count == 1)
 
         AnalysisMockHTTPStore.shared.clear()
+    }
+
+    // MARK: - AI v4 契约解码、旧缓存淘汰、内存跨号隔离与微可视化纯逻辑测试
+
+    @Test("v4 完整 JSON 解码、缺省可选字段向后容错，且 stamped / withRideUpdatedAt 完整保留 v4 字段")
+    func decodesFullV4ContractAndPreservesFieldsAcrossMutations() throws {
+        let rideID = UUID()
+        let updatedAt = Date(timeIntervalSince1970: 1_796_100_000)
+        let fullData = try makeReportV4JSONData(
+            rideID: rideID,
+            userID: "u_v4decode0001",
+            rideUpdatedAt: updatedAt,
+            includeCadenceVisual: true
+        )
+        let decoded = try RideAnalysisDateCoding.makeDecoder().decode(RideAnalysisReport.self, from: fullData)
+
+        #expect(decoded.schemaVersion == 4)
+        #expect(decoded.insights.count == 3)
+        #expect(decoded.insights[0].category == "配速与路况")
+        #expect(decoded.insights[0].headline == "后半程提速且心率稳定")
+        #expect(decoded.insights[0].metric == "+0.8 km/h")
+        #expect(decoded.insights[0].metricLabel == "后半程提速")
+        #expect(decoded.insights[0].tone == .green)
+
+        let target = try #require(decoded.nextRideTarget)
+        #expect(target.title == "下次骑行目标")
+        #expect(target.target == "保持 82–90 RPM 连续稳态巡航 45 分钟")
+        #expect(target.tone == .orange)
+
+        let intensity = try #require(decoded.visual.intensityBreakdown)
+        #expect(intensity.recoveryMinutes == 4.2)
+        #expect(intensity.aerobicMinutes == 29.1)
+        #expect(intensity.tempoMinutes == 14.6)
+        #expect(intensity.anaerobicMinutes == 4.1)
+
+        let pace = try #require(decoded.visual.paceComparison)
+        #expect(pace.firstHalfHrBpm == 146.0)
+        #expect(pace.secondHalfHrBpm == 150.0)
+        #expect(pace.speedDiffPct == 2.9)
+
+        #expect(decoded.visual.baselineDeltas.count == 3)
+        #expect(decoded.visual.baselineDeltas[0].direction == .positive)
+        #expect(decoded.visual.baselineDeltas[2].direction == .negative)
+        #expect(decoded.visual.baselineDeltas[2].valueText == "-4 次/分")
+
+        let cadence = try #require(decoded.visual.cadenceVisual)
+        #expect(cadence.avgRpm == 84)
+        #expect(cadence.maxRpm == 102)
+        #expect(cadence.coastingPct == 11.5)
+        #expect(cadence.lowHeavyPct == 14.0)
+        #expect(cadence.efficientPct == 74.0)
+        #expect(cadence.highPct == 12.0)
+
+        // stamped 与 withRideUpdatedAt 必须完整保留 insights、nextRideTarget 与 visual
+        let stamped = decoded.stamped(userID: "u_v4stamped002", contextFingerprint: "mhr=190|rhr=55|rec=none")
+        #expect(stamped.userID == "u_v4stamped002")
+        #expect(stamped.insights == decoded.insights)
+        #expect(stamped.nextRideTarget == decoded.nextRideTarget)
+        #expect(stamped.visual == decoded.visual)
+
+        let reboundDate = updatedAt.addingTimeInterval(90)
+        let rebound = stamped.withRideUpdatedAt(reboundDate)
+        #expect(rebound.matches(rideUpdatedAt: reboundDate))
+        #expect(rebound.insights == decoded.insights)
+        #expect(rebound.nextRideTarget == decoded.nextRideTarget)
+
+        // 缺省可选字段（兼容 v3 精简 JSON）仍可无报错解码
+        let minimalJSON = """
+        {
+            "rideId": "\(rideID.uuidString)",
+            "userId": "u_v4decode0001",
+            "schemaVersion": 4,
+            "tag": "轻松巡航",
+            "summary": "简短总结。",
+            "highlights": ["配速：均匀"],
+            "advice": "继续保持。",
+            "visual": {
+                "quick_stats": [{"label": "负荷", "value": "轻松", "tone": "blue"}]
+            },
+            "rideUpdatedAt": "\(RideAnalysisReport.canonicalSecondStamp(updatedAt))",
+            "generatedAt": "\(RideAnalysisReport.canonicalSecondStamp(updatedAt))",
+            "model": "glm-4.7-flash"
+        }
+        """.data(using: .utf8)!
+        let minimalDecoded = try RideAnalysisDateCoding.makeDecoder().decode(RideAnalysisReport.self, from: minimalJSON)
+        #expect(minimalDecoded.insights.isEmpty)
+        #expect(minimalDecoded.nextRideTarget == nil)
+        #expect(minimalDecoded.visual.baselineDeltas.isEmpty)
+        #expect(minimalDecoded.visual.cadenceVisual == nil)
+    }
+
+    @Test("跨 userID 同 rideID 内存缓存 100% 隔离不串读，且单用户清理互不影响")
+    @MainActor
+    func memoryCacheIsolatesIdenticalRideIDAcrossUsersWithoutDiskRead() async throws {
+        let tempDir = try makeTempDirectory()
+        defer {
+            AnalysisMockHTTPStore.shared.clear()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let sharedRideID = UUID()
+        let updatedAt = Date(timeIntervalSince1970: 1_796_200_000)
+        let ride = makeSampleRide(id: sharedRideID, updatedAt: updatedAt, syncStatus: .synced)
+
+        let userA = "u_memisoalpha1"
+        let userB = "u_memisobravo2"
+        let dataA = try makeReportV4JSONData(rideID: sharedRideID, userID: userA, rideUpdatedAt: updatedAt, tag: "内存用户A")
+        let dataB = try makeReportV4JSONData(rideID: sharedRideID, userID: userB, rideUpdatedAt: updatedAt, tag: "内存用户B", tagTone: "orange")
+
+        let identityStore = AnalysisStubIdentityStore(userID: userA)
+        let service = makeService(cacheDir: tempDir, identityStore: identityStore)
+
+        AnalysisMockHTTPStore.shared.reset { request in
+            let uid = request.value(forHTTPHeaderField: "X-User-Id")
+            let data = uid == userB ? dataB : dataA
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, data)
+        }
+
+        // 1. 分别拉取 A 与 B 的同 rideID 报告，使两位用户的报告同时驻留内存缓存
+        _ = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
+        #expect(identityStore.importUserID(userB))
+        _ = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
+
+        // 2. 删除全部磁盘缓存文件并断网，证明后续命中 100% 来自内存缓存
+        try? FileManager.default.removeItem(at: tempDir)
+        AnalysisMockHTTPStore.shared.reset { _ in throw URLError(.notConnectedToInternet) }
+
+        #expect(service.memoryCachedReportIfAvailable(for: ride)?.tag == "内存用户B")
+        #expect(service.memoryCachedReportIfAvailable(for: ride)?.userID == userB)
+
+        #expect(identityStore.importUserID(userA))
+        #expect(service.memoryCachedReportIfAvailable(for: ride)?.tag == "内存用户A")
+        #expect(service.memoryCachedReportIfAvailable(for: ride)?.userID == userA)
+
+        // 3. 清理用户 B 的缓存，用户 A 内存缓存丝毫不受影响
+        await service.clearCachedReports(forUserID: userB)
+        #expect(service.memoryCachedReportIfAvailable(for: ride)?.tag == "内存用户A")
+        #expect(identityStore.importUserID(userB))
+        #expect(service.memoryCachedReportIfAvailable(for: ride) == nil)
+    }
+
+    @Test("微可视化纯几何助手正确归一化双向零轴基线、前后半程速度条、强度四段与踏频三档比例")
+    func visualGeometryNormalizesMicroVisualProportionsCleanly() throws {
+        // 1. 双向零轴基线比例与量程
+        let deltas = [
+            RideAnalysisBaselineDelta(label: "距离", valueText: "+40%", deltaPct: 40.0, direction: .positive, tone: .green),
+            RideAnalysisBaselineDelta(label: "均速", valueText: "+10%", deltaPct: 10.0, direction: .positive, tone: .green),
+            RideAnalysisBaselineDelta(label: "心率", valueText: "-2 次/分", deltaPct: -1.5, direction: .negative, tone: .blue),
+        ]
+        let ref = RideAnalysisVisualGeometry.baselineScaleReference(for: deltas)
+        #expect(ref == 40.0)
+        #expect(RideAnalysisVisualGeometry.baselineDeltaFillFraction(deltaPct: 40.0, scaleReferencePct: ref) == 1.0)
+        #expect(abs(RideAnalysisVisualGeometry.baselineDeltaFillFraction(deltaPct: 10.0, scaleReferencePct: ref) - 0.25) < 0.0001)
+        // 微小非零值保底 0.08 可见宽度，0 与 NaN 为 0
+        #expect(RideAnalysisVisualGeometry.baselineDeltaFillFraction(deltaPct: -1.5, scaleReferencePct: ref) == 0.08)
+        #expect(RideAnalysisVisualGeometry.baselineDeltaFillFraction(deltaPct: 0.0, scaleReferencePct: ref) == 0.0)
+        #expect(RideAnalysisVisualGeometry.baselineDeltaFillFraction(deltaPct: .nan, scaleReferencePct: ref) == 0.0)
+        // 小波动列表量程保底 25%
+        let smallDeltas = [
+            RideAnalysisBaselineDelta(label: "均速", valueText: "+5%", deltaPct: 5.0, direction: .neutral, tone: .neutral),
+        ]
+        #expect(RideAnalysisVisualGeometry.baselineScaleReference(for: smallDeltas) == 25.0)
+        #expect(RideAnalysisVisualGeometry.resolvedBaselineDirection(for: smallDeltas[0]) == .positive)
+
+        // 2. 前后半程速度对比条比例
+        let paceBars = RideAnalysisVisualGeometry.paceComparisonBarFractions(firstHalfKmh: 25.0, secondHalfKmh: 28.0)
+        #expect(paceBars.second == 1.0)
+        #expect(abs(paceBars.first - (25.0 / 28.0)) < 0.0001)
+        let extremePace = RideAnalysisVisualGeometry.paceComparisonBarFractions(firstHalfKmh: 2.0, secondHalfKmh: 40.0)
+        #expect(extremePace.first == 0.18)
+        #expect(extremePace.second == 1.0)
+        let zeroPace = RideAnalysisVisualGeometry.paceComparisonBarFractions(firstHalfKmh: 0, secondHalfKmh: 0)
+        #expect(zeroPace.first == 0 && zeroPace.second == 0)
+
+        // 3. 强度 4 段比例归一化
+        let breakdown = RideAnalysisIntensityBreakdown(recovery: 10, aerobic: 50, tempo: 30, anaerobic: 10)
+        let segs = RideAnalysisVisualGeometry.intensitySegmentFractions(for: breakdown)
+        #expect(abs(segs.recovery - 0.1) < 0.0001)
+        #expect(abs(segs.aerobic - 0.5) < 0.0001)
+        #expect(abs(segs.tempo - 0.3) < 0.0001)
+        #expect(abs(segs.anaerobic - 0.1) < 0.0001)
+        #expect(RideAnalysisVisualGeometry.formattedMinutesLabel(28.4) == "28分")
+        #expect(RideAnalysisVisualGeometry.formattedMinutesLabel(0.4) == "<1分")
+        #expect(RideAnalysisVisualGeometry.formattedMinutesLabel(0) == nil)
+
+        // 4. 踏频三档区间归一化
+        let cadence = RideAnalysisCadenceVisual(
+            avgRpm: 82,
+            maxRpm: 98,
+            coastingPct: 12.0,
+            lowHeavyPct: 20.0,
+            efficientPct: 65.0,
+            highPct: 15.0
+        )
+        let cadFracs = try #require(RideAnalysisVisualGeometry.cadenceZoneFractions(for: cadence))
+        #expect(abs(cadFracs.lowHeavy - 0.20) < 0.0001)
+        #expect(abs(cadFracs.efficient - 0.65) < 0.0001)
+        #expect(abs(cadFracs.high - 0.15) < 0.0001)
+        #expect(RideAnalysisVisualGeometry.cadenceZoneFractions(for: RideAnalysisCadenceVisual(avgRpm: 80)) == nil)
     }
 }

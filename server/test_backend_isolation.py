@@ -3218,6 +3218,344 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         finally:
             server_main.generate_ride_analysis_with_llm = original_llm_fn
 
+    # 17. Dual-User Same-Ride-ID Concurrent AI v4 Isolation + Historical Baseline Anti-Time-Travel Proof
+    def test_ai_v4_dual_user_same_ride_id_concurrent_isolation_and_anti_time_travel_baseline(self) -> None:
+        import asyncio
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        # 1. Configure completely distinct profiles for User A (MTB 90kg) and User B (Road 55kg)
+        res_prof_a = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "maxHr": 195,
+                "restHr": 58,
+                "bikeType": "mountain",
+                "riderWeightKg": 90.0,
+                "bikeWeightKg": 13.0,
+            },
+        )
+        self.assertEqual(res_prof_a.status_code, 200, res_prof_a.text)
+
+        res_prof_b = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_B),
+            json={
+                "maxHr": 182,
+                "restHr": 48,
+                "bikeType": "road",
+                "riderWeightKg": 55.0,
+                "bikeWeightKg": 7.5,
+            },
+        )
+        self.assertEqual(res_prof_b.status_code, 200, res_prof_b.text)
+
+        def _make_fixed_ride(
+            *,
+            ride_id: str | None = None,
+            title: str,
+            start_dt: datetime,
+            distance_km: float,
+            speed_kmh: float,
+            avg_hr: int,
+            avg_power: float,
+        ) -> dict[str, Any]:
+            speed_mps = speed_kmh / 3.6
+            pts = _make_track_points(
+                start_dt=start_dt,
+                count=36,
+                step_seconds=5,
+                speed_mps=speed_mps,
+                hr_base=avg_hr,
+                power_watts=avg_power,
+            )
+            payload = _make_ride_payload(
+                ride_id=ride_id,
+                title=title,
+                start_dt=start_dt,
+                track_points=pts,
+            )
+            moving_s = round((distance_km * 1000.0) / speed_mps, 1)
+            payload["totalDistance"] = round(distance_km * 1000.0, 1)
+            payload["movingTime"] = moving_s
+            payload["elapsedTime"] = moving_s
+            payload["averageMovingSpeed"] = round(speed_mps, 4)
+            payload["averageHeartRate"] = avg_hr
+            payload["maxHeartRate"] = avg_hr + 12
+            payload["averagePower"] = avg_power
+            payload["normalizedPowerWatts"] = round(avg_power * 1.03, 1)
+            return payload
+
+        now_anchor = datetime(2026, 11, 25, 8, 0, 0, tzinfo=timezone.utc)
+        shared_ride_id = str(uuid.uuid4()).upper()
+
+        # 2. Seed User A historical rides:
+        #    - 2 older baseline rides BEFORE the 60-day-old ride (-75d, -68d): 15 km, 21 km/h, 138 bpm
+        for idx, days_ago in enumerate((75, 68), start=1):
+            self._upload_ride(
+                self.USER_A,
+                _make_fixed_ride(
+                    title=f"用户A远古基线{idx}",
+                    start_dt=now_anchor - timedelta(days=days_ago),
+                    distance_km=15.0,
+                    speed_kmh=21.0,
+                    avg_hr=138,
+                    avg_power=165.0,
+                ),
+            )
+        #    - Target 60-day-old ride for anti-time-travel verification (-60d): 18 km, 22 km/h, 140 bpm
+        old_ride_a_id = self._upload_ride(
+            self.USER_A,
+            _make_fixed_ride(
+                title="用户A60天前老骑行",
+                start_dt=now_anchor - timedelta(days=60),
+                distance_km=18.0,
+                speed_kmh=22.0,
+                avg_hr=140,
+                avg_power=175.0,
+            ),
+        )
+        #    - 5 recent 30-day rides (-25d, -20d, -15d, -10d, -4d): 25 km, 28 km/h, 160 bpm
+        for idx, days_ago in enumerate((25, 20, 15, 10, 4), start=1):
+            self._upload_ride(
+                self.USER_A,
+                _make_fixed_ride(
+                    title=f"用户A近30天基线{idx}",
+                    start_dt=now_anchor - timedelta(days=days_ago),
+                    distance_km=25.0,
+                    speed_kmh=28.0,
+                    avg_hr=160,
+                    avg_power=240.0,
+                ),
+            )
+        #    - User A target ride using shared_ride_id
+        self._upload_ride(
+            self.USER_A,
+            _make_fixed_ride(
+                ride_id=shared_ride_id,
+                title="用户A当前同ID骑行",
+                start_dt=now_anchor,
+                distance_km=30.0,
+                speed_kmh=30.0,
+                avg_hr=164,
+                avg_power=260.0,
+            ),
+        )
+
+        # 3. Seed User B historical rides:
+        #    - 3 recent 30-day rides (-22d, -14d, -3d): 12 km, 18 km/h, 125 bpm
+        for idx, days_ago in enumerate((22, 14, 3), start=1):
+            self._upload_ride(
+                self.USER_B,
+                _make_fixed_ride(
+                    title=f"用户B近30天基线{idx}",
+                    start_dt=now_anchor - timedelta(days=days_ago),
+                    distance_km=12.0,
+                    speed_kmh=18.0,
+                    avg_hr=125,
+                    avg_power=115.0,
+                ),
+            )
+        #    - User B target ride using the EXACT SAME shared_ride_id
+        self._upload_ride(
+            self.USER_B,
+            _make_fixed_ride(
+                ride_id=shared_ride_id,
+                title="用户B当前同ID骑行",
+                start_dt=now_anchor,
+                distance_km=16.0,
+                speed_kmh=20.0,
+                avg_hr=130,
+                avg_power=130.0,
+            ),
+        )
+
+        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+        original_llm_fn = server_main.generate_ride_analysis_with_llm
+        captured_lock = threading.Lock()
+        captured_by_title: dict[str, dict[str, Any]] = {}
+        active_llm_calls = 0
+        max_concurrent_llm_calls = 0
+
+        async def _fake_isolated_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            nonlocal active_llm_calls, max_concurrent_llm_calls
+            with captured_lock:
+                active_llm_calls += 1
+                if active_llm_calls > max_concurrent_llm_calls:
+                    max_concurrent_llm_calls = active_llm_calls
+            try:
+                await asyncio.sleep(0.06)
+                title = str(features["ride"]["title"])
+                with captured_lock:
+                    captured_by_title[title] = json.loads(json.dumps(features, ensure_ascii=False))
+                bike = str(features["rider_profile"]["bike_type"])
+                wt = int(round(float(features["rider_profile"]["rider_weight_kg"])))
+                tag = f"{'山地' if bike == 'mountain' else '公路'}{wt}kg"
+                return _make_v4_llm_report(
+                    tag=tag,
+                    summary=f"{title}：{bike}/{wt}kg 独立基线验证通过。",
+                ), "glm-4.7-flash"
+            finally:
+                with captured_lock:
+                    active_llm_calls -= 1
+
+        server_main.generate_ride_analysis_with_llm = _fake_isolated_llm
+        try:
+            # 4. Concurrent foreground requests for User A & User B with identical shared_ride_id
+            def _fetch_for(uid: str) -> Any:
+                return self.client.get(
+                    f"/api/rides/{shared_ride_id}/analysis",
+                    headers=self._sync_headers(uid),
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_a = pool.submit(_fetch_for, self.USER_A)
+                fut_b = pool.submit(_fetch_for, self.USER_B)
+                res_a = fut_a.result()
+                res_b = fut_b.result()
+
+            self.assertEqual(res_a.status_code, 200, res_a.text)
+            self.assertEqual(res_b.status_code, 200, res_b.text)
+            self.assertGreaterEqual(
+                max_concurrent_llm_calls,
+                2,
+                "Expected User A and User B requests with identical ride_id to execute concurrently without inflight collision",
+            )
+            body_a = res_a.json()
+            body_b = res_b.json()
+
+            self.assertEqual(body_a["userId"], self.USER_A)
+            self.assertEqual(body_b["userId"], self.USER_B)
+            self.assertEqual(body_a["rideId"], shared_ride_id)
+            self.assertEqual(body_b["rideId"], shared_ride_id)
+            self.assertEqual(body_a["tag"], "山地90kg")
+            self.assertEqual(body_b["tag"], "公路55kg")
+            self.assertIn("用户A当前同ID骑行", body_a["summary"])
+            self.assertIn("用户B当前同ID骑行", body_b["summary"])
+
+            # Verify LLM inputs for User A vs User B had zero cross-leakage
+            feat_a = captured_by_title["用户A当前同ID骑行"]
+            feat_b = captured_by_title["用户B当前同ID骑行"]
+
+            self.assertEqual(feat_a["rider_profile"]["bike_type"], "mountain")
+            self.assertAlmostEqual(feat_a["rider_profile"]["rider_weight_kg"], 90.0)
+            self.assertEqual(feat_a["rider_profile"]["max_hr_setting"], 195)
+            self.assertEqual(feat_a["history_baseline"]["has_sufficient_baseline"], True)
+            self.assertEqual(feat_a["history_baseline"]["ride_count_30d"], 5)
+            self.assertAlmostEqual(feat_a["history_baseline"]["avg_speed_30d_kmh"], 28.0, places=1)
+            self.assertAlmostEqual(feat_a["history_baseline"]["avg_hr_30d_bpm"], 160.0, places=1)
+            self.assertAlmostEqual(feat_a["history_baseline"]["avg_distance_30d_km"], 25.0, places=1)
+            self.assertAlmostEqual(feat_a["history_baseline"]["rest_days_since_last_ride"], 4.0, places=1)
+
+            self.assertEqual(feat_b["rider_profile"]["bike_type"], "road")
+            self.assertAlmostEqual(feat_b["rider_profile"]["rider_weight_kg"], 55.0)
+            self.assertEqual(feat_b["rider_profile"]["max_hr_setting"], 182)
+            self.assertEqual(feat_b["history_baseline"]["has_sufficient_baseline"], True)
+            self.assertEqual(feat_b["history_baseline"]["ride_count_30d"], 3)
+            self.assertAlmostEqual(feat_b["history_baseline"]["avg_speed_30d_kmh"], 18.0, places=1)
+            self.assertAlmostEqual(feat_b["history_baseline"]["avg_hr_30d_bpm"], 125.0, places=1)
+            self.assertAlmostEqual(feat_b["history_baseline"]["avg_distance_30d_km"], 12.0, places=1)
+            self.assertAlmostEqual(feat_b["history_baseline"]["rest_days_since_last_ride"], 3.0, places=1)
+
+            # Verify persisted SQLite reports for shared_ride_id did not overwrite each other
+            paths_a = server_main.get_user_storage_paths(self.USER_A)
+            paths_b = server_main.get_user_storage_paths(self.USER_B)
+            with server_main.get_user_db(paths_a) as conn_a:
+                row_a = conn_a.execute(
+                    "SELECT schema_version, report_json FROM ride_ai_reports WHERE ride_id = ?;",
+                    (shared_ride_id,),
+                ).fetchone()
+                self.assertIsNotNone(row_a)
+                self.assertEqual(int(row_a["schema_version"]), 4)
+                self.assertIn("山地90kg", str(row_a["report_json"]))
+                self.assertNotIn("公路55kg", str(row_a["report_json"]))
+
+            with server_main.get_user_db(paths_b) as conn_b:
+                row_b = conn_b.execute(
+                    "SELECT schema_version, report_json FROM ride_ai_reports WHERE ride_id = ?;",
+                    (shared_ride_id,),
+                ).fetchone()
+                self.assertIsNotNone(row_b)
+                self.assertEqual(int(row_b["schema_version"]), 4)
+                self.assertIn("公路55kg", str(row_b["report_json"]))
+                self.assertNotIn("山地90kg", str(row_b["report_json"]))
+
+            # 5. Execute admin regenerate-all across both users (onlyOutdated=False) and verify:
+            #    - All rides across A & B stay strictly isolated (including shared_ride_id)
+            #    - 60-day-old ride strictly anchors baseline to its own start_date (-60d),
+            #      seeing ONLY the 2 rides in [-90d, -60d) and NEVER future rides (-25d..now) or itself!
+            captured_by_title.clear()
+            self._login_admin()
+            regen_res = self.client.post(
+                "/api/admin/analysis/regenerate-all",
+                json={"onlyOutdated": False},
+            )
+            self.assertEqual(regen_res.status_code, 200, regen_res.text)
+            # User A has 9 rides (2 old + 1 60d + 5 recent + 1 current); User B has 4 rides (3 recent + 1 current) = 13
+            self.assertEqual(regen_res.json()["total"], 13)
+
+            status_body = regen_res.json()
+            for _ in range(80):
+                st_res = self.client.get("/api/admin/analysis/regenerate-status")
+                self.assertEqual(st_res.status_code, 200, st_res.text)
+                status_body = st_res.json()
+                if not status_body["running"]:
+                    break
+                time.sleep(0.05)
+
+            self.assertFalse(status_body["running"])
+            self.assertEqual(status_body["succeeded"], 13)
+            self.assertEqual(status_body["failed"], 0)
+
+            # Verify every User A ride got mountain/90kg and every User B ride got road/55kg
+            for title, feat in captured_by_title.items():
+                if title.startswith("用户A"):
+                    self.assertEqual(feat["rider_profile"]["bike_type"], "mountain", title)
+                    self.assertAlmostEqual(feat["rider_profile"]["rider_weight_kg"], 90.0)
+                elif title.startswith("用户B"):
+                    self.assertEqual(feat["rider_profile"]["bike_type"], "road", title)
+                    self.assertAlmostEqual(feat["rider_profile"]["rider_weight_kg"], 55.0)
+
+            # Anti-time-travel proof on 60-day-old ride:
+            old_feat = captured_by_title["用户A60天前老骑行"]
+            old_base = old_feat["history_baseline"]
+            self.assertTrue(old_base["has_sufficient_baseline"])
+            self.assertEqual(old_base["ride_count_30d"], 2)
+            self.assertAlmostEqual(old_base["avg_distance_30d_km"], 15.0, places=1)
+            self.assertAlmostEqual(old_base["avg_speed_30d_kmh"], 21.0, places=1)
+            self.assertAlmostEqual(old_base["avg_hr_30d_bpm"], 138.0, places=1)
+            self.assertEqual(old_base["ride_count_7d"], 0)
+            self.assertAlmostEqual(old_base["rest_days_since_last_ride"], 8.0, places=1)
+
+            # Verify persisted DB report for old_ride_a_id and shared_ride_id after regenerate-all
+            with server_main.get_user_db(paths_a) as conn_a:
+                old_row = conn_a.execute(
+                    "SELECT schema_version, report_json FROM ride_ai_reports WHERE ride_id = ?;",
+                    (old_ride_a_id,),
+                ).fetchone()
+                self.assertIsNotNone(old_row)
+                self.assertEqual(int(old_row["schema_version"]), 4)
+                self.assertIn("用户A60天前老骑行", str(old_row["report_json"]))
+
+                cur_row_a = conn_a.execute(
+                    "SELECT report_json FROM ride_ai_reports WHERE ride_id = ?;",
+                    (shared_ride_id,),
+                ).fetchone()
+                self.assertIn("山地90kg", str(cur_row_a["report_json"]))
+                self.assertNotIn("公路55kg", str(cur_row_a["report_json"]))
+
+            with server_main.get_user_db(paths_b) as conn_b:
+                cur_row_b = conn_b.execute(
+                    "SELECT report_json FROM ride_ai_reports WHERE ride_id = ?;",
+                    (shared_ride_id,),
+                ).fetchone()
+                self.assertIn("公路55kg", str(cur_row_b["report_json"]))
+                self.assertNotIn("山地90kg", str(cur_row_b["report_json"]))
+        finally:
+            server_main.generate_ride_analysis_with_llm = original_llm_fn
+
 
 if __name__ == "__main__":
     unittest.main()

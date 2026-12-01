@@ -2,12 +2,12 @@
 //  RideAnalysisReport.swift
 //  VeloPro
 //
-//  单次骑行分析报告 v2 数据模型（含多用户归属校验、确定性彩色可视化数据与精简自然文案）。
+//  单次骑行分析报告 v4 数据模型（含多用户归属校验、结构化洞察、下次骑行目标、确定性微可视化载荷与纯几何比例计算）。
 //
 
 import Foundation
 
-/// 语义色调（用于顶部定性胶囊与 3 枚极简趋势小卡色点）。
+/// 语义色调（用于顶部定调状态点、结构化洞察指标与趋势微条）。
 nonisolated enum RideAnalysisTone: String, Codable, Sendable, Equatable, Hashable {
     case blue
     case green
@@ -22,32 +22,124 @@ nonisolated enum RideAnalysisTone: String, Codable, Sendable, Equatable, Hashabl
     }
 }
 
-/// 确定性有氧/无氧 4 档强度占比（总和为 100 的整数百分比）。
+/// 近 30 天对比变化方向（正向 / 负向 / 持平）。
+nonisolated enum RideAnalysisDeltaDirection: String, Codable, Sendable, Equatable, Hashable {
+    case positive
+    case negative
+    case neutral
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        self = RideAnalysisDeltaDirection(rawValue: raw) ?? .neutral
+    }
+}
+
+/// 确定性有氧/无氧 4 档强度占比（总和为 100 的整数百分比）及可选精确分钟数。
 nonisolated struct RideAnalysisIntensityBreakdown: Codable, Sendable, Equatable, Hashable {
     let recovery: Int
     let aerobic: Int
     let tempo: Int
     let anaerobic: Int
+    let recoveryMinutes: Double?
+    let aerobicMinutes: Double?
+    let tempoMinutes: Double?
+    let anaerobicMinutes: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case recovery
+        case aerobic
+        case tempo
+        case anaerobic
+        case recoveryMinutes = "recovery_minutes"
+        case aerobicMinutes = "aerobic_minutes"
+        case tempoMinutes = "tempo_minutes"
+        case anaerobicMinutes = "anaerobic_minutes"
+    }
+
+    init(
+        recovery: Int,
+        aerobic: Int,
+        tempo: Int,
+        anaerobic: Int,
+        recoveryMinutes: Double? = nil,
+        aerobicMinutes: Double? = nil,
+        tempoMinutes: Double? = nil,
+        anaerobicMinutes: Double? = nil
+    ) {
+        self.recovery = recovery
+        self.aerobic = aerobic
+        self.tempo = tempo
+        self.anaerobic = anaerobic
+        self.recoveryMinutes = recoveryMinutes
+        self.aerobicMinutes = aerobicMinutes
+        self.tempoMinutes = tempoMinutes
+        self.anaerobicMinutes = anaerobicMinutes
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.recovery = try container.decodeIfPresent(Int.self, forKey: .recovery) ?? 0
+        self.aerobic = try container.decodeIfPresent(Int.self, forKey: .aerobic) ?? 0
+        self.tempo = try container.decodeIfPresent(Int.self, forKey: .tempo) ?? 0
+        self.anaerobic = try container.decodeIfPresent(Int.self, forKey: .anaerobic) ?? 0
+        self.recoveryMinutes = try container.decodeIfPresent(Double.self, forKey: .recoveryMinutes)
+        self.aerobicMinutes = try container.decodeIfPresent(Double.self, forKey: .aerobicMinutes)
+        self.tempoMinutes = try container.decodeIfPresent(Double.self, forKey: .tempoMinutes)
+        self.anaerobicMinutes = try container.decodeIfPresent(Double.self, forKey: .anaerobicMinutes)
+    }
 
     var total: Int {
         max(0, recovery) + max(0, aerobic) + max(0, tempo) + max(0, anaerobic)
     }
 }
 
-/// 无心率数据时展示的前后半程配速对比数据。
+/// 前后半程配速与可选心率对比数据。
 nonisolated struct RideAnalysisPaceComparison: Codable, Sendable, Equatable, Hashable {
     let firstHalfKmh: Double
     let secondHalfKmh: Double
     let label: String
+    let firstHalfHrBpm: Double?
+    let secondHalfHrBpm: Double?
+    let speedDiffPct: Double?
 
     private enum CodingKeys: String, CodingKey {
         case firstHalfKmh = "first_half_kmh"
         case secondHalfKmh = "second_half_kmh"
         case label
+        case firstHalfHrBpm = "first_half_hr_bpm"
+        case secondHalfHrBpm = "second_half_hr_bpm"
+        case speedDiffPct = "speed_diff_pct"
+    }
+
+    init(
+        firstHalfKmh: Double,
+        secondHalfKmh: Double,
+        label: String,
+        firstHalfHrBpm: Double? = nil,
+        secondHalfHrBpm: Double? = nil,
+        speedDiffPct: Double? = nil
+    ) {
+        self.firstHalfKmh = firstHalfKmh
+        self.secondHalfKmh = secondHalfKmh
+        self.label = label
+        self.firstHalfHrBpm = firstHalfHrBpm
+        self.secondHalfHrBpm = secondHalfHrBpm
+        self.speedDiffPct = speedDiffPct
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.firstHalfKmh = try container.decode(Double.self, forKey: .firstHalfKmh)
+        self.secondHalfKmh = try container.decode(Double.self, forKey: .secondHalfKmh)
+        self.label = try container.decodeIfPresent(String.self, forKey: .label) ?? ""
+        self.firstHalfHrBpm = try container.decodeIfPresent(Double.self, forKey: .firstHalfHrBpm)
+        self.secondHalfHrBpm = try container.decodeIfPresent(Double.self, forKey: .secondHalfHrBpm)
+        self.speedDiffPct = try container.decodeIfPresent(Double.self, forKey: .speedDiffPct)
     }
 }
 
-/// 快读趋势小卡（固定 3 项：负荷 / 节奏 / 对比）。
+/// 快读趋势速览项（最多 3 项：负荷 / 较30天或节奏 / 均踏频或功重比）。
 nonisolated struct RideAnalysisQuickStat: Codable, Sendable, Equatable, Hashable, Identifiable {
     let label: String
     let value: String
@@ -56,28 +148,318 @@ nonisolated struct RideAnalysisQuickStat: Codable, Sendable, Equatable, Hashable
     var id: String {
         "\(label):\(value)"
     }
+
+    init(label: String, value: String, tone: RideAnalysisTone) {
+        self.label = label
+        self.value = value
+        self.tone = tone
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.label = try container.decodeIfPresent(String.self, forKey: .label) ?? ""
+        self.value = try container.decodeIfPresent(String.self, forKey: .value) ?? "--"
+        self.tone = try container.decodeIfPresent(RideAnalysisTone.self, forKey: .tone) ?? .neutral
+    }
 }
 
-/// 后端确定性计算返回的彩色可视化绘图数据。
+/// 较近 30 天个人基线双向零轴对比条目。
+nonisolated struct RideAnalysisBaselineDelta: Codable, Sendable, Equatable, Hashable, Identifiable {
+    let label: String
+    let valueText: String
+    let deltaPct: Double
+    let direction: RideAnalysisDeltaDirection
+    let tone: RideAnalysisTone
+
+    var id: String {
+        "\(label):\(valueText)"
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case label
+        case valueText = "value_text"
+        case deltaPct = "delta_pct"
+        case direction
+        case tone
+    }
+
+    init(
+        label: String,
+        valueText: String,
+        deltaPct: Double,
+        direction: RideAnalysisDeltaDirection,
+        tone: RideAnalysisTone
+    ) {
+        self.label = label
+        self.valueText = valueText
+        self.deltaPct = deltaPct
+        self.direction = direction
+        self.tone = tone
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.label = try container.decodeIfPresent(String.self, forKey: .label) ?? ""
+        self.valueText = try container.decodeIfPresent(String.self, forKey: .valueText) ?? "--"
+        self.deltaPct = try container.decodeIfPresent(Double.self, forKey: .deltaPct) ?? 0
+        self.direction = try container.decodeIfPresent(RideAnalysisDeltaDirection.self, forKey: .direction) ?? .neutral
+        self.tone = try container.decodeIfPresent(RideAnalysisTone.self, forKey: .tone) ?? .neutral
+    }
+}
+
+/// 踏频三档效率与滑行占比微可视化数据（仅采集到踏频时返回）。
+nonisolated struct RideAnalysisCadenceVisual: Codable, Sendable, Equatable, Hashable {
+    let avgRpm: Int?
+    let maxRpm: Int?
+    let coastingPct: Double?
+    let lowHeavyPct: Double?
+    let efficientPct: Double?
+    let highPct: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case avgRpm = "avg_rpm"
+        case maxRpm = "max_rpm"
+        case coastingPct = "coasting_pct"
+        case lowHeavyPct = "low_heavy_pct"
+        case efficientPct = "efficient_pct"
+        case highPct = "high_pct"
+    }
+
+    init(
+        avgRpm: Int? = nil,
+        maxRpm: Int? = nil,
+        coastingPct: Double? = nil,
+        lowHeavyPct: Double? = nil,
+        efficientPct: Double? = nil,
+        highPct: Double? = nil
+    ) {
+        self.avgRpm = avgRpm
+        self.maxRpm = maxRpm
+        self.coastingPct = coastingPct
+        self.lowHeavyPct = lowHeavyPct
+        self.efficientPct = efficientPct
+        self.highPct = highPct
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.avgRpm = try container.decodeIfPresent(Int.self, forKey: .avgRpm)
+        self.maxRpm = try container.decodeIfPresent(Int.self, forKey: .maxRpm)
+        self.coastingPct = try container.decodeIfPresent(Double.self, forKey: .coastingPct)
+        self.lowHeavyPct = try container.decodeIfPresent(Double.self, forKey: .lowHeavyPct)
+        self.efficientPct = try container.decodeIfPresent(Double.self, forKey: .efficientPct)
+        self.highPct = try container.decodeIfPresent(Double.self, forKey: .highPct)
+    }
+}
+
+/// v4 单条结构化深度洞察（含维度分类、结论标题、核心指标大数字与干货解读）。
+nonisolated struct RideAnalysisInsight: Codable, Sendable, Equatable, Hashable, Identifiable {
+    let category: String
+    let headline: String
+    let metric: String
+    let metricLabel: String
+    let detail: String
+    let tone: RideAnalysisTone
+
+    var id: String {
+        "\(category)|\(headline)|\(metric)"
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case category
+        case headline
+        case metric
+        case metricLabel
+        case detail
+        case tone
+    }
+
+    init(
+        category: String,
+        headline: String,
+        metric: String,
+        metricLabel: String,
+        detail: String,
+        tone: RideAnalysisTone = .neutral
+    ) {
+        self.category = category
+        self.headline = headline
+        self.metric = metric
+        self.metricLabel = metricLabel
+        self.detail = detail
+        self.tone = tone
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.category = try container.decodeIfPresent(String.self, forKey: .category) ?? ""
+        self.headline = try container.decodeIfPresent(String.self, forKey: .headline) ?? ""
+        self.metric = try container.decodeIfPresent(String.self, forKey: .metric) ?? "--"
+        self.metricLabel = try container.decodeIfPresent(String.self, forKey: .metricLabel) ?? ""
+        self.detail = try container.decodeIfPresent(String.self, forKey: .detail) ?? ""
+        self.tone = try container.decodeIfPresent(RideAnalysisTone.self, forKey: .tone) ?? .neutral
+    }
+}
+
+/// v4 下次骑行量化行动目标。
+nonisolated struct RideAnalysisNextRideTarget: Codable, Sendable, Equatable, Hashable {
+    let title: String
+    let target: String
+    let tone: RideAnalysisTone
+
+    private enum CodingKeys: String, CodingKey {
+        case title
+        case target
+        case tone
+    }
+
+    init(
+        title: String,
+        target: String,
+        tone: RideAnalysisTone = .orange
+    ) {
+        self.title = title
+        self.target = target
+        self.tone = tone
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawTitle = try container.decodeIfPresent(String.self, forKey: .title)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.title = rawTitle.isEmpty ? "下次骑行目标" : rawTitle
+        self.target = try container.decodeIfPresent(String.self, forKey: .target) ?? ""
+        self.tone = try container.decodeIfPresent(RideAnalysisTone.self, forKey: .tone) ?? .orange
+    }
+}
+
+/// 后端确定性计算返回的微可视化绘图载荷。
 nonisolated struct RideAnalysisVisual: Codable, Sendable, Equatable {
     let intensityBreakdown: RideAnalysisIntensityBreakdown?
     let paceComparison: RideAnalysisPaceComparison?
     let quickStats: [RideAnalysisQuickStat]
+    let baselineDeltas: [RideAnalysisBaselineDelta]
+    let cadenceVisual: RideAnalysisCadenceVisual?
 
     private enum CodingKeys: String, CodingKey {
         case intensityBreakdown = "intensity_breakdown"
         case paceComparison = "pace_comparison"
         case quickStats = "quick_stats"
+        case baselineDeltas = "baseline_deltas"
+        case cadenceVisual = "cadence_visual"
     }
 
     init(
         intensityBreakdown: RideAnalysisIntensityBreakdown? = nil,
         paceComparison: RideAnalysisPaceComparison? = nil,
-        quickStats: [RideAnalysisQuickStat] = []
+        quickStats: [RideAnalysisQuickStat] = [],
+        baselineDeltas: [RideAnalysisBaselineDelta] = [],
+        cadenceVisual: RideAnalysisCadenceVisual? = nil
     ) {
         self.intensityBreakdown = intensityBreakdown
         self.paceComparison = paceComparison
         self.quickStats = quickStats
+        self.baselineDeltas = baselineDeltas
+        self.cadenceVisual = cadenceVisual
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.intensityBreakdown = try container.decodeIfPresent(RideAnalysisIntensityBreakdown.self, forKey: .intensityBreakdown)
+        self.paceComparison = try container.decodeIfPresent(RideAnalysisPaceComparison.self, forKey: .paceComparison)
+        self.quickStats = try container.decodeIfPresent([RideAnalysisQuickStat].self, forKey: .quickStats) ?? []
+        self.baselineDeltas = try container.decodeIfPresent([RideAnalysisBaselineDelta].self, forKey: .baselineDeltas) ?? []
+        self.cadenceVisual = try container.decodeIfPresent(RideAnalysisCadenceVisual.self, forKey: .cadenceVisual)
+    }
+}
+
+/// AI 报告微可视化纯几何比例计算助手（无 UI 依赖，供视图与单测共享）。
+nonisolated enum RideAnalysisVisualGeometry: Sendable {
+    /// 计算一组 30 天基线对比条的统一归一化量程（最小 25%，避免微小波动撑满半轴）。
+    static func baselineScaleReference(for deltas: [RideAnalysisBaselineDelta]) -> Double {
+        let maxAbs = deltas
+            .map { $0.deltaPct.isFinite ? abs($0.deltaPct) : 0.0 }
+            .max() ?? 0.0
+        return max(25.0, maxAbs)
+    }
+
+    /// 计算单条双向零轴微条在半轴上的填充比例（`0.0...1.0`）。
+    static func baselineDeltaFillFraction(
+        deltaPct: Double,
+        scaleReferencePct: Double = 35.0
+    ) -> Double {
+        guard deltaPct.isFinite, scaleReferencePct.isFinite, scaleReferencePct > 0 else {
+            return 0.0
+        }
+        let magnitude = abs(deltaPct)
+        if magnitude < 0.05 {
+            return 0.0
+        }
+        let normalized = magnitude / scaleReferencePct
+        return min(1.0, max(0.08, normalized))
+    }
+
+    /// 归一化单条基线对比的展示方向（若服务端已标定正负向则沿用，否则按百分比符号兜底）。
+    static func resolvedBaselineDirection(for delta: RideAnalysisBaselineDelta) -> RideAnalysisDeltaDirection {
+        if delta.direction != .neutral {
+            return delta.direction
+        }
+        guard delta.deltaPct.isFinite else { return .neutral }
+        if delta.deltaPct > 0.05 { return .positive }
+        if delta.deltaPct < -0.05 { return .negative }
+        return .neutral
+    }
+
+    /// 计算强度 4 段微条的归一化宽度比例（总和为 1.0；全 0 时返回全 0）。
+    static func intensitySegmentFractions(
+        for breakdown: RideAnalysisIntensityBreakdown
+    ) -> (recovery: Double, aerobic: Double, tempo: Double, anaerobic: Double) {
+        let r = Double(max(0, breakdown.recovery))
+        let a = Double(max(0, breakdown.aerobic))
+        let t = Double(max(0, breakdown.tempo))
+        let an = Double(max(0, breakdown.anaerobic))
+        let sum = r + a + t + an
+        guard sum > 0 else {
+            return (0, 0, 0, 0)
+        }
+        return (r / sum, a / sum, t / sum, an / sum)
+    }
+
+    /// 计算前后半程速度双行对比条的相对宽度比例（较高者为 1.0，较低者保底 0.18 防止过窄不可见）。
+    static func paceComparisonBarFractions(
+        firstHalfKmh: Double,
+        secondHalfKmh: Double
+    ) -> (first: Double, second: Double) {
+        let v1 = (firstHalfKmh.isFinite && firstHalfKmh > 0) ? firstHalfKmh : 0.0
+        let v2 = (secondHalfKmh.isFinite && secondHalfKmh > 0) ? secondHalfKmh : 0.0
+        let peak = max(v1, v2)
+        guard peak > 0 else {
+            return (0, 0)
+        }
+        let f1 = v1 > 0 ? min(1.0, max(0.18, v1 / peak)) : 0.0
+        let f2 = v2 > 0 ? min(1.0, max(0.18, v2 / peak)) : 0.0
+        return (f1, f2)
+    }
+
+    /// 计算踏频三档区间（`<70` / `70–95` / `>95 RPM`）的归一化比例；无有效分布返回 `nil`。
+    static func cadenceZoneFractions(
+        for cadence: RideAnalysisCadenceVisual
+    ) -> (lowHeavy: Double, efficient: Double, high: Double)? {
+        let low = (cadence.lowHeavyPct?.isFinite == true) ? max(0.0, cadence.lowHeavyPct ?? 0.0) : 0.0
+        let eff = (cadence.efficientPct?.isFinite == true) ? max(0.0, cadence.efficientPct ?? 0.0) : 0.0
+        let high = (cadence.highPct?.isFinite == true) ? max(0.0, cadence.highPct ?? 0.0) : 0.0
+        let sum = low + eff + high
+        guard sum > 0 else { return nil }
+        return (low / sum, eff / sum, high / sum)
+    }
+
+    /// 紧凑格式化强度分钟数（如 `28分` / `<1分`）。
+    static func formattedMinutesLabel(_ minutes: Double?) -> String? {
+        guard let minutes, minutes.isFinite, minutes > 0 else { return nil }
+        if minutes < 1.0 {
+            return "<1分"
+        }
+        return "\(Int(minutes.rounded()))分"
     }
 }
 
@@ -302,9 +684,9 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
     }
 }
 
-/// 后端生成的单次骑行分析报告 v3（用于网络解码与按用户分目录的本地 JSON 永久缓存）。
+/// 后端生成的单次骑行分析报告 v4（用于网络解码与按用户分目录的本地 JSON 永久缓存）。
 nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
-    static let currentSchemaVersion = 3
+    static let currentSchemaVersion = 4
 
     let rideID: UUID
     let userID: String
@@ -312,7 +694,9 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
     let tag: String
     let tagTone: RideAnalysisTone
     let summary: String
+    let insights: [RideAnalysisInsight]
     let highlights: [String]
+    let nextRideTarget: RideAnalysisNextRideTarget?
     let advice: String
     let visual: RideAnalysisVisual
     let rideUpdatedAt: Date
@@ -327,7 +711,9 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         case tag
         case tagTone
         case summary
+        case insights
         case highlights
+        case nextRideTarget
         case advice
         case visual
         case rideUpdatedAt
@@ -343,7 +729,9 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         tag: String,
         tagTone: RideAnalysisTone = .blue,
         summary: String,
+        insights: [RideAnalysisInsight] = [],
         highlights: [String],
+        nextRideTarget: RideAnalysisNextRideTarget? = nil,
         advice: String,
         visual: RideAnalysisVisual,
         rideUpdatedAt: Date,
@@ -357,7 +745,9 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         self.tag = tag
         self.tagTone = tagTone
         self.summary = summary
+        self.insights = insights
         self.highlights = highlights
+        self.nextRideTarget = nextRideTarget
         self.advice = advice
         self.visual = visual
         self.rideUpdatedAt = rideUpdatedAt
@@ -373,9 +763,11 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         self.tag = try container.decode(String.self, forKey: .tag)
         self.summary = try container.decode(String.self, forKey: .summary)
-        self.highlights = try container.decode([String].self, forKey: .highlights)
+        self.insights = try container.decodeIfPresent([RideAnalysisInsight].self, forKey: .insights) ?? []
+        self.highlights = try container.decodeIfPresent([String].self, forKey: .highlights) ?? []
+        self.nextRideTarget = try container.decodeIfPresent(RideAnalysisNextRideTarget.self, forKey: .nextRideTarget)
         self.advice = try container.decode(String.self, forKey: .advice)
-        self.visual = try container.decode(RideAnalysisVisual.self, forKey: .visual)
+        self.visual = try container.decodeIfPresent(RideAnalysisVisual.self, forKey: .visual) ?? RideAnalysisVisual()
         self.tagTone = try container.decodeIfPresent(RideAnalysisTone.self, forKey: .tagTone)
             ?? self.visual.quickStats.first?.tone
             ?? .blue
@@ -403,7 +795,9 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
             tag: tag,
             tagTone: tagTone,
             summary: summary,
+            insights: insights,
             highlights: highlights,
+            nextRideTarget: nextRideTarget,
             advice: advice,
             visual: visual,
             rideUpdatedAt: rideUpdatedAt,
@@ -422,7 +816,9 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
             tag: tag,
             tagTone: tagTone,
             summary: summary,
+            insights: insights,
             highlights: highlights,
+            nextRideTarget: nextRideTarget,
             advice: advice,
             visual: visual,
             rideUpdatedAt: newRideUpdatedAt,
@@ -565,7 +961,9 @@ nonisolated extension RideAnalysisServiceProtocol {
         guard let cached = memoryCachedReportIfAvailable(for: ride) else { return nil }
         let expected = RideAnalysisContextFingerprint(
             settings: settings,
-            postWorkoutRecovery: postWorkoutRecovery
+            postWorkoutRecovery: postWorkoutRecovery,
+            averageCadence: ride.averageCadence,
+            maxCadence: ride.maxCadence
         )
         return cached.isValidCache(
             forUserID: currentUserID(),
@@ -583,7 +981,9 @@ nonisolated extension RideAnalysisServiceProtocol {
         guard let cached = await loadCachedReport(for: ride.id) else { return nil }
         let expected = RideAnalysisContextFingerprint(
             settings: settings,
-            postWorkoutRecovery: postWorkoutRecovery
+            postWorkoutRecovery: postWorkoutRecovery,
+            averageCadence: ride.averageCadence,
+            maxCadence: ride.maxCadence
         )
         return cached.isValidCache(
             forUserID: currentUserID(),

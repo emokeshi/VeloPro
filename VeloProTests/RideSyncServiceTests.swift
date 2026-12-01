@@ -2409,7 +2409,7 @@ struct RideSyncServiceTests {
         context.insert(record)
         try context.save()
 
-        // 预置本地 v3 AI 分析缓存
+        // 预置本地 v4 AI 分析缓存
         let cachedReport = RideAnalysisReport(
             rideID: rideID,
             userID: identity.currentUserID(),

@@ -4,7 +4,7 @@
 //
 //  多用户严格隔离的双端缓存骑行分析服务：
 //  - 本地文件按用户分目录缓存：Application Support/VeloPro/Reports/<user_id>/<ride_id>.json
-//  - 校验 userID 归属、schemaVersion == 3 与 rideUpdatedAt 新鲜度；自动淘汰并清理旧版 v1 扁平缓存
+//  - 校验 userID 归属、schemaVersion == 4 与 rideUpdatedAt 新鲜度；自动淘汰并清理旧版缓存
 //  - 支持活动页后台低优先级静默预拉取最近 5 条有效骑行，打开详情页本地命中 0 延迟无感渲染
 //  - 自动携带当前用户最大心率、静息心率与车型上下文，使有氧/无氧分析因人而异
 //
