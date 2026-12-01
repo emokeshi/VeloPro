@@ -485,4 +485,211 @@ struct RideSharePosterTests {
         let usage = Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") as? String
         #expect(usage?.isEmpty == false)
     }
+
+    // MARK: - 5. 照片构图手势换算、指标勾选边界与照片降采样（第 2 步）
+
+    @Test("照片构图偏移按预览比例精确换算至逻辑画布，并严格夹逼缩放范围与防露边边界")
+    func photoFramingConvertsPreviewDragClampsScaleAndResetsCleanly() {
+        let canvasSize = RideShareAspectRatio.portrait4x5.canvasSize // 400 x 500
+        let previewSize = CGSize(width: 200, height: 250) // 0.5x 预览尺寸
+
+        // 1. 预览拖动 (30, -20) 应精确换算为逻辑画布 (60, -40)
+        let canvasDelta = RideSharePhotoFraming.canvasTranslation(
+            fromPreviewTranslation: CGSize(width: 30, height: -20),
+            previewSize: previewSize,
+            canvasSize: canvasSize
+        )
+        #expect(abs(canvasDelta.width - 60) < 1e-6)
+        #expect(abs(canvasDelta.height - (-40)) < 1e-6)
+
+        // 2. 缩放范围严格夹逼 [1.0, 3.0] 且拦截非有限值
+        #expect(RideSharePhotoFraming.clampedScale(0.4) == 1.0)
+        #expect(RideSharePhotoFraming.clampedScale(5.5) == 3.0)
+        #expect(RideSharePhotoFraming.clampedScale(.nan) == 1.0)
+        #expect(RideSharePhotoFraming.clampedScale(.infinity) == 1.0)
+
+        // 3. 横屏 1600×1000 照片铺满 400×500 画布：scaledToFill 后为 800×500，scale=1.0 时最大横向偏移为 200，纵向为 0
+        let landscapePhotoSize = CGSize(width: 1600, height: 1000)
+        let maxAt1x = RideSharePhotoFraming.maxAllowedOffset(
+            photoSize: landscapePhotoSize,
+            canvasSize: canvasSize,
+            scale: 1.0
+        )
+        #expect(abs(maxAt1x.width - 200) < 1e-6)
+        #expect(abs(maxAt1x.height - 0) < 1e-6)
+
+        // 在 0.5x 预览上向右拖 30pt、向下拖 25pt -> 画布 (+60, +50)，夹逼后应为 (+60, 0)
+        let draggedAt1x = RideSharePhotoFraming.applyingInteraction(
+            base: .identity,
+            previewTranslation: CGSize(width: 30, height: 25),
+            magnification: 1.0,
+            previewSize: previewSize,
+            photoSize: landscapePhotoSize,
+            canvasSize: canvasSize
+        )
+        #expect(draggedAt1x.scale == 1.0)
+        #expect(abs(draggedAt1x.offset.width - 60) < 1e-6)
+        #expect(abs(draggedAt1x.offset.height - 0) < 1e-6)
+
+        // 超过边界的大幅拖动应被夹逼在 +/-200 内，绝不露黑边
+        let overDragged = RideSharePhotoFraming.applyingInteraction(
+            base: .identity,
+            previewTranslation: CGSize(width: 500, height: -500),
+            magnification: 1.0,
+            previewSize: previewSize,
+            photoSize: landscapePhotoSize,
+            canvasSize: canvasSize
+        )
+        #expect(abs(overDragged.offset.width - 200) < 1e-6)
+        #expect(abs(overDragged.offset.height - 0) < 1e-6)
+
+        // 4. 双指放大到 2.0x 后纵向也允许平移，再缩回 1.0x 自动收拢纵向偏移至 0
+        let zoomed = RideSharePhotoFraming.applyingInteraction(
+            base: .identity,
+            previewTranslation: CGSize(width: 20, height: -40),
+            magnification: 2.0,
+            previewSize: previewSize,
+            photoSize: landscapePhotoSize,
+            canvasSize: canvasSize
+        )
+        #expect(abs(zoomed.scale - 2.0) < 1e-6)
+        #expect(abs(zoomed.offset.width - 40) < 1e-6)
+        #expect(abs(zoomed.offset.height - (-80)) < 1e-6)
+
+        let zoomedBack = RideSharePhotoFraming.applyingInteraction(
+            base: zoomed,
+            previewTranslation: .zero,
+            magnification: 0.2,
+            previewSize: previewSize,
+            photoSize: landscapePhotoSize,
+            canvasSize: canvasSize
+        )
+        #expect(zoomedBack.scale == 1.0)
+        #expect(abs(zoomedBack.offset.height) < 1e-6)
+
+        // 5. 配置复位归零
+        var config = RideSharePosterConfiguration(
+            template: .photoStory,
+            aspectRatio: .portrait4x5,
+            photoScale: zoomed.scale,
+            photoOffset: zoomed.offset
+        )
+        config.resetPhotoFraming()
+        #expect(config.photoScale == 1.0)
+        #expect(config.photoOffset == .zero)
+    }
+
+    @Test("自定义指标勾选严格保证至少保留 1 项、过滤不可用指标，且切模板保持配置一致")
+    func metricSelectionEnforcesMinimumOneFiltersUnavailableAndPersistsAcrossTemplates() {
+        let calendar = Self.makeFixedCalendar()
+        let startDate = calendar.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 8, minute: 0))!
+        // 无心率、无踏频、无功率的基础骑行
+        let basicPayload = RideSharePosterPayload.build(
+            from: RideShareRideSnapshot(
+                title: "平路放松骑",
+                startDate: startDate,
+                totalDistance: 12_500,
+                movingTime: 1_850,
+                totalElevationGain: 48,
+                averageMovingSpeed: 6.75,
+                averagePower: nil,
+                activeCalories: 280,
+                averageCadence: nil,
+                averageHeartRate: nil
+            ),
+            trackPoints: Self.makeLoopTrack(count: 20),
+            calendar: calendar
+        )
+
+        var config = RideSharePosterConfiguration(
+            template: .satelliteEditorial,
+            aspectRatio: .story9x16,
+            selectedMetrics: [.distance, .averageHeartRate, .averageCadence],
+            showsWatermark: false,
+            photoScale: 1.8,
+            photoOffset: CGSize(width: 24, height: -16)
+        )
+
+        // 1. 尝试勾选不可用条件指标（踏频/心率）被拦截，并自动清掉已混入的不可用指标
+        let toggledUnavailable = config.toggleMetric(.averageCadence, availableMetrics: basicPayload.availableMetrics)
+        #expect(!toggledUnavailable)
+        #expect(config.selectedMetrics == [.distance])
+
+        // 2. 仅剩最后 1 项时拒绝取消勾选，防止空数据卡片
+        let removedLast = config.toggleMetric(.distance, availableMetrics: basicPayload.availableMetrics)
+        #expect(!removedLast)
+        #expect(config.selectedMetrics == [.distance])
+
+        // 3. 勾选新可用指标并移除第一项
+        let addedSpeed = config.toggleMetric(.averageSpeed, availableMetrics: basicPayload.availableMetrics)
+        #expect(addedSpeed)
+        #expect(config.selectedMetrics == [.distance, .averageSpeed])
+        let removedDistance = config.toggleMetric(.distance, availableMetrics: basicPayload.availableMetrics)
+        #expect(removedDistance)
+        #expect(config.selectedMetrics == [.averageSpeed])
+
+        // 4. 连续切换模板时，已选指标、画幅、水印与照片构图参数全部保持一致，且纸白/碳黑色调正确应用
+        config.selectTemplate(.paperPrint, preferredSurfaceTone: .paperLight)
+        #expect(config.template == .paperPrint)
+        #expect(config.surfaceTone == .paperLight)
+        #expect(config.aspectRatio == .story9x16)
+        #expect(config.showsWatermark == false)
+        #expect(config.selectedMetrics == [.averageSpeed])
+        #expect(config.photoScale == 1.8)
+        #expect(config.photoOffset == CGSize(width: 24, height: -16))
+
+        config.selectTemplate(.editorialReceipt, preferredSurfaceTone: .carbonDark)
+        #expect(config.template == .editorialReceipt)
+        #expect(config.surfaceTone == .carbonDark)
+        #expect(config.selectedMetrics == [.averageSpeed])
+
+        config.selectTemplate(.photoStory, preferredSurfaceTone: .paperLight)
+        #expect(config.template == .photoStory)
+        #expect(config.surfaceTone == .carbonDark)
+        #expect(config.photoScale == 1.8)
+        #expect(config.photoOffset == CGSize(width: 24, height: -16))
+    }
+
+    @Test("照片降采样工具将超大图像等比压缩至最长边 <= 2400px、修正方向且不放大小图")
+    func photoDownsamplerCapsOversizedImagesPreservesAspectRatioAndNormalizesOrientation() throws {
+        // 1. 构造 4800×3200（宽高比 1.5）的超大内存 UIImage，验证降采样后为 2400×1600
+        let oversized = Self.makeSolidUIImage(size: CGSize(width: 4_800, height: 3_200), color: .systemOrange)
+        let downsampled = RideSharePhotoDownsampler.downsampleAndNormalize(
+            oversized,
+            maxPixelDimension: RideSharePhotoDownsampler.defaultMaxPixelDimension
+        )
+        let downCG = try #require(downsampled.cgImage)
+        #expect(max(downCG.width, downCG.height) <= 2_400)
+        #expect(downCG.width == 2_400)
+        #expect(downCG.height == 1_600)
+        #expect(downsampled.imageOrientation == .up)
+        #expect(downsampled.scale == 1.0)
+        let ratio = Double(downCG.width) / Double(downCG.height)
+        #expect(abs(ratio - 1.5) < 0.01)
+
+        // 2. 带 .right 方向的图像（原始像素 3600×2400，显示尺寸 2400×3600）降采样并烘焙方向为 .up (1600×2400)
+        let rawLandscape = Self.makeSolidUIImage(size: CGSize(width: 3_600, height: 2_400), color: .systemBlue)
+        let rotated = UIImage(cgImage: try #require(rawLandscape.cgImage), scale: 1.0, orientation: .right)
+        let normalizedRotated = RideSharePhotoDownsampler.downsampleAndNormalize(rotated, maxPixelDimension: 2_400)
+        let rotCG = try #require(normalizedRotated.cgImage)
+        #expect(normalizedRotated.imageOrientation == .up)
+        #expect(max(rotCG.width, rotCG.height) <= 2_400)
+        #expect(rotCG.width == 1_600)
+        #expect(rotCG.height == 2_400)
+
+        // 3. ImageIO Data 管线：大图严格 <= 2400px，小图（800×600）不被放大
+        let oversizedJPEG = try #require(oversized.jpegData(compressionQuality: 0.7))
+        let decodedLarge = try #require(RideSharePhotoDownsampler.decodeAndNormalize(from: oversizedJPEG))
+        let decodedLargeCG = try #require(decodedLarge.cgImage)
+        #expect(max(decodedLargeCG.width, decodedLargeCG.height) <= 2_400)
+        #expect(decodedLarge.imageOrientation == .up)
+        #expect(abs(Double(decodedLargeCG.width) / Double(decodedLargeCG.height) - 1.5) < 0.01)
+
+        let smallImage = Self.makeSolidUIImage(size: CGSize(width: 800, height: 600), color: .darkGray)
+        let smallJPEG = try #require(smallImage.jpegData(compressionQuality: 0.8))
+        let decodedSmall = try #require(RideSharePhotoDownsampler.decodeAndNormalize(from: smallJPEG))
+        let decodedSmallCG = try #require(decodedSmall.cgImage)
+        #expect(decodedSmallCG.width == 800)
+        #expect(decodedSmallCG.height == 600)
+    }
 }

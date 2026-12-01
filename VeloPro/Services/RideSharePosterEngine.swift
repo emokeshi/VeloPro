@@ -12,6 +12,8 @@
 import CoreGraphics
 import CoreLocation
 import Foundation
+import ImageIO
+import UIKit
 
 /// 骑行海报 6 套成品模板（全部实底直出，零透明棋盘格、零杂乱装饰）。
 nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Sendable, Hashable, Codable {
@@ -114,6 +116,22 @@ nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Se
         case .trackPoster: 3
         case .editorialReceipt: 6
         case .photoStory: 3
+        }
+    }
+
+    /// 模板在指定画幅下的地图快照逻辑尺寸（确保居中地图卡片与全出血底图都无裁剪变形）。
+    func mapSnapshotSize(for aspectRatio: RideShareAspectRatio) -> CGSize {
+        let canvas = aspectRatio.canvasSize
+        switch self {
+        case .trackPoster:
+            let horizontalPadding: CGFloat = aspectRatio == .story9x16 ? 22 : 24
+            let cardHeight: CGFloat = aspectRatio == .story9x16 ? 316 : 248
+            return CGSize(
+                width: max(40, canvas.width - horizontalPadding * 2),
+                height: cardHeight
+            )
+        case .satelliteEditorial, .midnightMinimalMap, .paperPrint, .editorialReceipt, .photoStory:
+            return canvas
         }
     }
 }
@@ -324,10 +342,9 @@ nonisolated struct RideSharePosterConfiguration: Sendable, Equatable, Hashable {
         self.photoOffset = photoOffset
     }
 
-    /// 经安全边界夹逼的照片缩放倍率（`1.0 ... 4.0`）。
+    /// 经安全边界夹逼的照片缩放倍率（`1.0 ... 3.0`）。
     var clampedPhotoScale: CGFloat {
-        guard photoScale.isFinite else { return 1.0 }
-        return min(max(photoScale, 1.0), 4.0)
+        RideSharePhotoFraming.clampedScale(photoScale)
     }
 
     /// 经有限值保护的照片平移偏移量。
@@ -336,6 +353,95 @@ nonisolated struct RideSharePosterConfiguration: Sendable, Equatable, Hashable {
             width: photoOffset.width.isFinite ? photoOffset.width : 0,
             height: photoOffset.height.isFinite ? photoOffset.height : 0
         )
+    }
+
+    /// 切换模板，同时完整保留当前画幅、已选指标、水印开关与照片构图参数。
+    /// - Parameter preferredSurfaceTone: 纸白/碳黑可切换模板的目标色调；缺省时沿用当前纯色模板色调或切至目标模板默认色调。
+    mutating func selectTemplate(
+        _ newTemplate: RideSharePosterTemplate,
+        preferredSurfaceTone: RideShareSurfaceTone? = nil
+    ) {
+        let wasSurfaceToneTemplate = template.supportsSurfaceTone
+        template = newTemplate
+        if newTemplate.supportsSurfaceTone {
+            if let preferredSurfaceTone {
+                surfaceTone = preferredSurfaceTone
+            } else if !wasSurfaceToneTemplate {
+                surfaceTone = newTemplate.defaultSurfaceTone
+            }
+        } else {
+            surfaceTone = newTemplate.defaultSurfaceTone
+        }
+    }
+
+    /// 清理 `selectedMetrics` 中的不可用项与重复项，若清空则自动回落至有效默认项。
+    mutating func sanitizeSelectedMetrics(
+        availableMetrics: [RideShareMetricKind],
+        fallbackDefaults: [RideShareMetricKind] = []
+    ) {
+        let availableSet = Set(availableMetrics)
+        var sanitized: [RideShareMetricKind] = []
+        var seen: Set<RideShareMetricKind> = []
+
+        for kind in selectedMetrics where availableSet.contains(kind) && !seen.contains(kind) {
+            seen.insert(kind)
+            sanitized.append(kind)
+        }
+
+        if sanitized.isEmpty {
+            for kind in fallbackDefaults where availableSet.contains(kind) && !seen.contains(kind) {
+                seen.insert(kind)
+                sanitized.append(kind)
+            }
+        }
+
+        if sanitized.isEmpty, let first = availableMetrics.first {
+            sanitized = [first]
+        }
+
+        selectedMetrics = sanitized
+    }
+
+    /// 勾选或取消勾选某项骑行指标（自动过滤不可用指标，并严格保证至少保留 1 项以防空卡片）。
+    /// - Returns: 是否实际发生了勾选状态变更。
+    @discardableResult
+    mutating func toggleMetric(
+        _ kind: RideShareMetricKind,
+        availableMetrics: [RideShareMetricKind]
+    ) -> Bool {
+        sanitizeSelectedMetrics(availableMetrics: availableMetrics)
+        guard availableMetrics.contains(kind) else {
+            return false
+        }
+
+        if let existingIndex = selectedMetrics.firstIndex(of: kind) {
+            guard selectedMetrics.count > 1 else {
+                return false
+            }
+            selectedMetrics.remove(at: existingIndex)
+            return true
+        }
+
+        selectedMetrics.append(kind)
+        return true
+    }
+
+    /// 复位实拍照片构图变换至默认居中铺满状态。
+    mutating func resetPhotoFraming() {
+        photoScale = RideSharePhotoFraming.minScale
+        photoOffset = .zero
+    }
+
+    /// 按当前画幅与照片尺寸重新夹逼构图缩放和偏移（如切换 `4:5` ↔ `9:16` 后防止露边）。
+    mutating func clampPhotoFraming(photoSize: CGSize?) {
+        let clamped = RideSharePhotoFraming.clampedTransform(
+            scale: photoScale,
+            offset: photoOffset,
+            photoSize: photoSize,
+            canvasSize: aspectRatio.canvasSize
+        )
+        photoScale = clamped.scale
+        photoOffset = clamped.offset
     }
 
     /// 根据当前骑行载荷生成推荐默认配置。
@@ -1076,5 +1182,230 @@ nonisolated struct RideSharePosterPayload: Sendable, Equatable {
     private static func formatIntegerMetric(_ value: Double) -> String {
         let safe = max(0, value.isFinite ? value : 0)
         return String(Int(safe.rounded()))
+    }
+}
+
+// MARK: - 照片构图手势换算与边界夹逼（纯逻辑，确保预览与 @3x 导出 1:1 对齐）
+
+/// 照片在海报基准逻辑画布上的缩放与平移变换。
+nonisolated struct RideSharePhotoTransform: Sendable, Equatable, Hashable {
+    var scale: CGFloat
+    var offset: CGSize
+
+    static let identity = RideSharePhotoTransform(scale: RideSharePhotoFraming.minScale, offset: .zero)
+}
+
+/// 照片构图纯逻辑：将屏幕预览手势坐标换算至逻辑基准画布，并夹逼在零露边安全边界内。
+nonisolated enum RideSharePhotoFraming: Sendable {
+    static let minScale: CGFloat = 1.0
+    static let maxScale: CGFloat = 3.0
+
+    /// 计算缩放预览容器相对于逻辑基准画布的等比显示倍率（与 `RideSharePosterScaledPreview` 完全一致）。
+    static func previewScale(previewSize: CGSize, canvasSize: CGSize) -> CGFloat {
+        guard previewSize.width.isFinite, previewSize.height.isFinite,
+              canvasSize.width.isFinite, canvasSize.height.isFinite,
+              previewSize.width > 0, previewSize.height > 0,
+              canvasSize.width > 0, canvasSize.height > 0 else {
+            return 1.0
+        }
+        return min(previewSize.width / canvasSize.width, previewSize.height / canvasSize.height)
+    }
+
+    /// 将预览视图上的拖拽位移（屏幕 pt）按比例换算为基准逻辑画布位移（画布 pt）。
+    static func canvasTranslation(
+        fromPreviewTranslation previewTranslation: CGSize,
+        previewSize: CGSize,
+        canvasSize: CGSize
+    ) -> CGSize {
+        let dx = previewTranslation.width.isFinite ? previewTranslation.width : 0
+        let dy = previewTranslation.height.isFinite ? previewTranslation.height : 0
+        let scale = max(previewScale(previewSize: previewSize, canvasSize: canvasSize), 1e-4)
+        return CGSize(width: dx / scale, height: dy / scale)
+    }
+
+    /// 夹逼照片缩放倍率至 `[1.0, 3.0]`。
+    static func clampedScale(_ rawScale: CGFloat) -> CGFloat {
+        guard rawScale.isFinite else { return minScale }
+        return min(max(rawScale, minScale), maxScale)
+    }
+
+    /// 计算在 `scaledToFill + scaleEffect + offset` 渲染管线下，不露出黑边的最大允许逻辑偏移半径。
+    static func maxAllowedOffset(
+        photoSize: CGSize?,
+        canvasSize: CGSize,
+        scale: CGFloat
+    ) -> CGSize {
+        guard canvasSize.width.isFinite, canvasSize.height.isFinite,
+              canvasSize.width > 0, canvasSize.height > 0 else {
+            return .zero
+        }
+
+        let safeScale = clampedScale(scale)
+        let filledSize: CGSize
+        if let photoSize,
+           photoSize.width.isFinite, photoSize.height.isFinite,
+           photoSize.width > 0, photoSize.height > 0 {
+            let fillFactor = max(canvasSize.width / photoSize.width, canvasSize.height / photoSize.height)
+            filledSize = CGSize(
+                width: photoSize.width * fillFactor,
+                height: photoSize.height * fillFactor
+            )
+        } else {
+            filledSize = canvasSize
+        }
+
+        let scaledWidth = filledSize.width * safeScale
+        let scaledHeight = filledSize.height * safeScale
+
+        return CGSize(
+            width: max(0, (scaledWidth - canvasSize.width) * 0.5),
+            height: max(0, (scaledHeight - canvasSize.height) * 0.5)
+        )
+    }
+
+    /// 将给定缩放与偏移量夹逼到合法不露黑边区间。
+    static func clampedTransform(
+        scale: CGFloat,
+        offset: CGSize,
+        photoSize: CGSize?,
+        canvasSize: CGSize
+    ) -> RideSharePhotoTransform {
+        let safeScale = clampedScale(scale)
+        let maxOffset = maxAllowedOffset(
+            photoSize: photoSize,
+            canvasSize: canvasSize,
+            scale: safeScale
+        )
+        let rawX = offset.width.isFinite ? offset.width : 0
+        let rawY = offset.height.isFinite ? offset.height : 0
+        let clampedX = min(max(rawX, -maxOffset.width), maxOffset.width)
+        let clampedY = min(max(rawY, -maxOffset.height), maxOffset.height)
+
+        return RideSharePhotoTransform(
+            scale: safeScale,
+            offset: CGSize(width: clampedX, height: clampedY)
+        )
+    }
+
+    /// 综合应用预览区拖拽与双指缩放，输出像素级对齐基准画布且不露黑边的目标变换。
+    static func applyingInteraction(
+        base: RideSharePhotoTransform,
+        previewTranslation: CGSize = .zero,
+        magnification: CGFloat = 1.0,
+        previewSize: CGSize,
+        photoSize: CGSize?,
+        canvasSize: CGSize
+    ) -> RideSharePhotoTransform {
+        let safeBaseScale = clampedScale(base.scale)
+        let safeMag = (magnification.isFinite && magnification > 0) ? magnification : 1.0
+        let targetScale = clampedScale(safeBaseScale * safeMag)
+        let scaleRatio = targetScale / safeBaseScale
+
+        let canvasDelta = canvasTranslation(
+            fromPreviewTranslation: previewTranslation,
+            previewSize: previewSize,
+            canvasSize: canvasSize
+        )
+
+        let baseOffsetX = base.offset.width.isFinite ? base.offset.width : 0
+        let baseOffsetY = base.offset.height.isFinite ? base.offset.height : 0
+        let rawOffset = CGSize(
+            width: baseOffsetX * scaleRatio + canvasDelta.width,
+            height: baseOffsetY * scaleRatio + canvasDelta.height
+        )
+
+        return clampedTransform(
+            scale: targetScale,
+            offset: rawOffset,
+            photoSize: photoSize,
+            canvasSize: canvasSize
+        )
+    }
+}
+
+// MARK: - 照片安全解码、方向归一化与降采样（防 48MP OOM）
+
+/// 后台安全照片解码与降采样工具（最长边严格 `<= 2400px`，EXIF 方向统一归一化为 `.up`）。
+nonisolated enum RideSharePhotoDownsampler: Sendable {
+    static let defaultMaxPixelDimension: CGFloat = 2_400
+
+    /// 直接通过 ImageIO 缩略图管线在后台降采样解码，避免 48MP 原图全尺寸解压引发内存峰值 OOM。
+    static func decodeAndNormalize(
+        from data: Data,
+        maxPixelDimension: CGFloat = defaultMaxPixelDimension
+    ) -> UIImage? {
+        guard !data.isEmpty else { return nil }
+        let safeMax = max(1, floor(maxPixelDimension.isFinite ? maxPixelDimension : defaultMaxPixelDimension))
+
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+        ]
+        if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) {
+            var targetMaxPixel = Int(safeMax)
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let rawW = props[kCGImagePropertyPixelWidth] as? CGFloat,
+               let rawH = props[kCGImagePropertyPixelHeight] as? CGFloat,
+               rawW > 0, rawH > 0 {
+                let sourceLongest = Int(ceil(max(rawW, rawH)))
+                if sourceLongest > 0 {
+                    targetMaxPixel = min(targetMaxPixel, sourceLongest)
+                }
+            }
+
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(1, targetMaxPixel),
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) {
+                let decoded = UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
+                if max(cgImage.width, cgImage.height) <= Int(safeMax) {
+                    return decoded.preparingForDisplay() ?? decoded
+                }
+                return downsampleAndNormalize(decoded, maxPixelDimension: safeMax)
+            }
+        }
+
+        // 回落常规 UIImage 解码并执行安全降采样与方向归一化
+        guard let fallback = UIImage(data: data) else { return nil }
+        return downsampleAndNormalize(fallback, maxPixelDimension: safeMax)
+    }
+
+    /// 将任意内存 `UIImage` 按最长边 `<= maxPixelDimension` 等比降采样并烘焙 EXIF 方向至 `.up`（`scale == 1.0`）。
+    static func downsampleAndNormalize(
+        _ image: UIImage,
+        maxPixelDimension: CGFloat = defaultMaxPixelDimension
+    ) -> UIImage {
+        let safeMax = max(1, floor(maxPixelDimension.isFinite ? maxPixelDimension : defaultMaxPixelDimension))
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let longestEdge = max(pixelWidth, pixelHeight)
+
+        guard pixelWidth.isFinite, pixelHeight.isFinite, longestEdge > 0 else {
+            return image
+        }
+
+        let needsDownsample = longestEdge > safeMax
+        let needsOrientationFix = image.imageOrientation != .up || abs(image.scale - 1.0) > 1e-4
+
+        if !needsDownsample && !needsOrientationFix {
+            return image
+        }
+
+        let scaleFactor = needsDownsample ? (safeMax / longestEdge) : 1.0
+        let targetWidth = min(safeMax, max(1, (pixelWidth * scaleFactor).rounded()))
+        let targetHeight = min(safeMax, max(1, (pixelHeight * scaleFactor).rounded()))
+        let targetSize = CGSize(width: targetWidth, height: targetHeight)
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let normalized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        return normalized.preparingForDisplay() ?? normalized
     }
 }

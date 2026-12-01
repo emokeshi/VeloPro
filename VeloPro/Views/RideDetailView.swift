@@ -519,11 +519,12 @@ struct RideDetailView: View {
     @State private var titleEditResetTrigger = 0
     @State private var interactionGuard = RideDetailInteractionGuardBox()
 
-    // GPX 导出与裁剪弹窗
+    // GPX 导出、海报工坊与裁剪弹窗
     @State private var isExportingGPX = false
     @State private var exportedShareItem: ExportedGPXShareItem?
     @State private var exportErrorMessage: String?
     @State private var isPresentingCropSheet = false
+    @State private var isPresentingPosterStudio = false
 
     init(
         ride: RideRecord,
@@ -650,6 +651,10 @@ struct RideDetailView: View {
                             onRequestCrop: {
                                 isPresentingCropSheet = true
                             },
+                            onRequestSharePoster: {
+                                playbackModel.stop()
+                                isPresentingPosterStudio = true
+                            },
                             onRequestExportGPX: {
                                 Task {
                                     await exportGPX()
@@ -720,6 +725,14 @@ struct RideDetailView: View {
                         await loadTrackAnalytics()
                     }
                 }
+            }
+            .fullScreenCover(isPresented: $isPresentingPosterStudio) {
+                RideShareStudioView(
+                    ride: ride,
+                    trackPoints: analytics.trackPoints,
+                    trackStore: trackStore,
+                    syncService: syncService
+                )
             }
             .sheet(item: $exportedShareItem) { item in
                 GPXActivityShareSheet(fileURL: item.url)
@@ -1006,6 +1019,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 
     let onSelectColorMode: @MainActor (RouteColorMode) -> Void
     let onRequestCrop: @MainActor () -> Void
+    let onRequestSharePoster: @MainActor () -> Void
     let onRequestExportGPX: @MainActor () -> Void
     let onRetryTrackLoad: @MainActor () -> Void
     let onDismissRequested: @MainActor () -> Void
@@ -1176,32 +1190,35 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 
     private var expandedNavigationHeader: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .center) {
-                Button {
-                    handleCollapseButtonTap()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(VeloPalette.detailCardBackground)
-                            .frame(width: 38, height: 38)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .offset(y: 0.5)
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("收起详情面板")
-
-                Spacer(minLength: 8)
-
+            ZStack {
                 Text("骑行")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.primary)
 
-                Spacer(minLength: 8)
+                HStack(alignment: .center) {
+                    Button {
+                        handleCollapseButtonTap()
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(VeloPalette.detailCardBackground)
+                                .frame(width: 38, height: 38)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .offset(y: 0.5)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("收起详情面板")
 
-                moreMenuButton(diameter: 38, useFloatingChrome: false)
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 8) {
+                        sharePosterButton(diameter: 38, useFloatingChrome: false)
+                        moreMenuButton(diameter: 38, useFloatingChrome: false)
+                    }
+                }
             }
             .padding(.horizontal, 16)
             .frame(height: 52)
@@ -1253,7 +1270,10 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 
                 Spacer(minLength: 4)
 
-                moreMenuButton(diameter: buttonDiameter, useFloatingChrome: true)
+                HStack(spacing: 8) {
+                    sharePosterButton(diameter: buttonDiameter, useFloatingChrome: true)
+                    moreMenuButton(diameter: buttonDiameter, useFloatingChrome: true)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, topBarY)
@@ -1356,6 +1376,35 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
             : Color.black.opacity(0.12)
     }
 
+    private func sharePosterButton(diameter: CGFloat, useFloatingChrome: Bool) -> some View {
+        Button {
+            HapticFeedback.light()
+            dismissKeyboardAndTitleEdit()
+            onRequestSharePoster()
+        } label: {
+            if useFloatingChrome {
+                floatingCircleSurface(diameter: diameter) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .offset(y: -1)
+                }
+            } else {
+                ZStack {
+                    Circle()
+                        .fill(VeloPalette.detailCardBackground)
+                        .frame(width: diameter, height: diameter)
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .offset(y: -1)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("分享海报")
+    }
+
     private func moreMenuButton(diameter: CGFloat, useFloatingChrome: Bool) -> some View {
         Group {
             if isExportingGPX {
@@ -1378,18 +1427,25 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
             } else {
                 Menu {
                     Button {
+                        dismissKeyboardAndTitleEdit()
+                        onRequestSharePoster()
+                    } label: {
+                        Label("分享海报", systemImage: "photo.on.rectangle.angled")
+                    }
+
+                    Button {
+                        onRequestExportGPX()
+                    } label: {
+                        Label("导出 GPX 轨迹", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(!canExportGPX)
+
+                    Button {
                         onRequestCrop()
                     } label: {
                         Label("裁剪路线", systemImage: "scissors")
                     }
                     .disabled(!canCropRoute)
-
-                    Button {
-                        onRequestExportGPX()
-                    } label: {
-                        Label("导出 GPX", systemImage: "square.and.arrow.up")
-                    }
-                    .disabled(!canExportGPX)
 
                     Divider()
 

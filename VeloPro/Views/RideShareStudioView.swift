@@ -1,0 +1,1259 @@
+//
+//  RideShareStudioView.swift
+//  VeloPro
+//
+//  骑行海报工坊（Ride Poster Studio）交互页：
+//  - 极简呼吸感垂直布局：顶栏（关闭 / 分享海报 / 4:5·9:16 / 水印）→ 主预览舞台 → 6 套所见即所得缩略模板 → 轻定制栏 → 底部「保存相册」/「分享」双按钮
+//  - 后台并发生成并缓存零文字卫星（.satelliteNoLabels）与低噪暗黑路网（.midnightMinimal）底图，未载轨时自动安全补拉
+//  - .photoStory 模板支持 PhotosPicker 后台 <=2400px 降采样加载 + 单指拖拽 / 双指缩放 / 双击复位，预览与 @3x 导出 1:1 像素对齐
+//  - 严格遵守 VeloPro 材质规范：石膏纸白 #F4F3EE / 哑光碳黑 #0B0B0D + 品牌骑行橙 #FC4C02，零 Emoji、零紫星霓虹、零透明棋盘格、零嵌套灰盒
+//
+
+import PhotosUI
+import SwiftUI
+import UIKit
+
+/// 骑行海报工坊交互页（建议以 `.fullScreenCover` 呈现，避免与照片构图下拉手势冲突）。
+struct RideShareStudioView: View {
+    private struct MapSlotKey: Hashable, Sendable {
+        let template: RideSharePosterTemplate
+        let aspectRatio: RideShareAspectRatio
+    }
+
+    private struct PosterShareSheetItem: Identifiable {
+        let id = UUID()
+        let fileURL: URL
+    }
+
+    private enum ExportActionKind {
+        case saveToPhotos
+        case shareSheet
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
+    @Environment(RideSettingsStore.self) private var settingsStore
+
+    let ride: RideRecord
+    let initialTrackPoints: [TrackPoint]
+    let trackStore: any TrackFileStoreProtocol
+    let syncService: any RideSyncServiceProtocol
+    let mapSnapshotService: RideShareMapSnapshotService
+
+    @State private var trackPoints: [TrackPoint]
+    @State private var trackPointsVersion = 0
+    @State private var isLoadingTrack = false
+    @State private var payload: RideSharePosterPayload
+    @State private var configuration: RideSharePosterConfiguration
+    @State private var preferredSurfaceTone: RideShareSurfaceTone = .paperLight
+
+    // 地图快照缓存与加载态
+    @State private var mapSnapshots: [MapSlotKey: UIImage] = [:]
+    @State private var loadingMapSlots: Set<MapSlotKey> = []
+
+    // 照片选择与构图手势状态
+    @State private var selectedPhotoPickerItem: PhotosPickerItem?
+    @State private var selectedPhoto: UIImage?
+    @State private var isLoadingPhoto = false
+    @State private var posterPreviewSize: CGSize = RideShareAspectRatio.portrait4x5.canvasSize
+    @State private var gestureBaseTransform: RideSharePhotoTransform?
+    @State private var activeDragTranslation: CGSize = .zero
+    @State private var activeMagnification: CGFloat = 1.0
+    @State private var isDraggingPhoto = false
+    @State private var isMagnifyingPhoto = false
+
+    // 轻定制弹窗与导出反馈状态
+    @State private var isPresentingMetricsSheet = false
+    @State private var activeExportAction: ExportActionKind?
+    @State private var didSaveToPhotos = false
+    @State private var savedBannerResetTask: Task<Void, Never>?
+    @State private var shareSheetItem: PosterShareSheetItem?
+    @State private var pendingTemporaryShareURL: URL?
+    @State private var isShowingPhotoPermissionAlert = false
+    @State private var alertErrorMessage: String?
+
+    init(
+        ride: RideRecord,
+        trackPoints: [TrackPoint] = [],
+        trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
+        syncService: any RideSyncServiceProtocol = RideSyncService.shared,
+        mapSnapshotService: RideShareMapSnapshotService = .shared
+    ) {
+        self.ride = ride
+        self.initialTrackPoints = trackPoints
+        self.trackStore = trackStore
+        self.syncService = syncService
+        self.mapSnapshotService = mapSnapshotService
+
+        let initialPayload = RideSharePosterPayload.build(from: ride, trackPoints: trackPoints)
+        let initialConfig = RideSharePosterConfiguration.defaultConfiguration(
+            for: initialPayload,
+            template: .satelliteEditorial,
+            aspectRatio: .portrait4x5
+        )
+        _trackPoints = State(initialValue: trackPoints)
+        _payload = State(initialValue: initialPayload)
+        _configuration = State(initialValue: initialConfig)
+    }
+
+    private var isExporting: Bool {
+        activeExportAction != nil
+    }
+
+    private var isPhotoFramingEnabled: Bool {
+        configuration.template == .photoStory && selectedPhoto != nil
+    }
+
+    private var hasCustomPhotoFraming: Bool {
+        abs(configuration.clampedPhotoScale - RideSharePhotoFraming.minScale) > 0.01
+            || abs(configuration.safePhotoOffset.width) > 0.5
+            || abs(configuration.safePhotoOffset.height) > 0.5
+    }
+
+    private var currentMapSlotKey: MapSlotKey {
+        MapSlotKey(template: configuration.template, aspectRatio: configuration.aspectRatio)
+    }
+
+    private var currentMapImage: UIImage? {
+        mapSnapshots[currentMapSlotKey]
+    }
+
+    private var isLoadingCurrentMapSnapshot: Bool {
+        guard configuration.template.requiredMapSnapshotStyle != nil else { return false }
+        guard currentMapImage == nil else { return false }
+        return isLoadingTrack || loadingMapSlots.contains(currentMapSlotKey)
+    }
+
+    private var mapSnapshotsForCurrentAspectRatio: [RideSharePosterTemplate: UIImage] {
+        var result: [RideSharePosterTemplate: UIImage] = [:]
+        for template in RideSharePosterTemplate.allCases where template.requiredMapSnapshotStyle != nil {
+            let key = MapSlotKey(template: template, aspectRatio: configuration.aspectRatio)
+            if let image = mapSnapshots[key] {
+                result[template] = image
+            }
+        }
+        return result
+    }
+
+    private var mapLoadTaskID: String {
+        "\(ride.id.uuidString)_\(configuration.aspectRatio.rawValue)_\(trackPointsVersion)"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topNavigationBar
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+
+            posterStageSection
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 6)
+
+            VStack(spacing: 12) {
+                RideShareTemplateStripView(
+                    payload: payload,
+                    selectedTemplate: configuration.template,
+                    aspectRatio: configuration.aspectRatio,
+                    preferredSurfaceTone: preferredSurfaceTone,
+                    selectedMetrics: configuration.selectedMetrics,
+                    showsWatermark: configuration.showsWatermark,
+                    mapSnapshots: mapSnapshotsForCurrentAspectRatio,
+                    userPhoto: selectedPhoto,
+                    onSelect: selectTemplate
+                )
+
+                customizationToolbar
+                    .padding(.horizontal, 16)
+
+                bottomActionButtons
+                    .padding(.horizontal, 16)
+                    .padding(.top, 2)
+                    .padding(.bottom, 10)
+            }
+            .padding(.top, 10)
+        }
+        .background(VeloPalette.canvas.ignoresSafeArea())
+        .task(id: ride.id) {
+            await ensureTrackPointsLoadedIfNeeded()
+        }
+        .task(id: mapLoadTaskID) {
+            await preloadMapSnapshots(for: configuration.aspectRatio)
+        }
+        .onChange(of: selectedPhotoPickerItem) { _, newItem in
+            guard let newItem else { return }
+            Task {
+                await loadPickedPhoto(from: newItem)
+            }
+        }
+        .onDisappear {
+            savedBannerResetTask?.cancel()
+            savedBannerResetTask = nil
+            cleanupPendingShareFile()
+        }
+        .sheet(isPresented: $isPresentingMetricsSheet) {
+            RideShareMetricsPickerSheet(
+                payload: payload,
+                template: configuration.template,
+                selectedMetrics: $configuration.selectedMetrics
+            )
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(
+            item: $shareSheetItem,
+            onDismiss: {
+                cleanupPendingShareFile()
+            }
+        ) { item in
+            PosterActivityShareSheet(fileURL: item.fileURL)
+        }
+        .alert("需要相册写入权限", isPresented: $isShowingPhotoPermissionAlert) {
+            Button("前往设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    openURL(url)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("请在系统设置中允许 VeloPro 添加照片，以便将高清海报保存至相册。")
+        }
+        .alert(
+            "提示",
+            isPresented: Binding(
+                get: { alertErrorMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        alertErrorMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button("确定", role: .cancel) {
+                alertErrorMessage = nil
+            }
+        } message: {
+            Text(alertErrorMessage ?? "")
+        }
+    }
+
+    // MARK: - 1. 顶部极简栏
+
+    private var topNavigationBar: some View {
+        ZStack {
+            Text("分享海报")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(VeloPalette.primaryText)
+                .lineLimit(1)
+
+            HStack(spacing: 8) {
+                Button {
+                    HapticFeedback.light()
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(VeloPalette.primaryText)
+                        .frame(width: 34, height: 34)
+                        .background(VeloPalette.secondaryControlFill, in: Circle())
+                }
+                .buttonStyle(.veloTactilePress)
+                .accessibilityLabel("关闭海报工坊")
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    Button {
+                        toggleAspectRatio()
+                    } label: {
+                        Text(configuration.aspectRatio.displayName)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(VeloPalette.primaryText)
+                            .frame(minWidth: 44, minHeight: 32)
+                            .padding(.horizontal, 10)
+                            .background(VeloPalette.cardBackground, in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
+                            }
+                    }
+                    .buttonStyle(.veloTactilePress)
+                    .accessibilityLabel("切换海报画幅，当前 \(configuration.aspectRatio.displayName)")
+
+                    Button {
+                        toggleWatermark()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(configuration.showsWatermark ? VeloPalette.cyclingOrange : VeloPalette.secondaryText.opacity(0.35))
+                                .frame(width: 5, height: 5)
+                            Text("水印")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(
+                                    configuration.showsWatermark
+                                        ? VeloPalette.primaryText
+                                        : VeloPalette.secondaryText
+                                )
+                        }
+                        .frame(minHeight: 32)
+                        .padding(.horizontal, 10)
+                        .background(VeloPalette.cardBackground, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
+                        }
+                    }
+                    .buttonStyle(.veloTactilePress)
+                    .accessibilityLabel(configuration.showsWatermark ? "隐藏品牌水印" : "显示品牌水印")
+                }
+            }
+        }
+        .frame(height: 40)
+    }
+
+    // MARK: - 2. 主预览舞台
+
+    private var posterStageSection: some View {
+        ZStack {
+            RideSharePosterScaledPreview(
+                payload: payload,
+                configuration: configuration,
+                mapImage: currentMapImage,
+                userPhoto: selectedPhoto
+            )
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { newSize in
+                if newSize.width > 10, newSize.height > 10 {
+                    posterPreviewSize = newSize
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        colorScheme == .dark
+                            ? Color.white.opacity(0.10)
+                            : Color.black.opacity(0.07),
+                        lineWidth: 0.5
+                    )
+            }
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.55 : 0.16),
+                radius: 22,
+                x: 0,
+                y: 10
+            )
+            .overlay(alignment: .bottom) {
+                if isLoadingCurrentMapSnapshot {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                        Text("加载底图")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.9))
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.58), in: Capsule())
+                    .padding(.bottom, 14)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                }
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(photoDragGesture)
+            .simultaneousGesture(photoMagnifyGesture)
+            .onTapGesture(count: 2) {
+                guard isPhotoFramingEnabled else { return }
+                resetPhotoFramingWithAnimation()
+            }
+            .accessibilityLabel("海报预览，\(configuration.template.displayName)，\(configuration.aspectRatio.displayName)")
+        }
+    }
+
+    private var photoDragGesture: some Gesture {
+        DragGesture(minimumDistance: 2)
+            .onChanged { value in
+                guard isPhotoFramingEnabled else { return }
+                if !isDraggingPhoto {
+                    isDraggingPhoto = true
+                    if gestureBaseTransform == nil {
+                        gestureBaseTransform = RideSharePhotoTransform(
+                            scale: configuration.photoScale,
+                            offset: configuration.photoOffset
+                        )
+                    }
+                }
+                activeDragTranslation = value.translation
+                applyLivePhotoFraming()
+            }
+            .onEnded { _ in
+                guard isDraggingPhoto else { return }
+                isDraggingPhoto = false
+                activeDragTranslation = .zero
+                commitOrRebasePhotoGesture()
+            }
+    }
+
+    private var photoMagnifyGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                guard isPhotoFramingEnabled else { return }
+                if !isMagnifyingPhoto {
+                    isMagnifyingPhoto = true
+                    if gestureBaseTransform == nil {
+                        gestureBaseTransform = RideSharePhotoTransform(
+                            scale: configuration.photoScale,
+                            offset: configuration.photoOffset
+                        )
+                    }
+                }
+                activeMagnification = value.magnification
+                applyLivePhotoFraming()
+            }
+            .onEnded { _ in
+                guard isMagnifyingPhoto else { return }
+                isMagnifyingPhoto = false
+                activeMagnification = 1.0
+                commitOrRebasePhotoGesture()
+            }
+    }
+
+    // MARK: - 3. 轻量定制栏
+
+    private var customizationToolbar: some View {
+        ViewThatFits(in: .horizontal) {
+            customizationPillsRow
+                .frame(maxWidth: .infinity, alignment: .center)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                customizationPillsRow
+            }
+        }
+    }
+
+    private var customizationPillsRow: some View {
+        let loadingPhoto = isLoadingPhoto
+        let hasPhoto = selectedPhoto != nil
+
+        return HStack(spacing: 8) {
+            PhotosPicker(
+                selection: $selectedPhotoPickerItem,
+                matching: .images,
+                photoLibrary: .shared()
+            ) {
+                RideSharePhotoPickerLabelView(
+                    isLoading: loadingPhoto,
+                    hasSelectedPhoto: hasPhoto
+                )
+            }
+            .disabled(isLoadingPhoto)
+
+                if selectedPhoto != nil {
+                    Button {
+                        clearSelectedPhoto()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("清除")
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        .foregroundStyle(VeloPalette.secondaryText)
+                        .padding(.horizontal, 11)
+                        .frame(height: 36)
+                        .background(VeloPalette.cardBackground, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
+                        }
+                    }
+                    .buttonStyle(.veloTactilePress)
+                    .accessibilityLabel("清除已选照片")
+                }
+
+                if isPhotoFramingEnabled && hasCustomPhotoFraming {
+                    Button {
+                        resetPhotoFramingWithAnimation()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("复位")
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        .foregroundStyle(VeloPalette.primaryText)
+                        .padding(.horizontal, 11)
+                        .frame(height: 36)
+                        .background(VeloPalette.cardBackground, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
+                        }
+                    }
+                    .buttonStyle(.veloTactilePress)
+                    .accessibilityLabel("复位照片构图")
+                }
+
+                if configuration.template.supportsSurfaceTone {
+                    Button {
+                        toggleSurfaceTone()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(
+                                    preferredSurfaceTone == .paperLight
+                                        ? Color(red: 244.0 / 255.0, green: 243.0 / 255.0, blue: 238.0 / 255.0)
+                                        : Color(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0)
+                                )
+                                .frame(width: 13, height: 13)
+                                .overlay {
+                                    Circle()
+                                        .strokeBorder(
+                                            preferredSurfaceTone == .paperLight
+                                                ? Color.black.opacity(0.22)
+                                                : Color.white.opacity(0.35),
+                                            lineWidth: 0.75
+                                        )
+                                }
+                            Text(preferredSurfaceTone == .paperLight ? "纸白" : "碳黑")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(VeloPalette.primaryText)
+                        }
+                        .padding(.horizontal, 13)
+                        .frame(height: 36)
+                        .background(VeloPalette.cardBackground, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
+                        }
+                    }
+                    .buttonStyle(.veloTactilePress)
+                    .accessibilityLabel("切换纸白与碳黑画布，当前 \(preferredSurfaceTone.displayName)")
+                }
+
+                Button {
+                    HapticFeedback.light()
+                    isPresentingMetricsSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text("数据项")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .padding(.horizontal, 13)
+                    .frame(height: 36)
+                    .background(VeloPalette.cardBackground, in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
+                    }
+                }
+                .buttonStyle(.veloTactilePress)
+                .accessibilityLabel("选择海报展示的数据项")
+            }
+    }
+
+    // MARK: - 4. 底部双主操作按钮
+
+    private var bottomActionButtons: some View {
+        HStack(spacing: 12) {
+            Button {
+                Task {
+                    await handleSaveToPhotoLibrary()
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    if activeExportAction == .saveToPhotos {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("保存中")
+                    } else if didSaveToPhotos {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 14, weight: .bold))
+                        Text("已保存")
+                    } else {
+                        Image(systemName: "arrow.down.to.line")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("保存相册")
+                    }
+                }
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(didSaveToPhotos ? VeloPalette.statusGreen : VeloPalette.primaryText)
+                .frame(maxWidth: .infinity)
+                .frame(height: 50)
+                .background(VeloPalette.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(
+                            didSaveToPhotos
+                                ? VeloPalette.statusGreen.opacity(0.45)
+                                : VeloPalette.primaryText.opacity(colorScheme == .dark ? 0.16 : 0.14),
+                            lineWidth: 1
+                        )
+                }
+            }
+            .buttonStyle(.veloTactilePress)
+            .disabled(isExporting)
+
+            Button {
+                Task {
+                    await handleSharePoster()
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    if activeExportAction == .shareSheet {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text("生成中")
+                    } else {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("分享")
+                    }
+                }
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 50)
+                .background(VeloPalette.cyclingOrange, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.veloTactilePress)
+            .disabled(isExporting)
+        }
+    }
+
+    // MARK: - 交互动作
+
+    private func selectTemplate(_ template: RideSharePosterTemplate) {
+        guard configuration.template != template else { return }
+        HapticFeedback.selection()
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            configuration.selectTemplate(template, preferredSurfaceTone: preferredSurfaceTone)
+        }
+    }
+
+    private func toggleAspectRatio() {
+        HapticFeedback.selection()
+        let nextRatio: RideShareAspectRatio = configuration.aspectRatio == .portrait4x5 ? .story9x16 : .portrait4x5
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            configuration.aspectRatio = nextRatio
+            configuration.clampPhotoFraming(photoSize: selectedPhoto?.size)
+        }
+    }
+
+    private func toggleWatermark() {
+        HapticFeedback.selection()
+        withAnimation(.easeInOut(duration: 0.18)) {
+            configuration.showsWatermark.toggle()
+        }
+    }
+
+    private func toggleSurfaceTone() {
+        HapticFeedback.selection()
+        let nextTone: RideShareSurfaceTone = preferredSurfaceTone == .paperLight ? .carbonDark : .paperLight
+        preferredSurfaceTone = nextTone
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+            configuration.surfaceTone = nextTone
+        }
+    }
+
+    private func clearSelectedPhoto() {
+        HapticFeedback.light()
+        selectedPhotoPickerItem = nil
+        gestureBaseTransform = nil
+        activeDragTranslation = .zero
+        activeMagnification = 1.0
+        isDraggingPhoto = false
+        isMagnifyingPhoto = false
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+            selectedPhoto = nil
+            configuration.resetPhotoFraming()
+        }
+    }
+
+    private func applyLivePhotoFraming() {
+        guard let base = gestureBaseTransform else { return }
+        let next = RideSharePhotoFraming.applyingInteraction(
+            base: base,
+            previewTranslation: activeDragTranslation,
+            magnification: activeMagnification,
+            previewSize: posterPreviewSize,
+            photoSize: selectedPhoto?.size,
+            canvasSize: configuration.aspectRatio.canvasSize
+        )
+        configuration.photoScale = next.scale
+        configuration.photoOffset = next.offset
+    }
+
+    private func commitOrRebasePhotoGesture() {
+        if isDraggingPhoto || isMagnifyingPhoto {
+            gestureBaseTransform = RideSharePhotoTransform(
+                scale: configuration.photoScale,
+                offset: configuration.photoOffset
+            )
+        } else {
+            gestureBaseTransform = nil
+        }
+    }
+
+    private func resetPhotoFramingWithAnimation() {
+        HapticFeedback.light()
+        gestureBaseTransform = nil
+        activeDragTranslation = .zero
+        activeMagnification = 1.0
+        isDraggingPhoto = false
+        isMagnifyingPhoto = false
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+            configuration.resetPhotoFraming()
+        }
+    }
+
+    // MARK: - 轨迹补拉与地图快照后台预热
+
+    private func ensureTrackPointsLoadedIfNeeded() async {
+        guard trackPoints.isEmpty, ride.trackPointCount > 0 else { return }
+
+        isLoadingTrack = true
+        defer { isLoadingTrack = false }
+
+        let relativePath = ride.trackFileRelativePath
+        let canonicalPath = trackStore.relativePath(for: ride.id)
+        let expectedCount = ride.trackPointCount
+        let store = trackStore
+
+        var loaded = await Task.detached(priority: .userInitiated) { () -> [TrackPoint]? in
+            if !relativePath.isEmpty,
+               let points = try? await store.loadTrackPoints(relativePath: relativePath),
+               !points.isEmpty {
+                return points
+            }
+            if canonicalPath != relativePath,
+               let points = try? await store.loadTrackPoints(relativePath: canonicalPath),
+               !points.isEmpty {
+                return points
+            }
+            return nil
+        }.value
+
+        if (loaded == nil || loaded?.isEmpty == true),
+           expectedCount > 0,
+           settingsStore.settings.hasConfiguredServer {
+            loaded = try? await syncService.fetchTracksIfNeeded(
+                for: ride,
+                settings: settingsStore.settings
+            )
+        }
+
+        guard !Task.isCancelled, let loaded, !loaded.isEmpty else { return }
+        trackPoints = loaded
+        payload = RideSharePosterPayload.build(from: ride, trackPoints: loaded)
+        configuration.sanitizeSelectedMetrics(
+            availableMetrics: payload.availableMetrics,
+            fallbackDefaults: payload.defaultSelectedMetrics
+        )
+        trackPointsVersion += 1
+    }
+
+    private func preloadMapSnapshots(for aspectRatio: RideShareAspectRatio) async {
+        let mapTemplates = RideSharePosterTemplate.allCases.filter { $0.requiredMapSnapshotStyle != nil }
+
+        // 先同步命中已缓存位图，切换画幅零等待
+        var missingTemplates: [RideSharePosterTemplate] = []
+        for template in mapTemplates {
+            guard let style = template.requiredMapSnapshotStyle else { continue }
+            let slotKey = MapSlotKey(template: template, aspectRatio: aspectRatio)
+            if mapSnapshots[slotKey] != nil {
+                continue
+            }
+            let targetSize = template.mapSnapshotSize(for: aspectRatio)
+            if let cached = mapSnapshotService.cachedSnapshot(
+                rideID: ride.id,
+                updatedAt: ride.updatedAt,
+                style: style,
+                aspectRatio: aspectRatio,
+                framing: template.mapFraming,
+                targetSize: targetSize,
+                scale: aspectRatio.exportScale
+            ) {
+                mapSnapshots[slotKey] = cached
+            } else {
+                missingTemplates.append(template)
+            }
+        }
+
+        guard !missingTemplates.isEmpty, trackPoints.count >= 2 else { return }
+
+        for template in missingTemplates {
+            loadingMapSlots.insert(MapSlotKey(template: template, aspectRatio: aspectRatio))
+        }
+        defer {
+            for template in missingTemplates {
+                loadingMapSlots.remove(MapSlotKey(template: template, aspectRatio: aspectRatio))
+            }
+        }
+
+        let points = trackPoints
+        let rideID = ride.id
+        let updatedAt = ride.updatedAt
+        let service = mapSnapshotService
+
+        await withTaskGroup(of: (RideSharePosterTemplate, UIImage?).self) { group in
+            for template in missingTemplates {
+                guard let style = template.requiredMapSnapshotStyle else { continue }
+                let framing = template.mapFraming
+                let targetSize = template.mapSnapshotSize(for: aspectRatio)
+                let scale = aspectRatio.exportScale
+
+                group.addTask {
+                    let image = await service.snapshot(
+                        rideID: rideID,
+                        updatedAt: updatedAt,
+                        trackPoints: points,
+                        style: style,
+                        aspectRatio: aspectRatio,
+                        framing: framing,
+                        targetSize: targetSize,
+                        scale: scale
+                    )
+                    return (template, image)
+                }
+            }
+
+            for await (template, image) in group {
+                let slotKey = MapSlotKey(template: template, aspectRatio: aspectRatio)
+                loadingMapSlots.remove(slotKey)
+                guard !Task.isCancelled, let image else { continue }
+                withAnimation(.easeInOut(duration: 0.24)) {
+                    mapSnapshots[slotKey] = image
+                }
+            }
+        }
+    }
+
+    // MARK: - 照片后台安全降采样加载
+
+    private func loadPickedPhoto(from item: PhotosPickerItem) async {
+        isLoadingPhoto = true
+        defer { isLoadingPhoto = false }
+
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self), !data.isEmpty else {
+                alertErrorMessage = "无法读取所选照片，请重新选择。"
+                return
+            }
+
+            let decoded = await Task.detached(priority: .userInitiated) {
+                RideSharePhotoDownsampler.decodeAndNormalize(
+                    from: data,
+                    maxPixelDimension: RideSharePhotoDownsampler.defaultMaxPixelDimension
+                )
+            }.value
+
+            guard !Task.isCancelled else { return }
+            guard let decoded else {
+                alertErrorMessage = "照片格式不支持或已损坏，请换一张重试。"
+                return
+            }
+
+            gestureBaseTransform = nil
+            activeDragTranslation = .zero
+            activeMagnification = 1.0
+            isDraggingPhoto = false
+            isMagnifyingPhoto = false
+
+            HapticFeedback.light()
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                selectedPhoto = decoded
+                configuration.resetPhotoFraming()
+                if configuration.template != .photoStory {
+                    configuration.selectTemplate(.photoStory, preferredSurfaceTone: preferredSurfaceTone)
+                }
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            alertErrorMessage = "读取相册照片失败，请重试。"
+        }
+    }
+
+    // MARK: - @3x 渲染、存相册与系统分享
+
+    private func resolveMapImageForExport() async -> UIImage? {
+        if let existing = currentMapImage {
+            return existing
+        }
+        guard let style = configuration.template.requiredMapSnapshotStyle,
+              trackPoints.count >= 2 else {
+            return nil
+        }
+
+        let targetSize = configuration.template.mapSnapshotSize(for: configuration.aspectRatio)
+        let rendered = await mapSnapshotService.snapshot(
+            rideID: ride.id,
+            updatedAt: ride.updatedAt,
+            trackPoints: trackPoints,
+            style: style,
+            aspectRatio: configuration.aspectRatio,
+            framing: configuration.template.mapFraming,
+            targetSize: targetSize,
+            scale: configuration.aspectRatio.exportScale
+        )
+        if let rendered {
+            mapSnapshots[currentMapSlotKey] = rendered
+        }
+        return rendered
+    }
+
+    private func handleSaveToPhotoLibrary() async {
+        guard !isExporting else { return }
+        activeExportAction = .saveToPhotos
+        defer { activeExportAction = nil }
+
+        do {
+            let mapImage = await resolveMapImageForExport()
+            let exportResult = try RideSharePosterExporter.renderPoster(
+                payload: payload,
+                configuration: configuration,
+                mapImage: mapImage,
+                userPhoto: selectedPhoto
+            )
+            try await RideSharePosterExporter.saveToPhotoLibrary(pngData: exportResult.pngData)
+            guard !Task.isCancelled else { return }
+
+            HapticFeedback.success()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                didSaveToPhotos = true
+            }
+            savedBannerResetTask?.cancel()
+            savedBannerResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.8))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    didSaveToPhotos = false
+                }
+            }
+        } catch let exportError as RideSharePosterExportError {
+            guard !Task.isCancelled else { return }
+            if exportError == .photoLibraryUnauthorized {
+                isShowingPhotoPermissionAlert = true
+            } else {
+                alertErrorMessage = exportError.localizedDescription
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            alertErrorMessage = "保存海报失败，请重试。"
+        }
+    }
+
+    private func handleSharePoster() async {
+        guard !isExporting else { return }
+        activeExportAction = .shareSheet
+        defer { activeExportAction = nil }
+
+        do {
+            let mapImage = await resolveMapImageForExport()
+            let exportResult = try RideSharePosterExporter.renderPoster(
+                payload: payload,
+                configuration: configuration,
+                mapImage: mapImage,
+                userPhoto: selectedPhoto
+            )
+            let pngData = exportResult.pngData
+            let rideDate = ride.startDate
+            let fileURL = try await Task.detached(priority: .userInitiated) {
+                try RideSharePosterExporter.writeTemporaryPNGFile(pngData, date: rideDate)
+            }.value
+
+            guard !Task.isCancelled else {
+                try? FileManager.default.removeItem(at: fileURL)
+                return
+            }
+
+            cleanupPendingShareFile()
+            pendingTemporaryShareURL = fileURL
+            HapticFeedback.light()
+            shareSheetItem = PosterShareSheetItem(fileURL: fileURL)
+        } catch let exportError as RideSharePosterExportError {
+            guard !Task.isCancelled else { return }
+            alertErrorMessage = exportError.localizedDescription
+        } catch {
+            guard !Task.isCancelled else { return }
+            alertErrorMessage = "生成分享图片失败，请重试。"
+        }
+    }
+
+    private func cleanupPendingShareFile() {
+        guard let url = pendingTemporaryShareURL else { return }
+        pendingTemporaryShareURL = nil
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
+// MARK: - 独立 6 套所见即所得模板横向选择器（隔离照片拖拽重绘）
+
+private struct RideShareTemplateStripView: View {
+    let payload: RideSharePosterPayload
+    let selectedTemplate: RideSharePosterTemplate
+    let aspectRatio: RideShareAspectRatio
+    let preferredSurfaceTone: RideShareSurfaceTone
+    let selectedMetrics: [RideShareMetricKind]
+    let showsWatermark: Bool
+    let mapSnapshots: [RideSharePosterTemplate: UIImage]
+    let userPhoto: UIImage?
+    let onSelect: (RideSharePosterTemplate) -> Void
+
+    private let thumbnailHeight: CGFloat = 72
+
+    private var thumbnailWidth: CGFloat {
+        (thumbnailHeight * aspectRatio.widthToHeightRatio).rounded()
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(RideSharePosterTemplate.allCases) { template in
+                        let isSelected = template == selectedTemplate
+                        let thumbConfig = RideSharePosterConfiguration(
+                            template: template,
+                            aspectRatio: aspectRatio,
+                            surfaceTone: template.supportsSurfaceTone
+                                ? preferredSurfaceTone
+                                : template.defaultSurfaceTone,
+                            selectedMetrics: selectedMetrics,
+                            showsWatermark: showsWatermark,
+                            photoScale: RideSharePhotoFraming.minScale,
+                            photoOffset: .zero
+                        )
+
+                        Button {
+                            onSelect(template)
+                        } label: {
+                            VStack(spacing: 6) {
+                                RideSharePosterScaledPreview(
+                                    payload: payload,
+                                    configuration: thumbConfig,
+                                    mapImage: mapSnapshots[template],
+                                    userPhoto: template == .photoStory ? userPhoto : nil
+                                )
+                                .frame(width: thumbnailWidth, height: thumbnailHeight)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(
+                                            isSelected ? VeloPalette.cyclingOrange : VeloPalette.hairline,
+                                            lineWidth: isSelected ? 2 : 0.75
+                                        )
+                                }
+
+                                Text(template.displayName)
+                                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(
+                                        isSelected ? VeloPalette.cyclingOrange : VeloPalette.secondaryText
+                                    )
+                                    .lineLimit(1)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.veloTactilePress(scale: 0.96, opacity: 0.94))
+                        .id(template)
+                        .accessibilityLabel(template.displayName)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 2)
+            }
+            .onChange(of: selectedTemplate) { _, newTemplate in
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    proxy.scrollTo(newTemplate, anchor: .center)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 极简数据项勾选 Sheet
+
+private struct RideShareMetricsPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let payload: RideSharePosterPayload
+    let template: RideSharePosterTemplate
+    @Binding var selectedMetrics: [RideShareMetricKind]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("展示数据")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(VeloPalette.primaryText)
+
+                    Text("\(template.displayName)显示前 \(template.maxDisplayedMetrics) 项，至少保留 1 项")
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(VeloPalette.secondaryText)
+                }
+
+                Spacer(minLength: 12)
+
+                if selectedMetrics != payload.defaultSelectedMetrics {
+                    Button("恢复默认") {
+                        HapticFeedback.light()
+                        selectedMetrics = payload.defaultSelectedMetrics
+                    }
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(VeloPalette.secondaryText)
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 8)
+                }
+
+                Button("完成") {
+                    dismiss()
+                }
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(VeloPalette.cyclingOrange)
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+            .padding(.bottom, 14)
+
+            HairlineDivider(axis: .horizontal)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 0) {
+                    ForEach(Array(payload.availableMetrics.enumerated()), id: \.element.id) { index, kind in
+                        if index > 0 {
+                            HairlineDivider(axis: .horizontal)
+                                .padding(.leading, 16)
+                        }
+
+                        metricRow(for: kind)
+                    }
+                }
+                .veloCardChrome(cornerRadius: 18)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 16)
+            }
+        }
+        .background(VeloPalette.canvas.ignoresSafeArea())
+    }
+
+    private func metricRow(for kind: RideShareMetricKind) -> some View {
+        let selectedIndex = selectedMetrics.firstIndex(of: kind)
+        let isSelected = selectedIndex != nil
+        let isDisplayedOnCurrentTemplate = (selectedIndex ?? Int.max) < template.maxDisplayedMetrics
+        let isLastRemaining = isSelected && selectedMetrics.count <= 1
+
+        return Button {
+            var draft = RideSharePosterConfiguration(
+                template: template,
+                selectedMetrics: selectedMetrics
+            )
+            let changed = draft.toggleMetric(kind, availableMetrics: payload.availableMetrics)
+            if changed {
+                HapticFeedback.selection()
+                selectedMetrics = draft.selectedMetrics
+            } else {
+                HapticFeedback.light()
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Text(kind.displayName)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(VeloPalette.primaryText)
+
+                if let selectedIndex, !isDisplayedOnCurrentTemplate {
+                    Text("第 \(selectedIndex + 1) 项")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(VeloPalette.secondaryText)
+                }
+
+                Spacer(minLength: 8)
+
+                Text(formattedPickerValue(for: kind))
+                    .font(.system(size: 15, weight: .semibold))
+                    .fontWidth(.condensed)
+                    .monospacedDigit()
+                    .foregroundStyle(VeloPalette.secondaryText)
+
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(
+                        isSelected
+                            ? (isDisplayedOnCurrentTemplate ? VeloPalette.cyclingOrange : VeloPalette.secondaryText)
+                            : VeloPalette.secondaryText.opacity(0.35)
+                    )
+                    .opacity(isLastRemaining ? 0.55 : 1.0)
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 50)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(kind.displayName)，\(formattedPickerValue(for: kind))")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func formattedPickerValue(for kind: RideShareMetricKind) -> String {
+        guard let item = payload.metricItem(for: kind) else { return "--" }
+        switch kind {
+        case .averageHeartRate:
+            return "\(item.value) 次/分"
+        case .averageCadence:
+            return "\(item.value) RPM"
+        default:
+            return item.formattedInline
+        }
+    }
+}
+
+// MARK: - PhotosPicker 并发安全标签视图
+
+private struct RideSharePhotoPickerLabelView: View {
+    let isLoading: Bool
+    let hasSelectedPhoto: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if isLoading {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                Image(systemName: "photo")
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            Text(hasSelectedPhoto ? "换照片" : "选照片")
+                .font(.system(size: 13, weight: .medium))
+        }
+        .foregroundStyle(VeloPalette.primaryText)
+        .padding(.horizontal, 13)
+        .frame(height: 36)
+        .background(VeloPalette.cardBackground, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
+        }
+    }
+}
+
+// MARK: - 系统分享面板包装（分享 PNG 文件）
+
+private struct PosterActivityShareSheet: UIViewControllerRepresentable {
+    let fileURL: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
