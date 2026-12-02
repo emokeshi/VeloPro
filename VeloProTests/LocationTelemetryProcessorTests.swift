@@ -180,6 +180,8 @@ struct LocationTelemetryProcessorTests {
     @Test("EMA 速度平滑响应加减速并在多普勒无效时使用位移推导兜底")
     func smoothsSpeedAndFallsBackToDerivedSpeed() {
         var processor = LocationTelemetryProcessor()
+        // 模拟已完成起步破冰（如红灯停稳后再加速），单独校验卡尔曼加减速平滑响应曲线
+        processor.restoreBreakoutState(hasBrokenOut: true)
         let start = makeNorthSample(offsetSeconds: 0, northMeters: 0, dopplerSpeed: 0.0)
         #expect(processor.process(start).smoothedSpeed == 0)
 
@@ -215,6 +217,7 @@ struct LocationTelemetryProcessorTests {
 
         // 测试 dopplerSpeed < 0 时使用坐标差分推导速度
         var fallbackProcessor = LocationTelemetryProcessor()
+        fallbackProcessor.restoreBreakoutState(hasBrokenOut: true)
         let f0 = makeNorthSample(offsetSeconds: 0, northMeters: 0, dopplerSpeed: -1)
         let f1 = makeNorthSample(offsetSeconds: 1, northMeters: 6, dopplerSpeed: -1)
         let f2 = makeNorthSample(offsetSeconds: 2, northMeters: 12, dopplerSpeed: -1)
@@ -243,7 +246,7 @@ struct LocationTelemetryProcessorTests {
             #expect(result.totalDistance == 0)
         }
 
-        // 开始以 6 m/s 骑行 5 秒
+        // 开始以 6 m/s 骑行 5 秒（第 1 拍 6m 尚在破冰确认门限 8m 内，第 2 拍 12m 流畅破冰并无损补齐起步里程）
         var lastSample: LocationTelemetrySample?
         for step in 1...5 {
             let sample = makeNorthSample(
@@ -254,7 +257,14 @@ struct LocationTelemetryProcessorTests {
             )
             let result = processor.process(sample)
             #expect(result.accepted)
-            #expect(result.isMoving)
+            if step == 1 {
+                #expect(!result.isMoving)
+                #expect(result.smoothedSpeed == 0)
+                #expect(result.totalDistance == 0)
+            } else {
+                #expect(result.isMoving)
+                #expect(result.smoothedSpeed > 5.0)
+            }
             lastSample = sample
         }
 
@@ -418,5 +428,183 @@ struct LocationTelemetryProcessorTests {
                 dopplerSpeed: sampleLocation.speed
             )
         ))
+    }
+
+    @Test("拦截早于开骑时刻的系统缓存旧定位，且首包带噪声多普勒仅建锚点速度严格归零")
+    func rejectsCachedLocationBeforeSessionStartAndLocksInitialSampleToZero() {
+        let rideStartDate = baseDate
+        var processor = LocationTelemetryProcessor()
+        processor.reset(minimumTimestamp: rideStartDate)
+
+        // 1. 收到早于开骑时刻 2 秒、携带 3.5 m/s 推车残余速度的系统缓存旧定位 -> 必须被直接拦截
+        let staleCached = makeNorthSample(
+            offsetSeconds: -2.0,
+            northMeters: 0.0,
+            horizontalAccuracy: 5.0,
+            dopplerSpeed: 3.5
+        )
+        #expect(!CoreLocationTrackingService.isFreshForSession(staleCached, sessionStartDate: rideStartDate))
+        let staleResult = processor.process(staleCached, receivedAt: rideStartDate)
+        #expect(!staleResult.accepted)
+        #expect(staleResult.rejectionReason == .staleTimestamp)
+        #expect(staleResult.smoothedSpeed == 0)
+        #expect(staleResult.totalDistance == 0)
+        #expect(processor.startAnchorSample == nil)
+        #expect(processor.lastAcceptedSample == nil)
+
+        // 2. 允许极小系统时钟容差（-0.3s）并拦截超过容差（-1.0s）的旧点
+        let withinTolerance = makeNorthSample(offsetSeconds: -0.3, northMeters: 0.0, dopplerSpeed: 2.2)
+        let outsideTolerance = makeNorthSample(offsetSeconds: -1.0, northMeters: 0.0, dopplerSpeed: 2.2)
+        #expect(CoreLocationTrackingService.isFreshForSession(withinTolerance, sessionStartDate: rideStartDate))
+        #expect(!CoreLocationTrackingService.isFreshForSession(outsideTolerance, sessionStartDate: rideStartDate))
+
+        // 3. 首个合法新定位携带 2.2 m/s 噪声多普勒 -> 仅建立空间起点锚点，速度/距离/极速严格为 0
+        let firstFresh = makeNorthSample(
+            offsetSeconds: 0.0,
+            northMeters: 0.0,
+            horizontalAccuracy: 6.0,
+            dopplerSpeed: 2.2
+        )
+        let firstResult = processor.process(firstFresh, receivedAt: rideStartDate)
+        #expect(firstResult.accepted)
+        #expect(firstResult.smoothedSpeed == 0)
+        #expect(firstResult.distanceDelta == 0)
+        #expect(firstResult.totalDistance == 0)
+        #expect(!firstResult.isMoving)
+        #expect(!processor.hasBrokenOutFromStart)
+        #expect(processor.startAnchorSample == firstFresh)
+        #expect(processor.maxSpeed == 0)
+    }
+
+    @Test("原地静止首包带 2.2 m/s 噪点且随后 5 秒在起点 ±5m 反复抖动：速度、里程、极速全程锁定为 0")
+    func locksSpeedDistanceAndPeakAtZeroDuringStationaryLaunchDrift() {
+        var processor = LocationTelemetryProcessor()
+        processor.reset(minimumTimestamp: baseDate)
+
+        let first = makeNorthSample(
+            offsetSeconds: 0.0,
+            northMeters: 0.0,
+            horizontalAccuracy: 6.5,
+            dopplerSpeed: 2.2
+        )
+        let firstRes = processor.process(first, receivedAt: baseDate)
+        #expect(firstRes.accepted)
+        #expect(firstRes.smoothedSpeed == 0)
+        #expect(firstRes.totalDistance == 0)
+        #expect(processor.maxSpeed == 0)
+
+        // 随后 5 秒在起点 ±5m 内反复抖动且伴随 1.6~2.8 m/s 噪声多普勒速度，并夹杂一次单点 8.5m 漂移后回弹
+        let driftSequence: [(TimeInterval, Double, Double)] = [
+            (1.0, 3.8, 2.4),
+            (2.0, -4.6, 2.1),
+            (3.0, 4.9, 1.8),
+            (4.0, -3.5, 2.8),
+            (5.0, 4.7, 1.6),
+            (6.0, 8.5, 2.5), // 单点飘出 8.5m，缺少连续自洽确认，不得误破冰
+            (7.0, 2.0, 1.9), // 立刻弹回起点附近
+        ]
+        for (sec, meters, noisyDoppler) in driftSequence {
+            let sample = makeNorthSample(
+                offsetSeconds: sec,
+                northMeters: meters,
+                horizontalAccuracy: 7.0,
+                dopplerSpeed: noisyDoppler
+            )
+            let res = processor.process(sample, receivedAt: baseDate.addingTimeInterval(sec))
+            #expect(res.accepted)
+            #expect(res.smoothedSpeed == 0)
+            #expect(res.distanceDelta == 0)
+            #expect(res.totalDistance == 0)
+            #expect(!res.isMoving)
+            #expect(!processor.hasBrokenOutFromStart)
+            #expect(processor.maxSpeed == 0)
+        }
+    }
+
+    @Test("真实起步以 5 m/s 连续骑行 2~3 秒内流畅破冰不丢里程，支持踏频加速破冰与红灯静止死区干净归零")
+    func breaksOutQuicklyOnRealLaunchSupportsCadenceAssistAndSnapsStationaryDeadzoneToZero() {
+        // 1. 常规 GPS 真实 5 m/s (18 km/h) 起步：2 秒内破冰并无损补齐起步 10m 里程
+        var processor = LocationTelemetryProcessor()
+        processor.reset(minimumTimestamp: baseDate)
+
+        let p0 = makeNorthSample(offsetSeconds: 0, northMeters: 0, horizontalAccuracy: 5.0, dopplerSpeed: 5.0)
+        let r0 = processor.process(p0, receivedAt: baseDate)
+        #expect(r0.smoothedSpeed == 0)
+        #expect(r0.totalDistance == 0)
+
+        let p1 = makeNorthSample(offsetSeconds: 1, northMeters: 5.0, horizontalAccuracy: 5.0, dopplerSpeed: 5.0)
+        let r1 = processor.process(p1, receivedAt: baseDate.addingTimeInterval(1))
+        #expect(r1.smoothedSpeed == 0)
+        #expect(!processor.hasBrokenOutFromStart)
+
+        let p2 = makeNorthSample(offsetSeconds: 2, northMeters: 10.0, horizontalAccuracy: 5.0, dopplerSpeed: 5.0)
+        let r2 = processor.process(p2, receivedAt: baseDate.addingTimeInterval(2))
+        #expect(r2.accepted)
+        #expect(processor.hasBrokenOutFromStart)
+        #expect(r2.isMoving)
+        #expect(abs(r2.smoothedSpeed - 5.0) < 0.3)
+        #expect(abs(r2.totalDistance - 10.0) < 0.3)
+
+        let p3 = makeNorthSample(offsetSeconds: 3, northMeters: 15.0, horizontalAccuracy: 5.0, dopplerSpeed: 5.0)
+        let r3 = processor.process(p3, receivedAt: baseDate.addingTimeInterval(3))
+        #expect(r3.isMoving)
+        #expect(abs(r3.smoothedSpeed - 5.0) < 0.3)
+        #expect(abs(r3.totalDistance - 15.0) < 0.4)
+
+        // 2. 常规骑行停在红灯：速度衰减进入 < 0.5 m/s 静止死区后必须干净归零为 0.0，且单拍低精度噪声不引起 0.8~1.4 km/h 抖动
+        var finalStopSpeed = r3.smoothedSpeed
+        for sec in 4...12 {
+            let stopSample = makeNorthSample(
+                offsetSeconds: Double(sec),
+                northMeters: 15.0,
+                horizontalAccuracy: 5.0,
+                dopplerSpeed: 0.0
+            )
+            let stopRes = processor.process(stopSample, receivedAt: baseDate.addingTimeInterval(Double(sec)))
+            finalStopSpeed = stopRes.smoothedSpeed
+            if !stopRes.isMoving && stopRes.smoothedSpeed < processor.configuration.stationarySpeedThreshold {
+                #expect(stopRes.smoothedSpeed == 0)
+            }
+        }
+        #expect(finalStopSpeed == 0)
+
+        let redLightNoise = LocationTelemetrySample(
+            timestamp: baseDate.addingTimeInterval(13),
+            latitude: baseLatitude + (15.5 / 110_874.0),
+            longitude: baseLongitude,
+            gpsAltitude: 20.0,
+            horizontalAccuracy: 6.0,
+            verticalAccuracy: 6.0,
+            dopplerSpeed: 0.6,
+            speedAccuracy: 4.0
+        )
+        let noiseRes = processor.process(redLightNoise, receivedAt: baseDate.addingTimeInterval(13))
+        #expect(noiseRes.accepted)
+        #expect(!noiseRes.isMoving)
+        #expect(noiseRes.smoothedSpeed == 0)
+        #expect(noiseRes.distanceDelta == 0)
+
+        // 3. 踏频传感器加速破冰：原地空转（位移 1.5m < 4m）不破冰；踩踏 >= 25 RPM 叠加 5m 合理位移立即破冰
+        var cadenceProcessor = LocationTelemetryProcessor()
+        cadenceProcessor.reset(minimumTimestamp: baseDate)
+        _ = cadenceProcessor.process(
+            makeNorthSample(offsetSeconds: 0, northMeters: 0, horizontalAccuracy: 5.0, dopplerSpeed: 1.5),
+            cadenceRPM: 75
+        )
+        let idleSpin = cadenceProcessor.process(
+            makeNorthSample(offsetSeconds: 1, northMeters: 1.5, horizontalAccuracy: 5.0, dopplerSpeed: 1.5),
+            cadenceRPM: 75
+        )
+        #expect(!cadenceProcessor.hasBrokenOutFromStart)
+        #expect(idleSpin.smoothedSpeed == 0)
+
+        let pedalLaunch = cadenceProcessor.process(
+            makeNorthSample(offsetSeconds: 2, northMeters: 5.5, horizontalAccuracy: 5.0, dopplerSpeed: 4.0),
+            cadenceRPM: 78
+        )
+        #expect(cadenceProcessor.hasBrokenOutFromStart)
+        #expect(pedalLaunch.isMoving)
+        #expect(pedalLaunch.smoothedSpeed >= 3.5)
+        #expect(abs(pedalLaunch.totalDistance - 5.5) < 0.3)
     }
 }

@@ -250,12 +250,25 @@ actor CoreLocationTrackingService: LocationTrackingServiceProtocol {
 
     init() {}
 
+    /// 允许 GPS 时间戳与会话启动墙钟之间的极小系统时钟容差（0.5 秒）。
+    /// 早于 `sessionStartDate - 0.5s` 的系统缓存旧定位（如点开始前推车残余速度）一律拦截。
+    nonisolated static let startupTimestampToleranceSeconds: TimeInterval = 0.5
+
     /// 无状态原始定位样本基础合法性校验（仅过滤 NaN/无穷大或越界经纬度）。
     nonisolated static func isValidRawSample(_ sample: LocationTelemetrySample) -> Bool {
         sample.latitude.isFinite
             && sample.longitude.isFinite
             && abs(sample.latitude) <= 90.0
             && abs(sample.longitude) <= 180.0
+    }
+
+    /// 校验原始定位样本时间戳是否新鲜（不早于会话起始时刻减去极小系统时钟容差）。
+    nonisolated static func isFreshForSession(
+        _ sample: LocationTelemetrySample,
+        sessionStartDate: Date,
+        tolerance: TimeInterval = startupTimestampToleranceSeconds
+    ) -> Bool {
+        sample.timestamp.timeIntervalSince(sessionStartDate) >= -max(0, tolerance)
     }
 
     func requestAuthorization() async -> Bool {
@@ -294,6 +307,7 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
     private var authorizationContinuations: [CheckedContinuation<Bool, Never>] = []
     private var activeStreamContinuation: AsyncStream<LocationTelemetrySample>.Continuation?
     private var activeSessionID: UUID?
+    private var trackingStartDate: Date?
 
     override init() {
         self.manager = CLLocationManager()
@@ -348,6 +362,7 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
 
         let sessionID = UUID()
         activeSessionID = sessionID
+        trackingStartDate = Date()
 
         let (stream, continuation) = AsyncStream.makeStream(of: LocationTelemetrySample.self)
         activeStreamContinuation = continuation
@@ -406,6 +421,7 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
         backgroundActivitySession = nil
         configureStandbyLowPowerSettings()
         activeSessionID = nil
+        trackingStartDate = nil
 
         let continuation = activeStreamContinuation
         activeStreamContinuation = nil
@@ -476,6 +492,10 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
         guard let continuation = activeStreamContinuation else { return }
 
         for sample in samples where CoreLocationTrackingService.isValidRawSample(sample) {
+            if let startDate = trackingStartDate,
+               !CoreLocationTrackingService.isFreshForSession(sample, sessionStartDate: startDate) {
+                continue
+            }
             continuation.yield(sample)
         }
     }

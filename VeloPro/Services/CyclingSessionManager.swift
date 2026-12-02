@@ -311,8 +311,8 @@ final class CyclingSessionManager {
         wasGpsSignalStale = false
         resetAutoPauseCadenceMonitor()
 
-        // 重锚定定位坐标、滤波器与坡度窗口，避免手动暂停期间位移跳变或大时间间隔污染里程与加速动能脉冲
-        locationProcessor.reanchor(at: nil, initialSpeed: 0)
+        // 重锚定定位坐标、滤波器与坡度窗口，并过滤早于恢复时刻的旧缓存定位，避免手动暂停期间位移跳变或大时间间隔污染里程与加速动能脉冲
+        locationProcessor.reanchor(at: nil, initialSpeed: 0, minimumTimestamp: resumeDate)
         peakSpeedTracker.clearWindow()
         altitudeProcessor.resetGradeWindow()
         liveState.currentGrade = 0
@@ -793,7 +793,11 @@ final class CyclingSessionManager {
         liveState.currentPower = 0
         liveState.state = .riding
 
-        locationProcessor.reset()
+        locationProcessor.reset(minimumTimestamp: resumeNow)
+        locationProcessor.restoreBreakoutState(
+            hasBrokenOut: checkpoint.totalDistance >= locationProcessor.configuration.launchBreakoutMinDistance,
+            minimumTimestamp: resumeNow
+        )
         peakSpeedTracker.restore(peakSpeed: checkpoint.maxSpeed)
         altitudeProcessor = AltitudeGradeProcessor(
             supportsBarometer: altimeterStream != nil
@@ -1230,7 +1234,14 @@ final class CyclingSessionManager {
         guard liveState.state != .manualPaused else { return }
 
         let previousAcceptedTimestamp = latestAcceptedLocationSample?.timestamp
-        let result = locationProcessor.process(sample, receivedAt: nowProvider())
+        let activeCadenceRPM: Int? = (isCadenceMonitoringActive && liveState.cadenceConnectionState == .connected)
+            ? liveState.currentCadence
+            : nil
+        let result = locationProcessor.process(
+            sample,
+            receivedAt: nowProvider(),
+            cadenceRPM: activeCadenceRPM
+        )
         guard result.accepted else { return }
 
         let gapSincePrevious = previousAcceptedTimestamp.map {
@@ -1537,15 +1548,17 @@ final class CyclingSessionManager {
         resetAutoPauseCadenceMonitor()
         resetAllProcessors(
             settings: settings,
-            supportsBarometer: supportsBarometer ?? altimeterService.isRelativeAltitudeAvailable
+            supportsBarometer: supportsBarometer ?? altimeterService.isRelativeAltitudeAvailable,
+            minimumLocationTimestamp: startDate
         )
     }
 
     private func resetAllProcessors(
         settings: RideSettings,
-        supportsBarometer: Bool? = nil
+        supportsBarometer: Bool? = nil,
+        minimumLocationTimestamp: Date? = nil
     ) {
-        locationProcessor.reset()
+        locationProcessor.reset(minimumTimestamp: minimumLocationTimestamp)
         peakSpeedTracker.reset()
         altitudeProcessor = AltitudeGradeProcessor(
             supportsBarometer: supportsBarometer ?? altimeterService.isRelativeAltitudeAvailable

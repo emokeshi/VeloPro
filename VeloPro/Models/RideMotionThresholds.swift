@@ -19,8 +19,9 @@ nonisolated enum RideMotionThresholds: Sendable {
     /// - `PowerCalorieEstimator` 低于此阈值时处于红灯停车防抖期，不计入实时平均功率分母。
     static let liveStationarySpeedMetersPerSecond: Double = 0.5
 
-    /// 实时静止态平滑速度归零截断阈值（0.25 m/s ≈ 0.9 km/h）。
-    static let liveStationaryZeroSnapMetersPerSecond: Double = 0.25
+    /// 实时静止态平滑速度归零截断阈值（0.5 m/s ≈ 1.8 km/h）：
+    /// 与 `liveStationarySpeedMetersPerSecond` 对齐，判定静止冻结后 UI 显示速度干净归零为 `0.0`，杜绝 `0.8–1.4 km/h` 拖尾抖动。
+    static let liveStationaryZeroSnapMetersPerSecond: Double = 0.5
 
     /// 自动暂停默认触发速度（3.0 km/h ≈ 0.833 m/s），与恢复速度构成滞回防抖区间。
     static let defaultAutoPauseSpeedKmh: Double = 3.0

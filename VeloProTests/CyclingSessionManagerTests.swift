@@ -1243,4 +1243,109 @@ struct CyclingSessionManagerTests {
         #expect(indoorRecord.trackPointCount == 0)
         #expect(indoorRecord.syncStatus == .localOnly)
     }
+
+    @Test("起步静止防虚速端到端回归：拦截开骑前 2s 缓存旧定位与原地 ±5m 噪声漂移，真实 5 m/s 起步 2~3 秒内流畅破冰且不丢里程")
+    @MainActor
+    func startRideBlocksStaleCachedGpsAndStationaryDriftThenLaunchesSmoothly() async throws {
+        let startDate = Date(timeIntervalSince1970: 1_700_300_000)
+        let clock = MutableTestClock(startDate)
+
+        let locationMock = MockLocationService()
+        let altimeterMock = MockAltimeterService(isRelativeAltitudeAvailable: false)
+        let workoutMock = MockWorkoutService()
+        let voiceMock = MockVoiceService()
+        let trackStoreMock = MockTrackFileStore()
+
+        // 关闭自动暂停以便完整观测原地静止 5 秒期间的实时速度/里程/极速/功率全链路行为
+        let settings = RideSettings(
+            riderWeightKg: 70.0,
+            bikeWeightKg: 9.0,
+            bikeType: .road,
+            isAutoPauseEnabled: false,
+            enableAutoSync: false
+        )
+
+        let manager = CyclingSessionManager(
+            locationService: locationMock,
+            altimeterService: altimeterMock,
+            workoutService: workoutMock,
+            voiceService: voiceMock,
+            trackStore: trackStoreMock,
+            syncService: StubRideSyncService(),
+            nowProvider: { clock.currentDate },
+            autoStartTickLoop: false
+        )
+
+        await manager.startRide(settings: settings)
+        await manager.flushPendingEffects()
+        #expect(manager.liveState.state == .riding)
+        #expect(manager.liveState.currentSpeed == 0)
+
+        // 1. 点开始瞬间收到 rideStartDate - 2s、带 3.5 m/s 推车残余速度的系统缓存旧定位 -> 必须被拦截
+        await locationMock.emit(
+            northLocation(
+                at: startDate.addingTimeInterval(-2.0),
+                northMeters: -7.0,
+                gpsAltitude: 15.0,
+                dopplerSpeed: 3.5
+            )
+        )
+        await yieldUntilStreamProcessed()
+        #expect(manager.liveState.currentSpeed == 0)
+        #expect(manager.liveState.totalDistance == 0)
+        #expect(manager.liveState.maxSpeed == 0)
+        #expect(manager.liveState.currentPower == 0)
+
+        // 2. 原地静止：收到首包带 2.2 m/s 噪声多普勒速度，以及随后 5 秒在起点 ±5m 内反复抖动的 GPS 漂移点
+        await locationMock.emit(
+            northLocation(at: startDate, northMeters: 0.0, gpsAltitude: 15.0, dopplerSpeed: 2.2)
+        )
+        await yieldUntilStreamProcessed()
+        #expect(manager.liveState.currentSpeed == 0)
+        #expect(manager.liveState.totalDistance == 0)
+        #expect(manager.liveState.maxSpeed == 0)
+
+        let stationaryDrifts: [(Double, Double)] = [
+            (3.6, 2.3),
+            (-4.2, 2.0),
+            (4.8, 1.9),
+            (-3.1, 2.5),
+            (4.4, 1.7),
+        ]
+        for (offsetMeters, noisyDoppler) in stationaryDrifts {
+            let t = clock.advance(by: 1.0)
+            await locationMock.emit(
+                northLocation(at: t, northMeters: offsetMeters, gpsAltitude: 15.0, dopplerSpeed: noisyDoppler)
+            )
+            await yieldUntilStreamProcessed()
+            manager.stepTick(at: t)
+            #expect(manager.liveState.currentSpeed == 0)
+            #expect(manager.liveState.totalDistance == 0)
+            #expect(manager.liveState.maxSpeed == 0)
+            #expect(manager.liveState.currentPower == 0)
+            #expect(manager.liveState.activeCalories == 0)
+        }
+
+        // 3. 骑手真正以 5 m/s (18 km/h) 连续起步骑行 -> 2~3 秒内平滑破冰并准确输出速度与里程
+        for launchSec in 1...3 {
+            let t = clock.advance(by: 1.0)
+            let northMeters = Double(launchSec) * 5.0
+            await locationMock.emit(
+                northLocation(at: t, northMeters: northMeters, gpsAltitude: 15.0, dopplerSpeed: 5.0)
+            )
+            await yieldUntilStreamProcessed()
+            manager.stepTick(at: t)
+
+            if launchSec == 2 {
+                #expect(abs(manager.liveState.currentSpeed - 5.0) < 0.35)
+                #expect(abs(manager.liveState.totalDistance - 10.0) < 0.4)
+            } else if launchSec == 3 {
+                #expect(abs(manager.liveState.currentSpeed - 5.0) < 0.35)
+                #expect(abs(manager.liveState.totalDistance - 15.0) < 0.5)
+                #expect(manager.liveState.currentPower > 40.0)
+            }
+        }
+
+        await manager.discardRide()
+    }
 }

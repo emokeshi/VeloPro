@@ -26,6 +26,20 @@ nonisolated struct LocationFilterConfiguration: Sendable, Equatable {
     var stationaryJitterRadius: Double
     /// 连续多少个彼此自洽的跳变点后允许重锚定位置（防止永久卡死）。
     var relocationConfirmationCount: Int
+    /// 相对会话起始时刻允许的极小 GPS 时钟容差（秒，默认 0.5s；早于 `minimumTimestamp - tolerance` 的缓存旧定位一律丢弃）。
+    var startupTimestampTolerance: TimeInterval
+    /// 起步静止破冰确认所需的最小净位移（米，默认 8.0m）。
+    var launchBreakoutMinDistance: Double
+    /// 起步静止破冰确认的水平精度位移系数（默认 0.65，门槛 = max(8.0, horizontalAccuracy * 0.65)）。
+    var launchBreakoutAccuracyFactor: Double
+    /// 起步静止破冰确认所需的连续自洽前向移动样本数（默认 2，防止单点 GPS 跳变误破冰）。
+    var launchBreakoutConfirmationCount: Int
+    /// 踏频传感器加速确认起步破冰的有效踩踏阈值（RPM，默认 25 RPM）。
+    var launchBreakoutCadenceThresholdRPM: Int
+    /// 踏频加速破冰时仍需叠加的最小合理位移（米，默认 4.0m）。
+    var launchBreakoutCadenceMinDistance: Double
+    /// 踏频加速破冰时的水平精度位移系数（默认 0.40）。
+    var launchBreakoutCadenceAccuracyFactor: Double
 
     static let `default` = LocationFilterConfiguration()
 
@@ -38,7 +52,14 @@ nonisolated struct LocationFilterConfiguration: Sendable, Equatable {
         stationarySpeedThreshold: Double = RideMotionThresholds.liveStationarySpeedMetersPerSecond,
         stationaryZeroSnapThreshold: Double = RideMotionThresholds.liveStationaryZeroSnapMetersPerSecond,
         stationaryJitterRadius: Double = 5.0,
-        relocationConfirmationCount: Int = 3
+        relocationConfirmationCount: Int = 3,
+        startupTimestampTolerance: TimeInterval = CoreLocationTrackingService.startupTimestampToleranceSeconds,
+        launchBreakoutMinDistance: Double = 8.0,
+        launchBreakoutAccuracyFactor: Double = 0.65,
+        launchBreakoutConfirmationCount: Int = 2,
+        launchBreakoutCadenceThresholdRPM: Int = 25,
+        launchBreakoutCadenceMinDistance: Double = 4.0,
+        launchBreakoutCadenceAccuracyFactor: Double = 0.40
     ) {
         self.maxSampleAge = max(0.5, maxSampleAge)
         self.maxHorizontalAccuracy = max(1.0, maxHorizontalAccuracy)
@@ -49,6 +70,13 @@ nonisolated struct LocationFilterConfiguration: Sendable, Equatable {
         self.stationaryZeroSnapThreshold = max(0.0, stationaryZeroSnapThreshold)
         self.stationaryJitterRadius = max(0.5, stationaryJitterRadius)
         self.relocationConfirmationCount = max(2, relocationConfirmationCount)
+        self.startupTimestampTolerance = max(0.0, startupTimestampTolerance)
+        self.launchBreakoutMinDistance = max(1.0, launchBreakoutMinDistance)
+        self.launchBreakoutAccuracyFactor = max(0.0, launchBreakoutAccuracyFactor)
+        self.launchBreakoutConfirmationCount = max(1, launchBreakoutConfirmationCount)
+        self.launchBreakoutCadenceThresholdRPM = max(1, launchBreakoutCadenceThresholdRPM)
+        self.launchBreakoutCadenceMinDistance = max(0.5, launchBreakoutCadenceMinDistance)
+        self.launchBreakoutCadenceAccuracyFactor = max(0.0, launchBreakoutCadenceAccuracyFactor)
     }
 }
 
@@ -314,45 +342,87 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
     private(set) var maxSpeed: Double = 0
     private(set) var totalDistance: Double = 0
     private(set) var isMoving: Bool = false
+    /// 是否已完成起步静止破冰确认（未破冰前严格锁定速度 0.0、冻结里程与极速）。
+    private(set) var hasBrokenOutFromStart: Bool = false
+    /// 起步阶段建立的空间起点锚点。
+    private(set) var startAnchorSample: LocationTelemetrySample?
+    /// 当前会话允许接收的最小定位时间戳（拦截早于开骑/恢复时刻的系统缓存旧定位）。
+    private(set) var minimumAcceptedTimestamp: Date?
 
     private var speedKalmanFilter = AdaptiveSpeedKalmanFilter()
     private var peakSpeedTracker = PeakSpeedTracker()
     private var stationaryAnchorSample: LocationTelemetrySample?
     private var lastDistanceSample: LocationTelemetrySample?
     private var pendingRelocationSamples: [LocationTelemetrySample] = []
+    private var consecutiveLaunchSamples: Int = 0
+    private var lastLaunchAnchorDistance: Double = 0
+    private var launchPathDistance: Double = 0
 
     init(configuration: LocationFilterConfiguration = .default) {
         self.configuration = configuration
     }
 
-    /// 重置所有滤波与里程累计状态。
-    mutating func reset() {
+    /// 重置所有滤波与里程累计状态；可指定会话起始时刻以严格拦截系统缓存旧定位。
+    mutating func reset(minimumTimestamp: Date? = nil) {
         lastAcceptedSample = nil
         smoothedSpeed = 0
         maxSpeed = 0
         totalDistance = 0
         isMoving = false
+        hasBrokenOutFromStart = false
+        startAnchorSample = nil
+        minimumAcceptedTimestamp = minimumTimestamp
         speedKalmanFilter.reset()
         peakSpeedTracker.reset()
         stationaryAnchorSample = nil
         lastDistanceSample = nil
         pendingRelocationSamples.removeAll()
+        consecutiveLaunchSamples = 0
+        lastLaunchAnchorDistance = 0
+        launchPathDistance = 0
+    }
+
+    /// 断点恢复时同步起步破冰状态与最小允许时间戳。
+    mutating func restoreBreakoutState(
+        hasBrokenOut: Bool,
+        minimumTimestamp: Date? = nil
+    ) {
+        hasBrokenOutFromStart = hasBrokenOut
+        if let minimumTimestamp {
+            minimumAcceptedTimestamp = minimumTimestamp
+        }
+        consecutiveLaunchSamples = 0
+        lastLaunchAnchorDistance = 0
+        launchPathDistance = 0
     }
 
     /// 暂停（`autoPaused` / `manualPaused`）恢复首拍重锚定：
-    /// 清空暂停前的坐标锚点与速度滤波器惯性，保留已累计总里程与历史极速，
+    /// 清空暂停前的坐标锚点与速度滤波器惯性，保留已累计总里程、历史极速与起步破冰状态，
     /// 彻底防止暂停期间的步行位移或大时间间隔注入骑行里程与速度脉冲。
     mutating func reanchor(
         at sample: LocationTelemetrySample? = nil,
-        initialSpeed: Double? = nil
+        initialSpeed: Double? = nil,
+        minimumTimestamp: Date? = nil
     ) {
         pendingRelocationSamples.removeAll()
         peakSpeedTracker.clearWindow()
         lastAcceptedSample = sample
         stationaryAnchorSample = sample
         lastDistanceSample = sample
+        if !hasBrokenOutFromStart {
+            startAnchorSample = sample
+            consecutiveLaunchSamples = 0
+            lastLaunchAnchorDistance = 0
+            launchPathDistance = 0
+        }
+        if let minimumTimestamp {
+            minimumAcceptedTimestamp = minimumTimestamp
+        }
 
-        if let initialSpeed, initialSpeed.isFinite, initialSpeed >= configuration.stationarySpeedThreshold {
+        if hasBrokenOutFromStart,
+           let initialSpeed,
+           initialSpeed.isFinite,
+           initialSpeed >= configuration.stationarySpeedThreshold {
             isMoving = true
             smoothedSpeed = initialSpeed
             speedKalmanFilter.reset(initialSpeed: initialSpeed)
@@ -368,11 +438,18 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
     ///   - sample: 待处理的原始定位遥测样本。
     ///   - receivedAt: 样本到达的当前系统时间；传入非 nil 时校验 `maxSampleAge`（超过 5 秒丢弃），
     ///                 为 nil 时跳过墙钟过期校验以便确定性回放测试。
+    ///   - cadenceRPM: 可选当前在线踏频传感器读数（RPM）；在起步破冰阶段有效踩踏（>= 25 RPM）叠加合理位移时加速确认起步。
     @discardableResult
     mutating func process(
         _ sample: LocationTelemetrySample,
-        receivedAt: Date? = nil
+        receivedAt: Date? = nil,
+        cadenceRPM: Int? = nil
     ) -> LocationProcessingResult {
+        if let minimumAcceptedTimestamp,
+           sample.timestamp.timeIntervalSince(minimumAcceptedTimestamp) < -configuration.startupTimestampTolerance {
+            return rejectedResult(for: sample, reason: .staleTimestamp)
+        }
+
         if let receivedAt,
            receivedAt.timeIntervalSince(sample.timestamp) > configuration.maxSampleAge {
             return rejectedResult(for: sample, reason: .staleTimestamp)
@@ -414,7 +491,35 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
         }
 
         pendingRelocationSamples.removeAll()
-        lastAcceptedSample = sample
+
+        var didJustBreakOutFromStart = false
+        if !hasBrokenOutFromStart {
+            let launchAnchor = startAnchorSample ?? previous
+            let brokeOut = evaluateLaunchBreakout(
+                sample: sample,
+                previous: previous,
+                anchor: launchAnchor,
+                dt: dt,
+                stepDistance: stepDistance,
+                derivedSpeed: derivedSpeed,
+                dopplerValid: dopplerValid,
+                cadenceRPM: cadenceRPM
+            )
+            lastAcceptedSample = sample
+            if !brokeOut {
+                isMoving = false
+                smoothedSpeed = 0
+                speedKalmanFilter.reset(initialSpeed: 0)
+                return acceptedResult(for: sample, distanceDelta: 0)
+            }
+            hasBrokenOutFromStart = true
+            didJustBreakOutFromStart = true
+            consecutiveLaunchSamples = 0
+            lastLaunchAnchorDistance = 0
+            launchPathDistance = 0
+        } else {
+            lastAcceptedSample = sample
+        }
 
         let rawSpeed = dopplerValid ? sample.dopplerSpeed : derivedSpeed
         let anchor = stationaryAnchorSample ?? previous
@@ -437,16 +542,34 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
                 || (isMoving && stepDistance > 0.25)
         }
 
-        updateSmoothedSpeed(
-            rawSpeed: rawSpeed,
-            isRawMoving: rawIsMoving,
-            speedAccuracy: sample.speedAccuracy,
-            useSpeedAccuracy: dopplerValid,
-            dt: dt
-        )
+        if didJustBreakOutFromStart {
+            // 破冰瞬间以位移衍生速度与多普勒速度交叉验证的保守值初始化卡尔曼状态，
+            // 既杜绝单点多普勒虚高毛刺，又保证 2~3 秒破冰后立即自然流畅跟上真实骑行速度。
+            let verifiedLaunchSpeed = dopplerValid
+                ? min(sample.dopplerSpeed, derivedSpeed)
+                : derivedSpeed
+            let clampedLaunchSpeed = max(0, min(verifiedLaunchSpeed, configuration.maxValidSpeed))
+            speedKalmanFilter.reset(initialSpeed: clampedLaunchSpeed)
+            smoothedSpeed = clampedLaunchSpeed
+        } else {
+            updateSmoothedSpeed(
+                rawSpeed: rawSpeed,
+                isRawMoving: rawIsMoving,
+                speedAccuracy: sample.speedAccuracy,
+                useSpeedAccuracy: dopplerValid,
+                dt: dt
+            )
+        }
 
         // 当瞬时速度或平滑速度任一 < 0.5 m/s（触发自动暂停前的停稳期）时，冻结有效移动里程累加
         let effectivelyMoving = rawIsMoving && smoothedSpeed >= configuration.stationarySpeedThreshold
+        if !effectivelyMoving && smoothedSpeed < configuration.stationarySpeedThreshold {
+            // 已判定静止冻结态且平滑速度处于 < 0.5 m/s 静止死区时，输出给 UI 的速度干净归零为 0.0
+            smoothedSpeed = 0
+            if !isMoving {
+                speedKalmanFilter.reset(initialSpeed: 0)
+            }
+        }
         let distanceDelta = updateMovementAndDistance(
             for: sample,
             anchor: anchor,
@@ -528,15 +651,39 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
             return false
         }
 
+        let relocationSpan = pendingRelocationSamples.first.map {
+            Self.horizontalDistance(from: $0, to: sample)
+        } ?? 0
+        let breakoutDistance = max(
+            configuration.launchBreakoutMinDistance,
+            sample.horizontalAccuracy * configuration.launchBreakoutAccuracyFactor
+        )
+        let relocationConfirmsMovement = hasBrokenOutFromStart
+            || (relocationSpan >= breakoutDistance
+                && (!dopplerValid || sample.dopplerSpeed >= configuration.stationarySpeedThreshold))
+
         pendingRelocationSamples.removeAll()
         lastAcceptedSample = sample
         stationaryAnchorSample = sample
         lastDistanceSample = sample
-        if dopplerValid, sample.dopplerSpeed >= configuration.stationarySpeedThreshold {
-            isMoving = true
-            smoothedSpeed = sample.dopplerSpeed
-            speedKalmanFilter.reset(initialSpeed: sample.dopplerSpeed)
+        consecutiveLaunchSamples = 0
+        lastLaunchAnchorDistance = 0
+        launchPathDistance = 0
+
+        if relocationConfirmsMovement {
+            hasBrokenOutFromStart = true
+            if dopplerValid, sample.dopplerSpeed >= configuration.stationarySpeedThreshold {
+                isMoving = true
+                smoothedSpeed = sample.dopplerSpeed
+                speedKalmanFilter.reset(initialSpeed: sample.dopplerSpeed)
+            } else {
+                isMoving = false
+                smoothedSpeed = 0
+                speedKalmanFilter.reset(initialSpeed: 0)
+            }
         } else {
+            // 尚未破冰且重锚点群本身无显著前向位移：仅重置空间起点锚点，速度严格锁 0
+            startAnchorSample = sample
             isMoving = false
             smoothedSpeed = 0
             speedKalmanFilter.reset(initialSpeed: 0)
@@ -552,7 +699,20 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
         lastAcceptedSample = sample
         stationaryAnchorSample = sample
         lastDistanceSample = sample
+        consecutiveLaunchSamples = 0
+        lastLaunchAnchorDistance = 0
+        launchPathDistance = 0
 
+        if !hasBrokenOutFromStart {
+            // 起步首包严格仅建立空间起点锚点，绝不采用首包噪声多普勒速度起跳
+            startAnchorSample = sample
+            isMoving = false
+            smoothedSpeed = 0
+            speedKalmanFilter.reset(initialSpeed: 0)
+            return
+        }
+
+        // 已破冰后的手动暂停恢复首拍重锚：允许承接有效骑行速度，但距离增量为 0
         if dopplerValid, sample.dopplerSpeed >= configuration.stationarySpeedThreshold {
             isMoving = true
             smoothedSpeed = sample.dopplerSpeed
@@ -564,6 +724,119 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
         }
     }
 
+    /// 评估起步静止破冰条件（Stationary Launch Breakout）：
+    /// - 常规 GPS：相对起点锚点净位移 >= `max(8.0m, horizontalAccuracy * 0.65)` 且连续 >= 2 拍前向自洽移动；
+    /// - 踏频加速：已连接踏频器且有效踩踏 >= 25 RPM，叠加合理位移 >= `max(4.0m, horizontalAccuracy * 0.40)` 且速度自洽；
+    /// - 稀疏高置信：单拍间隔 >= 2.0s 且净位移 >= `max(16.0m, 2 * breakoutDistance)` 且衍生速度与多普勒速度高度一致。
+    private mutating func evaluateLaunchBreakout(
+        sample: LocationTelemetrySample,
+        previous: LocationTelemetrySample,
+        anchor: LocationTelemetrySample,
+        dt: TimeInterval,
+        stepDistance: Double,
+        derivedSpeed: Double,
+        dopplerValid: Bool,
+        cadenceRPM: Int?
+    ) -> Bool {
+        let distanceFromStart = Self.horizontalDistance(from: anchor, to: sample)
+        let breakoutDistance = max(
+            configuration.launchBreakoutMinDistance,
+            sample.horizontalAccuracy * configuration.launchBreakoutAccuracyFactor
+        )
+
+        let stepMovingConsistent: Bool
+        if dopplerValid {
+            stepMovingConsistent = stepDistance > 0.5
+                && derivedSpeed >= configuration.stationarySpeedThreshold
+                && sample.dopplerSpeed >= configuration.stationarySpeedThreshold
+        } else {
+            let reliableDerivedThreshold = max(configuration.stationarySpeedThreshold, 1.0)
+            stepMovingConsistent = stepDistance > 0.5
+                && derivedSpeed >= reliableDerivedThreshold
+        }
+
+        let isForwardFromAnchor = Self.isAdvancingForward(
+            anchor: anchor,
+            previous: previous,
+            current: sample,
+            previousDistanceFromAnchor: lastLaunchAnchorDistance,
+            currentDistanceFromAnchor: distanceFromStart
+        )
+
+        if stepMovingConsistent && isForwardFromAnchor {
+            let candidatePath = launchPathDistance + stepDistance
+            if distanceFromStart >= candidatePath * 0.70 {
+                consecutiveLaunchSamples += 1
+                launchPathDistance = candidatePath
+                lastLaunchAnchorDistance = distanceFromStart
+            } else {
+                consecutiveLaunchSamples = 0
+                launchPathDistance = 0
+                lastLaunchAnchorDistance = distanceFromStart
+            }
+        } else {
+            consecutiveLaunchSamples = 0
+            launchPathDistance = 0
+            lastLaunchAnchorDistance = distanceFromStart
+        }
+
+        // 1. 常规 GPS 连续前向破冰
+        if stepMovingConsistent
+            && distanceFromStart >= breakoutDistance
+            && consecutiveLaunchSamples >= configuration.launchBreakoutConfirmationCount {
+            return true
+        }
+
+        // 2. 已连接踏频传感器且有效踩踏 (>= 25 RPM) 叠加合理位移加速破冰
+        if let cadenceRPM,
+           cadenceRPM >= configuration.launchBreakoutCadenceThresholdRPM,
+           stepMovingConsistent {
+            let cadenceDistanceThreshold = max(
+                configuration.launchBreakoutCadenceMinDistance,
+                sample.horizontalAccuracy * configuration.launchBreakoutCadenceAccuracyFactor
+            )
+            if distanceFromStart >= cadenceDistanceThreshold {
+                return true
+            }
+        }
+
+        // 3. 稀疏 GPS 大时间步高置信远距破冰（防止稀疏采样起步卡顿）
+        if stepMovingConsistent,
+           dt >= 2.0,
+           distanceFromStart >= max(16.0, breakoutDistance * 2.0) {
+            let speedConsistentWithDoppler = !dopplerValid
+                || abs(derivedSpeed - sample.dopplerSpeed) <= max(4.0, derivedSpeed * 0.5)
+            if speedConsistentWithDoppler {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// 检查当前步是否相对起点锚点保持前向推进（屏蔽原地 ±5~8m 来回折返锯齿漂移）。
+    private static func isAdvancingForward(
+        anchor: LocationTelemetrySample,
+        previous: LocationTelemetrySample,
+        current: LocationTelemetrySample,
+        previousDistanceFromAnchor: Double,
+        currentDistanceFromAnchor: Double
+    ) -> Bool {
+        guard currentDistanceFromAnchor > previousDistanceFromAnchor + 0.5 else {
+            return false
+        }
+        if previous == anchor {
+            return true
+        }
+        let cosLat = cos(anchor.latitude * .pi / 180.0)
+        let prevX = (previous.longitude - anchor.longitude) * cosLat
+        let prevY = previous.latitude - anchor.latitude
+        let stepX = (current.longitude - previous.longitude) * cosLat
+        let stepY = current.latitude - previous.latitude
+        let dotProduct = prevX * stepX + prevY * stepY
+        return dotProduct > 0
+    }
+
     private mutating func updateMovementAndDistance(
         for sample: LocationTelemetrySample,
         anchor: LocationTelemetrySample,
@@ -573,8 +846,10 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
         if effectivelyMoving {
             let referenceForDistance = isMoving ? (lastDistanceSample ?? anchor) : anchor
             let delta = Self.horizontalDistance(from: referenceForDistance, to: sample)
-            // 仅当位移未超过由最大速度决定的合理距离上限时计入累计里程
-            let maxReasonableDelta = configuration.maxValidSpeed * max(dt, 1.0)
+            // 仅当位移未超过由最大速度决定的合理距离上限时计入累计里程（破冰补齐起点位移时按跨度时长校验）
+            let elapsedFromReference = sample.timestamp.timeIntervalSince(referenceForDistance.timestamp)
+            let effectiveDt = elapsedFromReference.isFinite ? max(dt, elapsedFromReference) : dt
+            let maxReasonableDelta = configuration.maxValidSpeed * max(effectiveDt, 1.0)
             let validDelta = delta <= maxReasonableDelta ? delta : 0
             totalDistance += validDelta
             lastDistanceSample = sample
@@ -611,7 +886,11 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
             )
         }
 
-        if !isRawMoving && smoothedSpeed < configuration.stationaryZeroSnapThreshold {
+        let zeroSnapThreshold = max(
+            configuration.stationaryZeroSnapThreshold,
+            configuration.stationarySpeedThreshold
+        )
+        if !isRawMoving && smoothedSpeed < zeroSnapThreshold {
             smoothedSpeed = 0
             speedKalmanFilter.reset(initialSpeed: 0)
         } else if smoothedSpeed < 0 {
