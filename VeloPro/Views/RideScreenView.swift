@@ -80,9 +80,10 @@ struct RideScreenView: View {
                 }
             }
         }
-        .onChange(of: settingsStore.settings) { _, updatedSettings in
+        .onChange(of: settingsStore.settings) { oldSettings, updatedSettings in
             sessionManager.syncPreferences(updatedSettings)
-            if liveState.state.isActiveSession {
+            if liveState.state.isActiveSession,
+               oldSettings.isScreenLockEnabled != updatedSettings.isScreenLockEnabled {
                 isScreenLocked = updatedSettings.isScreenLockEnabled
             }
         }

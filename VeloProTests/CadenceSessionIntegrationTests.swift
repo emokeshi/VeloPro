@@ -1148,4 +1148,135 @@ struct CadenceSessionIntegrationTests {
         #expect(replaced?.shouldPersist == true)
         #expect(smoother.window == [98])
     }
+
+    @Test("CadenceBatteryLevelSmoother 跨会话单点预热抑制低温单拍骤降，连续低读数如实收敛且换新电池 38->99 立即秒放行")
+    func batterySmootherBuffersCrossSessionSingleDipConvergesOnSustainedLowAndFastPassesReplacement() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 1. 满电 99% 新会话预热窗口为 [99]，遭遇单次低温/建连压降 86% 时温和缓冲至 93%，随后回弹 95% 平滑恢复
+        var coldStartSmoother = CadenceBatteryLevelSmoother()
+        coldStartSmoother.reset(initialStableLevel: 99)
+        #expect(coldStartSmoother.window == [99])
+
+        let singleDip = coldStartSmoother.ingest(86, at: t0)
+        #expect(singleDip?.smoothedLevel == 93)
+        #expect(singleDip?.didDetectBatteryReplacement == false)
+
+        let rebound = coldStartSmoother.ingest(95, at: t0.addingTimeInterval(10))
+        #expect(rebound?.smoothedLevel == 95)
+
+        // 2. 若连续收到真实低电量 86%（连续 3 次），中位数窗口如实收敛至 86%，绝不虚报高电
+        var sustainedLowSmoother = CadenceBatteryLevelSmoother(initialStableLevel: 99)
+        let low1 = sustainedLowSmoother.ingest(86, at: t0)
+        let low2 = sustainedLowSmoother.ingest(86, at: t0.addingTimeInterval(5))
+        let low3 = sustainedLowSmoother.ingest(86, at: t0.addingTimeInterval(10))
+        #expect(low1?.smoothedLevel == 93)
+        #expect(low2?.smoothedLevel == 86)
+        #expect(low3?.smoothedLevel == 86)
+
+        // 3. 旧电池 38% 更换新电池 99%（+61% 且 >= 70%）立即清空旧窗口秒放行
+        var replacementSmoother = CadenceBatteryLevelSmoother()
+        replacementSmoother.reset(initialStableLevel: 38)
+        #expect(replacementSmoother.window == [38])
+        let replaced = replacementSmoother.ingest(99, at: t0.addingTimeInterval(20))
+        #expect(replaced?.smoothedLevel == 99)
+        #expect(replaced?.didDetectBatteryReplacement == true)
+        #expect(replaced?.didChangeDisplayLevel == true)
+        #expect(replaced?.shouldPersist == true)
+        #expect(replacementSmoother.window == [99])
+    }
+
+    @Test("App 退后台守卫：非骑行态强制停扫断连并归零 connectionMode，骑行态（.rideSession）退后台完全不受影响")
+    func backgroundTransitionDisconnectsNonRidingSessionsWhilePreservingRideSession() async throws {
+        let token = UUID()
+
+        // 1. 纯逻辑策略矩阵验证
+        let idleAction = CadenceBLEConnectionGuard.actionForDidEnterBackground(
+            activeScope: .none,
+            isUserScanning: true
+        )
+        #expect(idleAction.shouldDisconnectNonRidingSession == true)
+        #expect(idleAction.shouldStopUserScan == true)
+
+        let verificationAction = CadenceBLEConnectionGuard.actionForDidEnterBackground(
+            activeScope: .settingsVerification(token: token),
+            isUserScanning: false
+        )
+        #expect(verificationAction.shouldDisconnectNonRidingSession == true)
+
+        let rideAction = CadenceBLEConnectionGuard.actionForDidEnterBackground(
+            activeScope: .rideSession(token: token),
+            isUserScanning: false
+        )
+        #expect(rideAction.shouldDisconnectNonRidingSession == false)
+        #expect(rideAction.shouldStopUserScan == false)
+
+        // 2. 真实驱动级验证：未初始化时退后台绝不触碰 CBCentralManager
+        let service = CoreBluetoothCadenceService()
+        await service.handleApplicationDidEnterBackground()
+        #expect(await service.hasInitializedCentralManager == false)
+
+        let sensor = CadenceSensorBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "XOSS_ARENA_C5368",
+            lastBatteryLevel: 99
+        )
+
+        // 3. 设置页验证态退后台 -> 强制断开并清零作用域
+        let verificationToken = UUID()
+        _ = try await service.connect(to: sensor, sessionToken: verificationToken)
+        #expect(await service.activeSessionScopeForTesting == .settingsVerification(token: verificationToken))
+
+        await service.handleApplicationDidEnterBackground()
+        #expect(await service.activeSessionScopeForTesting == .none)
+        let stateAfterBackground = await service.currentConnectionState()
+        #expect(stateAfterBackground == .disconnected || stateAfterBackground == .bluetoothUnavailable)
+
+        // 4. 活跃骑行态退后台 -> 100% 保持 .rideSession 不被误断
+        _ = try await service.startSessionMonitoring(for: sensor)
+        let rideScopeBeforeBackground = await service.activeSessionScopeForTesting
+        guard case .rideSession = rideScopeBeforeBackground else {
+            Issue.record("Expected active rideSession scope before backgrounding")
+            return
+        }
+
+        await service.handleApplicationDidEnterBackground()
+        #expect(await service.activeSessionScopeForTesting == rideScopeBeforeBackground)
+
+        // 清理收尾
+        await service.disconnect()
+        #expect(await service.activeSessionScopeForTesting == .none)
+    }
+
+    @Test("非骑行态连接失败或断连后立即归零 connectionMode，杜绝后续蓝牙 .poweredOn 幽灵重连")
+    func nonRideTerminalDisconnectClearsConnectionModeAndPreventsGhostReconnect() async throws {
+        let token = UUID()
+        #expect(CadenceBLEConnectionGuard.scopeAfterNonRideTerminalEvent(activeScope: .settingsVerification(token: token)) == .none)
+        #expect(CadenceBLEConnectionGuard.scopeAfterNonRideTerminalEvent(activeScope: .none) == .none)
+        #expect(CadenceBLEConnectionGuard.scopeAfterNonRideTerminalEvent(activeScope: .rideSession(token: token)) == .rideSession(token: token))
+
+        let service = CoreBluetoothCadenceService()
+        let sensor = CadenceSensorBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "XOSS_ARENA_C5368"
+        )
+
+        // 1. 设置页验证态经历连接失败/外设自休眠断开后，connectionMode 必须归零为 .none（不再残留 targetUUID）
+        let verificationToken = UUID()
+        _ = try await service.connect(to: sensor, sessionToken: verificationToken)
+        #expect(await service.activeSessionScopeForTesting == .settingsVerification(token: verificationToken))
+
+        await service.simulateNonRideTerminalDisconnectForTesting()
+        #expect(await service.activeSessionScopeForTesting == .none)
+        let stateAfterTerminal = await service.currentConnectionState()
+        #expect(stateAfterTerminal == .disconnected || stateAfterTerminal == .bluetoothUnavailable)
+
+        // 2. 活跃骑行态不受非骑行终态清理影响
+        _ = try await service.startSessionMonitoring(for: sensor)
+        let activeRideScope = await service.activeSessionScopeForTesting
+        await service.simulateNonRideTerminalDisconnectForTesting()
+        #expect(await service.activeSessionScopeForTesting == activeRideScope)
+
+        await service.disconnect()
+    }
 }

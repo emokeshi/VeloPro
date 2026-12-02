@@ -66,6 +66,7 @@ nonisolated enum CadenceSettingsBadgeState: Equatable, Sendable {
 struct CadenceSensorSettingsView: View {
     private static let wakeupTimeoutSeconds: Duration = .seconds(8)
 
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(RideSettingsStore.self) private var settingsStore
     @Environment(CyclingSessionManager.self) private var sessionManager
 
@@ -78,6 +79,8 @@ struct CadenceSensorSettingsView: View {
     @State private var verificationConnectionState: CadenceSensorConnectionState = .disconnected
     @State private var activeVerificationToken: UUID?
     @State private var isAwaitingWakeup = false
+    @State private var userDidCancelVerification = false
+    @State private var didDisconnectForBackground = false
     @State private var verificationCadence: Int?
     @State private var verificationBatteryLevel: Int?
     @State private var verificationProcessor = CadenceMetricsProcessor()
@@ -158,9 +161,12 @@ struct CadenceSensorSettingsView: View {
         .toolbarVisibility(.visible, for: .navigationBar)
         .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
         .task {
-            if let sensor = pairedSensor, !isRidingSessionActive {
+            if let sensor = pairedSensor, !isRidingSessionActive, scenePhase == .active {
                 startVerificationConnection(to: sensor)
             }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            handleScenePhaseChange(to: newPhase)
         }
         .onDisappear {
             cleanupOnDisappear()
@@ -607,6 +613,8 @@ struct CadenceSensorSettingsView: View {
 
         let sessionToken = UUID()
         activeVerificationToken = sessionToken
+        userDidCancelVerification = false
+        didDisconnectForBackground = false
         verificationConnectionState = .connecting
         isAwaitingWakeup = false
         verificationCadence = nil
@@ -625,6 +633,8 @@ struct CadenceSensorSettingsView: View {
                 wakeupTimeoutTask?.cancel()
                 wakeupTimeoutTask = nil
             }
+
+            guard !Task.isCancelled else { return }
 
             await service.setBatteryLevelHandler { level, updatedAt in
                 let clamped = min(100, max(0, level))
@@ -667,6 +677,8 @@ struct CadenceSensorSettingsView: View {
 
     private func cancelVerificationConnection() {
         guard !isRidingSessionActive else { return }
+        userDidCancelVerification = true
+        didDisconnectForBackground = false
         let tokenToDisconnect = activeVerificationToken
         activeVerificationToken = nil
         stopVerificationTasks()
@@ -771,6 +783,8 @@ struct CadenceSensorSettingsView: View {
 
     private func unbindPairedSensor() {
         guard !isRidingSessionActive else { return }
+        userDidCancelVerification = false
+        didDisconnectForBackground = false
         let tokenToDisconnect = activeVerificationToken
         activeVerificationToken = nil
         stopScanning()
@@ -798,8 +812,59 @@ struct CadenceSensorSettingsView: View {
         wakeupTimeoutTask = nil
     }
 
+    /// 退后台/锁屏保护与回前台按需恢复：
+    /// - 进入 `.background` 且非骑行态时立即停扫、取消所有定时任务并按令牌释放 GATT 连接与挂起连接；
+    /// - 回到 `.active` 时仅在已绑定且用户未主动点击「取消连接」的前提下按需恢复验证连接；
+    /// - 骑行进行中全程不干涉骑行 BLE 会话。
+    private func handleScenePhaseChange(to newPhase: ScenePhase) {
+        switch newPhase {
+        case .background:
+            guard !isRidingSessionActive else { return }
+            let shouldResumeOnForeground = (activeVerificationToken != nil)
+                && !userDidCancelVerification
+                && !isReplacementScannerExpanded
+                && !isScanning
+            didDisconnectForBackground = shouldResumeOnForeground
+
+            isScanning = false
+            scanTask?.cancel()
+            scanTask = nil
+            let tokenToDisconnect = activeVerificationToken
+            activeVerificationToken = nil
+            stopVerificationTasks()
+            verificationConnectionState = .disconnected
+            isAwaitingWakeup = false
+            verificationCadence = nil
+            verificationProcessor.reset()
+            hasReceivedVerificationCrankPacket = false
+
+            let service = cadenceService
+            Task {
+                await service.stopScanning()
+                await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
+            }
+        case .active:
+            guard !isRidingSessionActive,
+                  !userDidCancelVerification,
+                  !isScanning,
+                  !isReplacementScannerExpanded,
+                  activeVerificationToken == nil,
+                  didDisconnectForBackground,
+                  let sensor = pairedSensor else {
+                return
+            }
+            didDisconnectForBackground = false
+            startVerificationConnection(to: sensor)
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
+    }
+
     /// 离页清理：仅按设置页验证令牌精准断开自身会话，骑行进行中或新扫描绝不被误杀。
     private func cleanupOnDisappear() {
+        didDisconnectForBackground = false
         isScanning = false
         scanTask?.cancel()
         scanTask = nil
