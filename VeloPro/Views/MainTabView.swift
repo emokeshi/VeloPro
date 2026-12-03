@@ -201,6 +201,14 @@ struct MainTabView: View {
             if !didRunRetrySync {
                 await reconcileUserProfileIfNeeded(ignoreCooldown: true)
             }
+            guard !Task.isCancelled else { return }
+            let latestSettings = settingsStore.settings
+            if latestSettings.hasConfiguredServer {
+                await VoiceCueService.shared.prewarmFixedVoiceCuesIfNeeded(
+                    style: latestSettings.voiceCueSpeakerStyle,
+                    serverSettings: latestSettings
+                )
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase == .active else { return }

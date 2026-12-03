@@ -11,7 +11,7 @@ RUN pip install --no-cache-dir -i https://mirrors.cloud.tencent.com/pypi/simple 
 COPY main.py .
 COPY admin/ ./admin/
 
-RUN mkdir -p /app/data/tracks
+RUN mkdir -p /app/data/tracks /app/data/tts_cache
 
 EXPOSE 8765
 

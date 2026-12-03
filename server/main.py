@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import unicodedata
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
@@ -24,13 +25,18 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Any, Iterator
+from typing import Annotated, Any, Iterator, Literal
 from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+
+try:
+    import edge_tts
+except ImportError:  # pragma: no cover
+    edge_tts = None  # type: ignore[assignment]
 
 logger = logging.getLogger("velopro.server")
 logging.basicConfig(
@@ -78,12 +84,43 @@ DEFAULT_RIDER_WEIGHT_KG = 70.0
 DEFAULT_BIKE_WEIGHT_KG = 9.0
 DEFAULT_RIDER_TOTAL_MASS_KG = 79.0
 
+TTS_DEFAULT_PROVIDER = "edge-tts"
+TTS_VOICE_MAP: dict[str, str] = {
+    "female": "zh-CN-XiaoxiaoNeural",
+    "male": "zh-CN-YunxiNeural",
+}
+TTS_DEFAULT_RATE = "+4%"
+TTS_MAX_TEXT_LENGTH = 160
+TTS_UPSTREAM_TIMEOUT_SECONDS = 3.0
+TTS_CACHE_MAX_ENTRIES = 300
+TTS_CACHE_MAX_TEXT_LENGTH = 80
+_TTS_COORD_LIKE_RE = re.compile(r"(?:纬度|经度|-?\d{1,3}\.\d{4,}|https?://)", re.IGNORECASE)
+_TTS_EMOJI_RE = re.compile(
+    "["
+    "\U0001F1E0-\U0001F1FF"
+    "\U0001F300-\U0001F5FF"
+    "\U0001F600-\U0001F64F"
+    "\U0001F680-\U0001F6FF"
+    "\U0001F700-\U0001F77F"
+    "\U0001F780-\U0001F7FF"
+    "\U0001F800-\U0001F8FF"
+    "\U0001F900-\U0001F9FF"
+    "\U0001FA00-\U0001FA6F"
+    "\U0001FA70-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U00002300-\U000023FF"
+    "\U00002B50\U00002B55\U0000200D\U0000FE0E\U0000FE0F"
+    "]+",
+    flags=re.UNICODE,
+)
+
 _backup_lock = threading.Lock()
 _backup_user_locks: dict[str, threading.Lock] = {}
 _backup_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="velopro-backup")
 _pending_backup_futures: dict[str, Future[Path | None]] = {}
 _user_lifecycle_lock = threading.Lock()
 _last_backup_at_by_user: dict[str, datetime] = {}
+_tts_cache_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -101,6 +138,10 @@ def get_data_dir() -> Path:
 
 def get_users_dir() -> Path:
     return get_data_dir() / "users"
+
+
+def get_tts_cache_dir() -> Path:
+    return get_data_dir() / "tts_cache"
 
 
 def validate_user_id(raw_user_id: str | None) -> str:
@@ -534,6 +575,7 @@ def list_existing_user_ids() -> list[str]:
 def _startup_storage_maintenance_sync() -> None:
     get_data_dir().mkdir(parents=True, exist_ok=True)
     get_users_dir().mkdir(parents=True, exist_ok=True)
+    get_tts_cache_dir().mkdir(parents=True, exist_ok=True)
     ensure_admin_meta_db()
 
     # 保留根目录原有 data/velopro.db 与 data/tracks/ 作为安全存档，仅维护 users/<user_id>/ 隔离库
@@ -1006,6 +1048,277 @@ def health_check(
         user_id = validate_user_id(x_user_id)
         ensure_user_storage_ready(user_id)
     return {"status": "ok"}
+
+
+# MARK: - Neural TTS Synthesis Endpoint (/api/tts)
+
+
+class TTSSynthesizeRequest(BaseModel):
+    text: str
+    voice: Literal["female", "male"] = "female"
+
+
+def _get_tts_provider_name() -> str:
+    return os.environ.get("VELOPRO_TTS_PROVIDER", TTS_DEFAULT_PROVIDER).strip().lower() or TTS_DEFAULT_PROVIDER
+
+
+def _get_tts_rate() -> str:
+    raw = os.environ.get("VELOPRO_TTS_RATE", TTS_DEFAULT_RATE).strip()
+    return raw if raw else TTS_DEFAULT_RATE
+
+
+def _get_tts_timeout_seconds() -> float:
+    raw = os.environ.get("VELOPRO_TTS_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return TTS_UPSTREAM_TIMEOUT_SECONDS
+    try:
+        parsed = float(raw)
+        if not math.isfinite(parsed):
+            return TTS_UPSTREAM_TIMEOUT_SECONDS
+        return max(0.2, min(15.0, parsed))
+    except ValueError:
+        return TTS_UPSTREAM_TIMEOUT_SECONDS
+
+
+def _sanitize_tts_text(raw_text: str) -> str:
+    if raw_text is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="TTS text must not be empty",
+        )
+    no_emoji = _TTS_EMOJI_RE.sub("", raw_text)
+    filtered_chars: list[str] = []
+    for ch in no_emoji:
+        if ch in ("\r", "\n", "\t"):
+            filtered_chars.append(" ")
+            continue
+        category = unicodedata.category(ch)
+        if category in ("Cc", "Cf", "Cs"):
+            continue
+        filtered_chars.append(ch)
+    cleaned = re.sub(r"\s+", " ", "".join(filtered_chars)).strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="TTS text must not be empty",
+        )
+    if len(cleaned) > TTS_MAX_TEXT_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"TTS text exceeds maximum length of {TTS_MAX_TEXT_LENGTH} characters",
+        )
+    return cleaned
+
+
+def _resolve_tts_voice(raw_voice: str) -> tuple[str, str]:
+    voice_key = (raw_voice or "female").strip().lower()
+    voice_id = TTS_VOICE_MAP.get(voice_key)
+    if voice_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unsupported TTS voice; expected 'female' or 'male'",
+        )
+    return voice_key, voice_id
+
+
+def _is_tts_text_cacheable(cleaned_text: str) -> bool:
+    if not cleaned_text or len(cleaned_text) > TTS_CACHE_MAX_TEXT_LENGTH:
+        return False
+    return _TTS_COORD_LIKE_RE.search(cleaned_text) is None
+
+
+def _tts_cache_file_path(
+    *,
+    voice_key: str,
+    provider: str,
+    voice_id: str,
+    rate: str,
+    cleaned_text: str,
+) -> Path:
+    digest = hashlib.sha256(
+        f"{provider}|{voice_id}|{rate}|{cleaned_text}".encode("utf-8")
+    ).hexdigest()
+    return get_tts_cache_dir() / voice_key / f"{digest}.mp3"
+
+
+def _read_tts_cache_sync(path: Path) -> bytes | None:
+    with _tts_cache_lock:
+        if not path.is_file():
+            return None
+        try:
+            data = path.read_bytes()
+            if not data:
+                path.unlink(missing_ok=True)
+                return None
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
+            return data
+        except OSError:
+            return None
+
+
+def _evict_tts_cache_lru_locked(max_entries: int = TTS_CACHE_MAX_ENTRIES) -> None:
+    cache_root = get_tts_cache_dir()
+    if not cache_root.exists():
+        return
+    entries: list[tuple[float, Path]] = []
+    for mp3_path in cache_root.glob("*/*.mp3"):
+        try:
+            entries.append((mp3_path.stat().st_mtime, mp3_path))
+        except OSError:
+            continue
+    overflow = len(entries) - max_entries
+    if overflow <= 0:
+        return
+    entries.sort(key=lambda item: item[0])
+    for _, old_path in entries[:overflow]:
+        try:
+            old_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _write_tts_cache_sync(path: Path, audio_bytes: bytes) -> None:
+    if not audio_bytes:
+        return
+    with _tts_cache_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp_path.write_bytes(audio_bytes)
+            os.replace(tmp_path, path)
+            _evict_tts_cache_lru_locked(TTS_CACHE_MAX_ENTRIES)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+
+async def _synthesize_edge_tts_audio(*, text: str, voice_id: str, rate: str) -> bytes:
+    if edge_tts is None:
+        raise RuntimeError("edge-tts package is not installed")
+    communicate = edge_tts.Communicate(text, voice_id, rate=rate)
+    audio_chunks: list[bytes] = []
+    async for chunk in communicate.stream():
+        if isinstance(chunk, dict) and chunk.get("type") == "audio":
+            data = chunk.get("data")
+            if isinstance(data, (bytes, bytearray)) and data:
+                audio_chunks.append(bytes(data))
+    audio_bytes = b"".join(audio_chunks)
+    if not audio_bytes:
+        raise RuntimeError("TTS provider returned empty audio stream")
+    return audio_bytes
+
+
+async def synthesize_tts_with_provider(
+    *,
+    text: str,
+    voice_id: str,
+    rate: str,
+    provider: str,
+) -> bytes:
+    """Extensible TTS provider dispatcher (defaults to edge-tts; ready for commercial providers via env)."""
+    if provider == "edge-tts":
+        return await _synthesize_edge_tts_audio(text=text, voice_id=voice_id, rate=rate)
+    raise RuntimeError(f"Unsupported TTS provider: {provider}")
+
+
+@app.post(
+    "/api/tts",
+    dependencies=[Depends(verify_api_key)],
+)
+async def synthesize_tts(
+    body: TTSSynthesizeRequest,
+    _user_id: Annotated[str, Depends(resolve_user_id)],
+) -> Response:
+    """Synthesize neural Chinese speech MP3 with shared static disk cache and strict upstream timeout."""
+    cleaned_text = _sanitize_tts_text(body.text)
+    voice_key, voice_id = _resolve_tts_voice(body.voice)
+    provider = _get_tts_provider_name()
+    rate = _get_tts_rate()
+    timeout_seconds = _get_tts_timeout_seconds()
+
+    cacheable = _is_tts_text_cacheable(cleaned_text)
+    cache_path = (
+        _tts_cache_file_path(
+            voice_key=voice_key,
+            provider=provider,
+            voice_id=voice_id,
+            rate=rate,
+            cleaned_text=cleaned_text,
+        )
+        if cacheable
+        else None
+    )
+
+    if cache_path is not None:
+        cached_audio = await asyncio.to_thread(_read_tts_cache_sync, cache_path)
+        if cached_audio:
+            return Response(
+                content=cached_audio,
+                media_type="audio/mpeg",
+                headers={
+                    "Cache-Control": "private, max-age=86400",
+                    "X-TTS-Cache": "HIT",
+                },
+            )
+
+    try:
+        audio_bytes = await asyncio.wait_for(
+            synthesize_tts_with_provider(
+                text=cleaned_text,
+                voice_id=voice_id,
+                rate=rate,
+                provider=provider,
+            ),
+            timeout=timeout_seconds,
+        )
+    except asyncio.TimeoutError as exc:
+        logger.warning(
+            "TTS upstream synthesis timed out: provider=%s voice=%s text_len=%d timeout=%.2fs",
+            provider,
+            voice_key,
+            len(cleaned_text),
+            timeout_seconds,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="TTS upstream timeout",
+        ) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "TTS upstream synthesis failed: provider=%s voice=%s text_len=%d error=%s",
+            provider,
+            voice_key,
+            len(cleaned_text),
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="TTS upstream synthesis failed",
+        ) from exc
+
+    if cache_path is not None and audio_bytes:
+        try:
+            await asyncio.to_thread(_write_tts_cache_sync, cache_path, audio_bytes)
+        except Exception as exc:
+            logger.warning(
+                "TTS cache write skipped: voice=%s error=%s",
+                voice_key,
+                type(exc).__name__,
+            )
+
+    return Response(
+        content=audio_bytes,
+        media_type="audio/mpeg",
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "X-TTS-Cache": "MISS",
+        },
+    )
 
 
 @app.post(

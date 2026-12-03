@@ -3999,6 +3999,157 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(legacy_detail.status_code, 200, legacy_detail.text)
         self.assertIsNone(legacy_detail.json().get("gearUsage"))
 
+    def test_49_tts_auth_voice_mapping_validation_and_static_disk_cache(self) -> None:
+        import types
+
+        # 1. Missing or invalid X-API-Key must be rejected with 401
+        res_no_key = self.client.post("/api/tts", json={"text": "继续骑行", "voice": "female"})
+        self.assertEqual(res_no_key.status_code, 401)
+
+        res_bad_key = self.client.post(
+            "/api/tts",
+            headers={"X-API-Key": "wrong-key", "X-User-Id": self.USER_A},
+            json={"text": "继续骑行", "voice": "female"},
+        )
+        self.assertEqual(res_bad_key.status_code, 401)
+
+        # Invalid X-User-Id must be rejected with 400
+        res_bad_uid = self.client.post(
+            "/api/tts",
+            headers={"X-API-Key": self.API_KEY, "X-User-Id": "../bad"},
+            json={"text": "继续骑行", "voice": "female"},
+        )
+        self.assertEqual(res_bad_uid.status_code, 400)
+
+        # 2. Empty / whitespace / emoji-only / over-160-char text must be blocked with 400; invalid voice with 422
+        for bad_text in ("", "   \n\t ", "🚴🔥✨", "骑" * 161):
+            r_bad = self.client.post(
+                "/api/tts",
+                headers=self._sync_headers(self.USER_A),
+                json={"text": bad_text, "voice": "female"},
+            )
+            self.assertIn(r_bad.status_code, (400, 422), f"Expected 400/422 for {bad_text!r}, got {r_bad.status_code}")
+
+        r_bad_voice = self.client.post(
+            "/api/tts",
+            headers=self._sync_headers(self.USER_A),
+            json={"text": "已暂停", "voice": "robot"},
+        )
+        self.assertEqual(r_bad_voice.status_code, 422)
+
+        # 3. Mock edge_tts.Communicate to verify female/male mapping, sanitization, and shared cache hit
+        recorded_calls: list[tuple[str, str, str]] = []
+
+        class _FakeCommunicate:
+            def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
+                self.text = text
+                self.voice = voice
+                self.rate = rate
+                recorded_calls.append((text, voice, rate))
+
+            async def stream(self):
+                yield {"type": "WordBoundary", "text": self.text}
+                yield {"type": "audio", "data": f"ID3-MP3:{self.voice}:{self.text}".encode("utf-8")}
+
+        original_edge_tts = server_main.edge_tts
+        server_main.edge_tts = types.SimpleNamespace(Communicate=_FakeCommunicate)
+        try:
+            # Default voice omits 'voice' -> female (zh-CN-XiaoxiaoNeural); emoji & control chars stripped
+            res_female_1 = self.client.post(
+                "/api/tts",
+                headers=self._sync_headers(self.USER_A),
+                json={"text": "已暂停\x00🚴"},
+            )
+            self.assertEqual(res_female_1.status_code, 200, res_female_1.text)
+            self.assertTrue(res_female_1.headers["content-type"].startswith("audio/mpeg"))
+            self.assertEqual(res_female_1.headers.get("x-tts-cache"), "MISS")
+            self.assertEqual(res_female_1.content, "ID3-MP3:zh-CN-XiaoxiaoNeural:已暂停".encode("utf-8"))
+            self.assertEqual(len(recorded_calls), 1)
+            self.assertEqual(recorded_calls[0][0], "已暂停")
+            self.assertEqual(recorded_calls[0][1], "zh-CN-XiaoxiaoNeural")
+            self.assertEqual(recorded_calls[0][2], server_main.TTS_DEFAULT_RATE)
+
+            # Second request for same phrase from USER_B -> hits shared static disk cache (0 extra upstream calls)
+            res_female_2 = self.client.post(
+                "/api/tts",
+                headers=self._sync_headers(self.USER_B),
+                json={"text": "已暂停", "voice": "female"},
+            )
+            self.assertEqual(res_female_2.status_code, 200)
+            self.assertEqual(res_female_2.headers.get("x-tts-cache"), "HIT")
+            self.assertEqual(res_female_2.content, res_female_1.content)
+            self.assertEqual(len(recorded_calls), 1)
+
+            # Male voice maps to zh-CN-YunxiNeural and caches under tts_cache/male/
+            res_male = self.client.post(
+                "/api/tts",
+                headers=self._sync_headers(self.USER_A),
+                json={"text": "继续骑行", "voice": "male"},
+            )
+            self.assertEqual(res_male.status_code, 200, res_male.text)
+            self.assertEqual(res_male.headers.get("x-tts-cache"), "MISS")
+            self.assertEqual(res_male.content, "ID3-MP3:zh-CN-YunxiNeural:继续骑行".encode("utf-8"))
+            self.assertEqual(recorded_calls[1][1], "zh-CN-YunxiNeural")
+
+            cache_root = server_main.get_tts_cache_dir()
+            self.assertEqual(len(list((cache_root / "female").glob("*.mp3"))), 1)
+            self.assertEqual(len(list((cache_root / "male").glob("*.mp3"))), 1)
+            # Must NOT create user DB directories just for TTS requests
+            self.assertFalse((server_main.get_users_dir() / self.USER_A).exists())
+            self.assertFalse((server_main.get_users_dir() / self.USER_B).exists())
+        finally:
+            server_main.edge_tts = original_edge_tts
+
+    def test_50_tts_upstream_timeout_504_and_failure_502(self) -> None:
+        import asyncio
+        import types
+
+        class _SlowCommunicate:
+            def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
+                self.text = text
+                self.voice = voice
+                self.rate = rate
+
+            async def stream(self):
+                await asyncio.sleep(1.0)
+                yield {"type": "audio", "data": b"late-audio"}
+
+        class _FailingCommunicate:
+            def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
+                pass
+
+            async def stream(self):
+                raise RuntimeError("synthetic upstream disconnect")
+                yield {"type": "audio", "data": b""}  # pragma: no cover
+
+        original_edge_tts = server_main.edge_tts
+        old_timeout_env = os.environ.get("VELOPRO_TTS_TIMEOUT_SECONDS")
+        os.environ["VELOPRO_TTS_TIMEOUT_SECONDS"] = "0.2"
+        try:
+            server_main.edge_tts = types.SimpleNamespace(Communicate=_SlowCommunicate)
+            res_timeout = self.client.post(
+                "/api/tts",
+                headers=self._sync_headers(self.USER_A),
+                json={"text": "超时测试短句", "voice": "female"},
+            )
+            self.assertEqual(res_timeout.status_code, 504, res_timeout.text)
+            self.assertNotIn("超时测试短句", res_timeout.text)
+
+            server_main.edge_tts = types.SimpleNamespace(Communicate=_FailingCommunicate)
+            res_error = self.client.post(
+                "/api/tts",
+                headers=self._sync_headers(self.USER_A),
+                json={"text": "异常测试短句", "voice": "male"},
+            )
+            self.assertEqual(res_error.status_code, 502, res_error.text)
+            self.assertNotIn("异常测试短句", res_error.text)
+        finally:
+            server_main.edge_tts = original_edge_tts
+            if old_timeout_env is None:
+                os.environ.pop("VELOPRO_TTS_TIMEOUT_SECONDS", None)
+            else:
+                os.environ["VELOPRO_TTS_TIMEOUT_SECONDS"] = old_timeout_env
+
 
 if __name__ == "__main__":
     unittest.main()

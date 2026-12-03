@@ -45,6 +45,29 @@ nonisolated enum AudioCueMode: String, Codable, CaseIterable, Sendable, Identifi
     }
 }
 
+/// 语音播报人声风格（云端神经网络人声映射：女声 Xiaoxiao / 男声 Yunxi）。
+nonisolated enum VoiceCueSpeakerStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case female
+    case male
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .female: "女声"
+        case .male: "男声"
+        }
+    }
+
+    /// 切换人声时的简短试听播报文本。
+    var previewSpokenText: String {
+        switch self {
+        case .female: "语音播报已切换为女声"
+        case .male: "语音播报已切换为男声"
+        }
+    }
+}
+
 /// 车辆类型预设，后台自动匹配对应滚阻系数与风阻面积。
 nonisolated enum BikeType: String, Codable, CaseIterable, Sendable, Identifiable {
     case road
@@ -687,6 +710,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
     var autoResumeDistanceMeters: Double
     /// 声音提示模式（默认清脆提示音）。
     var audioCueMode: AudioCueMode
+    /// 语音播报人声风格（默认女声；旧版设置 JSON 缺键时平滑回退 `.female`）。
+    var voiceCueSpeakerStyle: VoiceCueSpeakerStyle
     /// 云端同步服务器基础地址（默认内置）。
     var serverBaseURL: String
     /// 云端同步访问密钥（对应请求头 `X-API-Key`，默认内置）。
@@ -732,6 +757,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         autoPauseDelaySeconds: TimeInterval = 3.0,
         autoResumeDistanceMeters: Double = 12.0,
         audioCueMode: AudioCueMode = .soundEffect,
+        voiceCueSpeakerStyle: VoiceCueSpeakerStyle = .female,
         serverBaseURL: String = BuiltInServerConfig.baseURL,
         serverAPIKey: String = BuiltInServerConfig.apiKey,
         enableAutoSync: Bool = BuiltInServerConfig.defaultEnableAutoSync,
@@ -762,6 +788,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         self.autoPauseDelaySeconds = autoPauseDelaySeconds
         self.autoResumeDistanceMeters = autoResumeDistanceMeters
         self.audioCueMode = audioCueMode
+        self.voiceCueSpeakerStyle = voiceCueSpeakerStyle
         self.serverBaseURL = serverBaseURL
         self.serverAPIKey = serverAPIKey
         self.enableAutoSync = enableAutoSync
@@ -794,6 +821,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         case autoPauseDelaySeconds
         case autoResumeDistanceMeters
         case audioCueMode
+        case voiceCueSpeakerStyle
         case isVoiceAnnouncementEnabled // 仅用于向后兼容旧版 UserDefaults 解码
         case serverBaseURL
         case serverAPIKey
@@ -887,6 +915,10 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         } else {
             self.audioCueMode = defaults.audioCueMode
         }
+        self.voiceCueSpeakerStyle = (try? container.decodeIfPresent(
+            VoiceCueSpeakerStyle.self,
+            forKey: .voiceCueSpeakerStyle
+        )) ?? defaults.voiceCueSpeakerStyle
 
         let decodedURL = try container.decodeIfPresent(String.self, forKey: .serverBaseURL)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -959,6 +991,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         try container.encode(autoPauseDelaySeconds, forKey: .autoPauseDelaySeconds)
         try container.encode(autoResumeDistanceMeters, forKey: .autoResumeDistanceMeters)
         try container.encode(audioCueMode, forKey: .audioCueMode)
+        try container.encode(voiceCueSpeakerStyle, forKey: .voiceCueSpeakerStyle)
         try container.encode(serverBaseURL, forKey: .serverBaseURL)
         try container.encode(serverAPIKey, forKey: .serverAPIKey)
         try container.encode(enableAutoSync, forKey: .enableAutoSync)

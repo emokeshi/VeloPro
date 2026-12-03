@@ -7,6 +7,7 @@
 
 import AudioToolbox
 import AVFAudio
+import CryptoKit
 import Foundation
 import UIKit
 
@@ -43,6 +44,19 @@ nonisolated struct SpeechVoiceCandidate: Sendable, Equatable {
     let identifier: String
     let language: String
     let qualityRank: Int
+    let genderRank: Int
+
+    init(
+        identifier: String,
+        language: String,
+        qualityRank: Int,
+        genderRank: Int = 0
+    ) {
+        self.identifier = identifier
+        self.language = language
+        self.qualityRank = qualityRank
+        self.genderRank = genderRank
+    }
 }
 
 /// 高品质自然人声选择器：过滤 `zh-CN` 并严格按 `.premium` -> `.enhanced` -> `.default` 优先级选取。
@@ -60,6 +74,19 @@ nonisolated enum SpeechVoiceSelector: Sendable {
         }
     }
 
+    static func genderMatchRank(
+        voiceGender: AVSpeechSynthesisVoiceGender,
+        preferredStyle: VoiceCueSpeakerStyle?
+    ) -> Int {
+        guard let preferredStyle else { return 0 }
+        switch (preferredStyle, voiceGender) {
+        case (.female, .female), (.male, .male):
+            return 1
+        default:
+            return 0
+        }
+    }
+
     static func selectBestIdentifier(
         from candidates: [SpeechVoiceCandidate],
         languageCode: String = "zh-CN"
@@ -70,17 +97,27 @@ nonisolated enum SpeechVoiceSelector: Sendable {
         }
         guard !matchingVoices.isEmpty else { return nil }
         return matchingVoices.max(by: { lhs, rhs in
-            lhs.qualityRank < rhs.qualityRank
+            if lhs.qualityRank != rhs.qualityRank {
+                return lhs.qualityRank < rhs.qualityRank
+            }
+            return lhs.genderRank < rhs.genderRank
         })?.identifier
     }
 
-    static func bestSystemVoice(for languageCode: String = "zh-CN") -> AVSpeechSynthesisVoice? {
+    static func bestSystemVoice(
+        for languageCode: String = "zh-CN",
+        preferredStyle: VoiceCueSpeakerStyle? = nil
+    ) -> AVSpeechSynthesisVoice? {
         let allVoices = AVSpeechSynthesisVoice.speechVoices()
         let candidates = allVoices.map { voice in
             SpeechVoiceCandidate(
                 identifier: voice.identifier,
                 language: voice.language,
-                qualityRank: qualityRank(for: voice.quality)
+                qualityRank: qualityRank(for: voice.quality),
+                genderRank: genderMatchRank(
+                    voiceGender: voice.gender,
+                    preferredStyle: preferredStyle
+                )
             )
         }
 
@@ -93,122 +130,23 @@ nonisolated enum SpeechVoiceSelector: Sendable {
     }
 }
 
-/// 可注入测试替身的音频与语音提示驱动协议。
-@MainActor
-protocol SpeechAudioDriverProtocol: AnyObject, Sendable {
-    func playSoundEffect(_ spec: SoundEffectCueSpec)
-    func speak(_ text: String, languageCode: String)
-    func stopAll()
-}
-
-/// 默认系统提示音与高品质自然人声播报驱动。
-/// - 提示音模式：直接播放轻脆 iOS 系统短音 + `UINotificationFeedbackGenerator` 触感，完全不中断背景音乐；
-/// - 人声模式：优先选择 `.premium` -> `.enhanced` 自然中文人声，播报前短暂压低背景音乐，播报结束立即恢复。
-@MainActor
-final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpeechSynthesizerDelegate {
-    static let naturalSpeechRate: Float = 0.50
-
-    private let synthesizer: AVSpeechSynthesizer
-    private let audioSession: AVAudioSession
-    private var activeSpeechToken: UInt64 = 0
-    private var isAudioSessionActive = false
-
-    init(
-        synthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer(),
-        audioSession: AVAudioSession = .sharedInstance()
-    ) {
-        self.synthesizer = synthesizer
-        self.audioSession = audioSession
-        super.init()
-        self.synthesizer.delegate = self
-    }
-
-    func playSoundEffect(_ spec: SoundEffectCueSpec) {
-        AudioServicesPlaySystemSound(spec.systemSoundID)
-        let feedback = UINotificationFeedbackGenerator()
-        feedback.prepare()
-        switch spec.hapticKind {
-        case .success:
-            feedback.notificationOccurred(.success)
-        case .warning:
-            feedback.notificationOccurred(.warning)
-        }
-    }
-
-    func speak(_ text: String, languageCode: String) {
-        activeSpeechToken &+= 1
-
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-
-        activateDuckingSession()
-
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = SpeechVoiceSelector.bestSystemVoice(for: languageCode)
-        utterance.rate = Self.naturalSpeechRate
-        utterance.pitchMultiplier = 1.0
-        synthesizer.speak(utterance)
-    }
-
-    func stopAll() {
-        activeSpeechToken &+= 1
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-        deactivateDuckingSession()
-    }
-
-    // MARK: - AVSpeechSynthesizerDelegate
-
-    nonisolated func speechSynthesizer(
-        _ synthesizer: AVSpeechSynthesizer,
-        didFinish utterance: AVSpeechUtterance
-    ) {
-        Task { @MainActor [weak self] in
-            self?.handleUtteranceCompleted()
-        }
-    }
-
-    nonisolated func speechSynthesizer(
-        _ synthesizer: AVSpeechSynthesizer,
-        didCancel utterance: AVSpeechUtterance
-    ) {
-        Task { @MainActor [weak self] in
-            self?.handleUtteranceCompleted()
-        }
-    }
-
-    // MARK: - 音频会话压低（Ducking）控制
-
-    private func activateDuckingSession() {
-        do {
-            try audioSession.setCategory(
-                .playback,
-                mode: .voicePrompt,
-                options: [.duckOthers, .mixWithOthers]
-            )
-            try audioSession.setActive(true, options: [])
-            isAudioSessionActive = true
-        } catch {
-            // 模拟器或音频路由受限场景静默降级，不中断骑行记录
-            isAudioSessionActive = false
-        }
-    }
-
-    private func handleUtteranceCompleted() {
-        guard !synthesizer.isSpeaking else { return }
-        deactivateDuckingSession()
-    }
-
-    private func deactivateDuckingSession() {
-        guard isAudioSessionActive else { return }
-        isAudioSessionActive = false
-        try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+/// 本地兜底中文语音断句与节奏优化器（减少 `AVSpeechSynthesizer` 朗读数字与逗号时的机械顿挫）。
+nonisolated enum LocalSpeechUtteranceFormatter: Sendable {
+    static func format(_ rawText: String) -> String {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        // 移除数字与中文单位之间多余空格，避免本地引擎拆词生硬停顿
+        return trimmed
+            .replacingOccurrences(of: " 公里", with: "公里")
+            .replacingOccurrences(of: "均速 ", with: "均速")
+            .replacingOccurrences(of: "心率 ", with: "心率")
+            .replacingOccurrences(of: "踏频 ", with: "踏频")
+            .replacingOccurrences(of: "剩余 ", with: "剩余")
+            .replacingOccurrences(of: "已骑行 ", with: "已骑行")
     }
 }
 
-/// 实时数据播报与电变低电量提示短句格式化器（纯逻辑，便于确定性单元测试）。
+/// 实时数据播报、里程播报与电变低电量提示短句格式化器（纯逻辑，便于确定性单元测试）。
 nonisolated enum RideMetricsSpeechFormatter: Sendable {
     static func liveRideMetricsText(
         distanceMeters: Double,
@@ -237,27 +175,580 @@ nonisolated enum RideMetricsSpeechFormatter: Sendable {
         let clamped = min(100, max(0, percent))
         return "电变电量偏低，剩余 \(clamped)%"
     }
+
+    static func kilometerMilestoneText(kilometers: Int) -> String {
+        let safeKm = max(1, kilometers)
+        return "已骑行 \(safeKm) 公里"
+    }
 }
 
-/// 骑行声音提示服务（支持默认清脆提示音、高品质自然人声短指令与关闭模式）。
+/// 离线永久预缓存固定短句清单（永不被动态 LRU 淘汰，保障隧道/无网自动启停与电变预警仍为真人级神经语音）。
+nonisolated enum VoiceFixedPhraseCatalog: Sendable {
+    static let lowDi2BatteryPercents: [Int] = [20, 15, 10, 5]
+    static let kilometerMilestones: [Int] = Array(1...20)
+
+    /// 按优先级排列的固定短句集合（自动去重）：核心骑行状态 -> 切换人声试听 -> 电变低电量 -> 1~20 整公里里程。
+    static func fixedPhrases(for style: VoiceCueSpeakerStyle) -> [String] {
+        var phrases: [String] = [
+            VoiceCue.rideStarted.spokenText,
+            VoiceCue.autoPaused.spokenText,
+            VoiceCue.autoResumed.spokenText,
+            VoiceCue.rideFinished.spokenText,
+            style.previewSpokenText,
+        ]
+        for percent in lowDi2BatteryPercents {
+            phrases.append(RideMetricsSpeechFormatter.lowDi2BatteryText(percent: percent))
+        }
+        for km in kilometerMilestones {
+            phrases.append(RideMetricsSpeechFormatter.kilometerMilestoneText(kilometers: km))
+        }
+
+        var seen = Set<String>()
+        return phrases.filter { phrase in
+            let normalized = normalizeText(phrase)
+            guard !normalized.isEmpty else { return false }
+            return seen.insert(normalized).inserted
+        }
+    }
+
+    static func normalizeText(_ rawText: String) -> String {
+        rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func sha256Hex(for text: String) -> String {
+        let normalized = normalizeText(text)
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func pinnedHashes(for style: VoiceCueSpeakerStyle) -> Set<String> {
+        Set(fixedPhrases(for: style).map(sha256Hex(for:)))
+    }
+
+    static func isPinnedPhrase(_ text: String, style: VoiceCueSpeakerStyle) -> Bool {
+        pinnedHashes(for: style).contains(sha256Hex(for: text))
+    }
+}
+
+/// 神经网络语音本地磁盘缓存（`Application Support/VeloPro/TTSCache/<style>/<sha256>.mp3`）。
+/// - 固定短句永久常驻，绝不淘汰；
+/// - 动态短句（如实时报数）按修改时间执行轻量化 LRU 淘汰（默认单音色上限 60 条）。
+actor VoiceTTSCacheStore {
+    static let shared = VoiceTTSCacheStore()
+    static let defaultMaxDynamicEntriesPerStyle: Int = 60
+
+    private let cacheDirectoryName = "VeloPro/TTSCache"
+    private let baseDirectoryURL: URL?
+    private let maxDynamicEntriesPerStyle: Int
+
+    init(
+        baseDirectoryURL: URL? = nil,
+        maxDynamicEntriesPerStyle: Int = VoiceTTSCacheStore.defaultMaxDynamicEntriesPerStyle
+    ) {
+        self.baseDirectoryURL = baseDirectoryURL
+        self.maxDynamicEntriesPerStyle = max(1, maxDynamicEntriesPerStyle)
+    }
+
+    nonisolated func cacheRootDirectoryURL() throws -> URL {
+        let baseURL = try resolveBaseDirectoryURL()
+        return baseURL.appending(path: cacheDirectoryName, directoryHint: .isDirectory)
+    }
+
+    nonisolated func styleDirectoryURL(for style: VoiceCueSpeakerStyle) throws -> URL {
+        try cacheRootDirectoryURL()
+            .appending(path: style.rawValue, directoryHint: .isDirectory)
+    }
+
+    nonisolated func fileURL(for text: String, style: VoiceCueSpeakerStyle) throws -> URL {
+        let hash = VoiceFixedPhraseCatalog.sha256Hex(for: text)
+        return try styleDirectoryURL(for: style)
+            .appending(path: "\(hash).mp3", directoryHint: .notDirectory)
+    }
+
+    func hasCachedAudio(for text: String, style: VoiceCueSpeakerStyle) -> Bool {
+        guard let url = try? fileURL(for: text, style: style) else { return false }
+        let path = url.path(percentEncoded: false)
+        guard FileManager.default.fileExists(atPath: path),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attrs[.size] as? NSNumber else {
+            return false
+        }
+        return size.intValue > 0
+    }
+
+    func loadAudio(for text: String, style: VoiceCueSpeakerStyle) -> Data? {
+        guard let url = try? fileURL(for: text, style: style) else { return nil }
+        let path = url.path(percentEncoded: false)
+        guard FileManager.default.fileExists(atPath: path),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
+            return nil
+        }
+
+        // 动态短句命中时刷新修改时间，保持 LRU 活跃度
+        if !VoiceFixedPhraseCatalog.isPinnedPhrase(text, style: style) {
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date()],
+                ofItemAtPath: path
+            )
+        }
+        return data
+    }
+
+    func saveAudio(
+        _ data: Data,
+        for text: String,
+        style: VoiceCueSpeakerStyle,
+        isPinned: Bool? = nil
+    ) throws {
+        guard !data.isEmpty else { return }
+        let url = try fileURL(for: text, style: style)
+        let directoryURL = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: directoryURL,
+            withIntermediateDirectories: true
+        )
+        try data.write(to: url, options: [.atomic])
+
+        let pinned = isPinned ?? VoiceFixedPhraseCatalog.isPinnedPhrase(text, style: style)
+        if !pinned {
+            evictDynamicEntriesIfNeeded(for: style)
+        }
+    }
+
+    func removeAudio(for text: String, style: VoiceCueSpeakerStyle) {
+        guard let url = try? fileURL(for: text, style: style) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    func clearAll() {
+        guard let rootURL = try? cacheRootDirectoryURL(),
+              FileManager.default.fileExists(atPath: rootURL.path(percentEncoded: false)) else {
+            return
+        }
+        try? FileManager.default.removeItem(at: rootURL)
+    }
+
+    private func evictDynamicEntriesIfNeeded(for style: VoiceCueSpeakerStyle) {
+        guard let styleDir = try? styleDirectoryURL(for: style),
+              let items = try? FileManager.default.contentsOfDirectory(
+                at: styleDir,
+                includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+                options: [.skipsHiddenFiles]
+              ) else {
+            return
+        }
+
+        let pinnedHashes = VoiceFixedPhraseCatalog.pinnedHashes(for: style)
+        var dynamicEntries: [(url: URL, modifiedAt: Date)] = []
+
+        for itemURL in items where itemURL.pathExtension.lowercased() == "mp3" {
+            let hashStem = itemURL.deletingPathExtension().lastPathComponent
+            if pinnedHashes.contains(hashStem) {
+                continue
+            }
+            let values = try? itemURL.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
+            guard values?.isRegularFile != false else { continue }
+            dynamicEntries.append((itemURL, values?.contentModificationDate ?? .distantPast))
+        }
+
+        let overflow = dynamicEntries.count - maxDynamicEntriesPerStyle
+        guard overflow > 0 else { return }
+
+        dynamicEntries.sort { $0.modifiedAt < $1.modifiedAt }
+        for entry in dynamicEntries.prefix(overflow) {
+            try? FileManager.default.removeItem(at: entry.url)
+        }
+    }
+
+    private nonisolated func resolveBaseDirectoryURL() throws -> URL {
+        if let customBase = baseDirectoryURL {
+            return customBase
+        }
+        if let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first {
+            return appSupport
+        }
+        throw TrackStorageError.applicationSupportUnavailable
+    }
+}
+
+/// 云端神经网络 TTS 请求错误类型。
+nonisolated enum NeuralTTSError: Error, Sendable, Equatable {
+    case unconfiguredServer
+    case httpStatus(Int)
+    case invalidAudioResponse
+}
+
+/// 云端神经网络 TTS 客户端协议（便于单测注入成功/超时/错误桩）。
+nonisolated protocol NeuralTTSClientProtocol: Sendable {
+    func synthesize(
+        text: String,
+        style: VoiceCueSpeakerStyle,
+        settings: RideSettings,
+        timeoutSeconds: TimeInterval
+    ) async throws -> Data
+}
+
+/// 默认基于 `URLSession` 的腾讯云 `/api/tts` 客户端。
+nonisolated final class URLSessionNeuralTTSClient: NeuralTTSClientProtocol, Sendable {
+    private let session: URLSession
+    private let identityStore: any RideUserIdentityStoreProtocol
+
+    init(
+        session: URLSession = .shared,
+        identityStore: any RideUserIdentityStoreProtocol = RideUserIdentityStore.shared
+    ) {
+        self.session = session
+        self.identityStore = identityStore
+    }
+
+    private struct RequestPayload: Encodable, Sendable {
+        let text: String
+        let voice: String
+    }
+
+    func synthesize(
+        text: String,
+        style: VoiceCueSpeakerStyle,
+        settings: RideSettings,
+        timeoutSeconds: TimeInterval
+    ) async throws -> Data {
+        guard let baseURL = settings.resolvedServerBaseURL else {
+            throw NeuralTTSError.unconfiguredServer
+        }
+        let apiKey = settings.serverAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
+            throw NeuralTTSError.unconfiguredServer
+        }
+
+        let endpointURL = baseURL.appending(path: "api/tts")
+        var request = URLRequest(url: endpointURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = max(0.2, timeoutSeconds)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
+        request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
+        request.setValue(identityStore.currentUserID(), forHTTPHeaderField: "X-User-Id")
+        request.httpBody = try JSONEncoder().encode(
+            RequestPayload(text: text, voice: style.rawValue)
+        )
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw NeuralTTSError.invalidAudioResponse
+        }
+        guard httpResponse.statusCode == 200 else {
+            throw NeuralTTSError.httpStatus(httpResponse.statusCode)
+        }
+        if let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
+           !contentType.contains("audio/") && !contentType.contains("application/octet-stream") {
+            throw NeuralTTSError.invalidAudioResponse
+        }
+        guard !data.isEmpty else {
+            throw NeuralTTSError.invalidAudioResponse
+        }
+        return data
+    }
+}
+
+/// 音频会话压低（Ducking）控制协议（便于单测确定性验证不打断背景音乐与结束恢复原音量）。
+@MainActor
+protocol AudioSessionControlling: AnyObject, Sendable {
+    func activateVoicePromptDucking() throws
+    func deactivateVoicePromptDucking()
+}
+
+/// 系统默认 `AVAudioSession` 压低控制器：
+/// 严格遵守 `.playback` + `.voicePrompt` + `[.duckOthers, .mixWithOthers]`，结束立即释放并通知外部播放器恢复音量。
+@MainActor
+final class SystemAudioSessionController: AudioSessionControlling {
+    private let audioSession: AVAudioSession
+
+    init(audioSession: AVAudioSession = .sharedInstance()) {
+        self.audioSession = audioSession
+    }
+
+    func activateVoicePromptDucking() throws {
+        try audioSession.setCategory(
+            .playback,
+            mode: .voicePrompt,
+            options: [.duckOthers, .mixWithOthers]
+        )
+        try audioSession.setActive(true, options: [])
+    }
+
+    func deactivateVoicePromptDucking() {
+        try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+}
+
+/// 可注入测试替身的音频与语音提示驱动协议。
+@MainActor
+protocol SpeechAudioDriverProtocol: AnyObject, Sendable {
+    func playSoundEffect(_ spec: SoundEffectCueSpec)
+    func playAudioData(_ data: Data) -> Bool
+    func speak(_ text: String, languageCode: String)
+    func speak(_ text: String, languageCode: String, speakerStyle: VoiceCueSpeakerStyle)
+    func stopAll()
+}
+
+extension SpeechAudioDriverProtocol {
+    func playAudioData(_ data: Data) -> Bool { false }
+
+    func speak(_ text: String, languageCode: String, speakerStyle: VoiceCueSpeakerStyle) {
+        speak(text, languageCode: languageCode)
+    }
+}
+
+/// 默认系统提示音、神经网络 MP3 播放器与调优本地人声兜底驱动。
+/// - 提示音模式：直接播放轻脆 iOS 系统短音 + `UINotificationFeedbackGenerator` 触感，完全不中断背景音乐；
+/// - MP3 / 人声模式：统一通过 `.playback` + `.voicePrompt` + `[.duckOthers, .mixWithOthers]` 短暂压低背景音乐，
+///   播放完成、取消或异常后立即 `setActive(false, options: [.notifyOthersOnDeactivation])` 恢复原音量。
+@MainActor
+final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
+    static let naturalSpeechRate: Float = 0.51
+
+    private let synthesizer: AVSpeechSynthesizer
+    private let audioSessionController: any AudioSessionControlling
+    private var audioPlayer: AVAudioPlayer?
+    private var activePlaybackToken: UInt64 = 0
+    private var isAudioSessionActive = false
+
+    init(
+        synthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer(),
+        audioSession: AVAudioSession = .sharedInstance()
+    ) {
+        self.synthesizer = synthesizer
+        self.audioSessionController = SystemAudioSessionController(audioSession: audioSession)
+        super.init()
+        self.synthesizer.delegate = self
+    }
+
+    init(
+        synthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer(),
+        audioSessionController: any AudioSessionControlling
+    ) {
+        self.synthesizer = synthesizer
+        self.audioSessionController = audioSessionController
+        super.init()
+        self.synthesizer.delegate = self
+    }
+
+    func playSoundEffect(_ spec: SoundEffectCueSpec) {
+        AudioServicesPlaySystemSound(spec.systemSoundID)
+        let feedback = UINotificationFeedbackGenerator()
+        feedback.prepare()
+        switch spec.hapticKind {
+        case .success:
+            feedback.notificationOccurred(.success)
+        case .warning:
+            feedback.notificationOccurred(.warning)
+        }
+    }
+
+    func playAudioData(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+
+        let player: AVAudioPlayer
+        do {
+            player = try AVAudioPlayer(data: data)
+        } catch {
+            return false
+        }
+
+        activePlaybackToken &+= 1
+        stopCurrentAudioPlayerWithoutDeactivating()
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+
+        activateDuckingSession()
+
+        player.delegate = self
+        player.prepareToPlay()
+        guard player.play() else {
+            player.delegate = nil
+            deactivateDuckingSession()
+            return false
+        }
+
+        audioPlayer = player
+        return true
+    }
+
+    func speak(_ text: String, languageCode: String) {
+        speak(text, languageCode: languageCode, speakerStyle: .female)
+    }
+
+    func speak(_ text: String, languageCode: String, speakerStyle: VoiceCueSpeakerStyle) {
+        activePlaybackToken &+= 1
+        stopCurrentAudioPlayerWithoutDeactivating()
+
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+
+        activateDuckingSession()
+
+        let formattedText = LocalSpeechUtteranceFormatter.format(text)
+        let utterance = AVSpeechUtterance(string: formattedText.isEmpty ? text : formattedText)
+        utterance.voice = SpeechVoiceSelector.bestSystemVoice(
+            for: languageCode,
+            preferredStyle: speakerStyle
+        )
+        utterance.rate = Self.naturalSpeechRate
+        utterance.pitchMultiplier = 1.0
+        utterance.postUtteranceDelay = 0.04
+        synthesizer.speak(utterance)
+    }
+
+    func stopAll() {
+        activePlaybackToken &+= 1
+        stopCurrentAudioPlayerWithoutDeactivating()
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        deactivateDuckingSession()
+    }
+
+    // MARK: - AVAudioPlayerDelegate
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let finishedID = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            self?.handleAudioPlayerCompleted(playerID: finishedID)
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let failedID = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            self?.handleAudioPlayerCompleted(playerID: failedID)
+        }
+    }
+
+    // MARK: - AVSpeechSynthesizerDelegate
+
+    nonisolated func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        didFinish utterance: AVSpeechUtterance
+    ) {
+        Task { @MainActor [weak self] in
+            self?.handleUtteranceCompleted()
+        }
+    }
+
+    nonisolated func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        didCancel utterance: AVSpeechUtterance
+    ) {
+        Task { @MainActor [weak self] in
+            self?.handleUtteranceCompleted()
+        }
+    }
+
+    // MARK: - 音频会话压低（Ducking）控制
+
+    private func stopCurrentAudioPlayerWithoutDeactivating() {
+        guard let existing = audioPlayer else { return }
+        existing.delegate = nil
+        existing.stop()
+        audioPlayer = nil
+    }
+
+    private func activateDuckingSession() {
+        do {
+            try audioSessionController.activateVoicePromptDucking()
+            isAudioSessionActive = true
+        } catch {
+            // 模拟器或音频路由受限场景静默降级，不中断骑行记录
+            isAudioSessionActive = false
+        }
+    }
+
+    private func handleAudioPlayerCompleted(playerID: ObjectIdentifier) {
+        guard let currentPlayer = audioPlayer,
+              ObjectIdentifier(currentPlayer) == playerID else {
+            return
+        }
+        currentPlayer.delegate = nil
+        audioPlayer = nil
+        if !synthesizer.isSpeaking {
+            deactivateDuckingSession()
+        }
+    }
+
+    private func handleUtteranceCompleted() {
+        guard audioPlayer == nil, !synthesizer.isSpeaking else { return }
+        deactivateDuckingSession()
+    }
+
+    private func deactivateDuckingSession() {
+        guard isAudioSessionActive else { return }
+        isAudioSessionActive = false
+        audioSessionController.deactivateVoicePromptDucking()
+    }
+}
+
+/// 骑行声音提示服务：
+/// - 支持默认清脆提示音、云端真人级神经网络人声（本地永久预缓存 -> 1.2 秒极速在线合成 -> 调优本地兜底）与关闭模式；
+/// - 新播报到达时自动取消尚未开播的在途旧网络请求，彻底杜绝过时播报排队堆叠。
 actor VoiceCueService: VoiceAnnouncementServiceProtocol {
-    static let shared = VoiceCueService()
+    static let defaultOnlineTimeoutSeconds: TimeInterval = 1.2
+    static let defaultPrewarmTimeoutSeconds: TimeInterval = 4.0
+
+    static let shared = VoiceCueService(
+        cacheStore: .shared,
+        ttsClient: URLSessionNeuralTTSClient(),
+        defaultServerSettings: .default
+    )
 
     private let languageCode: String
+    private let cacheStore: VoiceTTSCacheStore
+    private let ttsClient: (any NeuralTTSClientProtocol)?
+    private let defaultServerSettings: RideSettings?
+    private let onlineTimeoutSeconds: TimeInterval
+    private let prewarmTimeoutSeconds: TimeInterval
     private let driverFactory: @MainActor @Sendable () -> any SpeechAudioDriverProtocol
     private var driver: (any SpeechAudioDriverProtocol)?
 
+    private var activeSpeechGeneration: UInt64 = 0
+    private var inFlightSynthesisTask: Task<Data?, Never>?
+    private var activePrewarmStyles: Set<VoiceCueSpeakerStyle> = []
+
     init(
         languageCode: String = "zh-CN",
+        cacheStore: VoiceTTSCacheStore = .shared,
+        ttsClient: (any NeuralTTSClientProtocol)? = nil,
+        defaultServerSettings: RideSettings? = nil,
+        onlineTimeoutSeconds: TimeInterval = VoiceCueService.defaultOnlineTimeoutSeconds,
+        prewarmTimeoutSeconds: TimeInterval = VoiceCueService.defaultPrewarmTimeoutSeconds,
         driverFactory: @escaping @MainActor @Sendable () -> any SpeechAudioDriverProtocol = {
             SystemSpeechAudioDriver()
         }
     ) {
         self.languageCode = languageCode
+        self.cacheStore = cacheStore
+        self.ttsClient = ttsClient
+        self.defaultServerSettings = defaultServerSettings
+        self.onlineTimeoutSeconds = max(0.05, onlineTimeoutSeconds)
+        self.prewarmTimeoutSeconds = max(0.2, prewarmTimeoutSeconds)
         self.driverFactory = driverFactory
     }
 
     func announce(_ cue: VoiceCue, mode: AudioCueMode) async {
+        await announce(cue, mode: mode, speakerStyle: .female, serverSettings: nil)
+    }
+
+    func announce(
+        _ cue: VoiceCue,
+        mode: AudioCueMode,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async {
         switch mode {
         case .off:
             return
@@ -268,14 +759,11 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
                 activeDriver.playSoundEffect(spec)
             }
         case .voice:
-            let speechText = cue.spokenText
-            guard !speechText.isEmpty else { return }
-
-            let activeDriver = await ensureDriver()
-            let code = languageCode
-            await MainActor.run {
-                activeDriver.speak(speechText, languageCode: code)
-            }
+            await speakWithNeuralPipeline(
+                cue.spokenText,
+                speakerStyle: speakerStyle,
+                serverSettings: serverSettings
+            )
         }
     }
 
@@ -286,37 +774,217 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         heartRateBpm: Int?,
         cadenceRpm: Int?
     ) async {
+        await announceLiveRideMetrics(
+            distanceMeters: distanceMeters,
+            averageSpeedKmh: averageSpeedKmh,
+            heartRateBpm: heartRateBpm,
+            cadenceRpm: cadenceRpm,
+            speakerStyle: .female,
+            serverSettings: nil
+        )
+    }
+
+    func announceLiveRideMetrics(
+        distanceMeters: Double,
+        averageSpeedKmh: Double,
+        heartRateBpm: Int?,
+        cadenceRpm: Int?,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async {
         let speechText = RideMetricsSpeechFormatter.liveRideMetricsText(
             distanceMeters: distanceMeters,
             averageSpeedKmh: averageSpeedKmh,
             heartRateBpm: heartRateBpm,
             cadenceRpm: cadenceRpm
         )
-        guard !speechText.isEmpty else { return }
-
-        let activeDriver = await ensureDriver()
-        let code = languageCode
-        await MainActor.run {
-            activeDriver.speak(speechText, languageCode: code)
-        }
+        await speakWithNeuralPipeline(
+            speechText,
+            speakerStyle: speakerStyle,
+            serverSettings: serverSettings
+        )
     }
 
     /// 电变低电量语音提醒（如 `电变电量偏低，剩余 20%`，同样压低背景音乐不打断播放）。
     func announceLowDi2Battery(percent: Int) async {
-        let speechText = RideMetricsSpeechFormatter.lowDi2BatteryText(percent: percent)
-        guard !speechText.isEmpty else { return }
+        await announceLowDi2Battery(percent: percent, speakerStyle: .female, serverSettings: nil)
+    }
 
-        let activeDriver = await ensureDriver()
-        let code = languageCode
-        await MainActor.run {
-            activeDriver.speak(speechText, languageCode: code)
+    func announceLowDi2Battery(
+        percent: Int,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async {
+        let speechText = RideMetricsSpeechFormatter.lowDi2BatteryText(percent: percent)
+        await speakWithNeuralPipeline(
+            speechText,
+            speakerStyle: speakerStyle,
+            serverSettings: serverSettings
+        )
+    }
+
+    /// 整公里里程语音播报（如 `已骑行 5 公里`，优先命中本地永久预缓存）。
+    func announceKilometerMilestone(
+        _ kilometers: Int,
+        speakerStyle: VoiceCueSpeakerStyle = .female,
+        serverSettings: RideSettings? = nil
+    ) async {
+        let speechText = RideMetricsSpeechFormatter.kilometerMilestoneText(kilometers: kilometers)
+        await speakWithNeuralPipeline(
+            speechText,
+            speakerStyle: speakerStyle,
+            serverSettings: serverSettings
+        )
+    }
+
+    /// 设置页切换人声后的简短试听（如 `语音播报已切换为女声`）。
+    func previewSpeakerStyle(
+        _ speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings? = nil
+    ) async {
+        await speakWithNeuralPipeline(
+            speakerStyle.previewSpokenText,
+            speakerStyle: speakerStyle,
+            serverSettings: serverSettings
+        )
+    }
+
+    /// 后台静默补齐指定人声尚未缓存的固定短句并永久保存在 `TTSCache`（已存在则直接跳过，零重复请求）。
+    func prewarmFixedVoiceCuesIfNeeded(
+        style: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings
+    ) async {
+        guard let ttsClient,
+              serverSettings.hasConfiguredServer,
+              !serverSettings.serverAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        guard !activePrewarmStyles.contains(style) else { return }
+        activePrewarmStyles.insert(style)
+        defer { activePrewarmStyles.remove(style) }
+
+        let phrases = VoiceFixedPhraseCatalog.fixedPhrases(for: style)
+        var consecutiveFailures = 0
+
+        for phrase in phrases {
+            guard !Task.isCancelled else { break }
+            if await cacheStore.hasCachedAudio(for: phrase, style: style) {
+                continue
+            }
+
+            let audioData = await Self.fetchOnlineAudioWithHardTimeout(
+                client: ttsClient,
+                text: phrase,
+                style: style,
+                settings: serverSettings,
+                timeoutSeconds: prewarmTimeoutSeconds
+            )
+            guard !Task.isCancelled else { break }
+
+            if let audioData, !audioData.isEmpty {
+                try? await cacheStore.saveAudio(audioData, for: phrase, style: style, isPinned: true)
+                consecutiveFailures = 0
+            } else {
+                consecutiveFailures += 1
+                if consecutiveFailures >= 3 {
+                    break
+                }
+            }
         }
     }
 
     func stop() async {
+        activeSpeechGeneration &+= 1
+        inFlightSynthesisTask?.cancel()
+        inFlightSynthesisTask = nil
         guard let driver else { return }
         await MainActor.run {
             driver.stopAll()
+        }
+    }
+
+    // MARK: - 统一双通道播报管线（本地缓存 -> 1.2s 云端神经 TTS -> 调优本地兜底）
+
+    private func speakWithNeuralPipeline(
+        _ rawText: String,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async {
+        let speechText = VoiceFixedPhraseCatalog.normalizeText(rawText)
+        guard !speechText.isEmpty else { return }
+
+        // 新请求立即接管并取消前一条尚未开播的在途网络合成任务，杜绝过时播报堆积
+        activeSpeechGeneration &+= 1
+        let generation = activeSpeechGeneration
+        inFlightSynthesisTask?.cancel()
+        inFlightSynthesisTask = nil
+
+        // Step A：0ms 命中本地持久化缓存（固定短句永久离线可用 + 动态近期短句复用）
+        if let cachedMP3 = await cacheStore.loadAudio(for: speechText, style: speakerStyle) {
+            guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
+            let didPlayCached = await playMP3OnDriver(cachedMP3)
+            if didPlayCached {
+                return
+            }
+            // 若缓存文件损坏或底层播放器拒绝，静默清理损坏项并回退继续
+            if ttsClient != nil {
+                await cacheStore.removeAudio(for: speechText, style: speakerStyle)
+            }
+        }
+
+        guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
+
+        // Step B：1.2s 硬超时在线云端神经 TTS 合成
+        let effectiveSettings = serverSettings ?? defaultServerSettings
+        if let ttsClient,
+           let effectiveSettings,
+           effectiveSettings.hasConfiguredServer,
+           !effectiveSettings.serverAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let timeout = onlineTimeoutSeconds
+            let synthesisTask = Task<Data?, Never> {
+                await Self.fetchOnlineAudioWithHardTimeout(
+                    client: ttsClient,
+                    text: speechText,
+                    style: speakerStyle,
+                    settings: effectiveSettings,
+                    timeoutSeconds: timeout
+                )
+            }
+            inFlightSynthesisTask = synthesisTask
+            let fetchedAudio = await synthesisTask.value
+            if generation == activeSpeechGeneration {
+                inFlightSynthesisTask = nil
+            }
+
+            guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
+
+            if let fetchedAudio, !fetchedAudio.isEmpty {
+                try? await cacheStore.saveAudio(
+                    fetchedAudio,
+                    for: speechText,
+                    style: speakerStyle
+                )
+                guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
+                let didPlayOnline = await playMP3OnDriver(fetchedAudio)
+                if didPlayOnline {
+                    return
+                }
+            }
+        }
+
+        // Step C：隧道/断网/超时无缝本地调优人声兜底
+        guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
+        let activeDriver = await ensureDriver()
+        let code = languageCode
+        await MainActor.run {
+            activeDriver.speak(speechText, languageCode: code, speakerStyle: speakerStyle)
+        }
+    }
+
+    private func playMP3OnDriver(_ data: Data) async -> Bool {
+        let activeDriver = await ensureDriver()
+        return await MainActor.run {
+            activeDriver.playAudioData(data)
         }
     }
 
@@ -329,5 +997,34 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         }
         driver = created
         return created
+    }
+
+    /// 严格墙钟超时赛车：网络请求与定时器并行竞速，超过 `timeoutSeconds` 立即取消网络任务并返回 `nil`。
+    private static func fetchOnlineAudioWithHardTimeout(
+        client: any NeuralTTSClientProtocol,
+        text: String,
+        style: VoiceCueSpeakerStyle,
+        settings: RideSettings,
+        timeoutSeconds: TimeInterval
+    ) async -> Data? {
+        let timeoutMs = max(50, Int((timeoutSeconds * 1000.0).rounded()))
+        return await withTaskGroup(of: Data?.self) { group in
+            group.addTask {
+                try? await client.synthesize(
+                    text: text,
+                    style: style,
+                    settings: settings,
+                    timeoutSeconds: timeoutSeconds
+                )
+            }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(timeoutMs))
+                return nil
+            }
+
+            let firstResult = await group.next() ?? nil
+            group.cancelAll()
+            return firstResult
+        }
     }
 }

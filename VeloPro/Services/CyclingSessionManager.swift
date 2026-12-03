@@ -1835,11 +1835,18 @@ final class CyclingSessionManager {
 
     private func enqueueVoiceCue(_ cue: VoiceCue) {
         let mode = currentSettings.audioCueMode
+        let speakerStyle = currentSettings.voiceCueSpeakerStyle
+        let settingsSnapshot = currentSettings
         let previous = pendingVoiceEffectTask
         pendingVoiceEffectTask = Task { [voiceService] in
             await previous?.value
             guard !Task.isCancelled else { return }
-            await voiceService.announce(cue, mode: mode)
+            await voiceService.announce(
+                cue,
+                mode: mode,
+                speakerStyle: speakerStyle,
+                serverSettings: settingsSnapshot
+            )
         }
     }
 
@@ -1849,6 +1856,8 @@ final class CyclingSessionManager {
         heartRateBpm: Int?,
         cadenceRpm: Int?
     ) {
+        let speakerStyle = currentSettings.voiceCueSpeakerStyle
+        let settingsSnapshot = currentSettings
         let previous = pendingVoiceEffectTask
         pendingVoiceEffectTask = Task { [voiceService] in
             await previous?.value
@@ -1857,17 +1866,25 @@ final class CyclingSessionManager {
                 distanceMeters: distanceMeters,
                 averageSpeedKmh: averageSpeedKmh,
                 heartRateBpm: heartRateBpm,
-                cadenceRpm: cadenceRpm
+                cadenceRpm: cadenceRpm,
+                speakerStyle: speakerStyle,
+                serverSettings: settingsSnapshot
             )
         }
     }
 
     private func enqueueLowDi2BatteryAnnouncement(percent: Int) {
+        let speakerStyle = currentSettings.voiceCueSpeakerStyle
+        let settingsSnapshot = currentSettings
         let previous = pendingVoiceEffectTask
         pendingVoiceEffectTask = Task { [voiceService] in
             await previous?.value
             guard !Task.isCancelled else { return }
-            await voiceService.announceLowDi2Battery(percent: percent)
+            await voiceService.announceLowDi2Battery(
+                percent: percent,
+                speakerStyle: speakerStyle,
+                serverSettings: settingsSnapshot
+            )
         }
     }
 

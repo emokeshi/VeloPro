@@ -667,19 +667,55 @@ nonisolated enum VoiceCue: Sendable, Equatable {
     }
 }
 
-/// 声音提示服务协议（支持提示音、自然人声与关闭模式，以及 Di2 主动触发的实时数据播报与低电量提醒）。
+/// 声音提示服务协议（支持提示音、云端神经网络人声与本地兜底，以及 Di2 主动触发的实时数据播报与低电量提醒）。
 nonisolated protocol VoiceAnnouncementServiceProtocol: Sendable {
     func announce(_ cue: VoiceCue, mode: AudioCueMode) async
+    func announce(
+        _ cue: VoiceCue,
+        mode: AudioCueMode,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async
     func announceLiveRideMetrics(
         distanceMeters: Double,
         averageSpeedKmh: Double,
         heartRateBpm: Int?,
         cadenceRpm: Int?
     ) async
+    func announceLiveRideMetrics(
+        distanceMeters: Double,
+        averageSpeedKmh: Double,
+        heartRateBpm: Int?,
+        cadenceRpm: Int?,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async
     func announceLowDi2Battery(percent: Int) async
+    func announceLowDi2Battery(
+        percent: Int,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async
+    func previewSpeakerStyle(
+        _ speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async
+    func prewarmFixedVoiceCuesIfNeeded(
+        style: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings
+    ) async
 }
 
 nonisolated extension VoiceAnnouncementServiceProtocol {
+    func announce(
+        _ cue: VoiceCue,
+        mode: AudioCueMode,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async {
+        await announce(cue, mode: mode)
+    }
+
     func announceLiveRideMetrics(
         distanceMeters: Double,
         averageSpeedKmh: Double,
@@ -687,7 +723,41 @@ nonisolated extension VoiceAnnouncementServiceProtocol {
         cadenceRpm: Int?
     ) async {}
 
+    func announceLiveRideMetrics(
+        distanceMeters: Double,
+        averageSpeedKmh: Double,
+        heartRateBpm: Int?,
+        cadenceRpm: Int?,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async {
+        await announceLiveRideMetrics(
+            distanceMeters: distanceMeters,
+            averageSpeedKmh: averageSpeedKmh,
+            heartRateBpm: heartRateBpm,
+            cadenceRpm: cadenceRpm
+        )
+    }
+
     func announceLowDi2Battery(percent: Int) async {}
+
+    func announceLowDi2Battery(
+        percent: Int,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async {
+        await announceLowDi2Battery(percent: percent)
+    }
+
+    func previewSpeakerStyle(
+        _ speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async {}
+
+    func prewarmFixedVoiceCuesIfNeeded(
+        style: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings
+    ) async {}
 }
 
 /// 标准 GPX 1.1 文件导出服务协议。

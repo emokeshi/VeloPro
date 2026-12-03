@@ -126,9 +126,11 @@ struct SettingsView: View {
     private let syncService: any RideSyncServiceProtocol
     private let healthKitService: HealthKitWorkoutService
     private let identityStore: any RideUserIdentityStoreProtocol
+    private let voiceService: any VoiceAnnouncementServiceProtocol
 
     @State private var isHeartRateAuthorized = false
     @State private var isCheckingHeartRateAuth = false
+    @State private var isAudioCueSheetPresented = false
     @State private var isCloudSyncSheetPresented = false
     @State private var isSyncingNow = false
     @State private var isReimportingHealthKit = false
@@ -144,15 +146,19 @@ struct SettingsView: View {
     @State private var switchUserIDInput = ""
     @State private var pendingSwitchUserID = ""
     @State private var isClearRemoteDataAlertPresented = false
+    @State private var voicePreviewTask: Task<Void, Never>?
+    @State private var voicePrewarmTask: Task<Void, Never>?
 
     init(
         syncService: any RideSyncServiceProtocol = RideSyncService.shared,
         healthKitService: HealthKitWorkoutService = .shared,
-        identityStore: any RideUserIdentityStoreProtocol = RideUserIdentityStore.shared
+        identityStore: any RideUserIdentityStoreProtocol = RideUserIdentityStore.shared,
+        voiceService: any VoiceAnnouncementServiceProtocol = VoiceCueService.shared
     ) {
         self.syncService = syncService
         self.healthKitService = healthKitService
         self.identityStore = identityStore
+        self.voiceService = voiceService
     }
 
     private let gridColumns: [GridItem] = [
@@ -204,6 +210,12 @@ struct SettingsView: View {
             .toolbarVisibility(.hidden, for: .navigationBar)
             .task {
                 await refreshHealthKitStatusAndProfile()
+            }
+            .sheet(isPresented: $isAudioCueSheetPresented) {
+                audioCueActionSheet
+                    .presentationDetents([.height(264)])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackground(VeloPalette.canvas)
             }
             .sheet(isPresented: $isCloudSyncSheetPresented) {
                 cloudSyncActionSheet
@@ -281,20 +293,149 @@ struct SettingsView: View {
 
     // MARK: - 2. 声音提示
 
+    private var audioCueStatusText: String {
+        let mode = settingsStore.settings.audioCueMode
+        if mode == .voice {
+            return "语音 · \(settingsStore.settings.voiceCueSpeakerStyle.displayName)"
+        }
+        return mode.displayName
+    }
+
     private var audioCueTile: some View {
         let mode = settingsStore.settings.audioCueMode
         return SettingsGridTile(
             title: "声音提示",
-            statusText: mode.displayName,
+            statusText: audioCueStatusText,
             isStatusHighlighted: mode.isEnabled,
             action: {
                 triggerLightHaptic()
-                settingsStore.settings.audioCueMode = mode.next
+                isAudioCueSheetPresented = true
             }
         ) {
             Image(systemName: "speaker.wave.2")
                 .font(.system(size: 32, weight: .light))
                 .foregroundStyle(VeloPalette.primaryText)
+        }
+    }
+
+    private var audioCueActionSheet: some View {
+        let mode = settingsStore.settings.audioCueMode
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("声音提示")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(VeloPalette.primaryText)
+
+                Spacer()
+
+                Text(audioCueStatusText)
+                    .font(.system(size: 13, weight: .semibold))
+                    .fontWidth(.condensed)
+                    .tracking(0.4)
+                    .foregroundStyle(
+                        mode.isEnabled
+                            ? VeloPalette.cyclingOrange
+                            : VeloPalette.secondaryText
+                    )
+            }
+            .padding(.horizontal, 4)
+
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Text("提示模式")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(VeloPalette.primaryText)
+
+                    Spacer(minLength: 8)
+
+                    Picker(
+                        "提示模式",
+                        selection: Binding(
+                            get: { settingsStore.settings.audioCueMode },
+                            set: { newMode in
+                                guard newMode != settingsStore.settings.audioCueMode else { return }
+                                HapticFeedback.selection()
+                                settingsStore.settings.audioCueMode = newMode
+                                sessionManager.syncPreferences(settingsStore.settings)
+                            }
+                        )
+                    ) {
+                        ForEach(AudioCueMode.allCases) { item in
+                            Text(item.displayName).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 186)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 54)
+
+                HairlineDivider(axis: .horizontal)
+                    .padding(.leading, 16)
+
+                HStack(spacing: 12) {
+                    Text("播报人声")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(VeloPalette.primaryText)
+
+                    Spacer(minLength: 8)
+
+                    Picker(
+                        "播报人声",
+                        selection: Binding(
+                            get: { settingsStore.settings.voiceCueSpeakerStyle },
+                            set: { newStyle in
+                                guard newStyle != settingsStore.settings.voiceCueSpeakerStyle else { return }
+                                selectVoiceSpeakerStyle(newStyle)
+                            }
+                        )
+                    ) {
+                        ForEach(VoiceCueSpeakerStyle.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 156)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 54)
+            }
+            .veloCardChrome(cornerRadius: 20)
+
+            Text("自动启停、电变按键报数与低电量提醒统一使用所选人声，无网时自动切换本地语音。")
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(VeloPalette.secondaryText)
+                .lineSpacing(3)
+                .padding(.horizontal, 4)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 24)
+        .padding(.bottom, 16)
+        .background(VeloPalette.canvas.ignoresSafeArea())
+    }
+
+    private func selectVoiceSpeakerStyle(_ newStyle: VoiceCueSpeakerStyle) {
+        HapticFeedback.selection()
+        settingsStore.settings.voiceCueSpeakerStyle = newStyle
+        let activeSettings = settingsStore.settings
+        sessionManager.syncPreferences(activeSettings)
+        let service = voiceService
+
+        voicePreviewTask?.cancel()
+        voicePreviewTask = Task {
+            await service.previewSpeakerStyle(newStyle, serverSettings: activeSettings)
+        }
+
+        if activeSettings.hasConfiguredServer {
+            voicePrewarmTask?.cancel()
+            voicePrewarmTask = Task(priority: .utility) {
+                await service.prewarmFixedVoiceCuesIfNeeded(
+                    style: newStyle,
+                    serverSettings: activeSettings
+                )
+            }
         }
     }
 
