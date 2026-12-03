@@ -152,7 +152,6 @@ private actor StubDi2ControllerService: Di2ControllerServiceProtocol {
     private(set) var startSessionMonitoringCount = 0
     private(set) var disconnectCount = 0
     private(set) var monitoredDevices: [Di2DeviceBinding] = []
-    private(set) var rawProbeEnabledHistory: [Bool] = []
 
     private var connectionState: Di2ConnectionState = .disconnected
     private var telemetryContinuation: AsyncStream<Di2TelemetrySample>.Continuation?
@@ -203,10 +202,6 @@ private actor StubDi2ControllerService: Di2ControllerServiceProtocol {
 
     func currentConnectionState() async -> Di2ConnectionState {
         connectionState
-    }
-
-    func setRawTelemetryProbeEnabled(_ enabled: Bool) async {
-        rawProbeEnabledHistory.append(enabled)
     }
 
     // MARK: - 测试驱动入口
@@ -1462,15 +1457,13 @@ struct ShimanoDi2Tests {
 
     // MARK: - 8. 省电白名单红线与骑行快捷态电变状态展示测试
 
-    @Test("Di2BLEConnectionGuard 骑行态严格仅订阅 0x2AC1 与 0x2AC2，Di2QuickStatusFormatter 精准渲染档位与电变电量")
+    @Test("Di2BLEConnectionGuard 全场景严格仅订阅 0x2AC1 与 0x2AC2，Di2QuickStatusFormatter 精准渲染档位与电变电量")
     func rideSessionCharacteristicWhitelistAndQuickStatusFormatter() {
-        // 1. 骑行态严格只发现并订阅 0x2AC1（档位）与 0x2AC2（按键），绝不触碰 0x2AC0/0x2AC3/0x2AC4
-        let rideTargets = Di2BLEConnectionGuard.targetShimanoCharacteristicUUIDs(isRideSession: true)
-        #expect(rideTargets == [
+        // 1. 无论是骑行态还是设置页验证态，均严格只发现并订阅 0x2AC1（档位）与 0x2AC2（按键），绝不触碰 0x2AC0/0x2AC3/0x2AC4
+        #expect(Di2BLEConnectionGuard.targetShimanoCharacteristicUUIDs == [
             ShimanoDi2UUIDs.gearStateCharacteristic,
             ShimanoDi2UUIDs.dFlyButtonCharacteristic,
         ])
-        #expect(Di2BLEConnectionGuard.targetShimanoCharacteristicUUIDs(isRideSession: false) == nil)
 
         // 2. 骑行快捷面板电变状态格式化
         let connected = Di2QuickStatusFormatter.format(
@@ -1510,5 +1503,61 @@ struct ShimanoDi2Tests {
             cachedBatteryLevel: nil
         )
         #expect(btUnavailable == .init(detailText: "蓝牙不可用", tone: .warning))
+    }
+
+    @Test("非骑行态（idle / finished）下残留 Di2 按键与电量事件绝不触发语音播报、不污染状态、不创建任何骑行记录")
+    @MainActor
+    func idleAndPostFinishDi2EventsProduceZeroSideEffects() async throws {
+        let clock = Di2TestClock(baseDate)
+        let location = Di2TestLocationService()
+        let voice = Di2TestVoiceService()
+        let di2 = StubDi2ControllerService()
+        let manager = makeManager(clock: clock, location: location, voice: voice, di2: di2)
+        let modelContext = try makeModelContext()
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        settings.audioCueMode = .off
+        settings.pairedDi2Device = Di2DeviceBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "RD-R7150",
+            lastBatteryLevel: 80
+        )
+        settings.di2ActionMap = .default
+
+        // 1. 未开始骑行（.idle）时：绝不连接 Di2、零记录、零播报
+        #expect(manager.liveState.state == .idle)
+        #expect(await di2.startSessionMonitoringCount == 0)
+        let initialCount = try modelContext.fetchCount(FetchDescriptor<RideRecord>())
+        #expect(initialCount == 0)
+
+        // 2. 开骑后结束骑行（进入 .finished / .idle）-> 立即物理断连，后续残留按键或低电事件完全静默
+        await manager.startRide(settings: settings)
+        clock.set(baseDate.addingTimeInterval(20))
+        _ = try await manager.finishRide(modelContext: modelContext)
+        let countAfterFinish = try modelContext.fetchCount(FetchDescriptor<RideRecord>())
+        #expect(countAfterFinish == 1)
+
+        // 模拟结束后仍有延迟按键/低电回调到达
+        let strayTime = baseDate.addingTimeInterval(25)
+        await di2.emitSample(
+            Di2TelemetrySample(
+                timestamp: strayTime,
+                connectionState: .connected,
+                batteryLevel: 15,
+                gearState: Di2GearState(frontGearIndex: nil, rearGearIndex: 5, maxRearGears: 12),
+                buttonEvents: [Di2ButtonEvent(channel: .ch1, pressType: .single, timestamp: strayTime)]
+            )
+        )
+        await di2.emitBattery(12, at: strayTime)
+        await waitForMainActorStreamDelivery()
+        await manager.flushPendingEffects()
+
+        #expect(manager.liveState.state == .finished || manager.liveState.state == .idle)
+        #expect(manager.liveState.lastDi2ButtonEvent == nil)
+        #expect(manager.liveState.currentDi2Gear == nil)
+        #expect((await voice.liveMetricsAnnouncements).isEmpty)
+        #expect((await voice.lowBatteryAnnouncements).isEmpty)
+        #expect(try modelContext.fetchCount(FetchDescriptor<RideRecord>()) == countAfterFinish)
     }
 }

@@ -507,48 +507,6 @@ nonisolated struct Di2ButtonEvent: Sendable, Equatable, Identifiable {
     }
 }
 
-/// Shimano Di2 原始特征报文帧（用于设置页「换挡报文采集」只读观测实车变速报文）。
-nonisolated struct Di2RawFrame: Sendable, Equatable, Identifiable {
-    let id: UUID
-    let serviceUUID: String
-    let characteristicUUID: String
-    let hexString: String
-    let timestamp: Date
-
-    init(
-        id: UUID = UUID(),
-        serviceUUID: String,
-        characteristicUUID: String,
-        hexString: String,
-        timestamp: Date
-    ) {
-        self.id = id
-        self.serviceUUID = serviceUUID
-        self.characteristicUUID = characteristicUUID
-        self.hexString = hexString
-        self.timestamp = timestamp
-    }
-}
-
-/// Shimano Di2 已发现特征元信息（仅在设置页报文采集区展示特征 UUID 与属性）。
-nonisolated struct Di2DiscoveredCharacteristic: Sendable, Equatable, Identifiable {
-    let serviceUUID: String
-    let characteristicUUID: String
-    let propertiesDescription: String
-
-    var id: String { "\(serviceUUID):\(characteristicUUID)" }
-
-    init(
-        serviceUUID: String,
-        characteristicUUID: String,
-        propertiesDescription: String
-    ) {
-        self.serviceUUID = serviceUUID
-        self.characteristicUUID = characteristicUUID
-        self.propertiesDescription = propertiesDescription
-    }
-}
-
 /// Shimano Di2 实时档位状态（解析自 `0x2AC1` 特征）。
 nonisolated struct Di2GearState: Equatable, Sendable {
     /// 前拨当前档位索引（单盘无前拨时为 nil，双盘为 1 = 小盘 / 2 = 大盘）。
@@ -569,15 +527,13 @@ nonisolated struct Di2GearState: Equatable, Sendable {
     }
 }
 
-/// Shimano Di2 实时遥测样本（连接态、电量、实时档位、D-FLY 按键事件与设置页只读报文探测数据）。
+/// Shimano Di2 实时遥测样本（连接态、电量、实时档位与 D-FLY 按键事件）。
 nonisolated struct Di2TelemetrySample: Sendable, Equatable {
     let timestamp: Date
     let connectionState: Di2ConnectionState
     let batteryLevel: Int?
     let gearState: Di2GearState?
     let buttonEvents: [Di2ButtonEvent]
-    let rawFrames: [Di2RawFrame]
-    let discoveredCharacteristics: [Di2DiscoveredCharacteristic]?
     let didReconnect: Bool
 
     init(
@@ -586,8 +542,6 @@ nonisolated struct Di2TelemetrySample: Sendable, Equatable {
         batteryLevel: Int? = nil,
         gearState: Di2GearState? = nil,
         buttonEvents: [Di2ButtonEvent] = [],
-        rawFrames: [Di2RawFrame] = [],
-        discoveredCharacteristics: [Di2DiscoveredCharacteristic]? = nil,
         didReconnect: Bool = false
     ) {
         self.timestamp = timestamp
@@ -595,13 +549,11 @@ nonisolated struct Di2TelemetrySample: Sendable, Equatable {
         self.batteryLevel = batteryLevel
         self.gearState = gearState
         self.buttonEvents = buttonEvents
-        self.rawFrames = rawFrames
-        self.discoveredCharacteristics = discoveredCharacteristics
         self.didReconnect = didReconnect
     }
 }
 
-/// Shimano Di2 原生 BLE 控制器服务协议（支持骑行会话无感定向连接、电量读取与设置页验证/报文采集）。
+/// Shimano Di2 原生 BLE 控制器服务协议（支持骑行会话无感定向连接、电量读取与设置页连接验证）。
 nonisolated protocol Di2ControllerServiceProtocol: Sendable {
     func startScanning() async -> AsyncStream<[DiscoveredDi2Device]>
     func stopScanning() async
@@ -616,7 +568,6 @@ nonisolated protocol Di2ControllerServiceProtocol: Sendable {
     func setBatteryLevelHandler(_ handler: (@Sendable (Int, Date) -> Void)?) async
     func readBatteryLevel() async -> Int?
     func currentConnectionState() async -> Di2ConnectionState
-    func setRawTelemetryProbeEnabled(_ enabled: Bool) async
 }
 
 nonisolated extension Di2ControllerServiceProtocol {
@@ -630,8 +581,6 @@ nonisolated extension Di2ControllerServiceProtocol {
     func disconnectSettingsVerification(sessionToken: UUID?) async {
         await disconnect()
     }
-
-    func setRawTelemetryProbeEnabled(_ enabled: Bool) async {}
 }
 
 /// 高精度定位服务协议（CoreLocation GPS + 北斗多星双频融合）。

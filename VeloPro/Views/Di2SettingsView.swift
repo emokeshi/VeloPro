@@ -2,16 +2,15 @@
 //  Di2SettingsView.swift
 //  VeloPro
 //
-//  Shimano 105 Di2（RD-R7150 / ST-R7170）配对、电量、左握把按键动作自定义与实车换挡报文采集页：
+//  Shimano 105 Di2（RD-R7150 / ST-R7170）配对、电量、实时档位、齿比配置与左握把按键动作自定义页：
 //  - 严格遵循 VeloPro 石膏纸白 / 哑光碳黑 + 唯一品牌橙 #FC4C02 极简克制美学（零嵌套灰盒、零双菊花、零 Emoji）；
 //  - 已绑定态 8 秒休眠超时自动转为「待唤醒」；
-//  - 实车按左键命中「播报实时数据」时可直接试听压低背景音乐的语音播报；
-//  - 退后台（scenePhase == .background）与离页（.onDisappear）时非骑行态立即关闭采集并物理断连停扫。
+//  - 非骑行态按左键仅验证按键响应并播放轻脆提示音，绝不播报硬编码虚假骑行数据；
+//  - 退后台（scenePhase == .background）与离页（.onDisappear）时非骑行态立即物理断连停扫。
 //
 
 import Foundation
 import SwiftUI
-import UIKit
 
 /// 设置页电变控制顶部状态标签解析器（纯逻辑，便于单元测试验证 8 秒待唤醒转换）。
 nonisolated enum Di2SettingsBadgeState: Equatable, Sendable {
@@ -60,43 +59,9 @@ nonisolated enum Di2SettingsBadgeState: Equatable, Sendable {
     }
 }
 
-/// 报文采集纯文本导出格式化器（供设置页「复制报文」与单元测试使用）。
-nonisolated enum Di2RawFrameExportFormatter: Sendable {
-    static func formatExportText(
-        deviceName: String,
-        characteristics: [Di2DiscoveredCharacteristic],
-        frames: [Di2RawFrame]
-    ) -> String {
-        var lines: [String] = ["# Shimano Di2 报文采集 (\(deviceName))"]
-
-        if !characteristics.isEmpty {
-            lines.append("## 特征列表")
-            for item in characteristics {
-                let shortUUID = ShimanoDi2UUIDs.shortLabel(for: item.characteristicUUID)
-                lines.append("- \(shortUUID) (\(item.characteristicUUID)) [\(item.propertiesDescription)]")
-            }
-        }
-
-        if !frames.isEmpty {
-            lines.append("## 最近报文（共 \(frames.count) 条）")
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = "HH:mm:ss.SSS"
-            for frame in frames {
-                let timeText = formatter.string(from: frame.timestamp)
-                let shortUUID = ShimanoDi2UUIDs.shortLabel(for: frame.characteristicUUID)
-                lines.append("[\(timeText)] \(shortUUID) | \(frame.hexString)")
-            }
-        }
-
-        return lines.joined(separator: "\n")
-    }
-}
-
 struct Di2SettingsView: View {
     private static let wakeupTimeoutSeconds: Duration = .seconds(8)
-    private static let maxStoredRawFrames = 20
-    private static let previewVoiceThrottleSeconds: TimeInterval = 1.5
+    private static let previewFeedbackThrottleSeconds: TimeInterval = 1.5
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(RideSettingsStore.self) private var settingsStore
@@ -118,13 +83,7 @@ struct Di2SettingsView: View {
     @State private var verificationBatteryLevel: Int?
     @State private var verificationGearState: Di2GearState?
     @State private var verificationLastButtonEvent: Di2ButtonEvent?
-    @State private var lastPreviewAnnouncementDate: Date?
-
-    @State private var isRawProbeSectionExpanded = false
-    @State private var isRawProbeEnabled = false
-    @State private var discoveredCharacteristics: [Di2DiscoveredCharacteristic] = []
-    @State private var capturedRawFrames: [Di2RawFrame] = []
-    @State private var hasCopiedRawFrames = false
+    @State private var lastPreviewFeedbackDate: Date?
 
     @State private var isRemoveAlertPresented = false
 
@@ -202,8 +161,6 @@ struct Di2SettingsView: View {
                     buttonActionSection
 
                     if !isRidingSessionActive {
-                        rawProbeSection(deviceName: device.name)
-
                         if isReplacementScannerExpanded {
                             scannerSection(title: "更换设备", allowCollapse: true)
                         } else {
@@ -710,7 +667,7 @@ struct Di2SettingsView: View {
     private var buttonActionSection: some View {
         VStack(alignment: .leading, spacing: 18) {
             channelActionCard(channel: .ch1)
-            channelActionCard(channel: .ch2, footer: "已连接时按下左键，可试听实时数据语音播报。")
+            channelActionCard(channel: .ch2, footer: "已连接时按下左键，可验证按键响应（骑行中触发实时数据播报）。")
         }
     }
 
@@ -783,172 +740,6 @@ struct Di2SettingsView: View {
         }
         .padding(.horizontal, 16)
         .frame(minHeight: 50)
-    }
-
-    // MARK: - 折叠式「换挡报文采集」区（默认收起，仅非骑行设置页验证时按需激活）
-
-    private func rawProbeSection(deviceName: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VStack(spacing: 0) {
-                Button {
-                    HapticFeedback.light()
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isRawProbeSectionExpanded.toggle()
-                    }
-                    if !isRawProbeSectionExpanded && isRawProbeEnabled {
-                        setRawProbeEnabled(false)
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        Text("换挡报文采集")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(VeloPalette.primaryText)
-
-                        Spacer()
-
-                        if isRawProbeEnabled {
-                            Text("采集中")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(VeloPalette.cyclingOrange)
-                        }
-
-                        Image(systemName: isRawProbeSectionExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
-                    }
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 52)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.92))
-
-                if isRawProbeSectionExpanded {
-                    HairlineDivider(axis: .horizontal)
-                        .padding(.leading, 16)
-
-                    Toggle(isOn: Binding(
-                        get: { isRawProbeEnabled },
-                        set: { newValue in
-                            setRawProbeEnabled(newValue)
-                        }
-                    )) {
-                        Text("监听变速特征报文")
-                            .font(.system(size: 15, weight: .regular))
-                            .foregroundStyle(VeloPalette.primaryText)
-                    }
-                    .tint(VeloPalette.cyclingOrange)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 50)
-
-                    if !discoveredCharacteristics.isEmpty {
-                        HairlineDivider(axis: .horizontal)
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("已发现特征（\(discoveredCharacteristics.count)）")
-                                .font(.system(size: 12, weight: .semibold))
-                                .tracking(0.6)
-                                .foregroundStyle(VeloPalette.secondaryText)
-
-                            ForEach(discoveredCharacteristics) { item in
-                                HStack(spacing: 8) {
-                                    Text(ShimanoDi2UUIDs.shortLabel(for: item.characteristicUUID))
-                                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(VeloPalette.primaryText)
-
-                                    Spacer(minLength: 4)
-
-                                    Text(item.propertiesDescription)
-                                        .font(.system(size: 12, weight: .regular, design: .monospaced))
-                                        .foregroundStyle(VeloPalette.secondaryText)
-                                        .lineLimit(1)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                    }
-
-                    if !capturedRawFrames.isEmpty {
-                        HairlineDivider(axis: .horizontal)
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("最近报文（\(capturedRawFrames.count)/\(Self.maxStoredRawFrames)）")
-                                .font(.system(size: 12, weight: .semibold))
-                                .tracking(0.6)
-                                .foregroundStyle(VeloPalette.secondaryText)
-
-                            ForEach(capturedRawFrames) { frame in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 8) {
-                                        Text(ShimanoDi2UUIDs.shortLabel(for: frame.characteristicUUID))
-                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(VeloPalette.cyclingOrange)
-
-                                        Text(formatFrameTimestamp(frame.timestamp))
-                                            .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                            .foregroundStyle(VeloPalette.secondaryText)
-
-                                        Spacer(minLength: 0)
-                                    }
-
-                                    Text(frame.hexString)
-                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(VeloPalette.primaryText)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                    } else if isRawProbeEnabled {
-                        HairlineDivider(axis: .horizontal)
-                            .padding(.leading, 16)
-
-                        HStack {
-                            Text("按动变速拨片后，原始报文将显示于此。")
-                                .font(.system(size: 13, weight: .regular))
-                                .foregroundStyle(VeloPalette.secondaryText)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                    }
-
-                    if !discoveredCharacteristics.isEmpty || !capturedRawFrames.isEmpty {
-                        HairlineDivider(axis: .horizontal)
-                            .padding(.leading, 16)
-
-                        Button {
-                            HapticFeedback.light()
-                            copyCapturedRawFrames(deviceName: deviceName)
-                        } label: {
-                            HStack {
-                                Text(hasCopiedRawFrames ? "已复制报文" : "复制报文")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(VeloPalette.cyclingOrange)
-
-                                Spacer()
-
-                                if hasCopiedRawFrames {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(VeloPalette.cyclingOrange)
-                                } else {
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.system(size: 14, weight: .regular))
-                                        .foregroundStyle(VeloPalette.secondaryText)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 50)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
-                    }
-                }
-            }
-            .veloCardChrome(cornerRadius: 20)
-        }
     }
 
     // MARK: - 已绑定态轻量「更换设备」入口
@@ -1114,9 +905,6 @@ struct Di2SettingsView: View {
 
     private func startScanning() {
         guard !isRidingSessionActive else { return }
-        if isRawProbeEnabled {
-            setRawProbeEnabled(false)
-        }
         stopVerificationTasks()
         activeVerificationToken = nil
         verificationConnectionState = .disconnected
@@ -1172,8 +960,6 @@ struct Di2SettingsView: View {
             lastBatteryUpdatedAt: existing?.peripheralUUID == discovered.peripheralUUID ? existing?.lastBatteryUpdatedAt : nil
         )
         settingsStore.settings.pairedDi2Device = newBinding
-        discoveredCharacteristics = []
-        capturedRawFrames = []
         startVerificationConnection(to: newBinding)
     }
 
@@ -1195,7 +981,6 @@ struct Di2SettingsView: View {
         let service = di2Service
         let store = settingsStore
         let expectedUUID = device.peripheralUUID
-        let probeCurrentlyEnabled = isRawProbeEnabled
         verificationTask = Task { @MainActor in
             defer {
                 wakeupTimeoutTask?.cancel()
@@ -1227,9 +1012,6 @@ struct Di2SettingsView: View {
                     await service.disconnectSettingsVerification(sessionToken: sessionToken)
                     return
                 }
-                if probeCurrentlyEnabled {
-                    await service.setRawTelemetryProbeEnabled(true)
-                }
                 for await sample in stream {
                     guard !Task.isCancelled else { break }
                     handleVerificationSample(sample, expectedUUID: expectedUUID)
@@ -1247,7 +1029,6 @@ struct Di2SettingsView: View {
         guard !isRidingSessionActive else { return }
         userDidCancelVerification = true
         didDisconnectForBackground = false
-        isRawProbeEnabled = false
         let tokenToDisconnect = activeVerificationToken
         activeVerificationToken = nil
         stopVerificationTasks()
@@ -1257,7 +1038,6 @@ struct Di2SettingsView: View {
 
         let service = di2Service
         Task {
-            await service.setRawTelemetryProbeEnabled(false)
             await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
         }
     }
@@ -1288,23 +1068,9 @@ struct Di2SettingsView: View {
             persistBatteryLevel(battery, updatedAt: sample.timestamp, expectedUUID: expectedUUID)
         }
 
-        if let chars = sample.discoveredCharacteristics, !chars.isEmpty {
-            discoveredCharacteristics = chars
-        }
-
-        if !sample.rawFrames.isEmpty {
-            for frame in sample.rawFrames {
-                capturedRawFrames.insert(frame, at: 0)
-            }
-            if capturedRawFrames.count > Self.maxStoredRawFrames {
-                capturedRawFrames.removeLast(capturedRawFrames.count - Self.maxStoredRawFrames)
-            }
-            hasCopiedRawFrames = false
-        }
-
         for event in sample.buttonEvents {
             verificationLastButtonEvent = event
-            triggerPreviewSpeechIfConfigured(for: event)
+            triggerPreviewFeedbackIfConfigured(for: event)
         }
 
         switch sample.connectionState {
@@ -1321,50 +1087,23 @@ struct Di2SettingsView: View {
         }
     }
 
-    private func triggerPreviewSpeechIfConfigured(for event: Di2ButtonEvent) {
+    private func triggerPreviewFeedbackIfConfigured(for event: Di2ButtonEvent) {
         guard !isRidingSessionActive else { return }
         let action = settingsStore.settings.di2ActionMap.action(
             for: event.channel,
             pressType: event.pressType
         )
         guard action == .announceRideMetrics else { return }
-        if let lastDate = lastPreviewAnnouncementDate,
-           event.timestamp.timeIntervalSince(lastDate) < Self.previewVoiceThrottleSeconds {
+        if let lastDate = lastPreviewFeedbackDate,
+           event.timestamp.timeIntervalSince(lastDate) < Self.previewFeedbackThrottleSeconds {
             return
         }
-        lastPreviewAnnouncementDate = event.timestamp
+        lastPreviewFeedbackDate = event.timestamp
+        // 非骑行态仅播放极简提示音确认按键响应，绝不播报硬编码虚假骑行数据
         let voice = voiceService
         Task {
-            await voice.announceLiveRideMetrics(
-                distanceMeters: 24_500,
-                averageSpeedKmh: 28.4,
-                heartRateBpm: 152,
-                cadenceRpm: 88
-            )
+            await voice.announce(.autoResumed, mode: .soundEffect)
         }
-    }
-
-    private func setRawProbeEnabled(_ enabled: Bool) {
-        guard !isRidingSessionActive else {
-            isRawProbeEnabled = false
-            return
-        }
-        isRawProbeEnabled = enabled
-        hasCopiedRawFrames = false
-        let service = di2Service
-        Task {
-            await service.setRawTelemetryProbeEnabled(enabled)
-        }
-    }
-
-    private func copyCapturedRawFrames(deviceName: String) {
-        let exportText = Di2RawFrameExportFormatter.formatExportText(
-            deviceName: deviceName,
-            characteristics: discoveredCharacteristics,
-            frames: capturedRawFrames
-        )
-        UIPasteboard.general.string = exportText
-        hasCopiedRawFrames = true
     }
 
     private func persistBatteryLevel(
@@ -1393,8 +1132,6 @@ struct Di2SettingsView: View {
         guard !isRidingSessionActive else { return }
         userDidCancelVerification = false
         didDisconnectForBackground = false
-        isRawProbeEnabled = false
-        isRawProbeSectionExpanded = false
         let tokenToDisconnect = activeVerificationToken
         activeVerificationToken = nil
         stopScanning()
@@ -1405,13 +1142,10 @@ struct Di2SettingsView: View {
         verificationBatteryLevel = nil
         verificationGearState = nil
         verificationLastButtonEvent = nil
-        discoveredCharacteristics = []
-        capturedRawFrames = []
         settingsStore.settings.pairedDi2Device = nil
 
         let service = di2Service
         Task {
-            await service.setRawTelemetryProbeEnabled(false)
             await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
         }
     }
@@ -1433,7 +1167,6 @@ struct Di2SettingsView: View {
                 && !isScanning
             didDisconnectForBackground = shouldResumeOnForeground
 
-            isRawProbeEnabled = false
             isScanning = false
             scanTask?.cancel()
             scanTask = nil
@@ -1446,7 +1179,6 @@ struct Di2SettingsView: View {
 
             let service = di2Service
             Task {
-                await service.setRawTelemetryProbeEnabled(false)
                 await service.stopScanning()
                 await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
             }
@@ -1471,7 +1203,6 @@ struct Di2SettingsView: View {
 
     private func cleanupOnDisappear() {
         didDisconnectForBackground = false
-        isRawProbeEnabled = false
         isScanning = false
         scanTask?.cancel()
         scanTask = nil
@@ -1483,7 +1214,6 @@ struct Di2SettingsView: View {
         let keepSessionAlive = isRidingSessionActive
         let service = di2Service
         Task {
-            await service.setRawTelemetryProbeEnabled(false)
             await service.stopScanning()
             if !keepSessionAlive {
                 await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
@@ -1556,13 +1286,6 @@ struct Di2SettingsView: View {
             return "刚刚"
         }
         return RideMetricsFormatter.relativeRideDate(updatedAt)
-    }
-
-    private func formatFrameTimestamp(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        return formatter.string(from: date)
     }
 
     private func signalStrengthBars(for rssi: Int) -> Int {

@@ -2,7 +2,7 @@
 //  ShimanoDi2Parser.swift
 //  VeloPro
 //
-//  Shimano Di2 D-FLY BLE（Service 000018EF-... / Characteristic 00002AC2-...）按键报文解析与十六进制格式化工具：
+//  Shimano Di2 BLE（Service 000018EF-... / 0x2AC1 档位状态 / 0x2AC2 D-FLY 按键）报文解析工具：
 //  - 纯值类型、零 CoreBluetooth 依赖、全链路 nonisolated Sendable，便于确定性单元测试；
 //  - 首包仅建立各通道基线绝不误触发；后续逐通道比对变化，同时兼容「归零再触发」与「低 4 位递增连按」；
 //  - 严格忽略未映射（0xF0）与释放态（0x00）以及不足 3 字节的异常短包。
@@ -22,28 +22,6 @@ nonisolated enum ShimanoDi2UUIDs: Sendable {
     static let batteryService = "180F"
     /// Bluetooth SIG 标准电池电量特征 UUID（0x2A19）。
     static let batteryLevelCharacteristic = "2A19"
-
-    /// 提取便于人类阅读的短特征标识（例如 `00002AC2-5348-...` -> `0x2AC2`）。
-    static func shortLabel(for uuidString: String) -> String {
-        let upper = uuidString.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if upper.count == 4 {
-            return "0x\(upper)"
-        }
-        if upper.hasPrefix("0000"), upper.count >= 8 {
-            let start = upper.index(upper.startIndex, offsetBy: 4)
-            let end = upper.index(upper.startIndex, offsetBy: 8)
-            return "0x\(upper[start..<end])"
-        }
-        return upper
-    }
-}
-
-/// Di2 原始字节流格式化工具（用于实车换挡特征报文采集）。
-nonisolated enum ShimanoDi2HexFormatter: Sendable {
-    static func format(_ data: Data) -> String {
-        guard !data.isEmpty else { return "" }
-        return data.map { String(format: "%02X", $0) }.joined(separator: " ")
-    }
 }
 
 /// Shimano Di2 `0x2AC2` D-FLY 按键报文有状态解析器。

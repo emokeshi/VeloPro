@@ -8,9 +8,9 @@
 //  - 双层退后台防漏电：监听 UIApplication.didEnterBackgroundNotification，非 .rideSession 态退后台
 //    无条件停扫、取消全部延迟/重连任务、物理断开外设并清零 connectionMode；.rideSession 保持活跃保活
 //    与指数退避重连（1s -> 2s -> 5s），重连时自动重置 ShimanoDi2ButtonParser 基线；
-//  - 极致省电与实车探测分离：骑行态（.rideSession）严格只发现并订阅 0x2AC1 档位状态与 0x2AC2 按键
-//    （绝不订阅 0x2AC0/0x2AC3/0x2AC4），0x2A19 电量仅在建连 1.8s 后单次避峰读取（零定时轮询）；
-//    仅在设置页手动开启「报文采集」验证模式时，才额外发现并订阅/只读 0x18EF 下其他特征并输出原始 Hex 报文。
+//  - 极致省电特征白名单：无论是骑行态（.rideSession）还是设置页验证态，均严格只发现并订阅
+//    0x2AC1 实时档位状态与 0x2AC2 D-FLY 按键（绝不触碰 0x2AC0/0x2AC3/0x2AC4），
+//    0x2A19 电量仅在建连 1.8s 后单次避峰读取（零定时轮询）。
 //
 
 @preconcurrency import CoreBluetooth
@@ -136,15 +136,11 @@ nonisolated enum Di2BLEConnectionGuard: Sendable {
         return reconnectBackoffScheduleSeconds[index]
     }
 
-    /// 骑行态严格限定只发现与订阅 `0x2AC1` 档位状态与 `0x2AC2` D-FLY 按键（绝不触碰 `0x2AC0`/`0x2AC3`/`0x2AC4`）；
-    /// 非骑行设置页验证态返回 `nil` 以支持按需展开「换挡报文采集」只读特征清单。
-    static func targetShimanoCharacteristicUUIDs(isRideSession: Bool) -> [String]? {
-        guard isRideSession else { return nil }
-        return [
-            ShimanoDi2UUIDs.gearStateCharacteristic,
-            ShimanoDi2UUIDs.dFlyButtonCharacteristic,
-        ]
-    }
+    /// 严格限定仅发现与订阅 `0x2AC1` 实时档位与 `0x2AC2` D-FLY 按键（骑行态与设置页验证态均不触碰 `0x2AC0`/`0x2AC3`/`0x2AC4`）。
+    static let targetShimanoCharacteristicUUIDs: [String] = [
+        ShimanoDi2UUIDs.gearStateCharacteristic,
+        ShimanoDi2UUIDs.dFlyButtonCharacteristic,
+    ]
 
     static func actionForCentralState(
         _ state: CBManagerState,
@@ -266,11 +262,6 @@ actor CoreBluetoothDi2Service: Di2ControllerServiceProtocol {
         return await driver.currentConnectionState()
     }
 
-    func setRawTelemetryProbeEnabled(_ enabled: Bool) async {
-        guard let driver else { return }
-        await driver.setRawTelemetryProbeEnabled(enabled)
-    }
-
     /// App 退至后台时的驱动层纵深兜底入口（供系统通知与单元测试直接验证）。
     func handleApplicationDidEnterBackground() async {
         guard let driver else { return }
@@ -360,7 +351,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     private var connectionState: Di2ConnectionState = .disconnected
     private var isUserScanning = false
     private var isTargetReconnectScanning = false
-    private var isRawTelemetryProbeEnabled = false
     private var hasConnectedOnceInCurrentSession = false
     private var consecutiveConnectFailureCount = 0
     private var pendingReconnectWorkItem: DispatchWorkItem?
@@ -371,8 +361,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     private var gearStateCharacteristic: CBCharacteristic?
     private var buttonCharacteristic: CBCharacteristic?
     private var batteryLevelCharacteristic: CBCharacteristic?
-    private var shimanoCharacteristics: [CBCharacteristic] = []
-    private var subscribedProbeCharacteristics: [CBCharacteristic] = []
 
     private var latestBatteryLevel: Int?
     private var batterySmoother = CadenceBatteryLevelSmoother()
@@ -443,7 +431,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                 self.cancelPendingBatteryReadWorkItemLocked()
                 self.connectionMode = .none
                 self.isTargetReconnectScanning = false
-                self.isRawTelemetryProbeEnabled = false
                 self.hasConnectedOnceInCurrentSession = false
                 self.consecutiveConnectFailureCount = 0
                 if let existing = self.activePeripheral {
@@ -530,11 +517,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             }
             self.isTargetReconnectScanning = false
 
-            // 骑行模式强制关闭额外特征探测，保持极致省电
-            if isRideSession {
-                self.disableRawTelemetryProbeLocked()
-            }
-
             if let existing = self.activePeripheral,
                existing.identifier != targetUUID || existing.state == .connecting {
                 self.cancelPeripheralConnectionLocked(existing)
@@ -553,26 +535,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         }
 
         return stream
-    }
-
-    func setRawTelemetryProbeEnabled(_ enabled: Bool) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            bleQueue.async {
-                // 骑行进行中绝不允许开启额外特征订阅，防止增加电量消耗
-                if self.connectionMode.isRideSession {
-                    self.disableRawTelemetryProbeLocked()
-                    continuation.resume()
-                    return
-                }
-                if enabled {
-                    self.isRawTelemetryProbeEnabled = true
-                    self.activateRawTelemetryProbeIfConnectedLocked()
-                } else {
-                    self.disableRawTelemetryProbeLocked()
-                }
-                continuation.resume()
-            }
-        }
     }
 
     func disconnect() async {
@@ -630,8 +592,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             bleQueue.async {
                 self.ingestGearNotificationLocked(
                     data: data,
-                    serviceUUID: Self.shimanoServiceUUID.uuidString,
-                    characteristicUUID: Self.gearStateCharacteristicUUID.uuidString,
                     at: timestamp
                 )
                 continuation.resume()
@@ -712,17 +672,13 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             gearDeduplicator.reset()
             emitTelemetryLocked(
                 timestamp: Date(),
-                connectionState: .connected,
-                discoveredCharacteristics: currentDiscoveredCharacteristicMetadataLocked()
+                connectionState: .connected
             )
             if let gearChar = gearStateCharacteristic, !gearChar.isNotifying {
                 existing.setNotifyValue(true, for: gearChar)
             }
             if let buttonChar = buttonCharacteristic, !buttonChar.isNotifying {
                 existing.setNotifyValue(true, for: buttonChar)
-            }
-            if isRawTelemetryProbeEnabled && !connectionMode.isRideSession {
-                activateRawTelemetryProbeIfConnectedLocked()
             }
             if let batteryChar = batteryLevelCharacteristic {
                 scheduleDeferredBatteryReadLocked(for: existing, characteristic: batteryChar)
@@ -837,80 +793,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         }
     }
 
-    private func activateRawTelemetryProbeIfConnectedLocked() {
-        guard isRawTelemetryProbeEnabled,
-              !connectionMode.isRideSession,
-              let peripheral = activePeripheral,
-              peripheral.state == .connected else {
-            return
-        }
-
-        if !shimanoCharacteristics.isEmpty {
-            subscribeAndReadProbeCharacteristicsLocked(on: peripheral)
-            emitTelemetryLocked(
-                timestamp: Date(),
-                connectionState: connectionState,
-                discoveredCharacteristics: currentDiscoveredCharacteristicMetadataLocked()
-            )
-        } else {
-            peripheral.discoverServices([Self.shimanoServiceUUID, Self.batteryServiceUUID])
-        }
-    }
-
-    private func subscribeAndReadProbeCharacteristicsLocked(on peripheral: CBPeripheral) {
-        guard isRawTelemetryProbeEnabled, !connectionMode.isRideSession else { return }
-        for characteristic in shimanoCharacteristics {
-            guard characteristic.uuid != Self.buttonCharacteristicUUID,
-                  characteristic.uuid != Self.gearStateCharacteristicUUID else {
-                continue
-            }
-            if characteristic.properties.contains(.notify) || characteristic.properties.contains(.indicate) {
-                if !characteristic.isNotifying {
-                    peripheral.setNotifyValue(true, for: characteristic)
-                }
-                if !subscribedProbeCharacteristics.contains(where: { $0.uuid == characteristic.uuid }) {
-                    subscribedProbeCharacteristics.append(characteristic)
-                }
-            }
-            if characteristic.properties.contains(.read) {
-                peripheral.readValue(for: characteristic)
-            }
-        }
-    }
-
-    private func disableRawTelemetryProbeLocked() {
-        isRawTelemetryProbeEnabled = false
-        if let peripheral = activePeripheral, peripheral.state == .connected {
-            for characteristic in subscribedProbeCharacteristics where characteristic.isNotifying {
-                peripheral.setNotifyValue(false, for: characteristic)
-            }
-        }
-        subscribedProbeCharacteristics.removeAll()
-    }
-
-    private func currentDiscoveredCharacteristicMetadataLocked() -> [Di2DiscoveredCharacteristic]? {
-        guard !shimanoCharacteristics.isEmpty else { return nil }
-        return shimanoCharacteristics
-            .map { characteristic in
-                Di2DiscoveredCharacteristic(
-                    serviceUUID: characteristic.service?.uuid.uuidString ?? Self.shimanoServiceUUID.uuidString,
-                    characteristicUUID: characteristic.uuid.uuidString,
-                    propertiesDescription: Self.describeProperties(characteristic.properties)
-                )
-            }
-            .sorted { $0.characteristicUUID < $1.characteristicUUID }
-    }
-
-    private static func describeProperties(_ properties: CBCharacteristicProperties) -> String {
-        var labels: [String] = []
-        if properties.contains(.read) { labels.append("Read") }
-        if properties.contains(.notify) { labels.append("Notify") }
-        if properties.contains(.indicate) { labels.append("Indicate") }
-        if properties.contains(.write) { labels.append("Write") }
-        if properties.contains(.writeWithoutResponse) { labels.append("WriteNR") }
-        return labels.isEmpty ? "None" : labels.joined(separator: " / ")
-    }
-
     private func cancelPeripheralConnectionLocked(_ peripheral: CBPeripheral) {
         cancelPendingBatteryReadWorkItemLocked()
         if peripheral.state == .connected {
@@ -923,9 +805,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             if let batteryChar = batteryLevelCharacteristic, batteryChar.isNotifying {
                 peripheral.setNotifyValue(false, for: batteryChar)
             }
-            for probeChar in subscribedProbeCharacteristics where probeChar.isNotifying {
-                peripheral.setNotifyValue(false, for: probeChar)
-            }
         }
         peripheral.delegate = nil
         if centralManager.state == .poweredOn || centralManager.state == .resetting {
@@ -936,8 +815,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             gearStateCharacteristic = nil
             buttonCharacteristic = nil
             batteryLevelCharacteristic = nil
-            shimanoCharacteristics.removeAll()
-            subscribedProbeCharacteristics.removeAll()
         }
         buttonParser.resetBaseline()
         gearDeduplicator.reset()
@@ -999,15 +876,12 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         cancelPendingBatteryReadWorkItemLocked()
         connectionMode = .none
         isTargetReconnectScanning = false
-        isRawTelemetryProbeEnabled = false
         hasConnectedOnceInCurrentSession = false
         consecutiveConnectFailureCount = 0
         activePeripheral = nil
         gearStateCharacteristic = nil
         buttonCharacteristic = nil
         batteryLevelCharacteristic = nil
-        shimanoCharacteristics.removeAll()
-        subscribedProbeCharacteristics.removeAll()
         buttonParser.resetBaseline()
         gearDeduplicator.reset()
         flushBatteryReadWaitersLocked(with: nil)
@@ -1028,7 +902,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
 
         cancelPendingReconnectWorkItemLocked()
         cancelPendingBatteryReadWorkItemLocked()
-        disableRawTelemetryProbeLocked()
         connectionMode = .none
         isTargetReconnectScanning = false
         hasConnectedOnceInCurrentSession = false
@@ -1046,8 +919,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         gearStateCharacteristic = nil
         buttonCharacteristic = nil
         batteryLevelCharacteristic = nil
-        shimanoCharacteristics.removeAll()
-        subscribedProbeCharacteristics.removeAll()
         latestBatteryLevel = nil
         batterySmoother.reset()
         buttonParser.resetBaseline()
@@ -1064,7 +935,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     private func performFullPhysicalDisconnectLocked() {
         cancelPendingReconnectWorkItemLocked()
         cancelPendingBatteryReadWorkItemLocked()
-        disableRawTelemetryProbeLocked()
         connectionMode = .none
         isTargetReconnectScanning = false
         isUserScanning = false
@@ -1083,8 +953,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         gearStateCharacteristic = nil
         buttonCharacteristic = nil
         batteryLevelCharacteristic = nil
-        shimanoCharacteristics.removeAll()
-        subscribedProbeCharacteristics.removeAll()
         latestBatteryLevel = nil
         batterySmoother.reset()
         buttonParser.resetBaseline()
@@ -1117,8 +985,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         batteryLevel: Int? = nil,
         gearState: Di2GearState? = nil,
         buttonEvents: [Di2ButtonEvent] = [],
-        rawFrames: [Di2RawFrame] = [],
-        discoveredCharacteristics: [Di2DiscoveredCharacteristic]? = nil,
         didReconnect: Bool = false
     ) {
         let sample = Di2TelemetrySample(
@@ -1127,8 +993,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             batteryLevel: batteryLevel,
             gearState: gearState,
             buttonEvents: buttonEvents,
-            rawFrames: rawFrames,
-            discoveredCharacteristics: discoveredCharacteristics,
             didReconnect: didReconnect
         )
         telemetryContinuation?.yield(sample)
@@ -1136,33 +1000,19 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
 
     private func ingestGearNotificationLocked(
         data: Data,
-        serviceUUID: String,
-        characteristicUUID: String,
         at now: Date
     ) {
         if connectionState != .connected {
             connectionState = .connected
         }
-        let changedGear = gearDeduplicator.ingest(data)
-        var rawFrames: [Di2RawFrame] = []
-        if isRawTelemetryProbeEnabled && !connectionMode.isRideSession {
-            rawFrames.append(
-                Di2RawFrame(
-                    serviceUUID: serviceUUID,
-                    characteristicUUID: characteristicUUID,
-                    hexString: ShimanoDi2HexFormatter.format(data),
-                    timestamp: now
-                )
-            )
+        guard let changedGear = gearDeduplicator.ingest(data) else {
+            return
         }
-        if changedGear != nil || !rawFrames.isEmpty {
-            emitTelemetryLocked(
-                timestamp: now,
-                connectionState: .connected,
-                gearState: changedGear,
-                rawFrames: rawFrames
-            )
-        }
+        emitTelemetryLocked(
+            timestamp: now,
+            connectionState: .connected,
+            gearState: changedGear
+        )
     }
 
     // MARK: - CBCentralManagerDelegate
@@ -1196,8 +1046,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             gearStateCharacteristic = nil
             buttonCharacteristic = nil
             batteryLevelCharacteristic = nil
-            shimanoCharacteristics.removeAll()
-            subscribedProbeCharacteristics.removeAll()
             buttonParser.resetBaseline()
             gearDeduplicator.reset()
             flushBatteryReadWaitersLocked(with: nil)
@@ -1234,8 +1082,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             gearStateCharacteristic = nil
             buttonCharacteristic = nil
             batteryLevelCharacteristic = nil
-            shimanoCharacteristics.removeAll()
-            subscribedProbeCharacteristics.removeAll()
             buttonParser.resetBaseline()
             gearDeduplicator.reset()
             flushBatteryReadWaitersLocked(with: nil)
@@ -1379,8 +1225,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         gearStateCharacteristic = nil
         buttonCharacteristic = nil
         batteryLevelCharacteristic = nil
-        shimanoCharacteristics.removeAll()
-        subscribedProbeCharacteristics.removeAll()
         buttonParser.resetBaseline()
         gearDeduplicator.reset()
         flushBatteryReadWaitersLocked(with: nil)
@@ -1427,8 +1271,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         }
         for service in prioritizedServices {
             if service.uuid == Self.shimanoServiceUUID {
-                let targetCBUUIDs = Di2BLEConnectionGuard
-                    .targetShimanoCharacteristicUUIDs(isRideSession: connectionMode.isRideSession)?
+                let targetCBUUIDs = Di2BLEConnectionGuard.targetShimanoCharacteristicUUIDs
                     .map { CBUUID(string: $0) }
                 peripheral.discoverCharacteristics(targetCBUUIDs, for: service)
             } else if service.uuid == Self.batteryServiceUUID {
@@ -1457,7 +1300,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         guard error == nil, let characteristics = service.characteristics else { return }
 
         if service.uuid == Self.shimanoServiceUUID {
-            shimanoCharacteristics = characteristics
             for characteristic in characteristics {
                 if characteristic.uuid == Self.buttonCharacteristicUUID {
                     buttonCharacteristic = characteristic
@@ -1471,14 +1313,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                     }
                 }
             }
-            if isRawTelemetryProbeEnabled && !connectionMode.isRideSession {
-                subscribeAndReadProbeCharacteristicsLocked(on: peripheral)
-            }
-            emitTelemetryLocked(
-                timestamp: Date(),
-                connectionState: connectionState,
-                discoveredCharacteristics: currentDiscoveredCharacteristicMetadataLocked()
-            )
         } else if service.uuid == Self.batteryServiceUUID {
             for characteristic in characteristics where characteristic.uuid == Self.batteryLevelCharacteristicUUID {
                 batteryLevelCharacteristic = characteristic
@@ -1511,32 +1345,15 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                 connectionState = .connected
             }
             let events = buttonParser.parse(data, at: now)
-            var rawFrames: [Di2RawFrame] = []
-            if isRawTelemetryProbeEnabled && !connectionMode.isRideSession {
-                rawFrames.append(
-                    Di2RawFrame(
-                        serviceUUID: characteristic.service?.uuid.uuidString ?? Self.shimanoServiceUUID.uuidString,
-                        characteristicUUID: characteristic.uuid.uuidString,
-                        hexString: ShimanoDi2HexFormatter.format(data),
-                        timestamp: now
-                    )
-                )
-            }
-            if !events.isEmpty || !rawFrames.isEmpty {
+            if !events.isEmpty {
                 emitTelemetryLocked(
                     timestamp: now,
                     connectionState: .connected,
-                    buttonEvents: events,
-                    rawFrames: rawFrames
+                    buttonEvents: events
                 )
             }
         } else if characteristic.uuid == Self.gearStateCharacteristicUUID {
-            ingestGearNotificationLocked(
-                data: data,
-                serviceUUID: characteristic.service?.uuid.uuidString ?? Self.shimanoServiceUUID.uuidString,
-                characteristicUUID: characteristic.uuid.uuidString,
-                at: now
-            )
+            ingestGearNotificationLocked(data: data, at: now)
         } else if characteristic.uuid == Self.batteryLevelCharacteristicUUID {
             guard let rawLevel = Di2DiscoveryFilter.parseBatteryLevel(data),
                   let smoothed = batterySmoother.ingest(rawLevel, at: now) else { return }
@@ -1550,18 +1367,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                     batteryLevel: smoothed.smoothedLevel
                 )
             }
-        } else if isRawTelemetryProbeEnabled && !connectionMode.isRideSession {
-            let frame = Di2RawFrame(
-                serviceUUID: characteristic.service?.uuid.uuidString ?? Self.shimanoServiceUUID.uuidString,
-                characteristicUUID: characteristic.uuid.uuidString,
-                hexString: ShimanoDi2HexFormatter.format(data),
-                timestamp: now
-            )
-            emitTelemetryLocked(
-                timestamp: now,
-                connectionState: connectionState,
-                rawFrames: [frame]
-            )
         }
     }
 }

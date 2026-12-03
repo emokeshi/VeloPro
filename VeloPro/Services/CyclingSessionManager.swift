@@ -1331,6 +1331,7 @@ final class CyclingSessionManager {
     }
 
     private func handleDi2ButtonEvent(_ event: Di2ButtonEvent) {
+        guard liveState.state.isActiveSession else { return }
         liveState.lastDi2ButtonEvent = event
         let action = currentSettings.di2ActionMap.action(
             for: event.channel,
@@ -1365,6 +1366,7 @@ final class CyclingSessionManager {
     }
 
     private func handleDi2BatteryUpdate(level: Int, updatedAt: Date) {
+        guard isDi2MonitoringActive, liveState.state.isActiveSession else { return }
         guard (0...100).contains(level) else { return }
         liveState.di2BatteryLevel = level
 
