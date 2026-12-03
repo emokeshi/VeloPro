@@ -8,8 +8,9 @@
 //  - 双层退后台防漏电：监听 UIApplication.didEnterBackgroundNotification，非 .rideSession 态退后台
 //    无条件停扫、取消全部延迟/重连任务、物理断开外设并清零 connectionMode；.rideSession 保持活跃保活
 //    与指数退避重连（1s -> 2s -> 5s），重连时自动重置 ShimanoDi2ButtonParser 基线；
-//  - 极致省电与实车探测分离：骑行态仅订阅 0x2AC2 按键与延迟 1.8s 避峰读取 0x2A19 电量；
-//    仅在设置页手动开启「报文采集」验证模式时，才额外订阅/只读 0x18EF 下其他特征并输出原始 Hex 报文。
+//  - 极致省电与实车探测分离：骑行态（.rideSession）严格只发现并订阅 0x2AC1 档位状态与 0x2AC2 按键
+//    （绝不订阅 0x2AC0/0x2AC3/0x2AC4），0x2A19 电量仅在建连 1.8s 后单次避峰读取（零定时轮询）；
+//    仅在设置页手动开启「报文采集」验证模式时，才额外发现并订阅/只读 0x18EF 下其他特征并输出原始 Hex 报文。
 //
 
 @preconcurrency import CoreBluetooth
@@ -133,6 +134,16 @@ nonisolated enum Di2BLEConnectionGuard: Sendable {
         guard failureCount > 0 else { return reconnectBackoffScheduleSeconds[0] }
         let index = min(failureCount - 1, reconnectBackoffScheduleSeconds.count - 1)
         return reconnectBackoffScheduleSeconds[index]
+    }
+
+    /// 骑行态严格限定只发现与订阅 `0x2AC1` 档位状态与 `0x2AC2` D-FLY 按键（绝不触碰 `0x2AC0`/`0x2AC3`/`0x2AC4`）；
+    /// 非骑行设置页验证态返回 `nil` 以支持按需展开「换挡报文采集」只读特征清单。
+    static func targetShimanoCharacteristicUUIDs(isRideSession: Bool) -> [String]? {
+        guard isRideSession else { return nil }
+        return [
+            ShimanoDi2UUIDs.gearStateCharacteristic,
+            ShimanoDi2UUIDs.dFlyButtonCharacteristic,
+        ]
     }
 
     static func actionForCentralState(
@@ -716,7 +727,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             if let batteryChar = batteryLevelCharacteristic {
                 scheduleDeferredBatteryReadLocked(for: existing, characteristic: batteryChar)
             } else {
-                existing.discoverServices(nil)
+                existing.discoverServices([Self.shimanoServiceUUID, Self.batteryServiceUUID])
             }
             return
         }
@@ -799,8 +810,8 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             didReconnect: isReconnect
         )
 
-        // 发现所有服务，在 didDiscoverServices 中优先处理 Shimano 0x18EF 与标准电池 0x180F
-        peripheral.discoverServices(nil)
+        // 仅发现 Shimano 0x18EF 与标准电池 0x180F，避免多余 GATT 服务发现报文
+        peripheral.discoverServices([Self.shimanoServiceUUID, Self.batteryServiceUUID])
     }
 
     private func beginCentralScanLocked(allowDuplicates: Bool) {
@@ -842,7 +853,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                 discoveredCharacteristics: currentDiscoveredCharacteristicMetadataLocked()
             )
         } else {
-            peripheral.discoverServices(nil)
+            peripheral.discoverServices([Self.shimanoServiceUUID, Self.batteryServiceUUID])
         }
     }
 
@@ -1416,7 +1427,10 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         }
         for service in prioritizedServices {
             if service.uuid == Self.shimanoServiceUUID {
-                peripheral.discoverCharacteristics(nil, for: service)
+                let targetCBUUIDs = Di2BLEConnectionGuard
+                    .targetShimanoCharacteristicUUIDs(isRideSession: connectionMode.isRideSession)?
+                    .map { CBUUID(string: $0) }
+                peripheral.discoverCharacteristics(targetCBUUIDs, for: service)
             } else if service.uuid == Self.batteryServiceUUID {
                 peripheral.discoverCharacteristics([Self.batteryLevelCharacteristicUUID], for: service)
             }

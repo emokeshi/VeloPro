@@ -1479,6 +1479,246 @@ body {
   touch-action: pan-y;
 }
 
+/* E-TUBE 风格档位与齿比卡片 */
+.gear-card {
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.gear-usage-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.gear-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px 0;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border-card);
+}
+
+.gear-summary-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 20px;
+}
+
+.gear-summary-cell:first-child {
+  padding-left: 0;
+}
+
+.gear-summary-cell:last-child {
+  padding-right: 0;
+}
+
+.gear-summary-cell + .gear-summary-cell {
+  border-left: 1px solid var(--border-card);
+}
+
+.gear-summary-val {
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  color: var(--text-primary);
+}
+
+.gear-summary-val.is-brand {
+  color: var(--brand);
+}
+
+.gear-summary-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.gear-detail-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 22px;
+}
+
+.gear-detail-accent {
+  width: 2.5px;
+  height: 15px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+  transition: background-color 0.14s ease;
+}
+
+.gear-detail-accent.is-active {
+  background: var(--brand);
+}
+
+.gear-detail-text {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.gear-detail-text.is-active {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.gear-groups-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.gear-group-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gear-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.gear-group-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.gear-group-pct {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.gear-bars-row {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.gear-bar-col {
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 4px 2px;
+  margin: 0;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  font-family: inherit;
+  transition: opacity 0.14s ease;
+}
+
+.gear-bar-col.is-dimmed {
+  opacity: 0.42;
+}
+
+.gear-bar-pct {
+  height: 16px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.gear-bar-col.is-most-used .gear-bar-pct,
+.gear-bar-col.is-selected .gear-bar-pct {
+  color: var(--brand);
+  font-weight: 700;
+}
+
+.gear-bar-track {
+  width: 100%;
+  max-width: 44px;
+  height: 114px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.gear-bar-fill {
+  width: 100%;
+  border-radius: 5px;
+  background: light-dark(rgba(36, 36, 40, 0.78), rgba(160, 160, 168, 0.78));
+  transition: background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.gear-bar-col.is-unused .gear-bar-fill {
+  border-radius: 2px;
+  background: var(--border-card);
+}
+
+.gear-bar-col.is-most-used .gear-bar-fill {
+  background: var(--brand);
+}
+
+.gear-bar-col.is-selected.has-usage:not(.is-most-used) .gear-bar-fill {
+  box-shadow: inset 0 0 0 1.5px var(--brand);
+}
+
+.gear-bar-teeth {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.gear-bar-col.has-usage .gear-bar-teeth {
+  color: var(--text-primary);
+}
+
+.gear-bar-col.is-most-used .gear-bar-teeth,
+.gear-bar-col.is-selected .gear-bar-teeth {
+  color: var(--brand);
+  font-weight: 700;
+}
+
+.gear-axis-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+@media (max-width: 720px) {
+  .gear-summary-strip {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+
+  .gear-summary-cell {
+    padding: 0;
+  }
+
+  .gear-summary-cell + .gear-summary-cell {
+    border-left: none;
+    border-top: 1px solid var(--border-card);
+    padding-top: 12px;
+  }
+
+  .gear-bars-row {
+    gap: 4px;
+  }
+
+  .gear-bar-teeth {
+    font-size: 10px;
+  }
+}
+
 /* AI 骑行分析纸面排版 */
 .ai-card {
   padding: 24px;

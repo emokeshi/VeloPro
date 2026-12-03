@@ -1788,6 +1788,7 @@ private struct RideDetailSheetContentView: View {
                     analysisService: analysisService,
                     postWorkoutRecovery: postWorkoutRecovery,
                     hasResolvedPostWorkoutRecovery: hasResolvedPostWorkoutRecovery,
+                    gearUsageSummary: gearUsageSummary,
                     onRefreshPostWorkoutRecovery: onRefreshPostWorkoutRecovery
                 )
             }

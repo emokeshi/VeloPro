@@ -580,6 +580,16 @@ struct RideScreenView: View {
                     pairedSensor: pairedCadenceSensor
                 )
             }
+
+            // 5. 电变状态（仅用户已绑定电变时展示，独立叶节点子视图收敛档位与电量观测，未绑定用户 0 干扰）
+            if let pairedDi2Device = settingsStore.settings.pairedDi2Device {
+                quickPanelSeparator
+                Di2QuickStatusRowView(
+                    liveState: liveState,
+                    pairedDevice: pairedDi2Device,
+                    drivetrainConfig: settingsStore.settings.di2DrivetrainConfig
+                )
+            }
         }
         .background(VeloPalette.quickPanelSurface)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -1001,6 +1011,130 @@ private struct CadenceQuickStatusRowView: View {
         }
         .padding(.horizontal, 16)
         .frame(height: 54)
+    }
+}
+
+/// 快捷面板电变状态文案格式化纯逻辑（便于单元测试验证已连接/待机/低电/档位组合展示）。
+nonisolated enum Di2QuickStatusFormatter: Sendable {
+    enum Tone: Equatable, Sendable {
+        case connected
+        case connecting
+        case warning
+        case lowBattery
+        case neutral
+    }
+
+    struct DisplayState: Equatable, Sendable {
+        let detailText: String
+        let tone: Tone
+    }
+
+    static func format(
+        connectionState: Di2ConnectionState,
+        currentGear: Di2GearState?,
+        drivetrainConfig: Di2DrivetrainConfig,
+        liveBatteryLevel: Int?,
+        cachedBatteryLevel: Int?
+    ) -> DisplayState {
+        let battery = liveBatteryLevel ?? cachedBatteryLevel
+        let batteryText = battery.map { "\($0)%" }
+        let isLowBattery = (battery ?? 100) <= 20
+
+        switch connectionState {
+        case .bluetoothUnavailable:
+            return DisplayState(detailText: "蓝牙不可用", tone: .warning)
+        case .connected:
+            var parts: [String] = ["已连接"]
+            if let currentGear {
+                if let resolved = drivetrainConfig.resolveGear(
+                    frontIndex: currentGear.frontGearIndex,
+                    rearIndex: currentGear.rearGearIndex
+                ) {
+                    parts.append(resolved.combinationText)
+                } else {
+                    parts.append("\(currentGear.rearGearIndex)档")
+                }
+            }
+            if let batteryText {
+                parts.append(batteryText)
+            }
+            return DisplayState(
+                detailText: parts.joined(separator: " · "),
+                tone: isLowBattery ? .lowBattery : .connected
+            )
+        case .connecting:
+            if let batteryText {
+                return DisplayState(detailText: "连接中 · \(batteryText)", tone: .connecting)
+            }
+            return DisplayState(detailText: "连接中", tone: .connecting)
+        case .scanning:
+            return DisplayState(detailText: "搜索中", tone: .connecting)
+        case .disconnected:
+            if let batteryText {
+                return DisplayState(
+                    detailText: "未连接 · \(batteryText)",
+                    tone: isLowBattery ? .lowBattery : .neutral
+                )
+            }
+            return DisplayState(detailText: "未连接", tone: .neutral)
+        }
+    }
+}
+
+/// 快捷面板电变状态行（独立叶节点子视图，收敛 Di2 档位与电量观测，绝不泄漏至顶层 `RideScreenView.body`）。
+private struct Di2QuickStatusRowView: View {
+    let liveState: LiveRideState
+    let pairedDevice: Di2DeviceBinding
+    let drivetrainConfig: Di2DrivetrainConfig
+
+    private var resolvedDisplay: (text: String, iconTint: Color, textTint: Color) {
+        let formatted = Di2QuickStatusFormatter.format(
+            connectionState: liveState.di2ConnectionState,
+            currentGear: liveState.currentDi2Gear,
+            drivetrainConfig: drivetrainConfig,
+            liveBatteryLevel: liveState.di2BatteryLevel,
+            cachedBatteryLevel: pairedDevice.lastBatteryLevel
+        )
+        switch formatted.tone {
+        case .connected:
+            return (formatted.detailText, VeloPalette.cyclingOrange, VeloPalette.statusGreen)
+        case .connecting:
+            return (formatted.detailText, VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
+        case .warning:
+            return (formatted.detailText, VeloPalette.statusAmber, VeloPalette.statusAmber)
+        case .lowBattery:
+            return (formatted.detailText, VeloPalette.destructiveRed, VeloPalette.destructiveRed)
+        case .neutral:
+            return (formatted.detailText, .secondary, .secondary)
+        }
+    }
+
+    var body: some View {
+        let status = resolvedDisplay
+
+        HStack(spacing: 12) {
+            Image(systemName: "gearshape.2")
+                .font(.system(size: 17, weight: .regular))
+                .foregroundStyle(status.iconTint)
+                .frame(width: 24)
+
+            Text("电变状态")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.primary)
+
+            Spacer(minLength: 8)
+
+            Text(status.text)
+                .font(.system(size: 14, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(status.textTint)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 54)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("电变状态，\(status.text)")
     }
 }
 

@@ -594,6 +594,10 @@ class TrackPointModel(BaseModel):
     grade: float = 0.0
     distanceFromStart: float = 0.0
     cadence: int | None = None
+    frontGearIndex: int | None = None
+    rearGearIndex: int | None = None
+    frontGearTeeth: int | None = None
+    rearGearTeeth: int | None = None
 
 
 def normalize_hr_zone_seconds(raw: Any) -> dict[str, float]:
@@ -806,6 +810,40 @@ def _sanitize_cadence_value(raw: Any, *, allow_zero: bool = True) -> int | None:
     return None
 
 
+def _sanitize_gear_int(raw: Any, *, lower: int, upper: int) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    val = int(round(num))
+    if lower <= val <= upper:
+        return val
+    return None
+
+
+def _sanitize_gear_fields(source: Any) -> dict[str, int | None]:
+    if isinstance(source, dict):
+        raw_front_idx = source.get("frontGearIndex")
+        raw_rear_idx = source.get("rearGearIndex")
+        raw_front_teeth = source.get("frontGearTeeth")
+        raw_rear_teeth = source.get("rearGearTeeth")
+    else:
+        raw_front_idx = getattr(source, "frontGearIndex", None)
+        raw_rear_idx = getattr(source, "rearGearIndex", None)
+        raw_front_teeth = getattr(source, "frontGearTeeth", None)
+        raw_rear_teeth = getattr(source, "rearGearTeeth", None)
+    return {
+        "frontGearIndex": _sanitize_gear_int(raw_front_idx, lower=1, upper=3),
+        "rearGearIndex": _sanitize_gear_int(raw_rear_idx, lower=1, upper=13),
+        "frontGearTeeth": _sanitize_gear_int(raw_front_teeth, lower=20, upper=70),
+        "rearGearTeeth": _sanitize_gear_int(raw_rear_teeth, lower=9, upper=60),
+    }
+
+
 def _summarize_cadence_from_points(
     points: list[dict[str, Any]],
     *,
@@ -938,6 +976,10 @@ def write_tracks_gzip_atomic(
         safe_cadence = _sanitize_cadence_value(pt.cadence, allow_zero=True)
         if safe_cadence is not None:
             item["cadence"] = safe_cadence
+        gear_fields = _sanitize_gear_fields(pt)
+        for gear_key, gear_val in gear_fields.items():
+            if gear_val is not None:
+                item[gear_key] = gear_val
         serialized_points.append(item)
 
     raw_bytes = json.dumps(serialized_points, separators=(",", ":")).encode("utf-8")
@@ -1517,6 +1559,11 @@ CYCLING_COACH_SYSTEM_PROMPT = """你是一位直率、犀利、有干货的实�
    - 若 `heart_rate.has_heart_rate` 为 false，绝不提心率、最大心率占比或有氧/无氧区间；
    - 若 `post_workout_recovery.has_recovery_data` 为 false，绝不提训练后心率回落；若为 true，必须在心肺相关洞察中结合 1 分钟回落值（`drop_1m_bpm`）、恢复状态（`recovery_status`）及起终点心率（`start_hr_bpm`、`end_hr_bpm`）客观评价恢复效率；
    - 若输入 JSON 包含 `cadence` 字段，**必须**在 `summary` 中自然带出均踏频节奏，**必须至少有一条 `insights` 深度解析真实踏频**（结合 `avg_cadence_rpm` 均踏频、`max_cadence_rpm` 峰值、可用的 `climb_avg_cadence_rpm` 爬坡踏频 vs `flat_avg_cadence_rpm` 平路踏频、`coasting_zero_cadence_pct` 滑行占比、`cadence_zones_pct` 齿比分布与护膝效率），且 `nextRideTarget` 给出带具体 RPM 数字的量化目标，`advice` 给出针对性齿比与护膝做法；若无 `cadence` 字段，绝不提具体踏频数值；
+   - 若输入 JSON 包含 `drivetrain` 字段（电变真实齿比与换挡统计，含 `drivetrain_label`、`total_shifts`、`most_used_gear`、`weighted_avg_ratio`、`top_gears`、`climb_avg_ratio`、`climb_most_used_gear`、`flat_avg_ratio`、`heavy_gear_low_cadence_pct`）：
+     - **必须**在 `summary` 中自然融入主力齿比（如 `52×17T`）或换挡节奏；
+     - **必须至少有一条 `insights`**（结合 `cadence` 踏频与坡度，或在无踏频时独立从 `齿比效率` / `换挡控制` 维度）**直接引用真实齿比（如 `52×17T`、`34T`）与换挡次数**，剖析平路/爬坡齿比落差与重齿比低踏频（参考 `heavy_gear_low_cadence_pct`）对发力效率和膝关节的真实影响；
+     - **必须**在 `nextRideTarget` 与 `advice` 中给出懂公路车、可直接照做的换挡时机与护膝建议（明确点出具体齿比或飞轮齿数，如“进坡前提前退到 27T 或 30T 轻齿比稳住 80 RPM 以上”）；
+   - 若无 `drivetrain` 字段，**严禁编造任何具体牙盘齿数、飞轮齿数、齿比组合或换挡次数**；
    - 若 `history_baseline.has_sufficient_baseline` 为 false，绝不编造近 30 天对比，第 3 条洞察改聚焦功率输出（`avg_power_w`、`np_w`、`power_to_weight_w_per_kg`、`mechanical_work_kj`）或爬坡/分段表现；
    - 充分利用 `km_highlights` 各分段速度、爬升与 `avg_hr_bpm`，以及 `half_splits` 的前后半程速度、心率、功率差与心率漂移数值做精准诊断。
 5. 建议与目标必须贴合真实强度：
@@ -1527,9 +1574,9 @@ CYCLING_COACH_SYSTEM_PROMPT = """你是一位直率、犀利、有干货的实�
    - `tag`：严格 **4 到 6 个连续汉字** 的简明定性标签（如：平路轻松巡航、有氧耐力骑行、稳态节奏拉练、高强爬坡拉练、轻松恢复骑），禁标点空格拼接。
    - `summary`：严格 **75 到 105 个汉字**，固定 **2 句**，直接给出本场定性与最核心的 1 到 2 个亮点或短板，严禁流水账，绝不与下方 `insights` 重复措辞。
    - `insights`：固定 **3 条** 结构化干货洞察对象，每条聚焦不同维度（建议覆盖：配速/踏频效率、心肺与恢复、近期趋势或功率输出），每条字段要求：
-     - `category`：2 到 5 字分类（如 `配速效率`、`踏频发力`、`心肺恢复`、`近期趋势`、`功率输出`）
+     - `category`：2 到 5 字分类（如 `配速效率`、`踏频发力`、`齿比效率`、`心肺恢复`、`近期趋势`、`功率输出`）
      - `headline`：6 到 14 字一眼看懂的犀利结论标题（如 `后半程提速且心率很稳`、`爬坡偏重齿比注意护膝`）
-     - `metric`：醒目核心数据锚点字符串，必须来自输入 JSON 且带清晰单位（如 `+0.8 km/h`、`86 RPM`、`-24 次/分`、`+18%`、`2.35 W/kg`、`142 次/分`）
+     - `metric`：醒目核心数据锚点字符串，必须来自输入 JSON 且带清晰单位（如 `+0.8 km/h`、`86 RPM`、`52×17T`、`-24 次/分`、`+18%`、`2.35 W/kg`、`142 次/分`）
      - `metricLabel`：2 到 6 字指标说明（如 `后半程变化`、`平均踏频`、`1分钟回落`、`较近30天`、`功重比`）
      - `detail`：42 到 70 字高密度干货解读，直指成因与骑行体感，零废话。
      - `tone`：仅限 `"orange" | "green" | "blue" | "red" | "neutral"`
@@ -1765,6 +1812,7 @@ def _sanitize_track_points(raw_points: list[dict[str, Any]]) -> list[dict[str, A
         safe_cadence = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
         if safe_cadence == 0:
             safe_power = 0.0
+        gear_fields = _sanitize_gear_fields(pt)
 
         cleaned.append(
             {
@@ -1779,6 +1827,10 @@ def _sanitize_track_points(raw_points: list[dict[str, Any]]) -> list[dict[str, A
                 "grade": safe_grade,
                 "distance": safe_dist,
                 "cadence": safe_cadence,
+                "frontGearIndex": gear_fields["frontGearIndex"],
+                "rearGearIndex": gear_fields["rearGearIndex"],
+                "frontGearTeeth": gear_fields["frontGearTeeth"],
+                "rearGearTeeth": gear_fields["rearGearTeeth"],
             }
         )
 
@@ -3090,6 +3142,492 @@ def _sanitize_post_workout_recovery(
     }
 
 
+SHIMANO_12S_CASSETTE_PRESETS: tuple[tuple[int, ...], ...] = (
+    (34, 30, 27, 24, 21, 19, 17, 15, 14, 13, 12, 11),  # 11-34T (default)
+    (30, 27, 24, 21, 19, 17, 16, 15, 14, 13, 12, 11),  # 11-30T
+    (36, 32, 28, 24, 21, 19, 17, 15, 14, 13, 12, 11),  # 11-36T
+)
+DEFAULT_1X_FRONT_TEETH = 52
+DEFAULT_2X_SMALL_TEETH = 36
+DEFAULT_2X_LARGE_TEETH = 52
+
+
+def _infer_cassette_preset(points: list[dict[str, Any]]) -> tuple[int, ...]:
+    default_preset = SHIMANO_12S_CASSETTE_PRESETS[0]
+    observed_pairs: list[tuple[int, int]] = []
+    for pt in points:
+        r_idx = pt.get("rearGearIndex")
+        r_teeth = pt.get("rearGearTeeth")
+        if isinstance(r_idx, int) and 1 <= r_idx <= 12 and isinstance(r_teeth, int) and r_teeth > 0:
+            observed_pairs.append((r_idx, r_teeth))
+    if not observed_pairs:
+        return default_preset
+    if all(default_preset[idx - 1] == teeth for idx, teeth in observed_pairs):
+        return default_preset
+    best_preset = max(
+        SHIMANO_12S_CASSETTE_PRESETS,
+        key=lambda preset: sum(1 for idx, teeth in observed_pairs if preset[idx - 1] == teeth),
+    )
+    return best_preset
+
+
+def _dominant_weighted_int(weighted_pairs: list[tuple[int, float]]) -> int | None:
+    if not weighted_pairs:
+        return None
+    totals: dict[int, float] = {}
+    for val, weight in weighted_pairs:
+        totals[val] = totals.get(val, 0.0) + weight
+    return max(totals.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+
+def _compute_drivetrain_usage(track_points: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """与 iOS RideGearAnalyticsProcessor 同口径的档位与齿比分析引擎（剔除静止点 + 单拍防抖换挡计数）。"""
+    if not track_points:
+        return None
+
+    # 规范化时间、速度、坡度、踏频与 4 个档位字段（同时兼容原始 JSON dict 与内部 sanitized dict）
+    normalized: list[dict[str, Any]] = []
+    for idx, pt in enumerate(track_points):
+        if not isinstance(pt, dict):
+            continue
+        ts = pt.get("ts") if isinstance(pt.get("ts"), datetime) else _parse_utc_datetime(pt.get("timestamp"))
+        if ts is None:
+            continue
+        spd = _safe_float(pt.get("speed"))
+        if spd is None:
+            continue
+        grade = _safe_float(pt.get("grade"))
+        gear = _sanitize_gear_fields(pt)
+        normalized.append(
+            {
+                "orig_idx": idx,
+                "ts": ts,
+                "speed": max(0.0, spd),
+                "grade": grade if grade is not None else 0.0,
+                "cadence": _sanitize_cadence_value(pt.get("cadence"), allow_zero=False),
+                **gear,
+            }
+        )
+
+    if not normalized:
+        return None
+
+    # 保持时间非递减有序
+    is_ordered = all(
+        normalized[i]["ts"] >= normalized[i - 1]["ts"]
+        for i in range(1, len(normalized))
+    )
+    ordered = normalized if is_ordered else sorted(normalized, key=lambda item: (item["ts"], item["orig_idx"]))
+    inferred_cassette = _infer_cassette_preset(ordered)
+
+    moving_samples: list[dict[str, Any]] = []
+    n_ordered = len(ordered)
+
+    for idx, pt in enumerate(ordered):
+        if pt["speed"] < OFFLINE_MOVING_SPEED_MPS:
+            continue
+
+        raw_rear_idx = pt["rearGearIndex"]
+        raw_rear_teeth = pt["rearGearTeeth"]
+        if raw_rear_idx is not None and 1 <= raw_rear_idx <= 13:
+            rear_idx = raw_rear_idx
+        elif raw_rear_teeth is not None and raw_rear_teeth in inferred_cassette:
+            rear_idx = inferred_cassette.index(raw_rear_teeth) + 1
+        else:
+            continue
+
+        if raw_rear_teeth is not None and raw_rear_teeth > 0:
+            rear_teeth = raw_rear_teeth
+        elif 1 <= rear_idx <= len(inferred_cassette):
+            rear_teeth = inferred_cassette[rear_idx - 1]
+        else:
+            continue
+
+        front_idx = pt["frontGearIndex"] if (pt["frontGearIndex"] is not None and 1 <= pt["frontGearIndex"] <= 3) else None
+        raw_front_teeth = pt["frontGearTeeth"]
+        if raw_front_teeth is not None and raw_front_teeth > 0:
+            front_teeth = raw_front_teeth
+        elif front_idx == 1:
+            front_teeth = DEFAULT_2X_SMALL_TEETH
+        else:
+            front_teeth = DEFAULT_1X_FRONT_TEETH
+
+        if front_teeth <= 0 or rear_teeth <= 0:
+            continue
+
+        # 与 iOS RideGearAnalyticsProcessor.resolvedPointDuration 完全对齐
+        dt = 1.0
+        if idx > 0:
+            prev_dt = (pt["ts"] - ordered[idx - 1]["ts"]).total_seconds()
+            if math.isfinite(prev_dt) and 0.0 < prev_dt <= OFFLINE_PAUSE_GAP_SECONDS:
+                dt = prev_dt
+            elif idx + 1 < n_ordered:
+                next_dt = (ordered[idx + 1]["ts"] - pt["ts"]).total_seconds()
+                if math.isfinite(next_dt) and 0.0 < next_dt <= OFFLINE_PAUSE_GAP_SECONDS:
+                    dt = min(next_dt, 1.0)
+        elif idx + 1 < n_ordered:
+            next_dt = (ordered[idx + 1]["ts"] - pt["ts"]).total_seconds()
+            if math.isfinite(next_dt) and 0.0 < next_dt <= OFFLINE_PAUSE_GAP_SECONDS:
+                dt = min(next_dt, 1.0)
+
+        if dt <= 0.0:
+            continue
+
+        moving_samples.append(
+            {
+                "ts": pt["ts"],
+                "dt": dt,
+                "front_idx": front_idx,
+                "rear_idx": rear_idx,
+                "front_teeth": front_teeth,
+                "rear_teeth": rear_teeth,
+                "ratio": float(front_teeth) / float(rear_teeth),
+                "speed": pt["speed"],
+                "grade": pt["grade"],
+                "cadence": pt["cadence"],
+            }
+        )
+
+    if not moving_samples:
+        return None
+
+    total_gear_moving_seconds = sum(s["dt"] for s in moving_samples)
+    if total_gear_moving_seconds <= 0.0:
+        return None
+
+    observed_front_indices = {s["front_idx"] for s in moving_samples if s["front_idx"] is not None}
+    observed_front_teeth = {s["front_teeth"] for s in moving_samples}
+    is_single_chainring = (len(observed_front_indices) == 0) and (len(observed_front_teeth) <= 1)
+
+    max_observed_rear_idx = max(s["rear_idx"] for s in moving_samples)
+    slot_count = max(len(inferred_cassette), min(13, max_observed_rear_idx))
+
+    slot_rear_teeth: dict[int, int] = {i + 1: teeth for i, teeth in enumerate(inferred_cassette)}
+    rear_teeth_votes: dict[int, list[tuple[int, float]]] = {}
+    for s in moving_samples:
+        rear_teeth_votes.setdefault(s["rear_idx"], []).append((s["rear_teeth"], s["dt"]))
+    for r_idx, votes in rear_teeth_votes.items():
+        dom = _dominant_weighted_int(votes)
+        if dom is not None:
+            slot_rear_teeth[r_idx] = dom
+
+    # 单拍异常跳回防抖换挡计数（与 iOS countDebouncedShifts 完全一致）
+    rear_seq = [s["rear_idx"] for s in moving_samples]
+    front_seq = [s["front_idx"] for s in moving_samples]
+    n_samples = len(moving_samples)
+    if n_samples >= 3:
+        for i in range(1, n_samples - 1):
+            left_gap = (moving_samples[i]["ts"] - moving_samples[i - 1]["ts"]).total_seconds()
+            right_gap = (moving_samples[i + 1]["ts"] - moving_samples[i]["ts"]).total_seconds()
+            if not (0.0 <= left_gap <= OFFLINE_PAUSE_GAP_SECONDS and 0.0 <= right_gap <= OFFLINE_PAUSE_GAP_SECONDS):
+                continue
+            if rear_seq[i - 1] == rear_seq[i + 1] and rear_seq[i] != rear_seq[i - 1]:
+                rear_seq[i] = rear_seq[i - 1]
+            if (
+                not is_single_chainring
+                and front_seq[i - 1] is not None
+                and front_seq[i + 1] is not None
+                and front_seq[i - 1] == front_seq[i + 1]
+                and front_seq[i] != front_seq[i - 1]
+            ):
+                front_seq[i] = front_seq[i - 1]
+
+    front_shifts = 0
+    rear_shifts = 0
+    for i in range(1, n_samples):
+        if rear_seq[i] != rear_seq[i - 1]:
+            rear_shifts += 1
+        if (
+            not is_single_chainring
+            and front_seq[i] is not None
+            and front_seq[i - 1] is not None
+            and front_seq[i] != front_seq[i - 1]
+        ):
+            front_shifts += 1
+    total_shifts = front_shifts + rear_shifts
+
+    def _build_cog_stats(
+        front_gear_index: int | None,
+        front_teeth_val: int,
+        acc_map: dict[int, dict[str, float]],
+    ) -> list[dict[str, Any]]:
+        cogs: list[dict[str, Any]] = []
+        for r_idx in range(1, slot_count + 1):
+            r_teeth = slot_rear_teeth.get(r_idx, max(11, 35 - r_idx * 2))
+            ratio = (float(front_teeth_val) / float(r_teeth)) if r_teeth > 0 else 0.0
+            acc = acc_map.get(r_idx)
+            dur = acc["dur"] if acc else 0.0
+            pct = (dur / total_gear_moving_seconds) * 100.0 if total_gear_moving_seconds > 0 else 0.0
+            avg_spd = round((acc["spd_sum"] / dur) * 3.6, 1) if (acc and dur > 0.0) else None
+            avg_cad = (
+                int(round(acc["cad_sum"] / acc["cad_dur"]))
+                if (acc and acc["cad_dur"] > 0.0)
+                else None
+            )
+            cogs.append(
+                {
+                    "id": f"{front_gear_index or 0}-{r_idx}",
+                    "frontGearIndex": front_gear_index,
+                    "rearGearIndex": r_idx,
+                    "frontTeeth": front_teeth_val,
+                    "rearTeeth": r_teeth,
+                    "label": f"{front_teeth_val}×{r_teeth}T",
+                    "ratio": round(ratio, 2),
+                    "rawRatio": ratio,
+                    "durationSeconds": round(dur, 1),
+                    "rawDurationSeconds": dur,
+                    "usagePct": round(pct, 1),
+                    "avgSpeedKmh": avg_spd,
+                    "avgCadenceRpm": avg_cad,
+                }
+            )
+        return cogs
+
+    def _accumulate(acc_map: dict[int, dict[str, float]], s: dict[str, Any]) -> None:
+        entry = acc_map.get(s["rear_idx"])
+        if entry is None:
+            entry = {"dur": 0.0, "spd_sum": 0.0, "cad_dur": 0.0, "cad_sum": 0.0}
+            acc_map[s["rear_idx"]] = entry
+        entry["dur"] += s["dt"]
+        entry["spd_sum"] += s["speed"] * s["dt"]
+        if s["cadence"] is not None:
+            entry["cad_dur"] += s["dt"]
+            entry["cad_sum"] += float(s["cadence"]) * s["dt"]
+
+    groups: list[dict[str, Any]] = []
+    if is_single_chainring:
+        dom_front = _dominant_weighted_int([(s["front_teeth"], s["dt"]) for s in moving_samples]) or DEFAULT_1X_FRONT_TEETH
+        acc_single: dict[int, dict[str, float]] = {}
+        for s in moving_samples:
+            _accumulate(acc_single, s)
+        front_teeth_summary = f"{dom_front}T"
+        groups.append(
+            {
+                "id": "single",
+                "frontGearIndex": None,
+                "frontTeeth": dom_front,
+                "title": front_teeth_summary,
+                "durationSeconds": round(total_gear_moving_seconds, 1),
+                "usagePct": 100.0,
+                "cogs": _build_cog_stats(None, dom_front, acc_single),
+            }
+        )
+    else:
+        small_votes = [(s["front_teeth"], s["dt"]) for s in moving_samples if s["front_idx"] == 1]
+        large_votes = [(s["front_teeth"], s["dt"]) for s in moving_samples if s["front_idx"] == 2]
+        raw_small = _dominant_weighted_int(small_votes)
+        raw_large = _dominant_weighted_int(large_votes)
+        if raw_small is None or raw_large is None:
+            distinct_sorted = sorted(observed_front_teeth)
+            if len(distinct_sorted) >= 2:
+                raw_small = raw_small or distinct_sorted[0]
+                raw_large = raw_large or distinct_sorted[-1]
+            else:
+                raw_small = raw_small or DEFAULT_2X_SMALL_TEETH
+                raw_large = raw_large or DEFAULT_2X_LARGE_TEETH
+        small_teeth = min(raw_small, raw_large)
+        large_teeth = max(raw_small, raw_large)
+
+        small_acc: dict[int, dict[str, float]] = {}
+        large_acc: dict[int, dict[str, float]] = {}
+        small_dur = 0.0
+        large_dur = 0.0
+        for s in moving_samples:
+            if s["front_idx"] is not None:
+                is_small = s["front_idx"] == 1
+            else:
+                is_small = abs(s["front_teeth"] - small_teeth) < abs(s["front_teeth"] - large_teeth)
+            if is_small:
+                _accumulate(small_acc, s)
+                small_dur += s["dt"]
+            else:
+                _accumulate(large_acc, s)
+                large_dur += s["dt"]
+
+        front_teeth_summary = f"{large_teeth}-{small_teeth}T"
+        groups.append(
+            {
+                "id": "front-2",
+                "frontGearIndex": 2,
+                "frontTeeth": large_teeth,
+                "title": f"大盘 {large_teeth}T",
+                "durationSeconds": round(large_dur, 1),
+                "usagePct": round((large_dur / total_gear_moving_seconds) * 100.0, 1),
+                "cogs": _build_cog_stats(2, large_teeth, large_acc),
+            }
+        )
+        groups.append(
+            {
+                "id": "front-1",
+                "frontGearIndex": 1,
+                "frontTeeth": small_teeth,
+                "title": f"小盘 {small_teeth}T",
+                "durationSeconds": round(small_dur, 1),
+                "usagePct": round((small_dur / total_gear_moving_seconds) * 100.0, 1),
+                "cogs": _build_cog_stats(1, small_teeth, small_acc),
+            }
+        )
+
+    all_cogs = [c for g in groups for c in g["cogs"]]
+    if not all_cogs:
+        return None
+
+    most_used_cog = max(all_cogs, key=lambda c: (c["rawDurationSeconds"], c["rearGearIndex"]))
+    weighted_ratio_num = sum(c["rawRatio"] * c["rawDurationSeconds"] for c in all_cogs)
+    weighted_avg_ratio = round(weighted_ratio_num / total_gear_moving_seconds, 2)
+
+    min_cog = slot_rear_teeth.get(slot_count, inferred_cassette[-1])
+    max_cog = slot_rear_teeth.get(1, inferred_cassette[0])
+    drivetrain_label = f"{front_teeth_summary} · {min_cog}-{max_cog}T"
+
+    used_cogs_sorted = sorted(
+        [c for c in all_cogs if c["rawDurationSeconds"] > 0.0],
+        key=lambda c: (-c["rawDurationSeconds"], -c["rearGearIndex"]),
+    )
+    top_gears = [
+        {
+            "label": c["label"],
+            "ratio": c["ratio"],
+            "usage_pct": c["usagePct"],
+            "duration_minutes": round(c["rawDurationSeconds"] / 60.0, 1),
+            "avg_speed_kmh": c["avgSpeedKmh"],
+            "avg_cadence_rpm": c["avgCadenceRpm"],
+        }
+        for c in used_cogs_sorted[:3]
+    ]
+
+    # 爬坡（grade >= 3%）vs 平路（-1.5% <= grade < 3%）平均齿比与爬坡主力档位
+    climb_samples = [s for s in moving_samples if s["grade"] >= 3.0]
+    climb_avg_ratio: float | None = None
+    climb_most_used_gear: dict[str, Any] | None = None
+    if len(climb_samples) >= 3:
+        climb_dur = sum(s["dt"] for s in climb_samples)
+        if climb_dur > 0.0:
+            climb_avg_ratio = round(sum(s["ratio"] * s["dt"] for s in climb_samples) / climb_dur, 2)
+            climb_gear_dur: dict[tuple[int, int], float] = {}
+            for s in climb_samples:
+                key = (s["front_teeth"], s["rear_teeth"])
+                climb_gear_dur[key] = climb_gear_dur.get(key, 0.0) + s["dt"]
+            (c_ft, c_rt), c_top_dur = max(climb_gear_dur.items(), key=lambda kv: (kv[1], kv[0][0] / kv[0][1]))
+            climb_most_used_gear = {
+                "label": f"{c_ft}×{c_rt}T",
+                "ratio": round(float(c_ft) / float(c_rt), 2),
+                "usage_pct": round((c_top_dur / climb_dur) * 100.0, 1),
+            }
+
+    flat_samples = [s for s in moving_samples if -1.5 <= s["grade"] < 3.0]
+    flat_avg_ratio: float | None = None
+    if len(flat_samples) >= 3:
+        flat_dur = sum(s["dt"] for s in flat_samples)
+        if flat_dur > 0.0:
+            flat_avg_ratio = round(sum(s["ratio"] * s["dt"] for s in flat_samples) / flat_dur, 2)
+
+    # 偏重齿比且低踏频（< 70 RPM）硬踩磨膝盖时间占比（仅当同时存在非零踏频数据时计算）
+    cadence_gear_samples = [s for s in moving_samples if s["cadence"] is not None]
+    heavy_gear_low_cadence_pct: float | None = None
+    if cadence_gear_samples:
+        cad_gear_total_dur = sum(s["dt"] for s in cadence_gear_samples)
+        if cad_gear_total_dur > 0.0:
+            heavy_low_dur = sum(
+                s["dt"]
+                for s in cadence_gear_samples
+                if int(s["cadence"]) < 70
+                and (s["ratio"] >= 2.8 or (s["grade"] >= 3.0 and s["ratio"] >= 2.1))
+            )
+            heavy_gear_low_cadence_pct = round((heavy_low_dur / cad_gear_total_dur) * 100.0, 1)
+
+    # 剥离内部临时原始字段，供管理后台直接序列化
+    clean_groups: list[dict[str, Any]] = []
+    for g in groups:
+        clean_cogs = [
+            {k: v for k, v in c.items() if k not in ("rawRatio", "rawDurationSeconds")}
+            for c in g["cogs"]
+        ]
+        clean_groups.append({**g, "cogs": clean_cogs})
+
+    most_used_clean = {
+        k: v for k, v in most_used_cog.items() if k not in ("rawRatio", "rawDurationSeconds")
+    }
+
+    return {
+        "is_single_chainring": is_single_chainring,
+        "drivetrain_label": drivetrain_label,
+        "total_shifts": total_shifts,
+        "front_shifts": front_shifts,
+        "rear_shifts": rear_shifts,
+        "total_gear_moving_seconds": round(total_gear_moving_seconds, 1),
+        "most_used_gear": {
+            "label": most_used_clean["label"],
+            "ratio": most_used_clean["ratio"],
+            "usage_pct": most_used_clean["usagePct"],
+        },
+        "most_used_cog_detail": most_used_clean,
+        "weighted_avg_ratio": weighted_avg_ratio,
+        "top_gears": top_gears,
+        "climb_avg_ratio": climb_avg_ratio,
+        "climb_most_used_gear": climb_most_used_gear,
+        "flat_avg_ratio": flat_avg_ratio,
+        "heavy_gear_low_cadence_pct": heavy_gear_low_cadence_pct,
+        "groups": clean_groups,
+    }
+
+
+def _build_llm_drivetrain_payload(drivetrain: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(drivetrain, dict):
+        return None
+    payload: dict[str, Any] = {
+        "is_single_chainring": bool(drivetrain["is_single_chainring"]),
+        "drivetrain_label": drivetrain["drivetrain_label"],
+        "total_shifts": int(drivetrain["total_shifts"]),
+        "front_shifts": int(drivetrain["front_shifts"]),
+        "rear_shifts": int(drivetrain["rear_shifts"]),
+        "most_used_gear": drivetrain["most_used_gear"],
+        "weighted_avg_ratio": drivetrain["weighted_avg_ratio"],
+        "top_gears": drivetrain["top_gears"],
+        "climb_avg_ratio": drivetrain.get("climb_avg_ratio"),
+        "climb_most_used_gear": drivetrain.get("climb_most_used_gear"),
+        "flat_avg_ratio": drivetrain.get("flat_avg_ratio"),
+    }
+    if drivetrain.get("heavy_gear_low_cadence_pct") is not None:
+        payload["heavy_gear_low_cadence_pct"] = drivetrain["heavy_gear_low_cadence_pct"]
+    return payload
+
+
+def _build_admin_gear_usage(track_points: list[dict[str, Any]]) -> dict[str, Any] | None:
+    drivetrain = _compute_drivetrain_usage(track_points)
+    if drivetrain is None:
+        return None
+    return {
+        "isSingleChainring": bool(drivetrain["is_single_chainring"]),
+        "drivetrainLabel": drivetrain["drivetrain_label"],
+        "totalShifts": int(drivetrain["total_shifts"]),
+        "frontShifts": int(drivetrain["front_shifts"]),
+        "rearShifts": int(drivetrain["rear_shifts"]),
+        "totalGearMovingSeconds": float(drivetrain["total_gear_moving_seconds"]),
+        "weightedAverageRatio": float(drivetrain["weighted_avg_ratio"]),
+        "mostUsedGear": drivetrain["most_used_cog_detail"],
+        "groups": drivetrain["groups"],
+    }
+
+
+def _drivetrain_fingerprint_token(drivetrain: dict[str, Any] | None) -> str | None:
+    if not isinstance(drivetrain, dict):
+        return None
+    detail = drivetrain.get("most_used_cog_detail")
+    if not isinstance(detail, dict):
+        return None
+    front_teeth = detail.get("frontTeeth")
+    rear_teeth = detail.get("rearTeeth")
+    total_shifts = drivetrain.get("total_shifts")
+    if not isinstance(front_teeth, int) or front_teeth <= 0:
+        return None
+    if not isinstance(rear_teeth, int) or rear_teeth <= 0:
+        return None
+    if not isinstance(total_shifts, int) or total_shifts < 0:
+        return None
+    return f"s{total_shifts}-g{front_teeth}x{rear_teeth}"
+
+
 def compute_ride_analysis_features(
     conn: sqlite3.Connection,
     ride_row: sqlite3.Row,
@@ -3510,6 +4048,11 @@ def compute_ride_analysis_features(
     if cadence_payload is not None:
         llm_features["cadence"] = cadence_payload
 
+    drivetrain_usage = _compute_drivetrain_usage(sanitized_points)
+    llm_drivetrain = _build_llm_drivetrain_payload(drivetrain_usage)
+    if llm_drivetrain is not None:
+        llm_features["drivetrain"] = llm_drivetrain
+
     return llm_features, visual_payload, tag_tone
 
 
@@ -3738,13 +4281,17 @@ def _parse_cached_v2_report_json(raw_json: str) -> dict[str, Any]:
 
 
 def _build_rule_based_ride_analysis(llm_features: dict[str, Any]) -> dict[str, Any]:
-    """离线/规则兜底骑行分析生成器（严格遵循 Schema v4、零 Emoji、零鸡汤，含结构化洞察、目标与踏频深度点评）。"""
+    """离线/规则兜底骑行分析生成器（严格遵循 Schema v4、零 Emoji、零鸡汤，含结构化洞察、目标、踏频与电变齿比深度点评）。"""
     ride = llm_features.get("ride") or {}
     hr = llm_features.get("heart_rate") or {}
     cadence = llm_features.get("cadence")
+    drivetrain = llm_features.get("drivetrain")
     recovery = llm_features.get("post_workout_recovery") or {}
     baseline = llm_features.get("history_baseline") or {}
     half_splits = llm_features.get("half_splits") or {}
+
+    has_cadence = isinstance(cadence, dict) and bool(cadence.get("has_cadence"))
+    has_drivetrain = isinstance(drivetrain, dict) and isinstance(drivetrain.get("most_used_gear"), dict)
 
     dist_km = float(ride.get("distance_km") or 0.0)
     avg_speed = float(ride.get("avg_moving_speed_kmh") or ride.get("avg_speed_kmh") or 0.0)
@@ -3764,7 +4311,27 @@ def _build_rule_based_ride_analysis(llm_features: dict[str, Any]) -> dict[str, A
 
     # 2 句精炼总评（75~105 字）
     sent_1 = f"本场完成 {dist_km:.1f} 公里、均速 {avg_speed:.1f} km/h、爬升 {elev_gain:.0f} 米，整体属于{load_level}负荷。"
-    if isinstance(cadence, dict) and cadence.get("has_cadence") and cadence.get("avg_cadence_rpm") is not None:
+    if has_drivetrain and has_cadence and cadence.get("avg_cadence_rpm") is not None:
+        most_gear = drivetrain["most_used_gear"]
+        gear_label = str(most_gear.get("label") or "")
+        gear_pct = float(most_gear.get("usage_pct") or 0.0)
+        total_shifts = int(drivetrain.get("total_shifts") or 0)
+        avg_cad = int(cadence["avg_cadence_rpm"])
+        sent_2 = (
+            f"全程主力齿比落在 {gear_label}（占 {gear_pct:.0f}%）、换挡 {total_shifts} 次，"
+            f"配合 {avg_cad} RPM 均踏频，齿比衔接与发力节奏有明确打磨空间。"
+        )
+    elif has_drivetrain:
+        most_gear = drivetrain["most_used_gear"]
+        gear_label = str(most_gear.get("label") or "")
+        gear_pct = float(most_gear.get("usage_pct") or 0.0)
+        total_shifts = int(drivetrain.get("total_shifts") or 0)
+        avg_ratio = float(drivetrain.get("weighted_avg_ratio") or 0.0)
+        sent_2 = (
+            f"全程换挡 {total_shifts} 次、平均齿比 {avg_ratio:.2f}，"
+            f"主力档位集中在 {gear_label}（占 {gear_pct:.0f}%），齿比选择整体贴合路况。"
+        )
+    elif has_cadence and cadence.get("avg_cadence_rpm") is not None:
         avg_cad = int(cadence["avg_cadence_rpm"])
         coast_pct = cadence.get("coasting_zero_cadence_pct")
         if coast_pct is not None:
@@ -3779,8 +4346,69 @@ def _build_rule_based_ride_analysis(llm_features: dict[str, Any]) -> dict[str, A
 
     insights: list[dict[str, Any]] = []
 
-    # Insight 1: 踏频发力（有踏频）或 配速效率（无踏频）
-    if isinstance(cadence, dict) and cadence.get("has_cadence"):
+    # Insight 1: 齿比与踏频（有电变/踏频）或 配速效率（无电变无踏频）
+    if has_drivetrain and has_cadence:
+        avg_cad = cadence.get("avg_cadence_rpm")
+        climb_cad = cadence.get("climb_avg_cadence_rpm")
+        most_gear = drivetrain["most_used_gear"]
+        gear_label = str(most_gear.get("label") or "")
+        gear_pct = float(most_gear.get("usage_pct") or 0.0)
+        total_shifts = int(drivetrain.get("total_shifts") or 0)
+        heavy_low_pct = drivetrain.get("heavy_gear_low_cadence_pct")
+        climb_gear = drivetrain.get("climb_most_used_gear")
+        climb_ratio = drivetrain.get("climb_avg_ratio")
+        flat_ratio = drivetrain.get("flat_avg_ratio")
+
+        is_heavy_grinding = (
+            (heavy_low_pct is not None and float(heavy_low_pct) >= 20.0)
+            or (climb_cad is not None and climb_cad < 70)
+            or (avg_cad is not None and avg_cad < 70)
+        )
+        ins1_headline = "重齿比低踏频偏多需早退档护膝" if is_heavy_grinding else "齿比衔接顺畅踏频效率稳健"
+        ins1_tone = "orange" if is_heavy_grinding else "green"
+        detail_parts = [f"主力档位 {gear_label} 占 {gear_pct:.0f}%，全程换挡 {total_shifts} 次"]
+        if avg_cad is not None:
+            detail_parts.append(f"均踏频 {avg_cad} RPM")
+        if heavy_low_pct is not None and float(heavy_low_pct) >= 15.0:
+            detail_parts.append(f"偏重齿比且低于 70 RPM 硬踩占比达 {float(heavy_low_pct):.1f}%，膝关节剪切力偏大")
+        elif isinstance(climb_gear, dict) and climb_ratio is not None and flat_ratio is not None:
+            detail_parts.append(f"爬坡主力 {climb_gear['label']}（均齿比 {float(climb_ratio):.2f}），平路均齿比 {float(flat_ratio):.2f}")
+        insights.append(
+            {
+                "category": "齿比效率",
+                "headline": ins1_headline,
+                "metric": gear_label,
+                "metricLabel": "主力齿比",
+                "detail": "，".join(detail_parts) + "。",
+                "tone": ins1_tone,
+            }
+        )
+    elif has_drivetrain:
+        most_gear = drivetrain["most_used_gear"]
+        gear_label = str(most_gear.get("label") or "")
+        gear_pct = float(most_gear.get("usage_pct") or 0.0)
+        total_shifts = int(drivetrain.get("total_shifts") or 0)
+        avg_ratio = float(drivetrain.get("weighted_avg_ratio") or 0.0)
+        climb_gear = drivetrain.get("climb_most_used_gear")
+        climb_ratio = drivetrain.get("climb_avg_ratio")
+        flat_ratio = drivetrain.get("flat_avg_ratio")
+
+        detail_parts = [f"全程换挡 {total_shifts} 次，平均齿比 {avg_ratio:.2f}，主力齿比 {gear_label} 占 {gear_pct:.0f}%"]
+        if isinstance(climb_gear, dict) and climb_ratio is not None and flat_ratio is not None:
+            detail_parts.append(f"爬坡段主力 {climb_gear['label']}（均齿比 {float(climb_ratio):.2f}），平路均齿比 {float(flat_ratio):.2f}")
+        else:
+            detail_parts.append(f"移动均速 {avg_speed:.1f} km/h，停顿占 {pause_pct:.1f}%，档位分配相对集中")
+        insights.append(
+            {
+                "category": "齿比效率",
+                "headline": "主力齿比集中换挡节奏清晰" if total_shifts >= 10 else "档位变化较少巡航齿比固定",
+                "metric": gear_label,
+                "metricLabel": "主力齿比",
+                "detail": "，".join(detail_parts) + "。",
+                "tone": "blue" if total_shifts >= 10 else "orange",
+            }
+        )
+    elif has_cadence:
         avg_cad = cadence.get("avg_cadence_rpm")
         max_cad = cadence.get("max_cadence_rpm")
         climb_cad = cadence.get("climb_avg_cadence_rpm")
@@ -3961,8 +4589,24 @@ def _build_rule_based_ride_analysis(llm_features: dict[str, Any]) -> dict[str, A
                 }
             )
 
-    # Next Ride Target & Advice（紧贴踏频与强度，带具体数字）
-    if isinstance(cadence, dict) and cadence.get("has_cadence"):
+    # Next Ride Target & Advice（紧贴齿比、踏频与强度，带具体数字）
+    if has_drivetrain:
+        most_gear = drivetrain["most_used_gear"]
+        gear_label = str(most_gear.get("label") or "")
+        heavy_low_pct = drivetrain.get("heavy_gear_low_cadence_pct")
+        if has_cadence:
+            avg_cad = cadence.get("avg_cadence_rpm")
+            climb_cad = cadence.get("climb_avg_cadence_rpm")
+            if (heavy_low_pct is not None and float(heavy_low_pct) >= 20.0) or (climb_cad is not None and climb_cad < 70) or (avg_cad is not None and avg_cad < 72):
+                next_target = {"title": "下次骑行目标", "target": "早退1到2档稳住 80–86 RPM", "tone": "orange"}
+                advice = f"本场主力齿比 {gear_label} 且低踏频硬踩偏多，下次遇坡或逆风提前向大飞轮退 1 到 2 档，把转速稳在 80 到 86 RPM 保护膝盖。"
+            else:
+                next_target = {"title": "下次骑行目标", "target": f"以 {gear_label} 稳住 82–90 RPM", "tone": "green"}
+                advice = f"主力齿比 {gear_label} 与当前转速衔接顺畅，下次巡航继续保持 82 到 90 RPM 连续踩踏，进坡前提前退档减少掉速。"
+        else:
+            next_target = {"title": "下次骑行目标", "target": f"平路稳用 {gear_label} 连续巡航", "tone": "orange"}
+            advice = f"本场主力齿比集中在 {gear_label}，下次遇坡度变化提前 2 秒预判退档，避免掉速后再硬踩重齿比拖垮节奏。"
+    elif has_cadence:
         avg_cad = cadence.get("avg_cadence_rpm")
         climb_cad = cadence.get("climb_avg_cadence_rpm")
         zones = cadence.get("cadence_zones_pct") or {}
@@ -4327,8 +4971,9 @@ def _build_analysis_context_fingerprint(
     post_workout_recovery: dict[str, Any] | None = None,
     average_cadence: int | None = None,
     max_cadence: int | None = None,
+    gear_token: str | None = None,
 ) -> str:
-    """构建与 iOS `RideAnalysisContextFingerprint` 完全对齐的生理与踏频上下文指纹。"""
+    """构建与 iOS `RideAnalysisContextFingerprint` 完全对齐的生理、踏频与电变档位上下文指纹。"""
     raw_max_hr = (profile or {}).get("max_hr")
     raw_rest_hr = (profile or {}).get("rest_hr")
     clean_max, clean_rest, _ = _sanitize_profile_inputs(
@@ -4361,6 +5006,8 @@ def _build_analysis_context_fingerprint(
     else:
         rec_token = "none"
 
+    parts = [f"mhr={max_hr}", f"rhr={rest_hr}", f"rec={rec_token}"]
+
     clean_avg_cad = _sanitize_cadence_value(average_cadence, allow_zero=False)
     clean_max_cad = _sanitize_cadence_value(max_cadence, allow_zero=False)
     if clean_avg_cad is not None and clean_max_cad is not None:
@@ -4368,11 +5015,16 @@ def _build_analysis_context_fingerprint(
     if clean_avg_cad is not None or clean_max_cad is not None:
         avg_part = str(clean_avg_cad) if clean_avg_cad is not None else "na"
         max_part = str(clean_max_cad) if clean_max_cad is not None else "na"
-        return f"mhr={max_hr}|rhr={rest_hr}|rec={rec_token}|cad=a{avg_part}-m{max_part}"
-    return f"mhr={max_hr}|rhr={rest_hr}|rec={rec_token}"
+        parts.append(f"cad=a{avg_part}-m{max_part}")
+
+    clean_gear = (gear_token or "").strip()
+    if clean_gear and clean_gear != "none":
+        parts.append(f"gear={clean_gear}")
+
+    return "|".join(parts)
 
 
-def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str, str] | None:
+def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str, str, str] | None:
     if not raw:
         return None
     trimmed = raw.strip()
@@ -4391,7 +5043,8 @@ def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str,
         if not rec:
             return None
         cad = parsed.get("cad") or "none"
-        return mhr, rhr, rec, cad
+        gear = parsed.get("gear") or "none"
+        return mhr, rhr, rec, cad, gear
     except (KeyError, ValueError):
         return None
 
@@ -4405,26 +5058,29 @@ def _analysis_context_fingerprint_matches(
     expected_parsed = _parse_analysis_context_fingerprint(expected_fingerprint)
     if expected_parsed is None:
         return True
-    exp_mhr, exp_rhr, exp_rec, exp_cad = expected_parsed
+    exp_mhr, exp_rhr, exp_rec, exp_cad, exp_gear = expected_parsed
     exp_has_recovery = exp_rec != "none"
     exp_has_cadence = exp_cad != "none"
+    exp_has_gear = exp_gear != "none"
 
     cached_trimmed = (cached_fingerprint or "").strip()
     if not cached_trimmed:
-        # 向下兼容未记录指纹的旧 v3 缓存：无恢复心率且无踏频请求允许命中；恢复心率或踏频就绪时自动刷新
-        return (not exp_has_recovery) and (not exp_has_cadence)
+        # 向下兼容未记录指纹的旧缓存：无恢复心率、无踏频且无档位请求允许命中；任一上下文就绪时自动刷新
+        return (not exp_has_recovery) and (not exp_has_cadence) and (not exp_has_gear)
 
     cached_parsed = _parse_analysis_context_fingerprint(cached_trimmed)
     if cached_parsed is None:
         return False
-    c_mhr, c_rhr, c_rec, c_cad = cached_parsed
+    c_mhr, c_rhr, c_rec, c_cad, c_gear = cached_parsed
     if c_mhr != exp_mhr or c_rhr != exp_rhr:
         return False
     if exp_cad != c_cad:
         return False
-    if exp_has_recovery:
-        return c_rec == exp_rec
-    # 请求未携带恢复心率（如管理后台查看或后台预热）时，不降级已含恢复心率的完整报告
+    if exp_has_recovery and c_rec != exp_rec:
+        return False
+    if exp_has_gear and c_gear != exp_gear:
+        return False
+    # 请求未携带恢复心率或档位时，不降级已含更完整上下文的报告
     return True
 
 
@@ -4794,11 +5450,14 @@ class RideAnalysisScheduler:
             # 每次请求顺带把该用户的最新心率/车型写入各自独立的 user_profile 表
             profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
             row_keys = ride_row.keys()
+            raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
+            gear_token = _drivetrain_fingerprint_token(_compute_drivetrain_usage(raw_track_points))
             expected_fingerprint = _build_analysis_context_fingerprint(
                 profile,
                 post_workout_recovery,
                 average_cadence=ride_row["average_cadence"] if "average_cadence" in row_keys else None,
                 max_cadence=ride_row["max_cadence"] if "max_cadence" in row_keys else None,
+                gear_token=gear_token,
             )
 
             cached: RideAnalysisReportResponse | None = None
@@ -4850,11 +5509,14 @@ class RideAnalysisScheduler:
             ride_updated_at = str(ride_row["updated_at"])
             profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
             row_keys = ride_row.keys()
+            raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
+            gear_token = _drivetrain_fingerprint_token(_compute_drivetrain_usage(raw_track_points))
             expected_fingerprint = _build_analysis_context_fingerprint(
                 profile,
                 post_workout_recovery,
                 average_cadence=ride_row["average_cadence"] if "average_cadence" in row_keys else None,
                 max_cadence=ride_row["max_cadence"] if "max_cadence" in row_keys else None,
+                gear_token=gear_token,
             )
 
             if not force:
@@ -4868,7 +5530,6 @@ class RideAnalysisScheduler:
                 if cached is not None:
                     return paths, ride_updated_at, expected_fingerprint, cached, None, None, None
 
-            raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
             llm_features, visual_payload, tag_tone = compute_ride_analysis_features(
                 conn=conn,
                 ride_row=ride_row,
@@ -6016,6 +6677,7 @@ def _dict_points_to_track_models(points: list[dict[str, Any]]) -> list[TrackPoin
         ts = pt["ts"] if isinstance(pt.get("ts"), datetime) else _parse_utc_datetime(pt.get("timestamp"))
         if ts is None:
             continue
+        gear_fields = _sanitize_gear_fields(pt)
         models.append(
             TrackPointModel(
                 timestamp=ts,
@@ -6029,6 +6691,10 @@ def _dict_points_to_track_models(points: list[dict[str, Any]]) -> list[TrackPoin
                 grade=float(pt.get("grade", 0.0)),
                 distanceFromStart=float(pt.get("distance", pt.get("distanceFromStart", 0.0))),
                 cadence=_sanitize_cadence_value(pt.get("cadence"), allow_zero=True),
+                frontGearIndex=gear_fields["frontGearIndex"],
+                rearGearIndex=gear_fields["rearGearIndex"],
+                frontGearTeeth=gear_fields["frontGearTeeth"],
+                rearGearTeeth=gear_fields["rearGearTeeth"],
             )
         )
     return models
@@ -6064,6 +6730,7 @@ def _normalize_raw_track_for_recompute(raw_points: list[dict[str, Any]]) -> list
         safe_grade = max(-30.0, min(30.0, grade)) if grade is not None else 0.0
         dist = _safe_float(pt.get("distanceFromStart"))
         safe_dist = max(0.0, dist) if dist is not None else 0.0
+        gear_fields = _sanitize_gear_fields(pt)
         normalized.append(
             {
                 "orig_idx": idx,
@@ -6078,6 +6745,10 @@ def _normalize_raw_track_for_recompute(raw_points: list[dict[str, Any]]) -> list
                 "grade": safe_grade,
                 "distance": safe_dist,
                 "cadence": safe_cadence,
+                "frontGearIndex": gear_fields["frontGearIndex"],
+                "rearGearIndex": gear_fields["rearGearIndex"],
+                "frontGearTeeth": gear_fields["frontGearTeeth"],
+                "rearGearTeeth": gear_fields["rearGearTeeth"],
             }
         )
     return normalized
@@ -6411,21 +7082,24 @@ def _downsample_normalized_track_points_for_preview(
         ts_str = format_iso8601_utc_millis(ts) if isinstance(ts, datetime) else pt.get("timestamp")
         cad_val = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
         pwr_val = 0.0 if cad_val == 0 else float(pt.get("power", pt.get("estimatedPower", 0.0)) or 0.0)
-        preview.append(
-            {
-                "index": idx,
-                "timestamp": ts_str,
-                "latitude": pt.get("lat", pt.get("latitude")),
-                "longitude": pt.get("lon", pt.get("longitude")),
-                "altitude": pt.get("altitude", 0.0),
-                "speed": pt.get("speed", 0.0),
-                "heartRate": pt.get("heartRate"),
-                "cadence": cad_val,
-                "estimatedPower": pwr_val,
-                "grade": pt.get("grade", 0.0),
-                "distanceFromStart": pt.get("distance", pt.get("distanceFromStart", 0.0)),
-            }
-        )
+        preview_item: dict[str, Any] = {
+            "index": idx,
+            "timestamp": ts_str,
+            "latitude": pt.get("lat", pt.get("latitude")),
+            "longitude": pt.get("lon", pt.get("longitude")),
+            "altitude": pt.get("altitude", 0.0),
+            "speed": pt.get("speed", 0.0),
+            "heartRate": pt.get("heartRate"),
+            "cadence": cad_val,
+            "estimatedPower": pwr_val,
+            "grade": pt.get("grade", 0.0),
+            "distanceFromStart": pt.get("distance", pt.get("distanceFromStart", 0.0)),
+        }
+        gear_fields = _sanitize_gear_fields(pt)
+        for gear_key, gear_val in gear_fields.items():
+            if gear_val is not None:
+                preview_item[gear_key] = gear_val
+        preview.append(preview_item)
     return preview
 
 
@@ -6837,6 +7511,7 @@ class AdminRideDetailResponse(BaseModel):
     totalTrackPointCount: int
     previewTrackPoints: list[dict[str, Any]]
     aiReport: RideAnalysisReportResponse | None = None
+    gearUsage: dict[str, Any] | None = None
 
 
 class AdminRidePatchRequest(BaseModel):
@@ -7478,12 +8153,14 @@ def admin_get_ride_detail(
     raw_points = _load_ride_track_points_for_analysis(paths, normalized_id)
     norm_points = _normalize_raw_track_for_recompute(raw_points)
     preview = _downsample_normalized_track_points_for_preview(norm_points, max_points=max_points)
+    gear_usage = _build_admin_gear_usage(norm_points)
 
     return AdminRideDetailResponse(
         ride=summary,
         totalTrackPointCount=len(norm_points),
         previewTrackPoints=preview,
         aiReport=ai_report,
+        gearUsage=gear_usage,
     )
 
 

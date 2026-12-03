@@ -2845,4 +2845,151 @@ struct RideSyncServiceTests {
 
         MockHTTPStubStore.shared.clear()
     }
+
+    @Test("Di2 档位轨迹上传与拉取双向无损往返，旧轨迹缺省 4 个档位字段时解码为 nil")
+    @MainActor
+    func uploadAndFetchTracksRoundTripDi2GearTelemetryAndLegacyNilCompatibility() async throws {
+        let trackStore = InMemorySyncTrackStore()
+        let identity = StubUserIdentityStore(userID: "u_di2gear001")
+        let service = makeMockedService(trackStore: trackStore, identityStore: identity)
+
+        let rideID = UUID()
+        let start = Date(timeIntervalSince1970: 1_765_000_000)
+        let end = start.addingTimeInterval(600)
+        let gearPoints = [
+            TrackPoint(
+                timestamp: start,
+                latitude: 31.2304,
+                longitude: 121.4737,
+                altitude: 12.0,
+                horizontalAccuracy: 4.0,
+                speed: 8.4,
+                heartRate: 146,
+                estimatedPower: 195,
+                grade: 0.4,
+                distanceFromStart: 0,
+                cadence: 86,
+                frontGearIndex: nil,
+                rearGearIndex: 7,
+                frontGearTeeth: 52,
+                rearGearTeeth: 17
+            ),
+            TrackPoint(
+                timestamp: start.addingTimeInterval(300),
+                latitude: 31.2404,
+                longitude: 121.4837,
+                altitude: 15.0,
+                horizontalAccuracy: 4.0,
+                speed: 7.2,
+                heartRate: 154,
+                estimatedPower: 220,
+                grade: 3.5,
+                distanceFromStart: 2_500,
+                cadence: 78,
+                frontGearIndex: 2,
+                rearGearIndex: 4,
+                frontGearTeeth: 52,
+                rearGearTeeth: 24
+            ),
+        ]
+        let trackPath = try await trackStore.saveTrackPoints(gearPoints, for: rideID)
+        let localRide = RideRecord(
+            id: rideID,
+            title: "Di2 档位云同步测试",
+            startDate: start,
+            endDate: end,
+            totalDistance: 2_500,
+            movingTime: 580,
+            elapsedTime: 600,
+            totalElevationGain: 20,
+            totalElevationLoss: 5,
+            averageMovingSpeed: 7.8,
+            maxSpeed: 10.5,
+            averageHeartRate: 150,
+            maxHeartRate: 162,
+            averagePower: 208,
+            maxPower: 260,
+            activeCalories: 180,
+            trackFileRelativePath: trackPath,
+            trackPointCount: gearPoints.count,
+            syncStatus: .pendingUpload,
+            updatedAt: end
+        )
+
+        let capturedTrackData = Mutex<Data?>(nil)
+        MockHTTPStubStore.shared.reset { request, body in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "POST", path == "/api/rides" {
+                if let body,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let trackPoints = json["trackPoints"],
+                   let trackData = try? JSONSerialization.data(withJSONObject: trackPoints) {
+                    capturedTrackData.withLock { $0 = trackData }
+                }
+                let receipt = #"{"serverId":"\#(rideID.uuidString)","syncedAt":"2026-12-01T08:10:00Z"}"#
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(receipt.utf8))
+            }
+            if request.httpMethod == "GET", path == "/api/rides/\(rideID.uuidString)/tracks" {
+                let stored = capturedTrackData.withLock { $0 } ?? Data("[]".utf8)
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), stored)
+            }
+            if request.httpMethod == "GET", path.hasSuffix("/tracks") {
+                // 模拟服务端旧轨迹 JSON：完全不含 4 个档位键
+                let legacyJSON = """
+                [{"timestamp":"2025-12-06T00:00:00Z","latitude":31.23,"longitude":121.47,"altitude":10,"horizontalAccuracy":5,"speed":7.5,"estimatedPower":160,"grade":0.0,"distanceFromStart":0}]
+                """
+                return (Self.makeHTTPResponse(url: request.url!, statusCode: 200), Data(legacyJSON.utf8))
+            }
+            return (Self.makeHTTPResponse(url: request.url!, statusCode: 404), Data())
+        }
+
+        // 1. 上传并校验请求体完整携带 4 个可选档位字段
+        let payload = localRide.makeUploadPayload(trackPoints: gearPoints)
+        _ = try await service.uploadRide(payload, settings: baseSettings)
+        let uploadedTrackData = try #require(capturedTrackData.withLock { $0 })
+        let uploadedPoints = try TrackDateCoding.makeDecoder().decode([TrackPoint].self, from: uploadedTrackData)
+        #expect(uploadedPoints.count == 2)
+        #expect(uploadedPoints[0].frontGearIndex == nil)
+        #expect(uploadedPoints[0].rearGearIndex == 7)
+        #expect(uploadedPoints[0].frontGearTeeth == 52)
+        #expect(uploadedPoints[0].rearGearTeeth == 17)
+        #expect(uploadedPoints[1].frontGearIndex == 2)
+        #expect(uploadedPoints[1].rearGearIndex == 4)
+        #expect(uploadedPoints[1].frontGearTeeth == 52)
+        #expect(uploadedPoints[1].rearGearTeeth == 24)
+
+        // 2. 删除本地冷轨迹后通过 fetchTracksIfNeeded 拉回，确认 4 个字段完整往返
+        try await trackStore.deleteTrackFile(relativePath: trackPath)
+        let downloaded = try await service.fetchTracksIfNeeded(
+            rideID: rideID,
+            trackRelativePath: trackPath,
+            expectedPointCount: gearPoints.count,
+            settings: baseSettings
+        )
+        #expect(downloaded.count == 2)
+        #expect(downloaded[0].frontGearIndex == nil)
+        #expect(downloaded[0].rearGearIndex == 7)
+        #expect(downloaded[0].frontGearTeeth == 52)
+        #expect(downloaded[0].rearGearTeeth == 17)
+        #expect(downloaded[1].frontGearIndex == 2)
+        #expect(downloaded[1].rearGearIndex == 4)
+        #expect(downloaded[1].frontGearTeeth == 52)
+        #expect(downloaded[1].rearGearTeeth == 24)
+
+        // 3. 旧轨迹缺省 4 个档位字段时解码为 nil
+        let legacyRideID = UUID()
+        let legacyDownloaded = try await service.fetchTracksIfNeeded(
+            rideID: legacyRideID,
+            trackRelativePath: "Tracks/\(legacyRideID.uuidString).json",
+            expectedPointCount: 1,
+            settings: baseSettings
+        )
+        #expect(legacyDownloaded.count == 1)
+        #expect(legacyDownloaded[0].frontGearIndex == nil)
+        #expect(legacyDownloaded[0].rearGearIndex == nil)
+        #expect(legacyDownloaded[0].frontGearTeeth == nil)
+        #expect(legacyDownloaded[0].rearGearTeeth == nil)
+
+        MockHTTPStubStore.shared.clear()
+    }
 }

@@ -20,6 +20,7 @@ struct RideAIReportSectionView: View {
     let analysisService: any RideAnalysisServiceProtocol
     let postWorkoutRecovery: PostWorkoutHeartRateRecovery?
     let hasResolvedPostWorkoutRecovery: Bool
+    let gearUsageSummary: RideGearUsageSummary?
     let onRefreshPostWorkoutRecovery: (@MainActor () async -> PostWorkoutHeartRateRecovery?)?
 
     @State private var report: RideAnalysisReport?
@@ -38,12 +39,14 @@ struct RideAIReportSectionView: View {
         analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared,
         postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil,
         hasResolvedPostWorkoutRecovery: Bool = true,
+        gearUsageSummary: RideGearUsageSummary? = nil,
         onRefreshPostWorkoutRecovery: (@MainActor () async -> PostWorkoutHeartRateRecovery?)? = nil
     ) {
         self.ride = ride
         self.analysisService = analysisService
         self.postWorkoutRecovery = postWorkoutRecovery
         self.hasResolvedPostWorkoutRecovery = hasResolvedPostWorkoutRecovery
+        self.gearUsageSummary = gearUsageSummary
         self.onRefreshPostWorkoutRecovery = onRefreshPostWorkoutRecovery
         let initialCached = analysisService.memoryCachedReportIfAvailable(for: ride)
         _report = State(initialValue: initialCached)
@@ -54,7 +57,8 @@ struct RideAIReportSectionView: View {
             settings: settingsStore.settings,
             postWorkoutRecovery: postWorkoutRecovery,
             averageCadence: ride.averageCadence,
-            maxCadence: ride.maxCadence
+            maxCadence: ride.maxCadence,
+            gearSummary: gearUsageSummary
         )
     }
 
@@ -1037,9 +1041,10 @@ struct RideAIReportSectionView: View {
                     settings: settings,
                     postWorkoutRecovery: postWorkoutRecovery,
                     averageCadence: ride.averageCadence,
-                    maxCadence: ride.maxCadence
+                    maxCadence: ride.maxCadence,
+                    gearSummary: gearUsageSummary
                 )
-                // 若当前已有匹配用户、v4 版本、更新时间与生理/踏频上下文指纹的报告在内存中，直接保留避免闪烁
+                // 若当前已有匹配用户、v4 版本、更新时间与生理/踏频/档位上下文指纹的报告在内存中，直接保留避免闪烁
                 if let current = report,
                    current.isValidCache(
                        forUserID: activeUserID,
@@ -1052,7 +1057,8 @@ struct RideAIReportSectionView: View {
                 if let cached = await analysisService.loadCachedReport(
                     for: ride,
                     settings: settings,
-                    postWorkoutRecovery: postWorkoutRecovery
+                    postWorkoutRecovery: postWorkoutRecovery,
+                    gearUsageSummary: gearUsageSummary
                 ) {
                     guard !Task.isCancelled else { return }
                     report = cached
@@ -1110,7 +1116,8 @@ struct RideAIReportSectionView: View {
                 for: ride,
                 settings: settings,
                 forceRefresh: forceRefresh,
-                postWorkoutRecovery: effectiveRecovery
+                postWorkoutRecovery: effectiveRecovery,
+                gearUsageSummary: gearUsageSummary
             )
             guard !Task.isCancelled else { return }
             if reduceMotion {

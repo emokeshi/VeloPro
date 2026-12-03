@@ -306,14 +306,16 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
     func loadCachedReport(
         for ride: RideRecord,
         settings: RideSettings,
-        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil,
+        gearUsageSummary: RideGearUsageSummary? = nil
     ) async -> RideAnalysisReport? {
         let activeUserID = identityStore.currentUserID()
         let expectedFingerprint = RideAnalysisContextFingerprint(
             settings: settings,
             postWorkoutRecovery: postWorkoutRecovery,
             averageCadence: ride.averageCadence,
-            maxCadence: ride.maxCadence
+            maxCadence: ride.maxCadence,
+            gearSummary: gearUsageSummary
         )
         if let inMemory = memoryCachedReport(for: ride.id, userID: activeUserID),
            inMemory.isValidCache(
@@ -399,14 +401,16 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         for ride: RideRecord,
         settings: RideSettings,
         forceRefresh: Bool = false,
-        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil,
+        gearUsageSummary: RideGearUsageSummary? = nil
     ) async throws -> RideAnalysisReport {
         let requestUserID = identityStore.currentUserID()
         let expectedFingerprint = RideAnalysisContextFingerprint(
             settings: settings,
             postWorkoutRecovery: postWorkoutRecovery,
             averageCadence: ride.averageCadence,
-            maxCadence: ride.maxCadence
+            maxCadence: ride.maxCadence,
+            gearSummary: gearUsageSummary
         )
 
         // 1. 优先命中当前用户本地 v3 缓存（严格校验 userID 归属、rideUpdatedAt 新鲜度与生理上下文指纹；离线秒开）

@@ -1214,8 +1214,248 @@ function renderRideDetail(detail) {
   mapCanvas.setTrackPoints(previewTrackPoints);
   chartsPanel.setTrackPoints(previewTrackPoints);
 
+  // E-TUBE 风格档位与齿比使用率
+  renderGearUsageCard(detail.gearUsage || null);
+
   // AI 报告
   renderAiReport(aiReport);
+}
+
+function formatGearDuration(seconds) {
+  const clamped = Math.max(0, Math.round(Number(seconds) || 0));
+  const hours = Math.floor(clamped / 3600);
+  const mins = Math.floor((clamped % 3600) / 60);
+  const secs = clamped % 60;
+  if (hours > 0) {
+    return mins > 0 ? `${hours}小时${String(mins).padStart(2, "0")}分` : `${hours}小时`;
+  }
+  if (mins > 0) {
+    return `${mins}分${String(secs).padStart(2, "0")}秒`;
+  }
+  return `${secs}秒`;
+}
+
+function formatGearPct(pct) {
+  const val = Number(pct);
+  if (!Number.isFinite(val) || val <= 0) return "0%";
+  if (val < 0.5) return "<1%";
+  return `${Math.round(val)}%`;
+}
+
+function formatGearCogDetailLine(cog) {
+  const parts = [`${cog.label} (${cog.rearGearIndex}档)`];
+  if (Number(cog.durationSeconds) > 0) {
+    parts.push(`${formatGearDuration(cog.durationSeconds)} (${formatGearPct(cog.usagePct)})`);
+  } else {
+    parts.push("未使用");
+  }
+  if (cog.avgSpeedKmh !== null && cog.avgSpeedKmh !== undefined && Number(cog.avgSpeedKmh) > 0) {
+    parts.push(`均速 ${Number(cog.avgSpeedKmh).toFixed(1)} km/h`);
+  }
+  if (cog.avgCadenceRpm !== null && cog.avgCadenceRpm !== undefined && Number(cog.avgCadenceRpm) > 0) {
+    parts.push(`踏频 ${Math.round(Number(cog.avgCadenceRpm))} RPM`);
+  }
+  return parts.join(" · ");
+}
+
+function renderGearUsageCard(gearUsage) {
+  const cardEl = document.getElementById("gear-usage-card");
+  const specEl = document.getElementById("gear-spec-caption");
+  const bodyEl = document.getElementById("gear-usage-body");
+  if (!cardEl || !bodyEl) return;
+
+  clear(bodyEl);
+  const groups = Array.isArray(gearUsage?.groups) ? gearUsage.groups : [];
+  if (!gearUsage || groups.length === 0) {
+    cardEl.hidden = true;
+    if (specEl) specEl.textContent = "";
+    return;
+  }
+
+  cardEl.hidden = false;
+  if (specEl) {
+    specEl.textContent = gearUsage.drivetrainLabel || "";
+  }
+
+  const mostUsed = gearUsage.mostUsedGear || null;
+  const totalShifts = Number(gearUsage.totalShifts) || 0;
+  const frontShifts = Number(gearUsage.frontShifts) || 0;
+  const rearShifts = Number(gearUsage.rearShifts) || 0;
+  const avgRatio = Number(gearUsage.weightedAverageRatio) || 0;
+  const movingSec = Number(gearUsage.totalGearMovingSeconds) || 0;
+
+  // 1. 3 列无框核心速览（总换挡 ｜ 主力齿比 ｜ 平均齿比）
+  const shiftSub = !gearUsage.isSingleChainring && frontShifts > 0
+    ? `前拨 ${frontShifts} · 后拨 ${rearShifts}`
+    : "防抖有效换挡";
+  const summaryStrip = el(
+    "div",
+    { className: "gear-summary-strip tabular" },
+    el(
+      "div",
+      { className: "gear-summary-cell" },
+      el("span", { className: "metric-label", text: "总换挡" }),
+      el(
+        "div",
+        { className: "gear-summary-val" },
+        String(totalShifts),
+        el("span", { className: "metric-unit", text: "次" })
+      ),
+      el("span", { className: "gear-summary-sub", text: shiftSub })
+    ),
+    el(
+      "div",
+      { className: "gear-summary-cell" },
+      el("span", { className: "metric-label", text: "主力齿比" }),
+      el("div", {
+        className: "gear-summary-val is-brand",
+        text: mostUsed?.label || "--",
+      }),
+      el("span", {
+        className: "gear-summary-sub",
+        text: mostUsed ? `齿比 ${Number(mostUsed.ratio).toFixed(2)} · 占 ${formatGearPct(mostUsed.usagePct)}` : "--",
+      })
+    ),
+    el(
+      "div",
+      { className: "gear-summary-cell" },
+      el("span", { className: "metric-label", text: "平均齿比" }),
+      el("div", {
+        className: "gear-summary-val",
+        text: avgRatio > 0 ? avgRatio.toFixed(2) : "--",
+      }),
+      el("span", {
+        className: "gear-summary-sub",
+        text: movingSec > 0 ? `有效移动 ${formatGearDuration(movingSec)}` : "--",
+      })
+    )
+  );
+  bodyEl.appendChild(summaryStrip);
+
+  // 2. 选中/悬停飞轮单行联动明细条
+  const defaultHint = "点击或悬停任意飞轮柱，查看该档时长、均速与踏频明细";
+  const detailBarAccent = el("span", { className: "gear-detail-accent" });
+  const detailBarText = el("span", { className: "gear-detail-text", text: defaultHint });
+  const detailStrip = el("div", { className: "gear-detail-strip tabular" }, detailBarAccent, detailBarText);
+  bodyEl.appendChild(detailStrip);
+
+  const allCogs = groups.flatMap((g) => (Array.isArray(g.cogs) ? g.cogs : []));
+  const maxPct = allCogs.reduce((acc, c) => Math.max(acc, Number(c.usagePct) || 0), 0);
+
+  let selectedCogId = null;
+  const colNodesById = new Map();
+  const cogById = new Map();
+
+  function refreshSelection(activeCogId) {
+    const activeCog = activeCogId ? cogById.get(activeCogId) || null : null;
+    if (activeCog) {
+      detailBarAccent.classList.add("is-active");
+      detailBarText.classList.add("is-active");
+      detailBarText.textContent = formatGearCogDetailLine(activeCog);
+    } else {
+      detailBarAccent.classList.remove("is-active");
+      detailBarText.classList.remove("is-active");
+      detailBarText.textContent = defaultHint;
+    }
+    for (const [cid, node] of colNodesById.entries()) {
+      node.classList.toggle("is-selected", cid === activeCogId);
+      node.classList.toggle("is-dimmed", Boolean(activeCogId) && cid !== activeCogId);
+      node.setAttribute("aria-pressed", cid === selectedCogId ? "true" : "false");
+    }
+  }
+
+  // 3. 12 速飞轮使用率柱状图（轻/大飞轮 34T -> 重/小飞轮 11T）
+  const groupsHost = el("div", { className: "gear-groups-stack" });
+  for (const group of groups) {
+    const cogs = Array.isArray(group.cogs) ? group.cogs : [];
+    const groupBlock = el("div", { className: "gear-group-block" });
+
+    if (!gearUsage.isSingleChainring) {
+      groupBlock.appendChild(
+        el(
+          "div",
+          { className: "gear-group-head tabular" },
+          el("span", { className: "gear-group-title", text: group.title || "" }),
+          el("span", { className: "gear-group-pct", text: formatGearPct(group.usagePct) })
+        )
+      );
+    }
+
+    const barsRow = el("div", {
+      className: "gear-bars-row tabular",
+      style: { gridTemplateColumns: `repeat(${Math.max(1, cogs.length)}, minmax(0, 1fr))` },
+    });
+    for (const cog of cogs) {
+      const cid = String(cog.id ?? `${cog.frontGearIndex ?? 0}-${cog.rearGearIndex}`);
+      cogById.set(cid, cog);
+
+      const hasUsage = Number(cog.durationSeconds) > 0;
+      const isMostUsed = Boolean(mostUsed && cid === String(mostUsed.id) && hasUsage);
+      const normRatio = hasUsage && maxPct > 0
+        ? Math.min(1, Math.max(0, (Number(cog.usagePct) || 0) / maxPct))
+        : 0;
+      const heightPx = hasUsage ? Math.max(6, Math.round(normRatio * 112)) : 3;
+
+      const colClass = [
+        "gear-bar-col",
+        hasUsage ? "has-usage" : "is-unused",
+        isMostUsed ? "is-most-used" : "",
+      ].filter(Boolean).join(" ");
+
+      const colBtn = el(
+        "button",
+        {
+          type: "button",
+          className: colClass,
+          "aria-label": formatGearCogDetailLine(cog),
+          "aria-pressed": "false",
+          onClick: () => {
+            selectedCogId = selectedCogId === cid ? null : cid;
+            refreshSelection(selectedCogId);
+          },
+          onMouseenter: () => {
+            refreshSelection(cid);
+          },
+          onMouseleave: () => {
+            refreshSelection(selectedCogId);
+          },
+        },
+        el("span", {
+          className: "gear-bar-pct",
+          text: hasUsage ? formatGearPct(cog.usagePct) : "",
+        }),
+        el(
+          "div",
+          { className: "gear-bar-track" },
+          el("span", {
+            className: "gear-bar-fill",
+            style: { height: `${heightPx}px` },
+          })
+        ),
+        el("span", {
+          className: "gear-bar-teeth",
+          text: `${cog.rearTeeth}T`,
+        })
+      );
+
+      colNodesById.set(cid, colBtn);
+      barsRow.appendChild(colBtn);
+    }
+
+    groupBlock.appendChild(barsRow);
+    groupsHost.appendChild(groupBlock);
+  }
+  bodyEl.appendChild(groupsHost);
+
+  // 4. 轻重方向底标
+  bodyEl.appendChild(
+    el(
+      "div",
+      { className: "gear-axis-footer" },
+      el("span", { text: "轻 · 大飞轮" }),
+      el("span", { text: "重 · 小飞轮" })
+    )
+  );
 }
 
 function handleChartHover(idx) {
@@ -1242,6 +1482,9 @@ function handleChartHover(idx) {
   }
   if (pt.cadence !== null && pt.cadence !== undefined && Number.isFinite(Number(pt.cadence))) {
     parts.push(`踏频 ${Math.round(Number(pt.cadence))} RPM`);
+  }
+  if (pt.frontGearTeeth && pt.rearGearTeeth) {
+    parts.push(`档位 ${pt.frontGearTeeth}×${pt.rearGearTeeth}T`);
   }
   readoutEl.textContent = parts.join(" · ");
   readoutEl.hidden = false;

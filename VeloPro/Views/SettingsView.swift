@@ -484,21 +484,31 @@ struct SettingsView: View {
 
                 if let paired {
                     if let batteryLevel {
-                        VeloMetricValueText(
-                            value: "\(batteryLevel)",
-                            unit: "%",
-                            valueFontSize: 18,
-                            valueWeight: .bold,
-                            unitFontSize: 11,
-                            unitWeight: .medium,
-                            valueColor: batteryLevel <= 20
-                                ? VeloPalette.destructiveRed
-                                : VeloPalette.cyclingOrange,
-                            unitColor: batteryLevel <= 20
-                                ? VeloPalette.destructiveRed.opacity(0.8)
-                                : VeloPalette.cyclingOrange.opacity(0.85),
-                            unitSpacing: 1
-                        )
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("电变电量")
+                                .font(.system(size: 11, weight: .medium))
+                                .tracking(0.4)
+                                .foregroundStyle(VeloPalette.secondaryText)
+                                .lineLimit(1)
+
+                            VeloMetricValueText(
+                                value: "\(batteryLevel)",
+                                unit: "%",
+                                valueFontSize: 18,
+                                valueWeight: .bold,
+                                unitFontSize: 11,
+                                unitWeight: .medium,
+                                valueColor: batteryLevel <= 20
+                                    ? VeloPalette.destructiveRed
+                                    : VeloPalette.cyclingOrange,
+                                unitColor: batteryLevel <= 20
+                                    ? VeloPalette.destructiveRed.opacity(0.8)
+                                    : VeloPalette.cyclingOrange.opacity(0.85),
+                                unitSpacing: 1
+                            )
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("电变电量 \(batteryLevel)%")
                     } else if sessionManager.liveState.state.isActiveSession {
                         Text(sessionManager.liveState.di2ConnectionState.displayName)
                             .font(.system(size: 13, weight: .medium))

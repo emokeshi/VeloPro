@@ -3678,6 +3678,327 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         finally:
             server_main.generate_ride_analysis_with_llm = original_llm_fn
 
+    def test_44_di2_gear_gzip_roundtrip_and_legacy_zero_bloat(self) -> None:
+        start_dt = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
+        gear_pts = _make_track_points(start_dt=start_dt, count=12, step_seconds=5, speed_mps=8.2)
+        for idx, pt in enumerate(gear_pts):
+            pt["cadence"] = 86 if idx % 2 == 0 else 82
+            pt["frontGearIndex"] = None
+            pt["rearGearIndex"] = 7 if idx < 6 else 8
+            pt["frontGearTeeth"] = 52
+            pt["rearGearTeeth"] = 17 if idx < 6 else 15
+
+        gear_payload = _make_ride_payload(title="Di2 档位同步测试", start_dt=start_dt, track_points=gear_pts)
+        res = self.client.post("/api/rides", headers=self._sync_headers(self.USER_A), json=gear_payload)
+        self.assertEqual(res.status_code, 200, res.text)
+        gear_ride_id = gear_payload["id"]
+
+        # Verify raw .json.gz preserves non-None gear fields and omits None frontGearIndex
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        gz_path = paths.tracks_dir / f"{gear_ride_id}.json.gz"
+        raw_pts = json.loads(gzip.decompress(gz_path.read_bytes()).decode("utf-8"))
+        self.assertEqual(len(raw_pts), 12)
+        self.assertNotIn("frontGearIndex", raw_pts[0])
+        self.assertEqual(raw_pts[0]["rearGearIndex"], 7)
+        self.assertEqual(raw_pts[0]["frontGearTeeth"], 52)
+        self.assertEqual(raw_pts[0]["rearGearTeeth"], 17)
+        self.assertEqual(raw_pts[8]["rearGearIndex"], 8)
+        self.assertEqual(raw_pts[8]["rearGearTeeth"], 15)
+
+        # Verify GET /api/rides/{id}/tracks round-trips gear fields
+        tracks_res = self.client.get(
+            f"/api/rides/{gear_ride_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(tracks_res.status_code, 200, tracks_res.text)
+        fetched = tracks_res.json()
+        self.assertEqual(fetched[0]["rearGearIndex"], 7)
+        self.assertEqual(fetched[0]["frontGearTeeth"], 52)
+        self.assertEqual(fetched[0]["rearGearTeeth"], 17)
+        self.assertNotIn("frontGearIndex", fetched[0])
+
+        # Verify legacy no-gear ride writes zero gear keys to .json.gz
+        legacy_payload = _make_ride_payload(
+            title="无档位历史骑行",
+            start_dt=start_dt + timedelta(hours=2),
+            track_points=_make_track_points(start_dt=start_dt + timedelta(hours=2), count=10, step_seconds=5),
+        )
+        res_legacy = self.client.post("/api/rides", headers=self._sync_headers(self.USER_A), json=legacy_payload)
+        self.assertEqual(res_legacy.status_code, 200, res_legacy.text)
+        legacy_gz = paths.tracks_dir / f"{legacy_payload['id']}.json.gz"
+        legacy_raw = json.loads(gzip.decompress(legacy_gz.read_bytes()).decode("utf-8"))
+        for key in ("frontGearIndex", "rearGearIndex", "frontGearTeeth", "rearGearTeeth"):
+            self.assertNotIn(key, legacy_raw[0])
+
+    def test_45_di2_gear_preserved_across_crop_and_copy(self) -> None:
+        start_dt = datetime(2026, 12, 1, 9, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=start_dt, count=30, step_seconds=5, speed_mps=8.0)
+        for idx, pt in enumerate(pts):
+            pt["cadence"] = 84
+            pt["frontGearIndex"] = 2 if idx >= 10 else 1
+            pt["rearGearIndex"] = 5 if idx < 15 else 7
+            pt["frontGearTeeth"] = 52 if idx >= 10 else 36
+            pt["rearGearTeeth"] = 21 if idx < 15 else 17
+
+        payload = _make_ride_payload(title="裁剪保留档位", start_dt=start_dt, track_points=pts)
+        res = self.client.post("/api/rides", headers=self._sync_headers(self.USER_A), json=payload)
+        self.assertEqual(res.status_code, 200, res.text)
+        ride_id = payload["id"]
+
+        self._login_admin()
+
+        # Copy to USER_B and verify gear fields survive copy
+        copy_res = self.client.post(
+            "/api/admin/rides/copy",
+            json={
+                "sourceUserId": self.USER_A,
+                "sourceRideId": ride_id,
+                "targetUserId": self.USER_B,
+                "customTitle": "复制档位骑行",
+            },
+        )
+        self.assertEqual(copy_res.status_code, 200, copy_res.text)
+        copied_id = copy_res.json()["ride"]["id"]
+        copied_tracks = self.client.get(
+            f"/api/rides/{copied_id}/tracks",
+            headers=self._sync_headers(self.USER_B),
+        ).json()
+        self.assertEqual(copied_tracks[0]["frontGearIndex"], 1)
+        self.assertEqual(copied_tracks[0]["frontGearTeeth"], 36)
+        self.assertEqual(copied_tracks[20]["rearGearIndex"], 7)
+        self.assertEqual(copied_tracks[20]["rearGearTeeth"], 17)
+
+        # Crop USER_A ride to indices [12, 24] and verify gear fields inside range are preserved
+        crop_res = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/{ride_id}/crop",
+            json={"startIndex": 12, "endIndex": 24},
+        )
+        self.assertEqual(crop_res.status_code, 200, crop_res.text)
+        cropped_tracks = self.client.get(
+            f"/api/rides/{ride_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        ).json()
+        self.assertEqual(len(cropped_tracks), 13)
+        self.assertEqual(cropped_tracks[0]["frontGearIndex"], 2)
+        self.assertEqual(cropped_tracks[0]["rearGearIndex"], 5)
+        self.assertEqual(cropped_tracks[0]["frontGearTeeth"], 52)
+        self.assertEqual(cropped_tracks[0]["rearGearTeeth"], 21)
+        self.assertEqual(cropped_tracks[-1]["rearGearIndex"], 7)
+        self.assertEqual(cropped_tracks[-1]["rearGearTeeth"], 17)
+
+    def test_46_compute_drivetrain_usage_and_heavy_gear_low_cadence(self) -> None:
+        start_dt = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+        pts: list[dict[str, Any]] = []
+        t = start_dt
+        dist = 0.0
+
+        def add_pt(
+            *,
+            speed: float,
+            rear_idx: int,
+            rear_t: int,
+            cadence: int | None,
+            grade: float,
+        ) -> None:
+            nonlocal t, dist
+            pts.append(
+                {
+                    "timestamp": _iso(t),
+                    "latitude": 31.23,
+                    "longitude": 121.47 + dist * 1e-5,
+                    "altitude": 10.0,
+                    "horizontalAccuracy": 4.0,
+                    "speed": speed,
+                    "heartRate": 150,
+                    "estimatedPower": 200.0,
+                    "grade": grade,
+                    "distanceFromStart": round(dist, 1),
+                    "cadence": cadence,
+                    "rearGearIndex": rear_idx,
+                    "frontGearTeeth": 52,
+                    "rearGearTeeth": rear_t,
+                }
+            )
+            t += timedelta(seconds=1)
+            dist += max(0.0, speed)
+
+        # 1) Flat cruising in 52x17T (index 7, ratio 3.06): 6 ticks including 1 single-tick bounce to 8th -> debounced
+        add_pt(speed=8.5, rear_idx=7, rear_t=17, cadence=88, grade=0.3)
+        add_pt(speed=8.5, rear_idx=7, rear_t=17, cadence=88, grade=0.3)
+        add_pt(speed=8.5, rear_idx=8, rear_t=15, cadence=88, grade=0.3)  # single-tick bounce
+        add_pt(speed=8.5, rear_idx=7, rear_t=17, cadence=86, grade=0.2)
+        add_pt(speed=8.5, rear_idx=7, rear_t=17, cadence=86, grade=0.2)
+        add_pt(speed=8.5, rear_idx=7, rear_t=17, cadence=0, grade=0.2)  # coasting
+
+        # 2) Stationary red light in 1st gear (52x34T) -> must be excluded from moving usage
+        for _ in range(8):
+            add_pt(speed=0.2, rear_idx=1, rear_t=34, cadence=0, grade=0.0)
+
+        # 3) Heavy-gear low-cadence grinding on climb (grade 4.5%, 52x19T ratio=2.74 >= 2.1, cadence=60 < 70)
+        for _ in range(4):
+            add_pt(speed=5.0, rear_idx=6, rear_t=19, cadence=60, grade=4.5)
+
+        # 4) Smooth climb in 52x28T (index 3, ratio=1.86 < 2.1, cadence=80)
+        for _ in range(4):
+            add_pt(speed=4.2, rear_idx=3, rear_t=28, cadence=80, grade=5.2)
+
+        usage = server_main._compute_drivetrain_usage(pts)
+        self.assertIsNotNone(usage)
+        assert usage is not None
+        self.assertTrue(usage["is_single_chainring"])
+        self.assertEqual(usage["drivetrain_label"], "52T · 11-34T")
+        # Confirmed shifts: 7 -> 6 -> 3 (single-tick 7->8->7 bounce ignored; stationary 1st ignored)
+        self.assertEqual(usage["total_shifts"], 2)
+        self.assertEqual(usage["front_shifts"], 0)
+        self.assertEqual(usage["rear_shifts"], 2)
+        self.assertEqual(usage["most_used_gear"]["label"], "52×17T")
+        self.assertAlmostEqual(usage["most_used_gear"]["ratio"], round(52 / 17, 2), places=2)
+        self.assertGreaterEqual(len(usage["top_gears"]), 3)
+        self.assertIsNotNone(usage["climb_avg_ratio"])
+        self.assertIsNotNone(usage["flat_avg_ratio"])
+        self.assertLess(usage["climb_avg_ratio"], usage["flat_avg_ratio"])
+        self.assertIsNotNone(usage["heavy_gear_low_cadence_pct"])
+        self.assertGreater(usage["heavy_gear_low_cadence_pct"], 20.0)
+        # 12-speed cassette ordered lightest (34T) to heaviest (11T)
+        self.assertEqual(len(usage["groups"]), 1)
+        cogs = usage["groups"][0]["cogs"]
+        self.assertEqual(len(cogs), 12)
+        self.assertEqual(cogs[0]["rearTeeth"], 34)
+        self.assertEqual(cogs[-1]["rearTeeth"], 11)
+        # Stationary 34T must have 0% usage
+        self.assertEqual(cogs[0]["usagePct"], 0.0)
+
+    def test_47_ai_v4_drivetrain_features_prompt_fallback_and_fingerprint_compat(self) -> None:
+        self.assertEqual(server_main.REPORT_SCHEMA_VERSION, 4)
+        # Verify prompt guidelines for drivetrain + anti-fabrication guard
+        self.assertIn("drivetrain", server_main.CYCLING_COACH_SYSTEM_PROMPT)
+        self.assertIn("heavy_gear_low_cadence_pct", server_main.CYCLING_COACH_SYSTEM_PROMPT)
+        self.assertIn("严禁编造任何具体牙盘齿数、飞轮齿数、齿比组合或换挡次数", server_main.CYCLING_COACH_SYSTEM_PROMPT)
+
+        start_dt = datetime(2026, 12, 1, 11, 0, 0, tzinfo=timezone.utc)
+        gear_pts = _make_track_points(start_dt=start_dt, count=30, step_seconds=5, speed_mps=8.2, alt_step=0.8)
+        for idx, pt in enumerate(gear_pts):
+            pt["cadence"] = 62 if idx < 12 else 88
+            pt["rearGearIndex"] = 7 if idx < 18 else 5
+            pt["frontGearTeeth"] = 52
+            pt["rearGearTeeth"] = 17 if idx < 18 else 21
+        gear_ride = _make_ride_payload(title="电变齿比分析", start_dt=start_dt, track_points=gear_pts)
+        legacy_pts = _make_track_points(start_dt=start_dt + timedelta(hours=1), count=30, step_seconds=5, speed_mps=8.2)
+        legacy_ride = _make_ride_payload(title="传统无档位分析", start_dt=start_dt + timedelta(hours=1), track_points=legacy_pts)
+        self.assertEqual(
+            self.client.post("/api/rides", headers=self._sync_headers(self.USER_A), json=gear_ride).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post("/api/rides", headers=self._sync_headers(self.USER_A), json=legacy_ride).status_code,
+            200,
+        )
+
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        profile = {"max_hr": 190, "rest_hr": 55, "bike_type": "road", "has_custom_hr": True}
+        with server_main.get_user_db(paths) as conn:
+            gear_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (gear_ride["id"],)).fetchone()
+            legacy_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (legacy_ride["id"],)).fetchone()
+            self.assertIsNotNone(gear_row)
+            self.assertIsNotNone(legacy_row)
+
+            # Feature extraction with gear -> injects drivetrain
+            llm_features_gear, _, _ = server_main.compute_ride_analysis_features(
+                conn=conn,
+                ride_row=gear_row,
+                raw_track_points=gear_pts,
+                user_profile=profile,
+            )
+            # Feature extraction without gear -> omits drivetrain completely
+            llm_features_legacy, _, _ = server_main.compute_ride_analysis_features(
+                conn=conn,
+                ride_row=legacy_row,
+                raw_track_points=legacy_pts,
+                user_profile=profile,
+            )
+
+        self.assertIn("drivetrain", llm_features_gear)
+        self.assertEqual(llm_features_gear["drivetrain"]["drivetrain_label"], "52T · 11-34T")
+        self.assertEqual(llm_features_gear["drivetrain"]["most_used_gear"]["label"], "52×17T")
+
+        fallback_gear = server_main._build_rule_based_ride_analysis(llm_features_gear)
+        self.assertIn("52×17T", fallback_gear["summary"])
+        self.assertTrue(
+            any("52×17T" in str(item.get("detail", "")) or "齿比" in str(item.get("headline", "")) for item in fallback_gear["insights"])
+        )
+
+        self.assertNotIn("drivetrain", llm_features_legacy)
+        fallback_legacy = server_main._build_rule_based_ride_analysis(llm_features_legacy)
+        self.assertNotIn("52×", fallback_legacy["summary"])
+        self.assertNotIn("齿比", fallback_legacy["summary"])
+
+        # Fingerprint exact compatibility: no-gear rides 100% unchanged!
+        legacy_fp = server_main._build_analysis_context_fingerprint(
+            profile=profile,
+            post_workout_recovery=None,
+            gear_token=server_main._drivetrain_fingerprint_token(server_main._compute_drivetrain_usage(legacy_pts)),
+        )
+        self.assertEqual(legacy_fp, "mhr=190|rhr=55|rec=none")
+
+        gear_token = server_main._drivetrain_fingerprint_token(server_main._compute_drivetrain_usage(gear_pts))
+        self.assertEqual(gear_token, "s1-g52x17")
+        gear_fp = server_main._build_analysis_context_fingerprint(
+            profile=profile,
+            post_workout_recovery=None,
+            gear_token=gear_token,
+        )
+        self.assertEqual(gear_fp, "mhr=190|rhr=55|rec=none|gear=s1-g52x17")
+        # Cached legacy report without gear MUST miss when gear_fp is expected
+        self.assertFalse(server_main._analysis_context_fingerprint_matches(legacy_fp, gear_fp))
+        # Cached gear report MUST NOT downgrade when expected omits gear
+        self.assertTrue(server_main._analysis_context_fingerprint_matches(gear_fp, legacy_fp))
+        # Exact match passes
+        self.assertTrue(server_main._analysis_context_fingerprint_matches(gear_fp, gear_fp))
+
+    def test_48_admin_ride_detail_returns_gear_usage_and_hides_for_legacy(self) -> None:
+        start_dt = datetime(2026, 12, 1, 13, 0, 0, tzinfo=timezone.utc)
+        gear_pts = _make_track_points(start_dt=start_dt, count=24, step_seconds=5, speed_mps=8.0)
+        for idx, pt in enumerate(gear_pts):
+            pt["cadence"] = 85
+            pt["rearGearIndex"] = 7 if idx < 16 else 4
+            pt["frontGearTeeth"] = 52
+            pt["rearGearTeeth"] = 17 if idx < 16 else 24
+
+        gear_ride = _make_ride_payload(title="后台齿比详情", start_dt=start_dt, track_points=gear_pts)
+        legacy_ride = _make_ride_payload(
+            title="后台无档位详情",
+            start_dt=start_dt + timedelta(hours=1),
+            track_points=_make_track_points(start_dt=start_dt + timedelta(hours=1), count=20, step_seconds=5),
+        )
+        self.assertEqual(
+            self.client.post("/api/rides", headers=self._sync_headers(self.USER_A), json=gear_ride).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post("/api/rides", headers=self._sync_headers(self.USER_A), json=legacy_ride).status_code,
+            200,
+        )
+
+        self._login_admin()
+
+        gear_detail = self.client.get(f"/api/admin/users/{self.USER_A}/rides/{gear_ride['id']}")
+        self.assertEqual(gear_detail.status_code, 200, gear_detail.text)
+        gear_body = gear_detail.json()
+        usage = gear_body.get("gearUsage")
+        self.assertIsNotNone(usage)
+        self.assertEqual(usage["totalShifts"], 1)
+        self.assertEqual(usage["drivetrainLabel"], "52T · 11-34T")
+        self.assertEqual(usage["mostUsedGear"]["label"], "52×17T")
+        self.assertEqual(len(usage["groups"]), 1)
+        cogs = usage["groups"][0]["cogs"]
+        self.assertEqual(len(cogs), 12)
+        self.assertEqual(cogs[0]["rearTeeth"], 34)
+        self.assertEqual(cogs[-1]["rearTeeth"], 11)
+
+        legacy_detail = self.client.get(f"/api/admin/users/{self.USER_A}/rides/{legacy_ride['id']}")
+        self.assertEqual(legacy_detail.status_code, 200, legacy_detail.text)
+        self.assertIsNone(legacy_detail.json().get("gearUsage"))
+
 
 if __name__ == "__main__":
     unittest.main()

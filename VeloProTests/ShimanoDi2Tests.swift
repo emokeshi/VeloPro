@@ -1459,4 +1459,56 @@ struct ShimanoDi2Tests {
         await manager.discardRide()
         #expect(manager.liveState.currentDi2Gear == nil)
     }
+
+    // MARK: - 8. 省电白名单红线与骑行快捷态电变状态展示测试
+
+    @Test("Di2BLEConnectionGuard 骑行态严格仅订阅 0x2AC1 与 0x2AC2，Di2QuickStatusFormatter 精准渲染档位与电变电量")
+    func rideSessionCharacteristicWhitelistAndQuickStatusFormatter() {
+        // 1. 骑行态严格只发现并订阅 0x2AC1（档位）与 0x2AC2（按键），绝不触碰 0x2AC0/0x2AC3/0x2AC4
+        let rideTargets = Di2BLEConnectionGuard.targetShimanoCharacteristicUUIDs(isRideSession: true)
+        #expect(rideTargets == [
+            ShimanoDi2UUIDs.gearStateCharacteristic,
+            ShimanoDi2UUIDs.dFlyButtonCharacteristic,
+        ])
+        #expect(Di2BLEConnectionGuard.targetShimanoCharacteristicUUIDs(isRideSession: false) == nil)
+
+        // 2. 骑行快捷面板电变状态格式化
+        let connected = Di2QuickStatusFormatter.format(
+            connectionState: .connected,
+            currentGear: Di2GearState(frontGearIndex: nil, rearGearIndex: 7, maxRearGears: 12),
+            drivetrainConfig: .default1x52,
+            liveBatteryLevel: 82,
+            cachedBatteryLevel: 80
+        )
+        #expect(connected == .init(detailText: "已连接 · 52×17T · 82%", tone: .connected))
+
+        // 低电量（<= 20%）触发红警标记
+        let lowBattery = Di2QuickStatusFormatter.format(
+            connectionState: .connected,
+            currentGear: Di2GearState(frontGearIndex: nil, rearGearIndex: 4, maxRearGears: 12),
+            drivetrainConfig: .default1x52,
+            liveBatteryLevel: 18,
+            cachedBatteryLevel: 50
+        )
+        #expect(lowBattery == .init(detailText: "已连接 · 52×24T · 18%", tone: .lowBattery))
+
+        // 未连上时回退上次缓存电量，不显示虚假实时档位
+        let disconnectedWithCache = Di2QuickStatusFormatter.format(
+            connectionState: .disconnected,
+            currentGear: nil,
+            drivetrainConfig: .default1x52,
+            liveBatteryLevel: nil,
+            cachedBatteryLevel: 65
+        )
+        #expect(disconnectedWithCache == .init(detailText: "未连接 · 65%", tone: .neutral))
+
+        let btUnavailable = Di2QuickStatusFormatter.format(
+            connectionState: .bluetoothUnavailable,
+            currentGear: nil,
+            drivetrainConfig: .default1x52,
+            liveBatteryLevel: nil,
+            cachedBatteryLevel: nil
+        )
+        #expect(btUnavailable == .init(detailText: "蓝牙不可用", tone: .warning))
+    }
 }

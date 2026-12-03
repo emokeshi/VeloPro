@@ -498,15 +498,17 @@ nonisolated struct RideAnalysisHighlightItem: Identifiable, Sendable, Equatable,
     }
 }
 
-/// 骑行分析生理上下文指纹（覆盖用户最大/静息心率基线与训练后 3 分钟恢复心率可用态）。
-/// - 保持 `schemaVersion == 3` 协议兼容；
-/// - 当恢复心率就绪/更新或用户修改心率基线时触发缓存精确失效重算；
-/// - 当后台预热或离线读取未携带恢复心率时，绝不将已含恢复心率的完整报告降级覆写。
+/// 骑行分析生理上下文指纹（覆盖用户最大/静息心率基线、训练后 3 分钟恢复心率可用态、踏频与电变档位统计）。
+/// - 保持 `schemaVersion == 4` 协议兼容；
+/// - 当恢复心率就绪/更新、用户修改心率基线或轨迹包含电变档位数据时触发缓存精确失效重算；
+/// - 无档位历史记录指纹字符串 100% 保持原样不变，绝不令已有无档位报告失效；
+/// - 当后台预热或离线读取未携带恢复心率或尚未解码档位时，绝不将已含更完整上下文的报告降级覆写。
 nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable {
     let maxHeartRate: Int
     let restingHeartRate: Int
     let recoveryToken: String
     let cadenceToken: String
+    let gearToken: String
 
     var hasRecovery: Bool {
         recoveryToken != "none"
@@ -516,11 +518,23 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         cadenceToken != "none"
     }
 
+    var hasGear: Bool {
+        gearToken != "none"
+    }
+
     var rawValue: String {
+        var parts = [
+            "mhr=\(maxHeartRate)",
+            "rhr=\(restingHeartRate)",
+            "rec=\(recoveryToken)",
+        ]
         if hasCadence {
-            return "mhr=\(maxHeartRate)|rhr=\(restingHeartRate)|rec=\(recoveryToken)|cad=\(cadenceToken)"
+            parts.append("cad=\(cadenceToken)")
         }
-        return "mhr=\(maxHeartRate)|rhr=\(restingHeartRate)|rec=\(recoveryToken)"
+        if hasGear {
+            parts.append("gear=\(gearToken)")
+        }
+        return parts.joined(separator: "|")
     }
 
     static let defaultMaxHeartRate: Int = 190
@@ -547,6 +561,29 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         let avgPart = cleanAvg.map(String.init) ?? "na"
         let maxPart = cleanMax.map(String.init) ?? "na"
         return "a\(avgPart)-m\(maxPart)"
+    }
+
+    /// 构建与后端 `_build_analysis_context_fingerprint` 完全对齐的轻量电变档位令牌（无档位返回 `"none"`）。
+    static func canonicalGearToken(
+        totalShifts: Int?,
+        mostUsedFrontTeeth: Int?,
+        mostUsedRearTeeth: Int?
+    ) -> String {
+        guard let shifts = totalShifts, shifts >= 0,
+              let frontTeeth = mostUsedFrontTeeth, frontTeeth > 0,
+              let rearTeeth = mostUsedRearTeeth, rearTeeth > 0 else {
+            return "none"
+        }
+        return "s\(shifts)-g\(frontTeeth)x\(rearTeeth)"
+    }
+
+    static func canonicalGearToken(from gearSummary: RideGearUsageSummary?) -> String {
+        guard let gearSummary else { return "none" }
+        return canonicalGearToken(
+            totalShifts: gearSummary.totalShifts,
+            mostUsedFrontTeeth: gearSummary.mostUsedCog.frontTeeth,
+            mostUsedRearTeeth: gearSummary.mostUsedCog.rearTeeth
+        )
     }
 
     /// 与后端 `_sanitize_profile_inputs` 完全一致的心率生理夹逼口径，避免极端手动心率造成双端指纹失配。
@@ -580,7 +617,8 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         maxHeartRate: Int,
         restingHeartRate: Int,
         recoveryToken: String = "none",
-        cadenceToken: String = "none"
+        cadenceToken: String = "none",
+        gearToken: String = "none"
     ) {
         let bounds = Self.canonicalHeartRateBounds(
             maxHeartRate: maxHeartRate,
@@ -590,13 +628,15 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         self.restingHeartRate = bounds.restingHeartRate
         self.recoveryToken = recoveryToken.isEmpty ? "none" : recoveryToken
         self.cadenceToken = cadenceToken.isEmpty ? "none" : cadenceToken
+        self.gearToken = gearToken.isEmpty ? "none" : gearToken
     }
 
     init(
         settings: RideSettings,
         postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil,
         averageCadence: Int? = nil,
-        maxCadence: Int? = nil
+        maxCadence: Int? = nil,
+        gearSummary: RideGearUsageSummary? = nil
     ) {
         let token: String
         if let clean = Self.canonicalRecoveryValues(from: postWorkoutRecovery) {
@@ -611,11 +651,13 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
             averageCadence: averageCadence,
             maxCadence: maxCadence
         )
+        let resolvedGearToken = Self.canonicalGearToken(from: gearSummary)
         self.init(
             maxHeartRate: settings.maxHeartRate,
             restingHeartRate: settings.restingHeartRate,
             recoveryToken: token,
-            cadenceToken: cadToken
+            cadenceToken: cadToken,
+            gearToken: resolvedGearToken
         )
     }
 
@@ -626,6 +668,7 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         var parsedRestHR: Int?
         var parsedRec: String?
         var parsedCad: String?
+        var parsedGear: String?
         for segment in trimmed.split(separator: "|") {
             let parts = segment.split(separator: "=", maxSplits: 1)
             guard parts.count == 2 else { continue }
@@ -640,6 +683,8 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
                 parsedRec = value
             case "cad":
                 parsedCad = value
+            case "gear":
+                parsedGear = value
             default:
                 continue
             }
@@ -654,19 +699,20 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
             maxHeartRate: maxHR,
             restingHeartRate: restHR,
             recoveryToken: rec,
-            cadenceToken: parsedCad ?? "none"
+            cadenceToken: parsedCad ?? "none",
+            gearToken: parsedGear ?? "none"
         )
     }
 
-    /// 判断已缓存报告的生理与踏频上下文指纹是否满足当前请求的上下文要求。
+    /// 判断已缓存报告的生理、踏频与电变档位上下文指纹是否满足当前请求的上下文要求。
     static func matches(
         cachedFingerprint: String?,
         expected: RideAnalysisContextFingerprint
     ) -> Bool {
         let trimmed = cachedFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if trimmed.isEmpty {
-            // 向下兼容未记录指纹的旧 v3 缓存：无恢复心率且无踏频请求允许命中；一旦恢复心率或踏频就绪则自动刷新
-            return !expected.hasRecovery && !expected.hasCadence
+            // 向下兼容未记录指纹的旧缓存：无恢复心率、无踏频且无档位请求允许命中；任一上下文就绪则自动刷新
+            return !expected.hasRecovery && !expected.hasCadence && !expected.hasGear
         }
         guard let cached = RideAnalysisContextFingerprint(rawValue: trimmed) else {
             return false
@@ -676,10 +722,13 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
               cached.cadenceToken == expected.cadenceToken else {
             return false
         }
-        if expected.hasRecovery {
-            return cached.recoveryToken == expected.recoveryToken
+        if expected.hasRecovery, cached.recoveryToken != expected.recoveryToken {
+            return false
         }
-        // 请求未附带恢复心率（如后台预热或离线读取）时，兼容已含恢复心率的更完整报告，防止降级覆盖
+        if expected.hasGear, cached.gearToken != expected.gearToken {
+            return false
+        }
+        // 请求未附带恢复心率或尚未解码档位（如后台预热或首帧离线读取）时，兼容已含更完整上下文的报告，防止降级覆盖
         return true
     }
 }
@@ -928,7 +977,8 @@ nonisolated protocol RideAnalysisServiceProtocol: Sendable {
     func loadCachedReport(
         for ride: RideRecord,
         settings: RideSettings,
-        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery?,
+        gearUsageSummary: RideGearUsageSummary?
     ) async -> RideAnalysisReport?
 
     @MainActor
@@ -936,7 +986,8 @@ nonisolated protocol RideAnalysisServiceProtocol: Sendable {
         for ride: RideRecord,
         settings: RideSettings,
         forceRefresh: Bool,
-        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery?,
+        gearUsageSummary: RideGearUsageSummary?
     ) async throws -> RideAnalysisReport
 
     @MainActor
@@ -976,20 +1027,36 @@ nonisolated extension RideAnalysisServiceProtocol {
     func loadCachedReport(
         for ride: RideRecord,
         settings: RideSettings,
-        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery?,
+        gearUsageSummary: RideGearUsageSummary?
     ) async -> RideAnalysisReport? {
         guard let cached = await loadCachedReport(for: ride.id) else { return nil }
         let expected = RideAnalysisContextFingerprint(
             settings: settings,
             postWorkoutRecovery: postWorkoutRecovery,
             averageCadence: ride.averageCadence,
-            maxCadence: ride.maxCadence
+            maxCadence: ride.maxCadence,
+            gearSummary: gearUsageSummary
         )
         return cached.isValidCache(
             forUserID: currentUserID(),
             rideUpdatedAt: ride.updatedAt,
             expectedContextFingerprint: expected
         ) ? cached : nil
+    }
+
+    @MainActor
+    func loadCachedReport(
+        for ride: RideRecord,
+        settings: RideSettings,
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
+    ) async -> RideAnalysisReport? {
+        await loadCachedReport(
+            for: ride,
+            settings: settings,
+            postWorkoutRecovery: postWorkoutRecovery,
+            gearUsageSummary: nil
+        )
     }
 
     @MainActor
@@ -1002,7 +1069,24 @@ nonisolated extension RideAnalysisServiceProtocol {
             for: ride,
             settings: settings,
             forceRefresh: forceRefresh,
-            postWorkoutRecovery: nil
+            postWorkoutRecovery: nil,
+            gearUsageSummary: nil
+        )
+    }
+
+    @MainActor
+    func fetchAnalysis(
+        for ride: RideRecord,
+        settings: RideSettings,
+        forceRefresh: Bool,
+        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
+    ) async throws -> RideAnalysisReport {
+        try await fetchAnalysis(
+            for: ride,
+            settings: settings,
+            forceRefresh: forceRefresh,
+            postWorkoutRecovery: postWorkoutRecovery,
+            gearUsageSummary: nil
         )
     }
 }

@@ -360,7 +360,7 @@ struct Di2SettingsView: View {
                         .padding(.vertical, 14)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("电量")
+                        Text("电变电量")
                             .font(.system(size: 12, weight: .medium))
                             .tracking(0.6)
                             .foregroundStyle(VeloPalette.secondaryText)

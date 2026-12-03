@@ -1676,4 +1676,95 @@ struct RideAnalysisServiceTests {
         #expect(abs(cadFracs.high - 0.15) < 0.0001)
         #expect(RideAnalysisVisualGeometry.cadenceZoneFractions(for: RideAnalysisCadenceVisual(avgRpm: 80)) == nil)
     }
+
+    @Test("RideAnalysisContextFingerprint 无档位记录字符串 100% 不变，有档位时精准追加且不降级已缓存档位报告")
+    func contextFingerprintPreservesLegacyStringAndHandlesDi2GearCompatibility() throws {
+        var settings = RideSettings.default
+        settings.maxHeartRate = 190
+        settings.restingHeartRate = 55
+
+        // 1. 无档位历史记录指纹与既有格式 100% 一致（绝不使历史 47 份 v4 报告失效）
+        let legacyFP = RideAnalysisContextFingerprint(
+            settings: settings,
+            postWorkoutRecovery: nil,
+            averageCadence: nil,
+            maxCadence: nil,
+            gearSummary: nil
+        )
+        #expect(legacyFP.rawValue == "mhr=190|rhr=55|rec=none")
+        #expect(legacyFP.hasGear == false)
+        #expect(legacyFP.gearToken == "none")
+
+        // 2. 含 Di2 档位汇总时追加 |gear=s<shifts>-g<front>x<rear>
+        let mostUsedCog = RideGearCogStat(
+            frontGearIndex: nil,
+            rearGearIndex: 7,
+            frontTeeth: 52,
+            rearTeeth: 17,
+            gearRatio: 52.0 / 17.0,
+            durationSeconds: 700,
+            usagePercentage: 38.9,
+            averageSpeedKmh: 30.6,
+            averageCadenceRpm: 86
+        )
+        let gearSummary = RideGearUsageSummary(
+            totalShifts: 42,
+            frontShifts: 0,
+            rearShifts: 42,
+            isSingleChainring: true,
+            frontTeethSummary: "52T",
+            cassetteLabel: "52T · 11-34T",
+            totalGearMovingSeconds: 1800,
+            groups: [],
+            mostUsedCog: mostUsedCog,
+            weightedAverageRatio: 2.95
+        )
+        let gearFP = RideAnalysisContextFingerprint(
+            settings: settings,
+            postWorkoutRecovery: nil,
+            averageCadence: 86,
+            maxCadence: 102,
+            gearSummary: gearSummary
+        )
+        #expect(gearFP.rawValue == "mhr=190|rhr=55|rec=none|cad=a86-m102|gear=s42-g52x17")
+        #expect(gearFP.hasGear == true)
+        #expect(RideAnalysisContextFingerprint(rawValue: gearFP.rawValue) == gearFP)
+
+        // 3. 匹配兼容矩阵：
+        // - 老缓存无 gear，当前有 gear -> 不匹配（触发自动刷新融合齿比分析）
+        let cachedLegacyWithoutGear = RideAnalysisContextFingerprint(
+            settings: settings,
+            postWorkoutRecovery: nil,
+            averageCadence: 86,
+            maxCadence: 102,
+            gearSummary: nil
+        )
+        #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: cachedLegacyWithoutGear.rawValue, expected: gearFP) == false)
+
+        // - 缓存已有 gear，当前轨迹尚未加载完成（gearSummary == nil）-> 命中且绝不降级
+        #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: gearFP.rawValue, expected: cachedLegacyWithoutGear) == true)
+
+        // - 裁剪后换挡数变化 -> 精准失效重算
+        let croppedGearSummary = RideGearUsageSummary(
+            totalShifts: 18,
+            frontShifts: 0,
+            rearShifts: 18,
+            isSingleChainring: true,
+            frontTeethSummary: "52T",
+            cassetteLabel: "52T · 11-34T",
+            totalGearMovingSeconds: 900,
+            groups: [],
+            mostUsedCog: mostUsedCog,
+            weightedAverageRatio: 3.06
+        )
+        let croppedGearFP = RideAnalysisContextFingerprint(
+            settings: settings,
+            postWorkoutRecovery: nil,
+            averageCadence: 86,
+            maxCadence: 102,
+            gearSummary: croppedGearSummary
+        )
+        #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: gearFP.rawValue, expected: croppedGearFP) == false)
+        #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: croppedGearFP.rawValue, expected: croppedGearFP) == true)
+    }
 }
