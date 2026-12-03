@@ -53,6 +53,10 @@ final class CyclingSessionManager {
     static let checkpointIntervalSeconds: TimeInterval = 15.0
     /// 超过该时长未收到新有效定位点即判定为 GPS 丢星/长隧道态：衰减瞬时速度与坡度并停止追加入口重复轨迹点。
     static let gpsSignalStalenessThresholdSeconds: TimeInterval = 5.0
+    /// Di2 主动按键语音播报防连按抖动节流间隔（秒）。
+    static let di2AnnouncementThrottleSeconds: TimeInterval = 1.5
+    /// 电变开骑低电量提醒阈值（<= 20% 每趟骑行仅提醒一次）。
+    static let lowDi2BatteryThresholdPercent: Int = 20
     private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "CyclingSession")
 
     let liveState: LiveRideState
@@ -70,6 +74,7 @@ final class CyclingSessionManager {
     private let altimeterService: any AltimeterServiceProtocol
     private let workoutService: any HeartRateWorkoutServiceProtocol
     private let cadenceService: any CadenceSensorServiceProtocol
+    private let di2Service: any Di2ControllerServiceProtocol
     private let voiceService: any VoiceAnnouncementServiceProtocol
     private let liveActivityService: any RideLiveActivityServiceProtocol
     private let trackStore: any TrackFileStoreProtocol
@@ -96,6 +101,9 @@ final class CyclingSessionManager {
     private var latestFilteredSpeedForAutoPause: Double = 0
     private var wasGpsSignalStale: Bool = false
     private var isCadenceMonitoringActive: Bool = false
+    private var isDi2MonitoringActive: Bool = false
+    private var hasAnnouncedLowDi2BatteryInCurrentRide: Bool = false
+    private var lastDi2MetricsAnnouncementDate: Date?
     private var hasReceivedRawCrankPacket: Bool = false
     /// 自动暂停期间专用的踏频唤醒监测器（隔离于整场均值/峰值统计，避免污染非零均踏频）。
     private var autoPauseCadenceMonitor = CadenceMetricsProcessor()
@@ -136,8 +144,10 @@ final class CyclingSessionManager {
     private var altimeterTask: Task<Void, Never>?
     private var workoutTask: Task<Void, Never>?
     private var cadenceTask: Task<Void, Never>?
+    private var di2Task: Task<Void, Never>?
     private var pendingWorkoutEffectTask: Task<Void, Never>?
     private var pendingCadenceEffectTask: Task<Void, Never>?
+    private var pendingDi2EffectTask: Task<Void, Never>?
     private var pendingHeartRateWakeupTask: Task<Void, Never>?
     private var pendingVoiceEffectTask: Task<Void, Never>?
     private enum PendingLiveActivityCommand: Sendable {
@@ -157,8 +167,9 @@ final class CyclingSessionManager {
             locationService: CoreLocationTrackingService(),
             altimeterService: CoreMotionAltimeterService(),
             workoutService: HealthKitWorkoutService.shared,
-            voiceService: VoiceCueService(),
+            voiceService: VoiceCueService.shared,
             cadenceService: CoreBluetoothCadenceService.shared,
+            di2Service: CoreBluetoothDi2Service.shared,
             liveActivityService: RideLiveActivityManager(),
             trackStore: RideTrackFileStore.shared,
             checkpointStore: RideCheckpointStore.shared,
@@ -174,6 +185,7 @@ final class CyclingSessionManager {
         workoutService: any HeartRateWorkoutServiceProtocol,
         voiceService: any VoiceAnnouncementServiceProtocol,
         cadenceService: any CadenceSensorServiceProtocol = CoreBluetoothCadenceService.shared,
+        di2Service: any Di2ControllerServiceProtocol = CoreBluetoothDi2Service.shared,
         liveActivityService: any RideLiveActivityServiceProtocol = RideLiveActivityManager(),
         trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
         checkpointStore: any RideCheckpointStoreProtocol = RideCheckpointStore.shared,
@@ -187,6 +199,7 @@ final class CyclingSessionManager {
         self.altimeterService = altimeterService
         self.workoutService = workoutService
         self.cadenceService = cadenceService
+        self.di2Service = di2Service
         self.voiceService = voiceService
         self.liveActivityService = liveActivityService
         self.trackStore = trackStore
@@ -259,6 +272,7 @@ final class CyclingSessionManager {
 
         startLocationTask(locationStream)
         await startCadenceMonitoringIfPaired(using: settings)
+        await startDi2MonitoringIfPaired(using: settings)
         enqueueVoiceCue(.rideStarted)
 
         let rideID = liveState.rideID
@@ -443,10 +457,13 @@ final class CyclingSessionManager {
         let startDate = liveState.startDate ?? endDate
 
         stopStreamAndTickerTasks()
-        // 第一时间强制物理断开踏频传感器连接，保障传感器正常进入 10 分钟深度休眠
+        // 第一时间强制物理断开踏频与 Di2 蓝牙连接，保障传感器与电变正常进入低功耗休眠
         await pendingCadenceEffectTask?.value
         pendingCadenceEffectTask = nil
         await stopCadenceMonitoringAndDisconnect()
+        await pendingDi2EffectTask?.value
+        pendingDi2EffectTask = nil
+        await stopDi2MonitoringAndDisconnect()
 
         await pendingCheckpointTask?.value
         pendingCheckpointTask = nil
@@ -659,6 +676,8 @@ final class CyclingSessionManager {
         latestAcceptedLocationSample = nil
         latestFilteredSpeedForAutoPause = 0
         wasGpsSignalStale = false
+        hasAnnouncedLowDi2BatteryInCurrentRide = false
+        lastDi2MetricsAnnouncementDate = nil
         resetAutoPauseCadenceMonitor()
         lastErrorMessage = nil
     }
@@ -671,6 +690,7 @@ final class CyclingSessionManager {
     /// 将用户在设置页或快捷面板中修改的偏好实时同步到进行中的骑行会话。
     func syncPreferences(_ settings: RideSettings) {
         let previousBoundUUID = currentSettings.pairedCadenceSensor?.peripheralUUID
+        let previousBoundDi2UUID = currentSettings.pairedDi2Device?.peripheralUUID
         currentSettings = settings
         guard liveState.state.isActiveSession else { return }
         autoPauseController.updateSettings(settings)
@@ -689,6 +709,19 @@ final class CyclingSessionManager {
                 await cadenceService.disconnect()
             }
         }
+
+        // 若骑行中途主动解绑 Di2 电变，立即释放连接
+        if previousBoundDi2UUID != nil, settings.pairedDi2Device == nil, isDi2MonitoringActive {
+            di2Task?.cancel()
+            di2Task = nil
+            isDi2MonitoringActive = false
+            liveState.di2ConnectionState = .disconnected
+            liveState.lastDi2ButtonEvent = nil
+            enqueueDi2Effect { [di2Service] in
+                await di2Service.setBatteryLevelHandler(nil)
+                await di2Service.disconnect()
+            }
+        }
     }
 
     /// 彻底放弃当前骑行并释放所有传感器会话、异步任务与状态，不落盘。
@@ -704,8 +737,9 @@ final class CyclingSessionManager {
 
         cancelAllTasks()
 
-        // 第一时间强制物理断开踏频传感器连接，保障传感器正常休眠
+        // 第一时间强制物理断开踏频与 Di2 蓝牙连接，保障传感器正常休眠
         await stopCadenceMonitoringAndDisconnect()
+        await stopDi2MonitoringAndDisconnect()
 
         await inFlightLiveActivityTask?.value
         await inFlightCheckpointTask?.value
@@ -725,6 +759,8 @@ final class CyclingSessionManager {
         latestAcceptedLocationSample = nil
         latestFilteredSpeedForAutoPause = 0
         wasGpsSignalStale = false
+        hasAnnouncedLowDi2BatteryInCurrentRide = false
+        lastDi2MetricsAnnouncementDate = nil
         resetAutoPauseCadenceMonitor()
         lastErrorMessage = nil
     }
@@ -822,6 +858,8 @@ final class CyclingSessionManager {
         latestAcceptedLocationSample = nil
         latestFilteredSpeedForAutoPause = 0
         wasGpsSignalStale = false
+        hasAnnouncedLowDi2BatteryInCurrentRide = false
+        lastDi2MetricsAnnouncementDate = nil
         pendingFinalizedRide = nil
         hasPendingFinalizedRide = false
         resetAutoPauseCadenceMonitor()
@@ -847,6 +885,7 @@ final class CyclingSessionManager {
 
         startLocationTask(locationStream)
         await startCadenceMonitoringIfPaired(using: checkpoint.settings)
+        await startDi2MonitoringIfPaired(using: checkpoint.settings)
         enqueueVoiceCue(.autoResumed)
 
         let rideID = liveState.rideID
@@ -877,8 +916,9 @@ final class CyclingSessionManager {
         isSaving = true
         defer { isSaving = false }
 
-        // 第一时间强制物理断开可能存在的踏频连接，保障传感器正常休眠
+        // 第一时间强制物理断开可能存在的踏频与 Di2 连接，保障传感器正常休眠
         await stopCadenceMonitoringAndDisconnect()
+        await stopDi2MonitoringAndDisconnect()
 
         let audited = auditBeforeSave(
             trackPoints: checkpoint.trackPoints,
@@ -1042,10 +1082,11 @@ final class CyclingSessionManager {
         }
     }
 
-    /// 等待当前排队中的 HealthKit 控制副作用、踏频副作用、心率唤醒、语音播报、实时活动、断点落盘与后台同步任务完成（便于确定性测试断言）。
+    /// 等待当前排队中的 HealthKit 控制副作用、踏频/Di2 副作用、心率唤醒、语音播报、实时活动、断点落盘与后台同步任务完成（便于确定性测试断言）。
     func flushPendingEffects() async {
         await pendingWorkoutEffectTask?.value
         await pendingCadenceEffectTask?.value
+        await pendingDi2EffectTask?.value
         await pendingHeartRateWakeupTask?.value
         await pendingVoiceEffectTask?.value
         await liveActivityWorkerTask?.value
@@ -1211,6 +1252,128 @@ final class CyclingSessionManager {
             sensor.lastBatteryUpdatedAt = updatedAt
             currentSettings.pairedCadenceSensor = sensor
             onSettingsCalibrated?(currentSettings)
+        }
+    }
+
+    private func startDi2MonitoringIfPaired(using settings: RideSettings) async {
+        // 防串连与零打扰铁律：未绑定 Di2 设备时绝不触碰 CoreBluetooth
+        guard let boundDevice = settings.pairedDi2Device else {
+            isDi2MonitoringActive = false
+            return
+        }
+
+        isDi2MonitoringActive = true
+        liveState.di2BatteryLevel = boundDevice.lastBatteryLevel
+        liveState.di2ConnectionState = .connecting
+
+        await di2Service.setBatteryLevelHandler { [weak self] level, updatedAt in
+            Task { @MainActor [weak self] in
+                self?.handleDi2BatteryUpdate(level: level, updatedAt: updatedAt)
+            }
+        }
+
+        do {
+            let di2Stream = try await di2Service.startSessionMonitoring(for: boundDevice)
+            startDi2Task(di2Stream)
+        } catch {
+            Self.logger.warning("Failed to start BLE Di2 monitoring: \(error.localizedDescription, privacy: .public)")
+            liveState.di2ConnectionState = .disconnected
+            isDi2MonitoringActive = false
+            await di2Service.setBatteryLevelHandler(nil)
+        }
+    }
+
+    private func startDi2Task(_ stream: AsyncStream<Di2TelemetrySample>) {
+        di2Task?.cancel()
+        di2Task = Task { @MainActor [weak self] in
+            for await sample in stream {
+                guard !Task.isCancelled, let self else { break }
+                self.handleDi2Sample(sample)
+            }
+        }
+    }
+
+    private func stopDi2MonitoringAndDisconnect() async {
+        di2Task?.cancel()
+        di2Task = nil
+        if isDi2MonitoringActive {
+            await di2Service.setBatteryLevelHandler(nil)
+        }
+        await di2Service.disconnect()
+        isDi2MonitoringActive = false
+        liveState.di2ConnectionState = .disconnected
+        liveState.lastDi2ButtonEvent = nil
+    }
+
+    private func handleDi2Sample(_ sample: Di2TelemetrySample) {
+        guard liveState.state.isActiveSession else { return }
+
+        liveState.di2ConnectionState = sample.connectionState
+        if let battery = sample.batteryLevel {
+            handleDi2BatteryUpdate(level: battery, updatedAt: sample.timestamp)
+        }
+
+        for event in sample.buttonEvents {
+            handleDi2ButtonEvent(event)
+        }
+    }
+
+    private func handleDi2ButtonEvent(_ event: Di2ButtonEvent) {
+        liveState.lastDi2ButtonEvent = event
+        let action = currentSettings.di2ActionMap.action(
+            for: event.channel,
+            pressType: event.pressType
+        )
+        switch action {
+        case .none:
+            return
+        case .announceRideMetrics:
+            if let lastDate = lastDi2MetricsAnnouncementDate {
+                let elapsed = event.timestamp.timeIntervalSince(lastDate)
+                if elapsed >= 0 && elapsed < Self.di2AnnouncementThrottleSeconds {
+                    return
+                }
+            }
+            lastDi2MetricsAnnouncementDate = event.timestamp
+
+            let distanceMeters = liveState.totalDistance
+            let averageSpeedKmh = max(0, liveState.averageMovingSpeed * 3.6)
+            let heartRateBpm: Int? = (liveState.heartRateSignalStatus == .active)
+                ? liveState.currentHeartRate
+                : nil
+            let cadenceRpm = liveState.currentCadence
+
+            enqueueLiveMetricsAnnouncement(
+                distanceMeters: distanceMeters,
+                averageSpeedKmh: averageSpeedKmh,
+                heartRateBpm: heartRateBpm,
+                cadenceRpm: cadenceRpm
+            )
+        }
+    }
+
+    private func handleDi2BatteryUpdate(level: Int, updatedAt: Date) {
+        guard (0...100).contains(level) else { return }
+        liveState.di2BatteryLevel = level
+
+        if var device = currentSettings.pairedDi2Device {
+            let levelChanged = device.lastBatteryLevel != level
+            let cooldownElapsed = device.lastBatteryUpdatedAt.map {
+                updatedAt.timeIntervalSince($0) >= 60
+            } ?? true
+            if levelChanged || cooldownElapsed {
+                device.lastBatteryLevel = level
+                device.lastBatteryUpdatedAt = updatedAt
+                currentSettings.pairedDi2Device = device
+                onSettingsCalibrated?(currentSettings)
+            }
+        }
+
+        if liveState.state.isActiveSession,
+           !hasAnnouncedLowDi2BatteryInCurrentRide,
+           level <= Self.lowDi2BatteryThresholdPercent {
+            hasAnnouncedLowDi2BatteryInCurrentRide = true
+            enqueueLowDi2BatteryAnnouncement(percent: level)
         }
     }
 
@@ -1543,6 +1706,8 @@ final class CyclingSessionManager {
         latestAcceptedLocationSample = nil
         latestFilteredSpeedForAutoPause = 0
         wasGpsSignalStale = false
+        hasAnnouncedLowDi2BatteryInCurrentRide = false
+        lastDi2MetricsAnnouncementDate = nil
         pendingFinalizedRide = nil
         hasPendingFinalizedRide = false
         resetAutoPauseCadenceMonitor()
@@ -1580,6 +1745,15 @@ final class CyclingSessionManager {
     private func enqueueCadenceEffect(_ operation: @escaping @Sendable () async -> Void) {
         let previous = pendingCadenceEffectTask
         pendingCadenceEffectTask = Task {
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await operation()
+        }
+    }
+
+    private func enqueueDi2Effect(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = pendingDi2EffectTask
+        pendingDi2EffectTask = Task {
             await previous?.value
             guard !Task.isCancelled else { return }
             await operation()
@@ -1639,6 +1813,34 @@ final class CyclingSessionManager {
             await previous?.value
             guard !Task.isCancelled else { return }
             await voiceService.announce(cue, mode: mode)
+        }
+    }
+
+    private func enqueueLiveMetricsAnnouncement(
+        distanceMeters: Double,
+        averageSpeedKmh: Double,
+        heartRateBpm: Int?,
+        cadenceRpm: Int?
+    ) {
+        let previous = pendingVoiceEffectTask
+        pendingVoiceEffectTask = Task { [voiceService] in
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await voiceService.announceLiveRideMetrics(
+                distanceMeters: distanceMeters,
+                averageSpeedKmh: averageSpeedKmh,
+                heartRateBpm: heartRateBpm,
+                cadenceRpm: cadenceRpm
+            )
+        }
+    }
+
+    private func enqueueLowDi2BatteryAnnouncement(percent: Int) {
+        let previous = pendingVoiceEffectTask
+        pendingVoiceEffectTask = Task { [voiceService] in
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await voiceService.announceLowDi2Battery(percent: percent)
         }
     }
 
@@ -1893,6 +2095,9 @@ final class CyclingSessionManager {
         cadenceTask?.cancel()
         cadenceTask = nil
 
+        di2Task?.cancel()
+        di2Task = nil
+
         pendingHeartRateWakeupTask?.cancel()
         pendingHeartRateWakeupTask = nil
     }
@@ -1905,6 +2110,9 @@ final class CyclingSessionManager {
 
         pendingCadenceEffectTask?.cancel()
         pendingCadenceEffectTask = nil
+
+        pendingDi2EffectTask?.cancel()
+        pendingDi2EffectTask = nil
 
         pendingVoiceEffectTask?.cancel()
         pendingVoiceEffectTask = nil

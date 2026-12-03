@@ -208,8 +208,41 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     }
 }
 
+/// 实时数据播报与电变低电量提示短句格式化器（纯逻辑，便于确定性单元测试）。
+nonisolated enum RideMetricsSpeechFormatter: Sendable {
+    static func liveRideMetricsText(
+        distanceMeters: Double,
+        averageSpeedKmh: Double,
+        heartRateBpm: Int?,
+        cadenceRpm: Int?
+    ) -> String {
+        let safeDistanceKm = max(0, distanceMeters.isFinite ? distanceMeters / 1000.0 : 0)
+        let safeAvgSpeedKmh = max(0, averageSpeedKmh.isFinite ? averageSpeedKmh : 0)
+        let posixLocale = Locale(identifier: "en_US_POSIX")
+
+        var parts: [String] = [
+            String(format: "%.1f 公里", locale: posixLocale, safeDistanceKm),
+            String(format: "均速 %.1f", locale: posixLocale, safeAvgSpeedKmh),
+        ]
+        if let heartRateBpm, heartRateBpm > 0 {
+            parts.append("心率 \(heartRateBpm)")
+        }
+        if let cadenceRpm, cadenceRpm > 0 {
+            parts.append("踏频 \(cadenceRpm)")
+        }
+        return parts.joined(separator: "，")
+    }
+
+    static func lowDi2BatteryText(percent: Int) -> String {
+        let clamped = min(100, max(0, percent))
+        return "电变电量偏低，剩余 \(clamped)%"
+    }
+}
+
 /// 骑行声音提示服务（支持默认清脆提示音、高品质自然人声短指令与关闭模式）。
 actor VoiceCueService: VoiceAnnouncementServiceProtocol {
+    static let shared = VoiceCueService()
+
     private let languageCode: String
     private let driverFactory: @MainActor @Sendable () -> any SpeechAudioDriverProtocol
     private var driver: (any SpeechAudioDriverProtocol)?
@@ -243,6 +276,40 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
             await MainActor.run {
                 activeDriver.speak(speechText, languageCode: code)
             }
+        }
+    }
+
+    /// 主动按键触发的实时骑行数据语音播报（不受常规声音提示模式静默限制，播报期间压低背景音乐不打断播放）。
+    func announceLiveRideMetrics(
+        distanceMeters: Double,
+        averageSpeedKmh: Double,
+        heartRateBpm: Int?,
+        cadenceRpm: Int?
+    ) async {
+        let speechText = RideMetricsSpeechFormatter.liveRideMetricsText(
+            distanceMeters: distanceMeters,
+            averageSpeedKmh: averageSpeedKmh,
+            heartRateBpm: heartRateBpm,
+            cadenceRpm: cadenceRpm
+        )
+        guard !speechText.isEmpty else { return }
+
+        let activeDriver = await ensureDriver()
+        let code = languageCode
+        await MainActor.run {
+            activeDriver.speak(speechText, languageCode: code)
+        }
+    }
+
+    /// 电变低电量语音提醒（如 `电变电量偏低，剩余 20%`，同样压低背景音乐不打断播放）。
+    func announceLowDi2Battery(percent: Int) async {
+        let speechText = RideMetricsSpeechFormatter.lowDi2BatteryText(percent: percent)
+        guard !speechText.isEmpty else { return }
+
+        let activeDriver = await ensureDriver()
+        let code = languageCode
+        await MainActor.run {
+            activeDriver.speak(speechText, languageCode: code)
         }
     }
 

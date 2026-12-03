@@ -293,6 +293,159 @@ nonisolated struct CadenceSensorBinding: Codable, Sendable, Equatable {
     }
 }
 
+/// Shimano Di2 D-FLY 按键通道（左握把常用通道 1 与通道 2）。
+nonisolated enum Di2Channel: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case ch1 = 1
+    case ch2 = 2
+    case ch3 = 3
+    case ch4 = 4
+
+    var id: Int { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .ch1: "通道 1"
+        case .ch2: "通道 2"
+        case .ch3: "通道 3"
+        case .ch4: "通道 4"
+        }
+    }
+
+    var leftHoodTitle: String {
+        switch self {
+        case .ch1: "左键上（通道 1）"
+        case .ch2: "左键下（通道 2）"
+        case .ch3: "通道 3"
+        case .ch4: "通道 4"
+        }
+    }
+}
+
+/// Shimano Di2 D-FLY 按键触发手势类型。
+nonisolated enum Di2PressType: String, Codable, CaseIterable, Identifiable, Sendable {
+    case single
+    case double
+    case long
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .single: "单击"
+        case .double: "双击"
+        case .long: "长按"
+        }
+    }
+}
+
+/// Shimano Di2 D-FLY 按键映射动作（仅保留无操作与实时数据语音播报）。
+nonisolated enum Di2Action: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case announceRideMetrics
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .none: "无操作"
+        case .announceRideMetrics: "播报实时数据"
+        }
+    }
+}
+
+/// 左握把 D-FLY 6 槽位（通道 1/2 × 单击/双击/长按）动作映射表。
+/// 默认仅将通道 1 单击设为「播报实时数据」，其余 5 槽位均为「无操作」以杜绝误触。
+nonisolated struct Di2ButtonActionMap: Codable, Equatable, Sendable {
+    var ch1Single: Di2Action
+    var ch1Double: Di2Action
+    var ch1Long: Di2Action
+    var ch2Single: Di2Action
+    var ch2Double: Di2Action
+    var ch2Long: Di2Action
+
+    static let `default` = Di2ButtonActionMap()
+
+    init(
+        ch1Single: Di2Action = .announceRideMetrics,
+        ch1Double: Di2Action = .none,
+        ch1Long: Di2Action = .none,
+        ch2Single: Di2Action = .none,
+        ch2Double: Di2Action = .none,
+        ch2Long: Di2Action = .none
+    ) {
+        self.ch1Single = ch1Single
+        self.ch1Double = ch1Double
+        self.ch1Long = ch1Long
+        self.ch2Single = ch2Single
+        self.ch2Double = ch2Double
+        self.ch2Long = ch2Long
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ch1Single
+        case ch1Double
+        case ch1Long
+        case ch2Single
+        case ch2Double
+        case ch2Long
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = Di2ButtonActionMap.default
+        self.ch1Single = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch1Single)) ?? defaults.ch1Single
+        self.ch1Double = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch1Double)) ?? defaults.ch1Double
+        self.ch1Long = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch1Long)) ?? defaults.ch1Long
+        self.ch2Single = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch2Single)) ?? defaults.ch2Single
+        self.ch2Double = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch2Double)) ?? defaults.ch2Double
+        self.ch2Long = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch2Long)) ?? defaults.ch2Long
+    }
+
+    func action(for channel: Di2Channel, pressType: Di2PressType) -> Di2Action {
+        switch (channel, pressType) {
+        case (.ch1, .single): ch1Single
+        case (.ch1, .double): ch1Double
+        case (.ch1, .long): ch1Long
+        case (.ch2, .single): ch2Single
+        case (.ch2, .double): ch2Double
+        case (.ch2, .long): ch2Long
+        case (.ch3, _), (.ch4, _): .none
+        }
+    }
+
+    mutating func setAction(_ action: Di2Action, for channel: Di2Channel, pressType: Di2PressType) {
+        switch (channel, pressType) {
+        case (.ch1, .single): ch1Single = action
+        case (.ch1, .double): ch1Double = action
+        case (.ch1, .long): ch1Long = action
+        case (.ch2, .single): ch2Single = action
+        case (.ch2, .double): ch2Double = action
+        case (.ch2, .long): ch2Long = action
+        case (.ch3, _), (.ch4, _): break
+        }
+    }
+}
+
+/// 已绑定的 Shimano Di2 电子变速设备持久化信息（用于骑行定向静默回连与电量缓存）。
+nonisolated struct Di2DeviceBinding: Codable, Equatable, Sendable {
+    var peripheralUUID: String
+    var name: String
+    var lastBatteryLevel: Int?
+    var lastBatteryUpdatedAt: Date?
+
+    init(
+        peripheralUUID: String,
+        name: String,
+        lastBatteryLevel: Int? = nil,
+        lastBatteryUpdatedAt: Date? = nil
+    ) {
+        self.peripheralUUID = peripheralUUID
+        self.name = name
+        self.lastBatteryLevel = lastBatteryLevel.map { min(100, max(0, $0)) }
+        self.lastBatteryUpdatedAt = lastBatteryUpdatedAt
+    }
+}
+
 /// 用户骑行物理参数、心率阈值、自动启停、声音提示与云端同步配置。
 nonisolated struct RideSettings: Codable, Sendable, Equatable {
     /// 骑行者体重（kg，未授权或未填写健康数据时默认 70.0 kg）。
@@ -343,6 +496,10 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
     var physicsCalibrationVersion: Int
     /// 已绑定的 BLE 踏频传感器配置（未绑定或旧版设置 JSON 缺省时为 nil）。
     var pairedCadenceSensor: CadenceSensorBinding?
+    /// 已绑定的 Shimano Di2 电子变速设备配置（未绑定或旧版设置 JSON 缺省时为 nil）。
+    var pairedDi2Device: Di2DeviceBinding?
+    /// Shimano Di2 左握把 D-FLY 按键动作映射表（旧版设置 JSON 缺省时自动回退默认预设）。
+    var di2ActionMap: Di2ButtonActionMap
     /// 本地用户档案（车种/体重/车重/心率基线/锁定态/踏频设备摘要）最后一次变更的 UTC 时间戳（双向同步冲突裁决依据）。
     var profileUpdatedAt: Date?
     /// 是否已完成过基于本地历史有效骑行的首次自适应心率回溯校准。
@@ -377,6 +534,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         enableAutoSync: Bool = BuiltInServerConfig.defaultEnableAutoSync,
         physicsCalibrationVersion: Int = RideSettings.currentPhysicsCalibrationVersion,
         pairedCadenceSensor: CadenceSensorBinding? = nil,
+        pairedDi2Device: Di2DeviceBinding? = nil,
+        di2ActionMap: Di2ButtonActionMap = .default,
         profileUpdatedAt: Date? = nil,
         hasCompletedHistoricalHeartRateCalibration: Bool = false
     ) {
@@ -404,6 +563,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         self.enableAutoSync = enableAutoSync
         self.physicsCalibrationVersion = physicsCalibrationVersion
         self.pairedCadenceSensor = pairedCadenceSensor
+        self.pairedDi2Device = pairedDi2Device
+        self.di2ActionMap = di2ActionMap
         self.profileUpdatedAt = profileUpdatedAt
         self.hasCompletedHistoricalHeartRateCalibration = hasCompletedHistoricalHeartRateCalibration
     }
@@ -434,6 +595,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         case enableAutoSync
         case physicsCalibrationVersion
         case pairedCadenceSensor
+        case pairedDi2Device
+        case di2ActionMap
         case profileUpdatedAt
         case hasCompletedHistoricalHeartRateCalibration
     }
@@ -547,6 +710,14 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
             CadenceSensorBinding.self,
             forKey: .pairedCadenceSensor
         )
+        self.pairedDi2Device = try container.decodeIfPresent(
+            Di2DeviceBinding.self,
+            forKey: .pairedDi2Device
+        )
+        self.di2ActionMap = try container.decodeIfPresent(
+            Di2ButtonActionMap.self,
+            forKey: .di2ActionMap
+        ) ?? defaults.di2ActionMap
         self.profileUpdatedAt = try container.decodeIfPresent(
             Date.self,
             forKey: .profileUpdatedAt
@@ -583,6 +754,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         try container.encode(enableAutoSync, forKey: .enableAutoSync)
         try container.encode(physicsCalibrationVersion, forKey: .physicsCalibrationVersion)
         try container.encodeIfPresent(pairedCadenceSensor, forKey: .pairedCadenceSensor)
+        try container.encodeIfPresent(pairedDi2Device, forKey: .pairedDi2Device)
+        try container.encode(di2ActionMap, forKey: .di2ActionMap)
         try container.encodeIfPresent(profileUpdatedAt, forKey: .profileUpdatedAt)
         try container.encode(
             hasCompletedHistoricalHeartRateCalibration,

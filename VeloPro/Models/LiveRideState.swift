@@ -91,6 +91,10 @@ final class LiveRideState {
     var cadenceConnectionState: CadenceSensorConnectionState = .disconnected
     var cadenceBatteryLevel: Int?
 
+    var di2ConnectionState: Di2ConnectionState = .disconnected
+    var di2BatteryLevel: Int?
+    var lastDi2ButtonEvent: Di2ButtonEvent?
+
     var activeCalories: Double = 0
     var gpsHorizontalAccuracy: Double?
     var trackPoints: [TrackPoint] = []
@@ -124,6 +128,9 @@ final class LiveRideState {
         maxCadence = nil
         cadenceConnectionState = .disconnected
         cadenceBatteryLevel = nil
+        di2ConnectionState = .disconnected
+        di2BatteryLevel = nil
+        lastDi2ButtonEvent = nil
         activeCalories = 0
         gpsHorizontalAccuracy = nil
         trackPoints = []
@@ -440,6 +447,168 @@ nonisolated extension CadenceSensorServiceProtocol {
     }
 }
 
+/// Shimano Di2 电子变速连接状态。
+nonisolated enum Di2ConnectionState: String, Codable, Sendable, Equatable {
+    case disconnected
+    case scanning
+    case connecting
+    case connected
+    case bluetoothUnavailable
+
+    var displayName: String {
+        switch self {
+        case .disconnected: "未连接"
+        case .scanning: "搜索中"
+        case .connecting: "连接中"
+        case .connected: "已连接"
+        case .bluetoothUnavailable: "蓝牙不可用"
+        }
+    }
+}
+
+/// BLE 扫描发现的候选 Shimano Di2 设备。
+nonisolated struct DiscoveredDi2Device: Codable, Sendable, Equatable, Identifiable {
+    let peripheralUUID: String
+    let name: String
+    let rssi: Int
+
+    var id: String { peripheralUUID }
+
+    init(peripheralUUID: String, name: String, rssi: Int) {
+        self.peripheralUUID = peripheralUUID
+        self.name = name
+        self.rssi = rssi
+    }
+}
+
+/// Shimano Di2 D-FLY 按键事件（解析自 `0x2AC2` 特征）。
+nonisolated struct Di2ButtonEvent: Sendable, Equatable, Identifiable {
+    let id: UUID
+    let channel: Di2Channel
+    let pressType: Di2PressType
+    let timestamp: Date
+
+    init(
+        id: UUID = UUID(),
+        channel: Di2Channel,
+        pressType: Di2PressType,
+        timestamp: Date
+    ) {
+        self.id = id
+        self.channel = channel
+        self.pressType = pressType
+        self.timestamp = timestamp
+    }
+
+    var displayText: String {
+        "\(channel.displayName) · \(pressType.displayName)"
+    }
+}
+
+/// Shimano Di2 原始特征报文帧（用于设置页「换挡报文采集」只读观测实车变速报文）。
+nonisolated struct Di2RawFrame: Sendable, Equatable, Identifiable {
+    let id: UUID
+    let serviceUUID: String
+    let characteristicUUID: String
+    let hexString: String
+    let timestamp: Date
+
+    init(
+        id: UUID = UUID(),
+        serviceUUID: String,
+        characteristicUUID: String,
+        hexString: String,
+        timestamp: Date
+    ) {
+        self.id = id
+        self.serviceUUID = serviceUUID
+        self.characteristicUUID = characteristicUUID
+        self.hexString = hexString
+        self.timestamp = timestamp
+    }
+}
+
+/// Shimano Di2 已发现特征元信息（仅在设置页报文采集区展示特征 UUID 与属性）。
+nonisolated struct Di2DiscoveredCharacteristic: Sendable, Equatable, Identifiable {
+    let serviceUUID: String
+    let characteristicUUID: String
+    let propertiesDescription: String
+
+    var id: String { "\(serviceUUID):\(characteristicUUID)" }
+
+    init(
+        serviceUUID: String,
+        characteristicUUID: String,
+        propertiesDescription: String
+    ) {
+        self.serviceUUID = serviceUUID
+        self.characteristicUUID = characteristicUUID
+        self.propertiesDescription = propertiesDescription
+    }
+}
+
+/// Shimano Di2 实时遥测样本（连接态、电量、D-FLY 按键事件与设置页只读报文探测数据）。
+nonisolated struct Di2TelemetrySample: Sendable, Equatable {
+    let timestamp: Date
+    let connectionState: Di2ConnectionState
+    let batteryLevel: Int?
+    let buttonEvents: [Di2ButtonEvent]
+    let rawFrames: [Di2RawFrame]
+    let discoveredCharacteristics: [Di2DiscoveredCharacteristic]?
+    let didReconnect: Bool
+
+    init(
+        timestamp: Date,
+        connectionState: Di2ConnectionState = .connected,
+        batteryLevel: Int? = nil,
+        buttonEvents: [Di2ButtonEvent] = [],
+        rawFrames: [Di2RawFrame] = [],
+        discoveredCharacteristics: [Di2DiscoveredCharacteristic]? = nil,
+        didReconnect: Bool = false
+    ) {
+        self.timestamp = timestamp
+        self.connectionState = connectionState
+        self.batteryLevel = batteryLevel
+        self.buttonEvents = buttonEvents
+        self.rawFrames = rawFrames
+        self.discoveredCharacteristics = discoveredCharacteristics
+        self.didReconnect = didReconnect
+    }
+}
+
+/// Shimano Di2 原生 BLE 控制器服务协议（支持骑行会话无感定向连接、电量读取与设置页验证/报文采集）。
+nonisolated protocol Di2ControllerServiceProtocol: Sendable {
+    func startScanning() async -> AsyncStream<[DiscoveredDi2Device]>
+    func stopScanning() async
+    func connect(to device: Di2DeviceBinding) async throws -> AsyncStream<Di2TelemetrySample>
+    func connect(
+        to device: Di2DeviceBinding,
+        sessionToken: UUID
+    ) async throws -> AsyncStream<Di2TelemetrySample>
+    func startSessionMonitoring(for device: Di2DeviceBinding) async throws -> AsyncStream<Di2TelemetrySample>
+    func disconnect() async
+    func disconnectSettingsVerification(sessionToken: UUID?) async
+    func setBatteryLevelHandler(_ handler: (@Sendable (Int, Date) -> Void)?) async
+    func readBatteryLevel() async -> Int?
+    func currentConnectionState() async -> Di2ConnectionState
+    func setRawTelemetryProbeEnabled(_ enabled: Bool) async
+}
+
+nonisolated extension Di2ControllerServiceProtocol {
+    func connect(
+        to device: Di2DeviceBinding,
+        sessionToken: UUID
+    ) async throws -> AsyncStream<Di2TelemetrySample> {
+        try await connect(to: device)
+    }
+
+    func disconnectSettingsVerification(sessionToken: UUID?) async {
+        await disconnect()
+    }
+
+    func setRawTelemetryProbeEnabled(_ enabled: Bool) async {}
+}
+
 /// 高精度定位服务协议（CoreLocation GPS + 北斗多星双频融合）。
 nonisolated protocol LocationTrackingServiceProtocol: Sendable {
     func requestAuthorization() async -> Bool
@@ -524,9 +693,27 @@ nonisolated enum VoiceCue: Sendable, Equatable {
     }
 }
 
-/// 声音提示服务协议（支持提示音、自然人声与关闭模式）。
+/// 声音提示服务协议（支持提示音、自然人声与关闭模式，以及 Di2 主动触发的实时数据播报与低电量提醒）。
 nonisolated protocol VoiceAnnouncementServiceProtocol: Sendable {
     func announce(_ cue: VoiceCue, mode: AudioCueMode) async
+    func announceLiveRideMetrics(
+        distanceMeters: Double,
+        averageSpeedKmh: Double,
+        heartRateBpm: Int?,
+        cadenceRpm: Int?
+    ) async
+    func announceLowDi2Battery(percent: Int) async
+}
+
+nonisolated extension VoiceAnnouncementServiceProtocol {
+    func announceLiveRideMetrics(
+        distanceMeters: Double,
+        averageSpeedKmh: Double,
+        heartRateBpm: Int?,
+        cadenceRpm: Int?
+    ) async {}
+
+    func announceLowDi2Battery(percent: Int) async {}
 }
 
 /// 标准 GPX 1.1 文件导出服务协议。
