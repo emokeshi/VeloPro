@@ -164,7 +164,7 @@ struct RideGearUsageCardView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.76)
             } else {
-                Text("轻点任意飞轮柱，查看该档时长、均速与踏频明细")
+                Text("轻点飞轮查看明细")
                     .font(.system(size: 12.5, weight: .regular))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)

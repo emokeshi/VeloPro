@@ -936,7 +936,7 @@ struct RideDetailView: View {
     private func exportGPX() async {
         guard !isExportingGPX else { return }
         guard !analytics.trackPoints.isEmpty else {
-            exportErrorMessage = "当前骑行暂无有效轨迹点，无法导出 GPX。"
+            exportErrorMessage = "暂无有效轨迹，无法导出。"
             return
         }
 
@@ -954,7 +954,7 @@ struct RideDetailView: View {
             exportedShareItem = ExportedGPXShareItem(url: fileURL)
         } catch {
             guard !Task.isCancelled else { return }
-            exportErrorMessage = "GPX 文件生成失败，请重试。"
+            exportErrorMessage = "导出失败，请重试。"
         }
     }
 }
@@ -1473,7 +1473,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                                 if effectiveColorMode == mode && !isDisabled {
                                     Label(mode.displayName, systemImage: "checkmark")
                                 } else {
-                                    Text(mode == .heartRate && !hasHeartRateData ? "\(mode.displayName)（无心率）" : mode.displayName)
+                                    Text(mode == .heartRate && !hasHeartRateData ? "\(mode.displayName) · 无心率" : mode.displayName)
                                 }
                             }
                             .disabled(isDisabled)
@@ -1508,7 +1508,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                 .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            Text("云端轨迹加载失败")
+            Text("轨迹加载失败")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
 

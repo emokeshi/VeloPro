@@ -503,7 +503,7 @@ nonisolated struct Di2ButtonEvent: Sendable, Equatable, Identifiable {
     }
 
     var displayText: String {
-        "\(channel.displayName) · \(pressType.displayName)"
+        "\(channel.leftHoodTitle) · \(pressType.displayName)"
     }
 }
 

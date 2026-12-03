@@ -392,7 +392,7 @@ struct RideFinishSheetView: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("舍弃后本地轨迹与统计数据将不会保存。")
+                Text("舍弃后本次骑行将不会保存。")
             }
         }
         .presentationBackground(VeloPalette.canvas)
@@ -410,7 +410,7 @@ struct RideFinishSheetView: View {
                     Image(systemName: "map")
                         .font(.system(size: 26, weight: .light))
                         .foregroundStyle(VeloPalette.secondaryText)
-                    Text("暂无 GPS 轨迹路线")
+                    Text("暂无轨迹")
                         .font(.system(size: 13, weight: .medium))
                         .tracking(0.6)
                         .foregroundStyle(VeloPalette.secondaryText)

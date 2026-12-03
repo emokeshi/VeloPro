@@ -247,7 +247,7 @@ struct RideAIReportSectionView: View {
                     }
                 } label: {
                     HStack(alignment: .center, spacing: 8) {
-                        Text(isExpanded ? "收起" : "展开深度分析")
+                        Text(isExpanded ? "收起" : "展开详情")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(VeloPalette.secondaryText)
 
@@ -870,7 +870,7 @@ struct RideAIReportSectionView: View {
                     .foregroundStyle(VeloPalette.primaryText)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("行动建议")
+                Text("下次建议")
                     .font(.system(size: 11.5, weight: .medium))
                     .tracking(0.6)
                     .foregroundStyle(VeloPalette.cyclingOrange)
@@ -970,7 +970,7 @@ struct RideAIReportSectionView: View {
                 ProgressView()
                     .controlSize(.mini)
 
-                Text("正在生成骑行分析")
+                Text("分析生成中")
                     .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(.secondary)
             }
@@ -1136,16 +1136,16 @@ struct RideAIReportSectionView: View {
         } catch let analysisError as RideAnalysisError {
             guard !Task.isCancelled else { return }
             if report != nil {
-                refreshFailedMessage = "\(analysisError.userFacingMessage)，已保留上次分析"
+                refreshFailedMessage = analysisError.userFacingMessage
             } else {
                 errorMessage = analysisError.userFacingMessage
             }
         } catch {
             guard !Task.isCancelled else { return }
             if report != nil {
-                refreshFailedMessage = "刷新失败，已保留上次分析"
+                refreshFailedMessage = "刷新失败"
             } else {
-                errorMessage = "暂无法获取骑行分析，请稍后重试"
+                errorMessage = "暂无分析，请重试"
             }
         }
     }

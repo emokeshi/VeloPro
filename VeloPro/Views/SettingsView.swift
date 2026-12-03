@@ -189,8 +189,7 @@ struct SettingsView: View {
                             cloudSyncTile
                         }
 
-                        cadenceSensorEntryCard
-                        di2ControllerEntryCard
+                        externalDevicesEntryCard
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 22)
@@ -213,7 +212,7 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $isAudioCueSheetPresented) {
                 audioCueActionSheet
-                    .presentationDetents([.height(264)])
+                    .presentationDetents([.height(216)])
                     .presentationDragIndicator(.visible)
                     .presentationBackground(VeloPalette.canvas)
             }
@@ -402,12 +401,6 @@ struct SettingsView: View {
             }
             .veloCardChrome(cornerRadius: 20)
 
-            Text("自动启停、电变按键报数与低电量提醒统一使用所选人声，无网时自动切换本地语音。")
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(VeloPalette.secondaryText)
-                .lineSpacing(3)
-                .padding(.horizontal, 4)
-
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 20)
@@ -490,183 +483,68 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 5. 踏频传感器（全宽卡片入口：完整展示绑定设备名与缓存电量）
+    // MARK: - 5. 外接设备（合并心率来源、踏频传感器与电子变速入口）
 
-    private var cadenceSensorEntryCard: some View {
-        let paired = settingsStore.settings.pairedCadenceSensor
-        let batteryLevel: Int? = if sessionManager.liveState.state.isActiveSession {
-            sessionManager.liveState.cadenceBatteryLevel ?? paired?.lastBatteryLevel
+    private var externalDevicesEntryCard: some View {
+        let pairedCadence = settingsStore.settings.pairedCadenceSensor
+        let pairedDi2 = settingsStore.settings.pairedDi2Device
+        let isRiding = sessionManager.liveState.state.isActiveSession
+
+        let cadenceBattery: Int? = if isRiding {
+            sessionManager.liveState.cadenceBatteryLevel ?? pairedCadence?.lastBatteryLevel
         } else {
-            paired?.lastBatteryLevel
+            pairedCadence?.lastBatteryLevel
         }
 
+        let di2Battery: Int? = if isRiding {
+            sessionManager.liveState.di2BatteryLevel ?? pairedDi2?.lastBatteryLevel
+        } else {
+            pairedDi2?.lastBatteryLevel
+        }
+
+        let hasAnyPaired = pairedCadence != nil || pairedDi2 != nil
+        let subtitle = ExternalDevicesEntrySummary.subtitle(
+            pairedCadence: pairedCadence,
+            cadenceBattery: cadenceBattery,
+            cadenceState: sessionManager.liveState.cadenceConnectionState,
+            pairedDi2: pairedDi2,
+            di2Battery: di2Battery,
+            di2State: sessionManager.liveState.di2ConnectionState,
+            isRidingSessionActive: isRiding
+        )
+
         return NavigationLink {
-            CadenceSensorSettingsView()
+            ExternalDevicesSettingsView(healthKitService: healthKitService)
         } label: {
             HStack(spacing: 14) {
-                CadenceCrankSymbol(
-                    strokeColor: paired == nil
-                        ? VeloPalette.secondaryText.opacity(0.65)
-                        : VeloPalette.primaryText
-                )
-                .frame(width: 34, height: 34)
+                Image(systemName: "sensor.tag.radiowaves.forward")
+                    .font(.system(size: 24, weight: .light))
+                    .foregroundStyle(
+                        hasAnyPaired
+                            ? VeloPalette.primaryText
+                            : VeloPalette.secondaryText.opacity(0.65)
+                    )
+                    .frame(width: 34, height: 34)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("踏频传感器")
+                    Text("外接设备")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(VeloPalette.primaryText)
                         .lineLimit(1)
 
-                    if let paired {
-                        Text(paired.name)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(VeloPalette.secondaryText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    } else {
-                        Text("未连接")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(VeloPalette.secondaryText)
-                            .lineLimit(1)
-                    }
-                }
-
-                Spacer(minLength: 8)
-
-                if let paired {
-                    if let batteryLevel {
-                        VeloMetricValueText(
-                            value: "\(batteryLevel)",
-                            unit: "%",
-                            valueFontSize: 18,
-                            valueWeight: .bold,
-                            unitFontSize: 11,
-                            unitWeight: .medium,
-                            valueColor: batteryLevel <= 15
-                                ? VeloPalette.destructiveRed
-                                : VeloPalette.cyclingOrange,
-                            unitColor: batteryLevel <= 15
-                                ? VeloPalette.destructiveRed.opacity(0.8)
-                                : VeloPalette.cyclingOrange.opacity(0.85),
-                            unitSpacing: 1
+                    Text(subtitle)
+                        .font(.system(size: 13, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            hasAnyPaired
+                                ? VeloPalette.cyclingOrange
+                                : VeloPalette.secondaryText
                         )
-                    } else if sessionManager.liveState.state.isActiveSession {
-                        Text(sessionManager.liveState.cadenceConnectionState.displayName)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(
-                                sessionManager.liveState.cadenceConnectionState == .connected
-                                    ? VeloPalette.cyclingOrange
-                                    : VeloPalette.secondaryText
-                            )
-                            .lineLimit(1)
-                    } else {
-                        Text("已绑定")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(VeloPalette.cyclingOrange)
-                            .lineLimit(1)
-                            .accessibilityLabel("已绑定 \(paired.name)")
-                    }
-                }
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
-            .veloCardChrome(cornerRadius: 20)
-            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        }
-        .buttonStyle(.veloTactilePress(scale: 0.98, opacity: 0.94))
-    }
-
-    // MARK: - 5.1 电变控制（全宽卡片入口：完整展示绑定设备名与缓存电量）
-
-    private var di2ControllerEntryCard: some View {
-        let paired = settingsStore.settings.pairedDi2Device
-        let batteryLevel: Int? = if sessionManager.liveState.state.isActiveSession {
-            sessionManager.liveState.di2BatteryLevel ?? paired?.lastBatteryLevel
-        } else {
-            paired?.lastBatteryLevel
-        }
-
-        return NavigationLink {
-            Di2SettingsView()
-        } label: {
-            HStack(spacing: 14) {
-                Di2ControllerSymbol(
-                    strokeColor: paired == nil
-                        ? VeloPalette.secondaryText.opacity(0.65)
-                        : VeloPalette.primaryText
-                )
-                .frame(width: 34, height: 34)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("电变控制")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(VeloPalette.primaryText)
                         .lineLimit(1)
-
-                    if let paired {
-                        Text(paired.name)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(VeloPalette.secondaryText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    } else {
-                        Text("未连接")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(VeloPalette.secondaryText)
-                            .lineLimit(1)
-                    }
+                        .truncationMode(.tail)
                 }
 
                 Spacer(minLength: 8)
-
-                if let paired {
-                    if let batteryLevel {
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text("电变电量")
-                                .font(.system(size: 11, weight: .medium))
-                                .tracking(0.4)
-                                .foregroundStyle(VeloPalette.secondaryText)
-                                .lineLimit(1)
-
-                            VeloMetricValueText(
-                                value: "\(batteryLevel)",
-                                unit: "%",
-                                valueFontSize: 18,
-                                valueWeight: .bold,
-                                unitFontSize: 11,
-                                unitWeight: .medium,
-                                valueColor: batteryLevel <= 20
-                                    ? VeloPalette.destructiveRed
-                                    : VeloPalette.cyclingOrange,
-                                unitColor: batteryLevel <= 20
-                                    ? VeloPalette.destructiveRed.opacity(0.8)
-                                    : VeloPalette.cyclingOrange.opacity(0.85),
-                                unitSpacing: 1
-                            )
-                        }
-                        .accessibilityElement(children: .combine)
-                        .accessibilityLabel("电变电量 \(batteryLevel)%")
-                    } else if sessionManager.liveState.state.isActiveSession {
-                        Text(sessionManager.liveState.di2ConnectionState.displayName)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(
-                                sessionManager.liveState.di2ConnectionState == .connected
-                                    ? VeloPalette.cyclingOrange
-                                    : VeloPalette.secondaryText
-                            )
-                            .lineLimit(1)
-                    } else {
-                        Text("已绑定")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(VeloPalette.cyclingOrange)
-                            .lineLimit(1)
-                            .accessibilityLabel("已绑定 \(paired.name)")
-                    }
-                }
 
                 Image(systemName: "chevron.right")
                     .font(.system(size: 13, weight: .semibold))
@@ -684,10 +562,7 @@ struct SettingsView: View {
 
     private var bodyAndBikeTile: some View {
         NavigationLink {
-            BodyAndBikeSettingsView(
-                healthKitService: healthKitService,
-                syncService: syncService
-            )
+            BodyAndBikeSettingsView(healthKitService: healthKitService)
         } label: {
             SettingsGridTileContent(
                 title: "身体与车辆",
@@ -942,7 +817,7 @@ struct SettingsView: View {
                 prepareImportedSyncUserIDSwitch()
             }
         } message: {
-            Text("用于换机找回旧云端数据，格式为 u_ 加 8 至 24 位小写字母或数字。")
+            Text("输入 u_ 开头的同步 ID。")
         }
         .alert("确认切换账号", isPresented: $isSwitchUserIDConfirmAlertPresented) {
             Button("取消", role: .cancel) {
@@ -952,7 +827,7 @@ struct SettingsView: View {
                 applyImportedSyncUserID()
             }
         } message: {
-            Text("切换为 \(pendingSwitchUserID) 将清除本机当前账号的骑行记录、轨迹文件与分析缓存，并立即从云端拉取新账号数据。")
+            Text("将清除本地记录并从云端拉取 \(pendingSwitchUserID) 的数据。")
         }
         .alert("清空云端数据", isPresented: $isClearRemoteDataAlertPresented) {
             Button("取消", role: .cancel) {}
@@ -960,7 +835,7 @@ struct SettingsView: View {
                 performClearRemoteUserData()
             }
         } message: {
-            Text("仅清空当前账号在云端的全部备份，本地记录保留。")
+            Text("仅清空云端备份，本地记录保留。")
         }
     }
 
@@ -1362,92 +1237,16 @@ private nonisolated struct PulseWaveformShape: Shape {
     }
 }
 
-/// 踏频曲柄齿轮线性图标（与心形脉冲图标保持一致的精密线性笔触）。
-private struct CadenceCrankSymbol: View {
-    let strokeColor: Color
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .stroke(strokeColor, lineWidth: 2.2)
-                .frame(width: 24, height: 24)
-
-            Circle()
-                .stroke(strokeColor, lineWidth: 2.0)
-                .frame(width: 7, height: 7)
-
-            CadenceCrankArmShape()
-                .stroke(
-                    strokeColor,
-                    style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
-                )
-        }
-        .accessibilityHidden(true)
-    }
-}
-
-private nonisolated struct CadenceCrankArmShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let cx = rect.midX
-        let cy = rect.midY
-        var path = Path()
-        // 曲柄臂斜向下延伸与脚踏横杆
-        path.move(to: CGPoint(x: cx + 2.5, y: cy + 2.5))
-        path.addLine(to: CGPoint(x: cx + 11.5, y: cy + 11.5))
-        path.move(to: CGPoint(x: cx + 8.5, y: cy + 11.5))
-        path.addLine(to: CGPoint(x: cx + 14.5, y: cy + 11.5))
-        return path
-    }
-}
-
-/// 电子变速拨片与双按键线性图标（与踏频曲柄图标保持一致的精密线性笔触）。
-private struct Di2ControllerSymbol: View {
-    let strokeColor: Color
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(strokeColor, lineWidth: 2.2)
-                .frame(width: 22, height: 28)
-
-            VStack(spacing: 4) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(strokeColor)
-                    .frame(width: 10, height: 3.5)
-
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(strokeColor.opacity(0.55))
-                    .frame(width: 10, height: 3.5)
-            }
-        }
-        .accessibilityHidden(true)
-    }
-}
-
 // MARK: - 轻量二级页面：身体与车辆
 
 private struct BodyAndBikeSettingsView: View {
-    @Environment(\.modelContext) private var modelContext
     @Environment(RideSettingsStore.self) private var settingsStore
     let healthKitService: HealthKitWorkoutService
-    let syncService: any RideSyncServiceProtocol
-
-    @State private var isResettingHeartRateCalibration = false
 
     private enum WeightLimits {
         static let riderRange: ClosedRange<Double> = 30.0...200.0
         static let bikeRange: ClosedRange<Double> = 3.0...50.0
         static let step: Double = 0.5
-    }
-
-    private enum HeartRateLimits {
-        static let maxRange: ClosedRange<Int> = HeartRateBaselineCalibrator.minPhysiologicalMaxHeartRate...HeartRateBaselineCalibrator.maxPhysiologicalMaxHeartRate
-        static let restingRange: ClosedRange<Int> = HeartRateBaselineCalibrator.minValidRestingHeartRate...HeartRateBaselineCalibrator.maxValidRestingHeartRate
-    }
-
-    private var hasManualHeartRateLock: Bool {
-        settingsStore.settings.isMaxHeartRateLockedManually
-            || settingsStore.settings.isRestingHeartRateLockedManually
     }
 
     var body: some View {
@@ -1556,124 +1355,13 @@ private struct BodyAndBikeSettingsView: View {
                         .padding(.vertical, 12)
                     }
                     .veloCardChrome(cornerRadius: 20)
-
-                    sectionFooter("体重将自动从 Apple 健康同步，未填写时使用默认估算值；阻力参数随车型自动匹配。")
                 }
 
-                // 3. 心率基准（自动校准 / 手动锁定）
+                // 3. 心率基准
                 VStack(alignment: .leading, spacing: 8) {
                     sectionEyebrow("心率基准")
 
-                    VStack(spacing: 0) {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("最大心率")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(VeloPalette.primaryText)
-                                Text(settingsStore.settings.isMaxHeartRateLockedManually ? "手动锁定" : "自动校准")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .tracking(0.4)
-                                    .foregroundStyle(
-                                        settingsStore.settings.isMaxHeartRateLockedManually
-                                            ? VeloPalette.cyclingOrange
-                                            : VeloPalette.secondaryText
-                                    )
-                            }
-
-                            Spacer(minLength: 8)
-
-                            VeloMetricValueText(
-                                value: "\(settingsStore.settings.maxHeartRate)",
-                                unit: "bpm",
-                                valueFontSize: 20,
-                                valueWeight: .bold,
-                                unitFontSize: 12,
-                                unitWeight: .medium,
-                                unitSpacing: 2
-                            )
-
-                            Stepper(
-                                "",
-                                value: maxHeartRateBinding,
-                                in: HeartRateLimits.maxRange,
-                                step: 1
-                            )
-                            .labelsHidden()
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-
-                        HairlineDivider(axis: .horizontal)
-                            .padding(.leading, 16)
-
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("静息心率")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(VeloPalette.primaryText)
-                                Text(settingsStore.settings.isRestingHeartRateLockedManually ? "手动锁定" : "自动校准")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .tracking(0.4)
-                                    .foregroundStyle(
-                                        settingsStore.settings.isRestingHeartRateLockedManually
-                                            ? VeloPalette.cyclingOrange
-                                            : VeloPalette.secondaryText
-                                    )
-                            }
-
-                            Spacer(minLength: 8)
-
-                            VeloMetricValueText(
-                                value: "\(settingsStore.settings.restingHeartRate)",
-                                unit: "bpm",
-                                valueFontSize: 20,
-                                valueWeight: .bold,
-                                unitFontSize: 12,
-                                unitWeight: .medium,
-                                unitSpacing: 2
-                            )
-
-                            Stepper(
-                                "",
-                                value: restingHeartRateBinding,
-                                in: HeartRateLimits.restingRange,
-                                step: 1
-                            )
-                            .labelsHidden()
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-
-                        if hasManualHeartRateLock {
-                            HairlineDivider(axis: .horizontal)
-                                .padding(.leading, 16)
-
-                            Button {
-                                restoreAutomaticHeartRateCalibration()
-                            } label: {
-                                HStack {
-                                    Text("恢复自动校准")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(VeloPalette.cyclingOrange)
-
-                                    Spacer()
-
-                                    if isResettingHeartRateCalibration {
-                                        ProgressView()
-                                            .tint(VeloPalette.cyclingOrange)
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .frame(minHeight: 50)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.veloTactilePress(scale: 0.98, opacity: 0.9))
-                            .disabled(isResettingHeartRateCalibration)
-                        }
-                    }
-                    .veloCardChrome(cornerRadius: 20)
-
-                    sectionFooter("按健康档案与实测心率自动校准，手动调整后将保持锁定直至恢复自动校准。")
+                    HeartRateBaselineSectionCard(healthKitService: healthKitService)
                 }
             }
             .padding(.horizontal, 20)
@@ -1700,15 +1388,6 @@ private struct BodyAndBikeSettingsView: View {
             .padding(.horizontal, 4)
     }
 
-    private func sectionFooter(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 12, weight: .regular))
-            .foregroundStyle(VeloPalette.secondaryText)
-            .lineSpacing(3)
-            .padding(.horizontal, 4)
-            .padding(.top, 2)
-    }
-
     private var riderWeightBinding: Binding<Double> {
         Binding(
             get: { clamp(settingsStore.settings.riderWeightKg, to: WeightLimits.riderRange) },
@@ -1730,53 +1409,6 @@ private struct BodyAndBikeSettingsView: View {
                 settingsStore.settings.bikeWeightKg = rounded
             }
         )
-    }
-
-    private var maxHeartRateBinding: Binding<Int> {
-        Binding(
-            get: { min(max(settingsStore.settings.maxHeartRate, HeartRateLimits.maxRange.lowerBound), HeartRateLimits.maxRange.upperBound) },
-            set: { newValue in
-                let clamped = min(max(newValue, HeartRateLimits.maxRange.lowerBound), HeartRateLimits.maxRange.upperBound)
-                var updated = settingsStore.settings
-                updated.maxHeartRate = clamped
-                updated.isMaxHeartRateLockedManually = true
-                if updated.restingHeartRate >= clamped - 10 {
-                    updated.restingHeartRate = max(HeartRateLimits.restingRange.lowerBound, clamped - 15)
-                }
-                settingsStore.settings = updated
-            }
-        )
-    }
-
-    private var restingHeartRateBinding: Binding<Int> {
-        Binding(
-            get: { min(max(settingsStore.settings.restingHeartRate, HeartRateLimits.restingRange.lowerBound), HeartRateLimits.restingRange.upperBound) },
-            set: { newValue in
-                let clamped = min(max(newValue, HeartRateLimits.restingRange.lowerBound), HeartRateLimits.restingRange.upperBound)
-                var updated = settingsStore.settings
-                updated.restingHeartRate = min(clamped, max(HeartRateLimits.restingRange.lowerBound, updated.maxHeartRate - 15))
-                updated.isRestingHeartRateLockedManually = true
-                settingsStore.settings = updated
-            }
-        )
-    }
-
-    private func restoreAutomaticHeartRateCalibration() {
-        guard !isResettingHeartRateCalibration else { return }
-        let feedback = UIImpactFeedbackGenerator(style: .light)
-        feedback.impactOccurred()
-        isResettingHeartRateCalibration = true
-        let service = healthKitService
-
-        Task { @MainActor in
-            let profile = await service.fetchBodyProfile()
-            settingsStore.resetHeartRateCalibrationToAutomatic(bodyProfile: profile)
-            _ = await settingsStore.runHistoricalHeartRateCalibrationIfNeeded(
-                modelContext: modelContext,
-                force: true
-            )
-            isResettingHeartRateCalibration = false
-        }
     }
 
     private func clamp(_ value: Double, to range: ClosedRange<Double>) -> Double {

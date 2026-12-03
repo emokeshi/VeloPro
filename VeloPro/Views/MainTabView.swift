@@ -280,7 +280,7 @@ struct MainTabView: View {
                 }
             }
         } message: {
-            Text("舍弃后未保存的骑行与轨迹将被永久清除。")
+            Text("舍弃后将清除未保存的骑行。")
         }
     }
 

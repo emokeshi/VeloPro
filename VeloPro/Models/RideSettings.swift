@@ -336,8 +336,8 @@ nonisolated enum Di2Channel: Int, Codable, CaseIterable, Identifiable, Sendable 
 
     var leftHoodTitle: String {
         switch self {
-        case .ch1: "左键上（通道 1）"
-        case .ch2: "左键下（通道 2）"
+        case .ch1: "左键上"
+        case .ch2: "左键下"
         case .ch3: "通道 3"
         case .ch4: "通道 4"
         }
@@ -370,8 +370,8 @@ nonisolated enum Di2Action: String, Codable, CaseIterable, Identifiable, Sendabl
 
     var displayName: String {
         switch self {
-        case .none: "无操作"
-        case .announceRideMetrics: "播报实时数据"
+        case .none: "无"
+        case .announceRideMetrics: "实时播报"
         }
     }
 }

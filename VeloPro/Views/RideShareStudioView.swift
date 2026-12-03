@@ -218,7 +218,7 @@ struct RideShareStudioView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("请在系统设置中允许 VeloPro 添加照片，以便将高清海报保存至相册。")
+            Text("请在系统设置中开启相册写入权限。")
         }
         .alert(
             "提示",
@@ -847,7 +847,7 @@ struct RideShareStudioView: View {
 
         do {
             guard let data = try await item.loadTransferable(type: Data.self), !data.isEmpty else {
-                alertErrorMessage = "无法读取所选照片，请重新选择。"
+                alertErrorMessage = "无法读取照片，请重试。"
                 return
             }
 
@@ -860,7 +860,7 @@ struct RideShareStudioView: View {
 
             guard !Task.isCancelled else { return }
             guard let decoded else {
-                alertErrorMessage = "照片格式不支持或已损坏，请换一张重试。"
+                alertErrorMessage = "照片格式不支持。"
                 return
             }
 
@@ -880,7 +880,7 @@ struct RideShareStudioView: View {
             }
         } catch {
             guard !Task.isCancelled else { return }
-            alertErrorMessage = "读取相册照片失败，请重试。"
+            alertErrorMessage = "读取照片失败，请重试。"
         }
     }
 
@@ -949,7 +949,7 @@ struct RideShareStudioView: View {
             }
         } catch {
             guard !Task.isCancelled else { return }
-            alertErrorMessage = "保存海报失败，请重试。"
+            alertErrorMessage = "保存失败，请重试。"
         }
     }
 
@@ -986,7 +986,7 @@ struct RideShareStudioView: View {
             alertErrorMessage = exportError.localizedDescription
         } catch {
             guard !Task.isCancelled else { return }
-            alertErrorMessage = "生成分享图片失败，请重试。"
+            alertErrorMessage = "生成失败，请重试。"
         }
     }
 
@@ -1098,7 +1098,7 @@ private struct RideShareMetricsPickerSheet: View {
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(VeloPalette.primaryText)
 
-                    Text("\(template.displayName)显示前 \(template.maxDisplayedMetrics) 项，至少保留 1 项")
+                    Text("最多展示 \(template.maxDisplayedMetrics) 项")
                         .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(VeloPalette.secondaryText)
                 }
