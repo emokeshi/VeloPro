@@ -1005,7 +1005,11 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                     estimatedPower: old.estimatedPower,
                     grade: old.grade,
                     distanceFromStart: old.distanceFromStart,
-                    cadence: old.cadence
+                    cadence: old.cadence,
+                    frontGearIndex: old.frontGearIndex,
+                    rearGearIndex: old.rearGearIndex,
+                    frontGearTeeth: old.frontGearTeeth,
+                    rearGearTeeth: old.rearGearTeeth
                 )
             }
         }
@@ -1034,7 +1038,11 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 estimatedPower: old.estimatedPower,
                 grade: old.grade,
                 distanceFromStart: old.distanceFromStart,
-                cadence: old.cadence
+                cadence: old.cadence,
+                frontGearIndex: old.frontGearIndex,
+                rearGearIndex: old.rearGearIndex,
+                frontGearTeeth: old.frontGearTeeth,
+                rearGearTeeth: old.rearGearTeeth
             )
         }
         return result
@@ -1199,6 +1207,8 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             avgCadence = Int((Double(cadenceSource.reduce(0, +)) / Double(cadenceSource.count)).rounded())
         }
 
+        let gearSource = slice.last(where: { $0.rearGearIndex != nil || $0.rearGearTeeth != nil }) ?? base
+
         return TrackPoint(
             timestamp: base.timestamp,
             latitude: base.latitude,
@@ -1210,7 +1220,11 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             estimatedPower: avgPower,
             grade: avgGrade,
             distanceFromStart: base.distanceFromStart,
-            cadence: avgCadence
+            cadence: avgCadence,
+            frontGearIndex: gearSource.frontGearIndex,
+            rearGearIndex: gearSource.rearGearIndex,
+            frontGearTeeth: gearSource.frontGearTeeth,
+            rearGearTeeth: gearSource.rearGearTeeth
         )
     }
 
@@ -1244,7 +1258,11 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                     estimatedPower: newPower,
                     grade: old.grade,
                     distanceFromStart: old.distanceFromStart,
-                    cadence: old.cadence
+                    cadence: old.cadence,
+                    frontGearIndex: old.frontGearIndex,
+                    rearGearIndex: old.rearGearIndex,
+                    frontGearTeeth: old.frontGearTeeth,
+                    rearGearTeeth: old.rearGearTeeth
                 )
             }
         }
@@ -1297,7 +1315,11 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 estimatedPower: metric == .power ? avg : old.estimatedPower,
                 grade: old.grade,
                 distanceFromStart: old.distanceFromStart,
-                cadence: old.cadence
+                cadence: old.cadence,
+                frontGearIndex: old.frontGearIndex,
+                rearGearIndex: old.rearGearIndex,
+                frontGearTeeth: old.frontGearTeeth,
+                rearGearTeeth: old.rearGearTeeth
             )
         }
         return result
@@ -1396,7 +1418,11 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                     estimatedPower: resolvedPower,
                     grade: sumGrade / Double(count),
                     distanceFromStart: safeDist,
-                    cadence: anchor.cadence
+                    cadence: anchor.cadence,
+                    frontGearIndex: anchor.frontGearIndex,
+                    rearGearIndex: anchor.rearGearIndex,
+                    frontGearTeeth: anchor.frontGearTeeth,
+                    rearGearTeeth: anchor.rearGearTeeth
                 )
             )
         }
@@ -1458,7 +1484,11 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 estimatedPower: max(0, smoothedPower),
                 grade: curr.grade,
                 distanceFromStart: curr.distanceFromStart,
-                cadence: curr.cadence
+                cadence: curr.cadence,
+                frontGearIndex: curr.frontGearIndex,
+                rearGearIndex: curr.rearGearIndex,
+                frontGearTeeth: curr.frontGearTeeth,
+                rearGearTeeth: curr.rearGearTeeth
             )
         }
         return result
@@ -1602,7 +1632,11 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                     estimatedPower: sumPower / Double(count),
                     grade: sumGrade / Double(count),
                     distanceFromStart: safeDist,
-                    cadence: resolvedCadence
+                    cadence: resolvedCadence,
+                    frontGearIndex: anchor.frontGearIndex,
+                    rearGearIndex: anchor.rearGearIndex,
+                    frontGearTeeth: anchor.frontGearTeeth,
+                    rearGearTeeth: anchor.rearGearTeeth
                 )
             )
         }
@@ -1667,7 +1701,11 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                     estimatedPower: curr.estimatedPower,
                     grade: curr.grade,
                     distanceFromStart: curr.distanceFromStart,
-                    cadence: max(0, smoothed)
+                    cadence: max(0, smoothed),
+                    frontGearIndex: curr.frontGearIndex,
+                    rearGearIndex: curr.rearGearIndex,
+                    frontGearTeeth: curr.frontGearTeeth,
+                    rearGearTeeth: curr.rearGearTeeth
                 )
             }
         }
@@ -1772,7 +1810,11 @@ nonisolated enum HeartRateChartSmoother: Sendable {
                     estimatedPower: curr.estimatedPower,
                     grade: curr.grade,
                     distanceFromStart: curr.distanceFromStart,
-                    cadence: curr.cadence
+                    cadence: curr.cadence,
+                    frontGearIndex: curr.frontGearIndex,
+                    rearGearIndex: curr.rearGearIndex,
+                    frontGearTeeth: curr.frontGearTeeth,
+                    rearGearTeeth: curr.rearGearTeeth
                 )
             }
         }
@@ -1871,7 +1913,11 @@ nonisolated enum HeartRateChartSmoother: Sendable {
                     estimatedPower: point.estimatedPower,
                     grade: point.grade,
                     distanceFromStart: point.distanceFromStart,
-                    cadence: point.cadence
+                    cadence: point.cadence,
+                    frontGearIndex: point.frontGearIndex,
+                    rearGearIndex: point.rearGearIndex,
+                    frontGearTeeth: point.frontGearTeeth,
+                    rearGearTeeth: point.rearGearTeeth
                 )
             }
         }
@@ -2426,7 +2472,11 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
                     estimatedPower: safePower,
                     grade: safeGrade,
                     distanceFromStart: safeDistance,
-                    cadence: safeCadence
+                    cadence: safeCadence,
+                    frontGearIndex: point.frontGearIndex,
+                    rearGearIndex: point.rearGearIndex,
+                    frontGearTeeth: point.frontGearTeeth,
+                    rearGearTeeth: point.rearGearTeeth
                 )
             )
         }
@@ -2470,7 +2520,11 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
                         estimatedPower: old.estimatedPower,
                         grade: old.grade,
                         distanceFromStart: coordCumulativeDistances[idx],
-                        cadence: old.cadence
+                        cadence: old.cadence,
+                        frontGearIndex: old.frontGearIndex,
+                        rearGearIndex: old.rearGearIndex,
+                        frontGearTeeth: old.frontGearTeeth,
+                        rearGearTeeth: old.rearGearTeeth
                     )
                 }
             }
@@ -2503,7 +2557,11 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
                         estimatedPower: old.estimatedPower,
                         grade: old.grade,
                         distanceFromStart: old.distanceFromStart,
-                        cadence: old.cadence
+                        cadence: old.cadence,
+                        frontGearIndex: old.frontGearIndex,
+                        rearGearIndex: old.rearGearIndex,
+                        frontGearTeeth: old.frontGearTeeth,
+                        rearGearTeeth: old.rearGearTeeth
                     )
                 }
             }

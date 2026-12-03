@@ -116,6 +116,7 @@ struct Di2SettingsView: View {
     @State private var userDidCancelVerification = false
     @State private var didDisconnectForBackground = false
     @State private var verificationBatteryLevel: Int?
+    @State private var verificationGearState: Di2GearState?
     @State private var verificationLastButtonEvent: Di2ButtonEvent?
     @State private var lastPreviewAnnouncementDate: Date?
 
@@ -176,11 +177,28 @@ struct Di2SettingsView: View {
         return verificationBatteryLevel ?? pairedDevice?.lastBatteryLevel
     }
 
+    private var displayedGearState: Di2GearState? {
+        guard activeConnectionState == .connected else { return nil }
+        if isRidingSessionActive {
+            return sessionManager.liveState.currentDi2Gear
+        }
+        return verificationGearState
+    }
+
+    private var displayedResolvedGear: Di2ResolvedGear? {
+        guard let gear = displayedGearState else { return nil }
+        return settingsStore.settings.di2DrivetrainConfig.resolveGear(
+            frontIndex: gear.frontGearIndex,
+            rearIndex: gear.rearGearIndex
+        )
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if let device = pairedDevice {
                     pairedDeviceSection(device)
+                    drivetrainConfigSection
                     buttonActionSection
 
                     if !isRidingSessionActive {
@@ -287,26 +305,52 @@ struct Di2SettingsView: View {
 
                 HairlineDivider(axis: .horizontal)
 
-                // 双列大数字：最近按键 ｜ 电量
+                // 双列大数字：当前档位 ｜ 电量
                 HStack(alignment: .top, spacing: 0) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("最近按键")
+                        Text("当前档位")
                             .font(.system(size: 12, weight: .medium))
                             .tracking(0.6)
                             .foregroundStyle(VeloPalette.secondaryText)
 
-                        Text(displayedLastButtonEvent?.displayText ?? "--")
-                            .font(.system(size: 24, weight: .bold))
-                            .fontWidth(.condensed)
-                            .monospacedDigit()
-                            .foregroundStyle(
-                                displayedLastButtonEvent == nil
-                                    ? VeloPalette.secondaryText.opacity(0.6)
-                                    : VeloPalette.primaryText
+                        if let gear = displayedGearState, let resolved = displayedResolvedGear {
+                            VeloMetricValueText(
+                                value: "\(resolved.frontTeeth)×\(resolved.rearTeeth)",
+                                unit: "T",
+                                valueFontSize: 30,
+                                valueWeight: .bold,
+                                unitFontSize: 14,
+                                unitWeight: .medium,
+                                valueColor: VeloPalette.cyclingOrange,
+                                unitColor: VeloPalette.cyclingOrange.opacity(0.85),
+                                unitSpacing: 2
                             )
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                            .padding(.top, 4)
+
+                            Text(liveGearSubtitleText(gear: gear, resolved: resolved))
+                                .font(.system(size: 11, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(VeloPalette.secondaryText)
+                                .lineLimit(1)
+                        } else if let gear = displayedGearState {
+                            VeloMetricValueText(
+                                value: "\(gear.rearGearIndex)",
+                                unit: "档",
+                                valueFontSize: 30,
+                                valueWeight: .bold,
+                                unitFontSize: 14,
+                                unitWeight: .medium,
+                                valueColor: VeloPalette.cyclingOrange,
+                                unitColor: VeloPalette.cyclingOrange.opacity(0.85),
+                                unitSpacing: 2
+                            )
+                        } else {
+                            VeloMetricValueText(
+                                value: "--",
+                                valueFontSize: 30,
+                                valueWeight: .bold,
+                                valueColor: VeloPalette.secondaryText.opacity(0.6)
+                            )
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -324,7 +368,7 @@ struct Di2SettingsView: View {
                         VeloMetricValueText(
                             value: displayedBatteryLevel.map(String.init) ?? "--",
                             unit: displayedBatteryLevel != nil ? "%" : nil,
-                            valueFontSize: 32,
+                            valueFontSize: 30,
                             valueWeight: .bold,
                             unitFontSize: 14,
                             unitWeight: .medium,
@@ -344,6 +388,29 @@ struct Di2SettingsView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 16)
                 }
+
+                HairlineDivider(axis: .horizontal)
+                    .padding(.leading, 16)
+
+                HStack(spacing: 12) {
+                    Text("最近按键")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(VeloPalette.secondaryText)
+
+                    Spacer(minLength: 8)
+
+                    Text(displayedLastButtonEvent?.displayText ?? "--")
+                        .font(.system(size: 15, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            displayedLastButtonEvent == nil
+                                ? VeloPalette.secondaryText.opacity(0.6)
+                                : VeloPalette.primaryText
+                        )
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 46)
 
                 HairlineDivider(axis: .horizontal)
 
@@ -409,6 +476,232 @@ struct Di2SettingsView: View {
                     ? "骑行结束后可更换或移除设备。"
                     : "按任意变速键唤醒，离开页面自动断开。"
             )
+        }
+    }
+
+    // MARK: - 传动齿比配置区（单盘 1x / 双盘 2x + 12 速飞轮）
+
+    private var drivetrainConfigSection: some View {
+        let config = settingsStore.settings.di2DrivetrainConfig
+        let isSingle = config.chainring.isSingle1x
+
+        return VStack(alignment: .leading, spacing: 8) {
+            sectionEyebrow("传动齿比")
+
+            VStack(spacing: 0) {
+                // 1. 牙盘类型切换（单盘 1x / 双盘 2x）
+                HStack(spacing: 12) {
+                    Text("牙盘类型")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(VeloPalette.primaryText)
+
+                    Spacer(minLength: 8)
+
+                    Picker(
+                        "牙盘类型",
+                        selection: Binding(
+                            get: { isSingle },
+                            set: { selectSingle in
+                                HapticFeedback.selection()
+                                var updated = settingsStore.settings.di2DrivetrainConfig
+                                if selectSingle {
+                                    if !updated.chainring.isSingle1x {
+                                        updated.chainring = .default1x
+                                    }
+                                } else {
+                                    if updated.chainring.isSingle1x {
+                                        updated.chainring = .default2x
+                                    }
+                                }
+                                settingsStore.settings.di2DrivetrainConfig = updated
+                            }
+                        )
+                    ) {
+                        Text("单盘 1x").tag(true)
+                        Text("双盘 2x").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 156)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+
+                HairlineDivider(axis: .horizontal)
+                    .padding(.leading, 16)
+
+                // 2. 牙盘齿数 / 预设
+                switch config.chainring {
+                case .single1x(let teeth):
+                    let currentTeeth = Di2ChainringConfig.clampedSingleTeeth(teeth)
+                    let minTeeth = Di2ChainringConfig.single1xTeethRange.lowerBound
+                    let maxTeeth = Di2ChainringConfig.single1xTeethRange.upperBound
+
+                    HStack(spacing: 12) {
+                        Text("牙盘齿数")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(VeloPalette.primaryText)
+
+                        Spacer(minLength: 8)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                guard currentTeeth > minTeeth else { return }
+                                HapticFeedback.selection()
+                                var updated = settingsStore.settings.di2DrivetrainConfig
+                                updated.chainring = .single1x(teeth: currentTeeth - 1)
+                                settingsStore.settings.di2DrivetrainConfig = updated
+                            } label: {
+                                Image(systemName: "minus")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(
+                                        currentTeeth > minTeeth
+                                            ? VeloPalette.primaryText
+                                            : VeloPalette.secondaryText.opacity(0.35)
+                                    )
+                                    .frame(width: 30, height: 30)
+                                    .background(VeloPalette.secondaryControlFill, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(currentTeeth <= minTeeth)
+                            .accessibilityLabel("减少牙盘齿数")
+
+                            Menu {
+                                ForEach(Array(Di2ChainringConfig.single1xTeethRange), id: \.self) { option in
+                                    Button {
+                                        HapticFeedback.selection()
+                                        var updated = settingsStore.settings.di2DrivetrainConfig
+                                        updated.chainring = .single1x(teeth: option)
+                                        settingsStore.settings.di2DrivetrainConfig = updated
+                                    } label: {
+                                        if option == currentTeeth {
+                                            Label("\(option)T", systemImage: "checkmark")
+                                        } else {
+                                            Text("\(option)T")
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Text("\(currentTeeth)T")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(VeloPalette.cyclingOrange)
+                                    .frame(minWidth: 44, alignment: .center)
+                            }
+
+                            Button {
+                                guard currentTeeth < maxTeeth else { return }
+                                HapticFeedback.selection()
+                                var updated = settingsStore.settings.di2DrivetrainConfig
+                                updated.chainring = .single1x(teeth: currentTeeth + 1)
+                                settingsStore.settings.di2DrivetrainConfig = updated
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(
+                                        currentTeeth < maxTeeth
+                                            ? VeloPalette.primaryText
+                                            : VeloPalette.secondaryText.opacity(0.35)
+                                    )
+                                    .frame(width: 30, height: 30)
+                                    .background(VeloPalette.secondaryControlFill, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(currentTeeth >= maxTeeth)
+                            .accessibilityLabel("增加牙盘齿数")
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 50)
+
+                case .double2x:
+                    HStack(spacing: 12) {
+                        Text("牙盘规格")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(VeloPalette.primaryText)
+
+                        Spacer(minLength: 8)
+
+                        Menu {
+                            ForEach(Di2ChainringConfig.double2xPresets) { preset in
+                                Button {
+                                    HapticFeedback.selection()
+                                    var updated = settingsStore.settings.di2DrivetrainConfig
+                                    updated.chainring = preset.config
+                                    settingsStore.settings.di2DrivetrainConfig = updated
+                                } label: {
+                                    if config.chainring == preset.config {
+                                        Label(preset.displayLabel, systemImage: "checkmark")
+                                    } else {
+                                        Text(preset.displayLabel)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(config.chainring.displayLabel)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(VeloPalette.cyclingOrange)
+
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
+                            }
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 50)
+                }
+
+                HairlineDivider(axis: .horizontal)
+                    .padding(.leading, 16)
+
+                // 3. 12 速飞轮规格
+                HStack(spacing: 12) {
+                    Text("12 速飞轮")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(VeloPalette.primaryText)
+
+                    Spacer(minLength: 8)
+
+                    Menu {
+                        ForEach(Di2CassettePreset.allCases) { preset in
+                            Button {
+                                HapticFeedback.selection()
+                                var updated = settingsStore.settings.di2DrivetrainConfig
+                                updated.cassettePreset = preset
+                                settingsStore.settings.di2DrivetrainConfig = updated
+                            } label: {
+                                if config.cassettePreset == preset {
+                                    Label(preset.displayLabel, systemImage: "checkmark")
+                                } else {
+                                    Text(preset.displayLabel)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(config.cassettePreset.displayLabel)
+                                .font(.system(size: 14, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(VeloPalette.cyclingOrange)
+
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
+                        }
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 50)
+            }
+            .veloCardChrome(cornerRadius: 20)
+
+            sectionFooter("用于换算实时齿比与骑行后飞轮使用分布。")
         }
     }
 
@@ -828,6 +1121,7 @@ struct Di2SettingsView: View {
         activeVerificationToken = nil
         verificationConnectionState = .disconnected
         isAwaitingWakeup = false
+        verificationGearState = nil
         verificationLastButtonEvent = nil
 
         isScanBluetoothUnavailable = false
@@ -894,6 +1188,7 @@ struct Di2SettingsView: View {
         verificationConnectionState = .connecting
         isAwaitingWakeup = false
         verificationBatteryLevel = device.lastBatteryLevel
+        verificationGearState = nil
         verificationLastButtonEvent = nil
         scheduleWakeupTimeout()
 
@@ -958,6 +1253,7 @@ struct Di2SettingsView: View {
         stopVerificationTasks()
         verificationConnectionState = .disconnected
         isAwaitingWakeup = false
+        verificationGearState = nil
 
         let service = di2Service
         Task {
@@ -982,6 +1278,12 @@ struct Di2SettingsView: View {
         expectedUUID: String
     ) {
         verificationConnectionState = sample.connectionState
+        if sample.connectionState != .connected {
+            verificationGearState = nil
+        } else if let gear = sample.gearState {
+            verificationGearState = gear
+        }
+
         if let battery = sample.batteryLevel {
             persistBatteryLevel(battery, updatedAt: sample.timestamp, expectedUUID: expectedUUID)
         }
@@ -1101,6 +1403,7 @@ struct Di2SettingsView: View {
         verificationConnectionState = .disconnected
         isAwaitingWakeup = false
         verificationBatteryLevel = nil
+        verificationGearState = nil
         verificationLastButtonEvent = nil
         discoveredCharacteristics = []
         capturedRawFrames = []
@@ -1139,6 +1442,7 @@ struct Di2SettingsView: View {
             stopVerificationTasks()
             verificationConnectionState = .disconnected
             isAwaitingWakeup = false
+            verificationGearState = nil
 
             let service = di2Service
             Task {
@@ -1173,6 +1477,7 @@ struct Di2SettingsView: View {
         scanTask = nil
         let tokenToDisconnect = activeVerificationToken
         activeVerificationToken = nil
+        verificationGearState = nil
         stopVerificationTasks()
 
         let keepSessionAlive = isRidingSessionActive
@@ -1218,6 +1523,17 @@ struct Di2SettingsView: View {
         case .awaitingWakeup, .disconnected:
             return (VeloPalette.secondaryText.opacity(0.45), VeloPalette.secondaryText)
         }
+    }
+
+    private func liveGearSubtitleText(
+        gear: Di2GearState,
+        resolved: Di2ResolvedGear
+    ) -> String {
+        let ratioText = String(format: "%.2f", resolved.ratio)
+        if let frontIndex = gear.frontGearIndex {
+            return "前\(frontIndex) · 后\(gear.rearGearIndex)档 · \(ratioText)"
+        }
+        return "\(gear.rearGearIndex)档 · \(ratioText)"
     }
 
     private func batteryValueColor(_ level: Int?) -> Color {

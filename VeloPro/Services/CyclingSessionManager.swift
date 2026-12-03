@@ -717,6 +717,7 @@ final class CyclingSessionManager {
             isDi2MonitoringActive = false
             liveState.di2ConnectionState = .disconnected
             liveState.lastDi2ButtonEvent = nil
+            liveState.currentDi2Gear = nil
             enqueueDi2Effect { [di2Service] in
                 await di2Service.setBatteryLevelHandler(nil)
                 await di2Service.disconnect()
@@ -1259,12 +1260,14 @@ final class CyclingSessionManager {
         // 防串连与零打扰铁律：未绑定 Di2 设备时绝不触碰 CoreBluetooth
         guard let boundDevice = settings.pairedDi2Device else {
             isDi2MonitoringActive = false
+            liveState.currentDi2Gear = nil
             return
         }
 
         isDi2MonitoringActive = true
         liveState.di2BatteryLevel = boundDevice.lastBatteryLevel
         liveState.di2ConnectionState = .connecting
+        liveState.currentDi2Gear = nil
 
         await di2Service.setBatteryLevelHandler { [weak self] level, updatedAt in
             Task { @MainActor [weak self] in
@@ -1278,6 +1281,7 @@ final class CyclingSessionManager {
         } catch {
             Self.logger.warning("Failed to start BLE Di2 monitoring: \(error.localizedDescription, privacy: .public)")
             liveState.di2ConnectionState = .disconnected
+            liveState.currentDi2Gear = nil
             isDi2MonitoringActive = false
             await di2Service.setBatteryLevelHandler(nil)
         }
@@ -1303,12 +1307,20 @@ final class CyclingSessionManager {
         isDi2MonitoringActive = false
         liveState.di2ConnectionState = .disconnected
         liveState.lastDi2ButtonEvent = nil
+        liveState.currentDi2Gear = nil
     }
 
     private func handleDi2Sample(_ sample: Di2TelemetrySample) {
         guard liveState.state.isActiveSession else { return }
 
         liveState.di2ConnectionState = sample.connectionState
+        if sample.connectionState != .connected {
+            // 任意非在线态立即清空实时档位，绝不把断连前旧档位错盖在后续轨迹上
+            liveState.currentDi2Gear = nil
+        } else if let gear = sample.gearState {
+            liveState.currentDi2Gear = gear
+        }
+
         if let battery = sample.batteryLevel {
             handleDi2BatteryUpdate(level: battery, updatedAt: sample.timestamp)
         }
@@ -1591,6 +1603,15 @@ final class CyclingSessionManager {
 
             // 仅在 GPS 新鲜（<= 5.0s）时落盘逐秒轨迹点，彻底杜绝隧道内每秒追加同坐标重复入口点
             if recordTrackPoint, !isGpsSignalStale, let location = latestAcceptedLocationSample {
+                let activeGearState: Di2GearState? = (isDi2MonitoringActive && liveState.di2ConnectionState == .connected)
+                    ? liveState.currentDi2Gear
+                    : nil
+                let resolvedGear = activeGearState.flatMap { gear in
+                    currentSettings.di2DrivetrainConfig.resolveGear(
+                        frontIndex: gear.frontGearIndex,
+                        rearIndex: gear.rearGearIndex
+                    )
+                }
                 let point = TrackPoint(
                     timestamp: tickDate,
                     latitude: location.latitude,
@@ -1602,7 +1623,11 @@ final class CyclingSessionManager {
                     estimatedPower: activeCadenceForPower == 0 ? 0 : liveState.currentPower,
                     grade: liveState.currentGrade,
                     distanceFromStart: liveState.totalDistance,
-                    cadence: activeCadenceForPower
+                    cadence: activeCadenceForPower,
+                    frontGearIndex: activeGearState?.frontGearIndex,
+                    rearGearIndex: activeGearState?.rearGearIndex,
+                    frontGearTeeth: resolvedGear?.frontTeeth,
+                    rearGearTeeth: resolvedGear?.rearTeeth
                 )
                 liveState.trackPoints.append(point)
             }
@@ -2058,7 +2083,11 @@ final class CyclingSessionManager {
                         estimatedPower: point.estimatedPower,
                         grade: point.grade,
                         distanceFromStart: safePointDistance,
-                        cadence: point.cadence
+                        cadence: point.cadence,
+                        frontGearIndex: point.frontGearIndex,
+                        rearGearIndex: point.rearGearIndex,
+                        frontGearTeeth: point.frontGearTeeth,
+                        rearGearTeeth: point.rearGearTeeth
                     )
                 )
             }

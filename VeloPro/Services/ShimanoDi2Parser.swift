@@ -14,6 +14,8 @@ import Foundation
 nonisolated enum ShimanoDi2UUIDs: Sendable {
     /// Shimano Di2 主服务 UUID（128-bit 自定义基址 0x18EF）。
     static let shimanoService = "000018EF-5348-494D-414E-4F5F424C4500"
+    /// Shimano Di2 实时档位状态特征 UUID（Notify，约 5Hz 心跳，0x2AC1）。
+    static let gearStateCharacteristic = "00002AC1-5348-494D-414E-4F5F424C4500"
     /// Shimano Di2 D-FLY 按键事件特征 UUID（Indicate，0x2AC2）。
     static let dFlyButtonCharacteristic = "00002AC2-5348-494D-414E-4F5F424C4500"
     /// Bluetooth SIG 标准电池服务 UUID（0x180F）。
@@ -126,5 +128,68 @@ nonisolated struct ShimanoDi2ButtonParser: Sendable {
         default:
             return nil
         }
+    }
+}
+
+/// Shimano Di2 `0x2AC1` 实时档位状态无状态解码器（基于实车 RD-R7150 17 字节载荷锁死协议）：
+/// - `data.count >= 7`；
+/// - `byte[3]`：前拨当前档位索引（`0xFF` 或 `0x00` 表示单盘无前拨 `nil`，`1...3` 表示有效前盘索引）；
+/// - `byte[5]`：后拨当前档位索引（`1` = 最轻/最大飞轮，`maxRearGears` = 最重/最小飞轮 `11T`）；
+/// - `byte[6]`：最大后飞轮档位数（要求在 `8...13`，且 `1 <= rearRaw <= rearMax`）。
+nonisolated enum ShimanoDi2GearParser: Sendable {
+    static let validMaxRearGearRange: ClosedRange<Int> = 8...13
+    static let validFrontGearRange: ClosedRange<Int> = 1...3
+
+    static func parse(data: Data) -> Di2GearState? {
+        guard data.count >= 7 else { return nil }
+        let bytes = Array(data)
+
+        let rearRaw = Int(bytes[5])
+        let rearMax = Int(bytes[6])
+        guard validMaxRearGearRange.contains(rearMax),
+              rearRaw >= 1,
+              rearRaw <= rearMax else {
+            return nil
+        }
+
+        let frontRaw = bytes[3]
+        let frontGearIndex: Int?
+        if frontRaw == 0xFF || frontRaw == 0x00 {
+            frontGearIndex = nil
+        } else if validFrontGearRange.contains(Int(frontRaw)) {
+            frontGearIndex = Int(frontRaw)
+        } else {
+            return nil
+        }
+
+        return Di2GearState(
+            frontGearIndex: frontGearIndex,
+            rearGearIndex: rearRaw,
+            maxRearGears: rearMax
+        )
+    }
+}
+
+/// `0x2AC1` 5Hz 心跳底层变化去重器（运行在 `bleQueue`）：
+/// 仅在建连首次读到有效档位或档位真实发生变化时放行，99% 重复心跳直接在驱动层丢弃防耗电防重绘。
+nonisolated struct ShimanoDi2GearDeduplicator: Sendable {
+    private(set) var lastEmittedGearState: Di2GearState?
+
+    init() {}
+
+    mutating func reset() {
+        lastEmittedGearState = nil
+    }
+
+    /// 解析一帧 `0x2AC1` 原始载荷；仅当解析有效且与上次已发档位不同才返回新状态。
+    mutating func ingest(_ data: Data) -> Di2GearState? {
+        guard let parsed = ShimanoDi2GearParser.parse(data: data) else {
+            return nil
+        }
+        guard parsed != lastEmittedGearState else {
+            return nil
+        }
+        lastEmittedGearState = parsed
+        return parsed
     }
 }

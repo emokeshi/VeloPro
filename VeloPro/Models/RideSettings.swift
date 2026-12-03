@@ -446,6 +446,207 @@ nonisolated struct Di2DeviceBinding: Codable, Equatable, Sendable {
     }
 }
 
+/// Shimano Di2 牙盘规格配置（支持单盘 1x 自定义 36...58T 与公路双盘 2x 常用预设）。
+nonisolated enum Di2ChainringConfig: Codable, Equatable, Sendable {
+    case single1x(teeth: Int)
+    case double2x(smallTeeth: Int, largeTeeth: Int)
+
+    static let single1xTeethRange: ClosedRange<Int> = 36...58
+    static let default1x: Di2ChainringConfig = .single1x(teeth: 52)
+    static let default2x: Di2ChainringConfig = .double2x(smallTeeth: 36, largeTeeth: 52)
+
+    struct Double2xPreset: Equatable, Sendable, Identifiable {
+        let smallTeeth: Int
+        let largeTeeth: Int
+
+        var id: String { "\(largeTeeth)-\(smallTeeth)" }
+        var displayLabel: String { "\(largeTeeth)-\(smallTeeth)T" }
+        var config: Di2ChainringConfig { .double2x(smallTeeth: smallTeeth, largeTeeth: largeTeeth) }
+    }
+
+    static let double2xPresets: [Double2xPreset] = [
+        Double2xPreset(smallTeeth: 34, largeTeeth: 50),
+        Double2xPreset(smallTeeth: 36, largeTeeth: 52),
+        Double2xPreset(smallTeeth: 40, largeTeeth: 54),
+    ]
+
+    var isSingle1x: Bool {
+        if case .single1x = self { return true }
+        return false
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .single1x(let teeth):
+            return "\(Self.clampedSingleTeeth(teeth))T"
+        case .double2x(let smallTeeth, let largeTeeth):
+            let resolvedSmall = max(20, min(smallTeeth, largeTeeth))
+            let resolvedLarge = max(resolvedSmall, largeTeeth)
+            return "\(resolvedLarge)-\(resolvedSmall)T"
+        }
+    }
+
+    /// 将硬件上报的前拨档位索引解析为精确前盘齿数。
+    /// - 单盘模式（含硬件无前拨上报 `frontIndex == nil`）：始终返回单盘配置齿数（默认 52T）；
+    /// - 双盘模式：`1` = 小盘、`2` = 大盘，`nil` 安全回退大盘。
+    func frontTeeth(for frontIndex: Int?) -> Int {
+        switch self {
+        case .single1x(let teeth):
+            return Self.clampedSingleTeeth(teeth)
+        case .double2x(let smallTeeth, let largeTeeth):
+            let resolvedSmall = max(20, min(smallTeeth, largeTeeth))
+            let resolvedLarge = max(resolvedSmall, largeTeeth)
+            if frontIndex == 1 {
+                return resolvedSmall
+            }
+            return resolvedLarge
+        }
+    }
+
+    static func clampedSingleTeeth(_ raw: Int) -> Int {
+        min(single1xTeethRange.upperBound, max(single1xTeethRange.lowerBound, raw))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case teeth
+        case smallTeeth
+        case largeTeeth
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = (try? container.decodeIfPresent(String.self, forKey: .kind)) ?? "single1x"
+        switch kind {
+        case "double2x":
+            let small = (try? container.decodeIfPresent(Int.self, forKey: .smallTeeth)) ?? 36
+            let large = (try? container.decodeIfPresent(Int.self, forKey: .largeTeeth)) ?? 52
+            let resolvedSmall = max(20, min(small, large))
+            let resolvedLarge = max(resolvedSmall, large)
+            self = .double2x(smallTeeth: resolvedSmall, largeTeeth: resolvedLarge)
+        default:
+            let teeth = (try? container.decodeIfPresent(Int.self, forKey: .teeth)) ?? 52
+            self = .single1x(teeth: Self.clampedSingleTeeth(teeth))
+        }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .single1x(let teeth):
+            try container.encode("single1x", forKey: .kind)
+            try container.encode(Self.clampedSingleTeeth(teeth), forKey: .teeth)
+        case .double2x(let smallTeeth, let largeTeeth):
+            try container.encode("double2x", forKey: .kind)
+            try container.encode(smallTeeth, forKey: .smallTeeth)
+            try container.encode(largeTeeth, forKey: .largeTeeth)
+        }
+    }
+}
+
+/// Shimano 12 速公路飞轮原厂精确齿数表（严格按 `index 1 = 最轻最大飞` -> `index 12 = 最重 11T` 顺序定义）。
+nonisolated enum Di2CassettePreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case shimano12s11to34
+    case shimano12s11to30
+    case shimano12s11to36
+
+    var id: String { rawValue }
+
+    /// 12 速飞轮齿数数组（下标 `0` 对应 1 档最轻最大飞，下标 `11` 对应 12 档最重 11T）。
+    var cogTeeth: [Int] {
+        switch self {
+        case .shimano12s11to34:
+            return [34, 30, 27, 24, 21, 19, 17, 15, 14, 13, 12, 11]
+        case .shimano12s11to30:
+            return [30, 27, 24, 21, 19, 17, 16, 15, 14, 13, 12, 11]
+        case .shimano12s11to36:
+            return [36, 32, 28, 24, 21, 19, 17, 15, 14, 13, 12, 11]
+        }
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .shimano12s11to34: "11-34T"
+        case .shimano12s11to30: "11-30T"
+        case .shimano12s11to36: "11-36T"
+        }
+    }
+
+    /// 根据后拨档位索引（`1...12`）查表获取对应飞轮齿数。
+    func teeth(forRearIndex rearIndex: Int) -> Int? {
+        guard rearIndex >= 1, rearIndex <= cogTeeth.count else { return nil }
+        return cogTeeth[rearIndex - 1]
+    }
+}
+
+/// 解析后的单次 Di2 齿比快照（前盘齿数 × 后飞轮齿数 + 齿比）。
+nonisolated struct Di2ResolvedGear: Equatable, Sendable {
+    let frontIndex: Int?
+    let rearIndex: Int
+    let frontTeeth: Int
+    let rearTeeth: Int
+
+    var ratio: Double {
+        guard rearTeeth > 0 else { return 0 }
+        return Double(frontTeeth) / Double(rearTeeth)
+    }
+
+    var combinationText: String {
+        "\(frontTeeth)×\(rearTeeth)T"
+    }
+}
+
+/// Shimano Di2 传动齿比配置（牙盘规格 + 12 速飞轮预设）。
+nonisolated struct Di2DrivetrainConfig: Codable, Equatable, Sendable {
+    var chainring: Di2ChainringConfig
+    var cassettePreset: Di2CassettePreset
+
+    static let default1x52 = Di2DrivetrainConfig(
+        chainring: .single1x(teeth: 52),
+        cassettePreset: .shimano12s11to34
+    )
+
+    init(
+        chainring: Di2ChainringConfig = .single1x(teeth: 52),
+        cassettePreset: Di2CassettePreset = .shimano12s11to34
+    ) {
+        self.chainring = chainring
+        self.cassettePreset = cassettePreset
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case chainring
+        case cassettePreset
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.chainring = (try? container.decodeIfPresent(Di2ChainringConfig.self, forKey: .chainring))
+            ?? Self.default1x52.chainring
+        self.cassettePreset = (try? container.decodeIfPresent(Di2CassettePreset.self, forKey: .cassettePreset))
+            ?? Self.default1x52.cassettePreset
+    }
+
+    var specSummaryLabel: String {
+        "\(chainring.displayLabel) · \(cassettePreset.displayLabel)"
+    }
+
+    /// 结合当前传动配置，将硬件上报的前后档位索引换算为精确前后齿数与齿比。
+    func resolveGear(frontIndex: Int?, rearIndex: Int) -> Di2ResolvedGear? {
+        guard let rearTeeth = cassettePreset.teeth(forRearIndex: rearIndex), rearTeeth > 0 else {
+            return nil
+        }
+        let frontTeeth = chainring.frontTeeth(for: frontIndex)
+        guard frontTeeth > 0 else { return nil }
+        return Di2ResolvedGear(
+            frontIndex: frontIndex,
+            rearIndex: rearIndex,
+            frontTeeth: frontTeeth,
+            rearTeeth: rearTeeth
+        )
+    }
+}
+
 /// 用户骑行物理参数、心率阈值、自动启停、声音提示与云端同步配置。
 nonisolated struct RideSettings: Codable, Sendable, Equatable {
     /// 骑行者体重（kg，未授权或未填写健康数据时默认 70.0 kg）。
@@ -500,6 +701,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
     var pairedDi2Device: Di2DeviceBinding?
     /// Shimano Di2 左握把 D-FLY 按键动作映射表（旧版设置 JSON 缺省时自动回退默认预设）。
     var di2ActionMap: Di2ButtonActionMap
+    /// Shimano Di2 传动齿比配置（默认单盘 52T + 11-34T 12 速飞轮，旧版设置 JSON 缺省时自动回退默认）。
+    var di2DrivetrainConfig: Di2DrivetrainConfig
     /// 本地用户档案（车种/体重/车重/心率基线/锁定态/踏频设备摘要）最后一次变更的 UTC 时间戳（双向同步冲突裁决依据）。
     var profileUpdatedAt: Date?
     /// 是否已完成过基于本地历史有效骑行的首次自适应心率回溯校准。
@@ -536,6 +739,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         pairedCadenceSensor: CadenceSensorBinding? = nil,
         pairedDi2Device: Di2DeviceBinding? = nil,
         di2ActionMap: Di2ButtonActionMap = .default,
+        di2DrivetrainConfig: Di2DrivetrainConfig = .default1x52,
         profileUpdatedAt: Date? = nil,
         hasCompletedHistoricalHeartRateCalibration: Bool = false
     ) {
@@ -565,6 +769,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         self.pairedCadenceSensor = pairedCadenceSensor
         self.pairedDi2Device = pairedDi2Device
         self.di2ActionMap = di2ActionMap
+        self.di2DrivetrainConfig = di2DrivetrainConfig
         self.profileUpdatedAt = profileUpdatedAt
         self.hasCompletedHistoricalHeartRateCalibration = hasCompletedHistoricalHeartRateCalibration
     }
@@ -597,6 +802,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         case pairedCadenceSensor
         case pairedDi2Device
         case di2ActionMap
+        case di2DrivetrainConfig
         case profileUpdatedAt
         case hasCompletedHistoricalHeartRateCalibration
     }
@@ -718,6 +924,10 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
             Di2ButtonActionMap.self,
             forKey: .di2ActionMap
         ) ?? defaults.di2ActionMap
+        self.di2DrivetrainConfig = try container.decodeIfPresent(
+            Di2DrivetrainConfig.self,
+            forKey: .di2DrivetrainConfig
+        ) ?? defaults.di2DrivetrainConfig
         self.profileUpdatedAt = try container.decodeIfPresent(
             Date.self,
             forKey: .profileUpdatedAt
@@ -756,6 +966,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         try container.encodeIfPresent(pairedCadenceSensor, forKey: .pairedCadenceSensor)
         try container.encodeIfPresent(pairedDi2Device, forKey: .pairedDi2Device)
         try container.encode(di2ActionMap, forKey: .di2ActionMap)
+        try container.encode(di2DrivetrainConfig, forKey: .di2DrivetrainConfig)
         try container.encodeIfPresent(profileUpdatedAt, forKey: .profileUpdatedAt)
         try container.encode(
             hasCompletedHistoricalHeartRateCalibration,

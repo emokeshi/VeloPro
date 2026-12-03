@@ -94,6 +94,7 @@ final class LiveRideState {
     var di2ConnectionState: Di2ConnectionState = .disconnected
     var di2BatteryLevel: Int?
     var lastDi2ButtonEvent: Di2ButtonEvent?
+    var currentDi2Gear: Di2GearState?
 
     var activeCalories: Double = 0
     var gpsHorizontalAccuracy: Double?
@@ -131,6 +132,7 @@ final class LiveRideState {
         di2ConnectionState = .disconnected
         di2BatteryLevel = nil
         lastDi2ButtonEvent = nil
+        currentDi2Gear = nil
         activeCalories = 0
         gpsHorizontalAccuracy = nil
         trackPoints = []
@@ -547,11 +549,32 @@ nonisolated struct Di2DiscoveredCharacteristic: Sendable, Equatable, Identifiabl
     }
 }
 
-/// Shimano Di2 实时遥测样本（连接态、电量、D-FLY 按键事件与设置页只读报文探测数据）。
+/// Shimano Di2 实时档位状态（解析自 `0x2AC1` 特征）。
+nonisolated struct Di2GearState: Equatable, Sendable {
+    /// 前拨当前档位索引（单盘无前拨时为 nil，双盘为 1 = 小盘 / 2 = 大盘）。
+    let frontGearIndex: Int?
+    /// 后拨当前档位索引（1 = 最轻/最大飞轮，maxRearGears = 最重/最小飞轮 11T）。
+    let rearGearIndex: Int
+    /// 后飞轮总档位数（例如 12 速为 12）。
+    let maxRearGears: Int
+
+    init(
+        frontGearIndex: Int? = nil,
+        rearGearIndex: Int,
+        maxRearGears: Int
+    ) {
+        self.frontGearIndex = frontGearIndex
+        self.rearGearIndex = rearGearIndex
+        self.maxRearGears = maxRearGears
+    }
+}
+
+/// Shimano Di2 实时遥测样本（连接态、电量、实时档位、D-FLY 按键事件与设置页只读报文探测数据）。
 nonisolated struct Di2TelemetrySample: Sendable, Equatable {
     let timestamp: Date
     let connectionState: Di2ConnectionState
     let batteryLevel: Int?
+    let gearState: Di2GearState?
     let buttonEvents: [Di2ButtonEvent]
     let rawFrames: [Di2RawFrame]
     let discoveredCharacteristics: [Di2DiscoveredCharacteristic]?
@@ -561,6 +584,7 @@ nonisolated struct Di2TelemetrySample: Sendable, Equatable {
         timestamp: Date,
         connectionState: Di2ConnectionState = .connected,
         batteryLevel: Int? = nil,
+        gearState: Di2GearState? = nil,
         buttonEvents: [Di2ButtonEvent] = [],
         rawFrames: [Di2RawFrame] = [],
         discoveredCharacteristics: [Di2DiscoveredCharacteristic]? = nil,
@@ -569,6 +593,7 @@ nonisolated struct Di2TelemetrySample: Sendable, Equatable {
         self.timestamp = timestamp
         self.connectionState = connectionState
         self.batteryLevel = batteryLevel
+        self.gearState = gearState
         self.buttonEvents = buttonEvents
         self.rawFrames = rawFrames
         self.discoveredCharacteristics = discoveredCharacteristics

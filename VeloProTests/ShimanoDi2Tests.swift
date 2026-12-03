@@ -900,4 +900,563 @@ struct ShimanoDi2Tests {
         _ = try await manager.finishFromCheckpoint(checkpoint, modelContext: modelContext)
         #expect(await di2.disconnectCount == 3)
     }
+
+    // MARK: - 6. 0x2AC1 实时档位解码、传动配置与 5Hz 心跳去重测试
+
+    @Test("ShimanoDi2GearParser 精确解析实车 17 字节样本、1档=34T、12档=11T、双盘样本与畸形越界防护")
+    func gearParserDecodesRealBikeSampleCassetteMappingAndDoubleChainring() throws {
+        // 实车 RD-R7150 967 抓包 17 字节真实样本：00 00 03 FF FF 04 0C 80 80 80 FC EE 12 FF FF 12 00
+        let realBikeSample = Data([
+            0x00, 0x00, 0x03, 0xFF, 0xFF, 0x04, 0x0C,
+            0x80, 0x80, 0x80, 0xFC, 0xEE, 0x12, 0xFF, 0xFF, 0x12, 0x00,
+        ])
+        let parsedReal = ShimanoDi2GearParser.parse(data: realBikeSample)
+        #expect(parsedReal == Di2GearState(frontGearIndex: nil, rearGearIndex: 4, maxRearGears: 12))
+
+        // 默认传动配置：单盘 52T + 11-34T 12 速飞轮
+        let defaultDrivetrain = Di2DrivetrainConfig.default1x52
+        #expect(defaultDrivetrain.specSummaryLabel == "52T · 11-34T")
+
+        // 0x01 = 最轻最大飞轮 34T，0x04 = 24T，0x0C = 最重最小飞轮 11T
+        let gear1Packet = Data([0x00, 0x00, 0x03, 0xFF, 0xFF, 0x01, 0x0C, 0x80])
+        let parsedGear1 = try #require(ShimanoDi2GearParser.parse(data: gear1Packet))
+        let resolvedGear1 = try #require(
+            defaultDrivetrain.resolveGear(
+                frontIndex: parsedGear1.frontGearIndex,
+                rearIndex: parsedGear1.rearGearIndex
+            )
+        )
+        #expect(resolvedGear1.frontTeeth == 52)
+        #expect(resolvedGear1.rearTeeth == 34)
+        #expect(abs(resolvedGear1.ratio - (52.0 / 34.0)) < 1e-6)
+
+        let resolvedGear4 = try #require(
+            defaultDrivetrain.resolveGear(
+                frontIndex: parsedReal?.frontGearIndex,
+                rearIndex: parsedReal?.rearGearIndex ?? 0
+            )
+        )
+        #expect(resolvedGear4.frontTeeth == 52)
+        #expect(resolvedGear4.rearTeeth == 24)
+
+        let gear12Packet = Data([0x00, 0x00, 0x03, 0xFF, 0xFF, 0x0C, 0x0C, 0x80])
+        let parsedGear12 = try #require(ShimanoDi2GearParser.parse(data: gear12Packet))
+        let resolvedGear12 = try #require(
+            defaultDrivetrain.resolveGear(
+                frontIndex: parsedGear12.frontGearIndex,
+                rearIndex: parsedGear12.rearGearIndex
+            )
+        )
+        #expect(resolvedGear12.frontTeeth == 52)
+        #expect(resolvedGear12.rearTeeth == 11)
+        #expect(abs(resolvedGear12.ratio - (52.0 / 11.0)) < 1e-6)
+
+        // 双盘 2x（52-36T + 11-30T）：front=1 小盘 36T，front=2 大盘 52T
+        let doubleDrivetrain = Di2DrivetrainConfig(
+            chainring: .double2x(smallTeeth: 36, largeTeeth: 52),
+            cassettePreset: .shimano12s11to30
+        )
+        let doubleSmallPacket = Data([0x00, 0x00, 0x03, 0x01, 0x02, 0x01, 0x0C])
+        let parsedDoubleSmall = try #require(ShimanoDi2GearParser.parse(data: doubleSmallPacket))
+        #expect(parsedDoubleSmall == Di2GearState(frontGearIndex: 1, rearGearIndex: 1, maxRearGears: 12))
+        let resolvedDoubleSmall = try #require(
+            doubleDrivetrain.resolveGear(
+                frontIndex: parsedDoubleSmall.frontGearIndex,
+                rearIndex: parsedDoubleSmall.rearGearIndex
+            )
+        )
+        #expect(resolvedDoubleSmall.frontTeeth == 36)
+        #expect(resolvedDoubleSmall.rearTeeth == 30)
+
+        let doubleLargePacket = Data([0x00, 0x00, 0x03, 0x02, 0x02, 0x07, 0x0C])
+        let parsedDoubleLarge = try #require(ShimanoDi2GearParser.parse(data: doubleLargePacket))
+        let resolvedDoubleLarge = try #require(
+            doubleDrivetrain.resolveGear(
+                frontIndex: parsedDoubleLarge.frontGearIndex,
+                rearIndex: parsedDoubleLarge.rearGearIndex
+            )
+        )
+        #expect(resolvedDoubleLarge.frontTeeth == 52)
+        #expect(resolvedDoubleLarge.rearTeeth == 16)
+
+        // 畸形与越界包必须安全返回 nil
+        #expect(ShimanoDi2GearParser.parse(data: Data([0x00, 0x00, 0x03, 0xFF, 0xFF, 0x04])) == nil) // < 7 字节
+        #expect(ShimanoDi2GearParser.parse(data: Data([0x00, 0x00, 0x03, 0xFF, 0xFF, 0x00, 0x0C])) == nil) // rear == 0
+        #expect(ShimanoDi2GearParser.parse(data: Data([0x00, 0x00, 0x03, 0xFF, 0xFF, 0x0D, 0x0C])) == nil) // rear > max
+        #expect(ShimanoDi2GearParser.parse(data: Data([0x00, 0x00, 0x03, 0xFF, 0xFF, 0x04, 0x07])) == nil) // max < 8
+        #expect(ShimanoDi2GearParser.parse(data: Data([0x00, 0x00, 0x03, 0xFF, 0xFF, 0x04, 0x0E])) == nil) // max > 13
+        #expect(ShimanoDi2GearParser.parse(data: Data([0x00, 0x00, 0x03, 0x05, 0x02, 0x04, 0x0C])) == nil) // front 越界
+    }
+
+    @Test("CoreBluetoothDi2Service 对 0x2AC1 5Hz 重复相同心跳底层去重仅发一次，真实换挡立即下发")
+    func di2ServiceDeduplicates5HzGearHeartbeatsAndEmitsShiftsImmediately() async throws {
+        let gear4Frame = Data([
+            0x00, 0x00, 0x03, 0xFF, 0xFF, 0x04, 0x0C,
+            0x80, 0x80, 0x80, 0xFC, 0xEE, 0x12, 0xFF, 0xFF, 0x12, 0x00,
+        ])
+        let gear5Frame = Data([
+            0x00, 0x00, 0x03, 0xFF, 0xFF, 0x05, 0x0C,
+            0x80, 0x80, 0x80, 0xFC, 0xEE, 0x12, 0xFF, 0xFF, 0x12, 0x00,
+        ])
+        let gear7Frame = Data([
+            0x00, 0x00, 0x03, 0xFF, 0xFF, 0x07, 0x0C,
+            0x80, 0x80, 0x80, 0xFC, 0xEE, 0x12, 0xFF, 0xFF, 0x12, 0x00,
+        ])
+        let malformedFrame = Data([0x00, 0x00, 0x03, 0xFF, 0xFF, 0x00, 0x0C])
+
+        // 1. 纯值类型去重器确定性验证：连续 50 帧相同 5Hz 心跳仅放行 1 次，断连 reset 后重新放行首帧
+        var deduplicator = ShimanoDi2GearDeduplicator()
+        var directEmitted: [Di2GearState] = []
+        for _ in 0..<50 {
+            if let gear = deduplicator.ingest(gear4Frame) {
+                directEmitted.append(gear)
+            }
+        }
+        #expect(deduplicator.ingest(malformedFrame) == nil)
+        #expect(deduplicator.ingest(gear4Frame) == nil)
+        if let shifted = deduplicator.ingest(gear5Frame) {
+            directEmitted.append(shifted)
+        }
+        deduplicator.reset()
+        if let afterReconnect = deduplicator.ingest(gear5Frame) {
+            directEmitted.append(afterReconnect)
+        }
+        #expect(directEmitted == [
+            Di2GearState(frontGearIndex: nil, rearGearIndex: 4, maxRearGears: 12),
+            Di2GearState(frontGearIndex: nil, rearGearIndex: 5, maxRearGears: 12),
+            Di2GearState(frontGearIndex: nil, rearGearIndex: 5, maxRearGears: 12),
+        ])
+
+        // 2. CoreBluetoothDi2Service 驱动层 bleQueue -> AsyncStream 端到端去重验证
+        let service = CoreBluetoothDi2Service()
+        let device = Di2DeviceBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "RDR7150 967"
+        )
+        let stream = try await service.startSessionMonitoring(for: device)
+
+        // 等待模拟器 CBCentralManager 初始 XPC 状态回调落定（避免异步 .unsupported 回调在中途重置去重器）
+        let deadline = Date().addingTimeInterval(0.3)
+        while await service.currentConnectionState() == .connecting, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        let collector = Task { () -> [Di2GearState] in
+            var received: [Di2GearState] = []
+            for await sample in stream {
+                if let gear = sample.gearState {
+                    received.append(gear)
+                }
+            }
+            return received
+        }
+
+        // 模拟 5Hz 连续 20 帧相同的 4 档心跳：仅首帧放行
+        for i in 0..<20 {
+            await service.simulateGearNotificationForTesting(
+                gear4Frame,
+                at: baseDate.addingTimeInterval(Double(i) * 0.2)
+            )
+        }
+        // 畸形帧被忽略且不破坏去重状态
+        await service.simulateGearNotificationForTesting(malformedFrame, at: baseDate.addingTimeInterval(4.1))
+        await service.simulateGearNotificationForTesting(gear4Frame, at: baseDate.addingTimeInterval(4.2))
+
+        // 真实换至 5 档（再重复 5 帧）
+        for i in 0..<5 {
+            await service.simulateGearNotificationForTesting(
+                gear5Frame,
+                at: baseDate.addingTimeInterval(5.0 + Double(i) * 0.2)
+            )
+        }
+
+        // 真实换至 7 档，随后切回 4 档
+        await service.simulateGearNotificationForTesting(gear7Frame, at: baseDate.addingTimeInterval(7.0))
+        await service.simulateGearNotificationForTesting(gear4Frame, at: baseDate.addingTimeInterval(8.0))
+
+        await service.disconnect()
+        let emitted = await collector.value
+
+        #expect(emitted == [
+            Di2GearState(frontGearIndex: nil, rearGearIndex: 4, maxRearGears: 12),
+            Di2GearState(frontGearIndex: nil, rearGearIndex: 5, maxRearGears: 12),
+            Di2GearState(frontGearIndex: nil, rearGearIndex: 7, maxRearGears: 12),
+            Di2GearState(frontGearIndex: nil, rearGearIndex: 4, maxRearGears: 12),
+        ])
+    }
+
+    // MARK: - 7. E-TUBE 齿比分析引擎（RideGearAnalyticsProcessor）测试
+
+    @Test("RideGearAnalyticsProcessor 精准计算换挡防抖、主力齿比、12 档占比、剔除红灯静止点并联动均速与非零均踏频")
+    func gearAnalyticsComputesShiftsMostUsedRatioExcludesStationaryAndLinksSpeedCadence() throws {
+        // 历史无档位轨迹返回 nil
+        let legacyPoints = [
+            TrackPoint(
+                timestamp: baseDate,
+                latitude: 31.57,
+                longitude: 120.28,
+                altitude: 10,
+                horizontalAccuracy: 5,
+                speed: 8.0,
+                distanceFromStart: 0
+            ),
+        ]
+        #expect(RideGearAnalyticsProcessor.analyze(trackPoints: legacyPoints) == nil)
+
+        var points: [TrackPoint] = []
+        var t = baseDate
+        var dist = 0.0
+
+        func appendPoint(
+            speedMps: Double,
+            rearIndex: Int,
+            rearTeeth: Int,
+            cadence: Int?
+        ) {
+            points.append(
+                TrackPoint(
+                    timestamp: t,
+                    latitude: 31.57,
+                    longitude: 120.28 + dist * 1e-5,
+                    altitude: 10,
+                    horizontalAccuracy: 5,
+                    speed: speedMps,
+                    estimatedPower: 180,
+                    distanceFromStart: dist,
+                    cadence: cadence,
+                    frontGearIndex: nil,
+                    rearGearIndex: rearIndex,
+                    frontGearTeeth: 52,
+                    rearGearTeeth: rearTeeth
+                )
+            )
+            t = t.addingTimeInterval(1.0)
+            dist += max(0, speedMps)
+        }
+
+        // 阶段 1：6 拍在 7 档（52×17T），其中第 3 拍插入 1 拍孤立毛刺跳 8 档再跳回 7 档 -> 防抖不计换挡
+        // 速度统一 8.0 m/s（28.8 km/h），踏频包含 90、0（滑行，必须剔除）、90、80、80
+        appendPoint(speedMps: 8.0, rearIndex: 7, rearTeeth: 17, cadence: 90)
+        appendPoint(speedMps: 8.0, rearIndex: 7, rearTeeth: 17, cadence: 0)
+        appendPoint(speedMps: 8.0, rearIndex: 8, rearTeeth: 15, cadence: 90) // 单拍毛刺
+        appendPoint(speedMps: 8.0, rearIndex: 7, rearTeeth: 17, cadence: 90)
+        appendPoint(speedMps: 8.0, rearIndex: 7, rearTeeth: 17, cadence: 80)
+        appendPoint(speedMps: 8.0, rearIndex: 7, rearTeeth: 17, cadence: 80)
+
+        // 阶段 2：红灯静止 10 拍在 1 档（52×34T，speed = 0.2 m/s < 0.7 m/s）-> 必须完全剔除，绝不虚增 1 档占比
+        for _ in 0..<10 {
+            appendPoint(speedMps: 0.2, rearIndex: 1, rearTeeth: 34, cadence: 0)
+        }
+
+        // 阶段 3：4 拍在 9 档（52×14T），速度 10.0 m/s（36.0 km/h），踏频 95 RPM（1 次有效后拨换挡）
+        for _ in 0..<4 {
+            appendPoint(speedMps: 10.0, rearIndex: 9, rearTeeth: 14, cadence: 95)
+        }
+
+        let summary = try #require(
+            RideGearAnalyticsProcessor.analyze(
+                trackPoints: points,
+                fallbackDrivetrain: .default1x52
+            )
+        )
+
+        #expect(summary.isSingleChainring == true)
+        #expect(summary.frontTeethSummary == "52T")
+        #expect(summary.cassetteLabel == "52T · 11-34T")
+        #expect(summary.frontShifts == 0)
+        #expect(summary.rearShifts == 1)
+        #expect(summary.totalShifts == 1)
+        #expect(summary.groups.count == 1)
+        #expect(summary.groups[0].cogs.count == 12)
+        #expect(summary.groups[0].cogs.first?.rearTeeth == 34)
+        #expect(summary.groups[0].cogs.last?.rearTeeth == 11)
+
+        // 红灯静止的 1 档时长必须为 0
+        let cog1 = try #require(summary.groups[0].cogs.first(where: { $0.rearGearIndex == 1 }))
+        #expect(cog1.durationSeconds == 0)
+        #expect(cog1.usagePercentage == 0)
+
+        // 主力齿比必须是 7 档（52×17T，5s 有效移动时长；8 档 1s；9 档 4s；总计 10s）
+        #expect(summary.mostUsedCog.rearGearIndex == 7)
+        #expect(summary.mostUsedCog.frontTeeth == 52)
+        #expect(summary.mostUsedCog.rearTeeth == 17)
+        #expect(abs(summary.mostUsedCog.durationSeconds - 5.0) < 1e-6)
+        #expect(abs(summary.mostUsedCog.usagePercentage - 50.0) < 1e-6)
+        #expect(abs((summary.mostUsedCog.averageSpeedKmh ?? 0) - 28.8) < 0.05)
+        // 7 档有效非零踏频点：[90, 90, 80, 80]（0 RPM 已排除）-> 均值 85 RPM
+        #expect(summary.mostUsedCog.averageCadenceRpm == 85)
+
+        let cog9 = try #require(summary.groups[0].cogs.first(where: { $0.rearGearIndex == 9 }))
+        #expect(abs(cog9.durationSeconds - 4.0) < 1e-6)
+        #expect(abs(cog9.usagePercentage - 40.0) < 1e-6)
+        #expect(abs((cog9.averageSpeedKmh ?? 0) - 36.0) < 0.05)
+        #expect(cog9.averageCadenceRpm == 95)
+
+        // 明细格式化文案（含踏频 / 省略踏频）
+        let detailWithCadence = RideGearDetailFormatter.selectedCogLine(for: cog9)
+        #expect(detailWithCadence.contains("52×14T (9档)"))
+        #expect(detailWithCadence.contains("40%"))
+        #expect(detailWithCadence.contains("均速 36.0 km/h"))
+        #expect(detailWithCadence.contains("踏频 95 RPM"))
+
+        let cogWithoutCadence = RideGearCogStat(
+            frontGearIndex: nil,
+            rearGearIndex: 7,
+            frontTeeth: 52,
+            rearTeeth: 17,
+            gearRatio: 52.0 / 17.0,
+            durationSeconds: 1104,
+            usagePercentage: 26.0,
+            averageSpeedKmh: 29.4,
+            averageCadenceRpm: nil
+        )
+        let detailWithoutCadence = RideGearDetailFormatter.selectedCogLine(for: cogWithoutCadence)
+        #expect(detailWithoutCadence == "52×17T (7档) · 18分24秒 (26%) · 均速 29.4 km/h")
+
+        // 双盘 2x 分组统计（大盘 52T / 小盘 36T，各含 12 槽且正确区分前拨与后拨换挡）
+        let doublePoints: [TrackPoint] = [
+            TrackPoint(timestamp: baseDate, latitude: 31.57, longitude: 120.28, altitude: 10, horizontalAccuracy: 5, speed: 9.0, distanceFromStart: 0, cadence: 90, frontGearIndex: 2, rearGearIndex: 7, frontGearTeeth: 52, rearGearTeeth: 17),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(1), latitude: 31.5701, longitude: 120.28, altitude: 10, horizontalAccuracy: 5, speed: 9.0, distanceFromStart: 9, cadence: 90, frontGearIndex: 2, rearGearIndex: 7, frontGearTeeth: 52, rearGearTeeth: 17),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(2), latitude: 31.5702, longitude: 120.28, altitude: 10, horizontalAccuracy: 5, speed: 5.5, distanceFromStart: 14.5, cadence: 82, frontGearIndex: 1, rearGearIndex: 3, frontGearTeeth: 36, rearGearTeeth: 27),
+            TrackPoint(timestamp: baseDate.addingTimeInterval(3), latitude: 31.5703, longitude: 120.28, altitude: 10, horizontalAccuracy: 5, speed: 5.5, distanceFromStart: 20, cadence: 82, frontGearIndex: 1, rearGearIndex: 3, frontGearTeeth: 36, rearGearTeeth: 27),
+        ]
+        let doubleSummary = try #require(
+            RideGearAnalyticsProcessor.analyze(
+                trackPoints: doublePoints,
+                fallbackDrivetrain: Di2DrivetrainConfig(
+                    chainring: .double2x(smallTeeth: 36, largeTeeth: 52),
+                    cassettePreset: .shimano12s11to34
+                )
+            )
+        )
+        #expect(doubleSummary.isSingleChainring == false)
+        #expect(doubleSummary.groups.count == 2)
+        #expect(doubleSummary.groups[0].title == "大盘 52T")
+        #expect(doubleSummary.groups[1].title == "小盘 36T")
+        #expect(doubleSummary.frontShifts == 1)
+        #expect(doubleSummary.rearShifts == 1)
+        #expect(doubleSummary.totalShifts == 2)
+    }
+
+    // MARK: - 8. TrackPoint 向后兼容、裁剪与心率补捞全链路档位透传测试
+
+    @Test("TrackPoint 旧版 JSON 无档位无损解码，RideSettings 缺齿比配置平滑回退，且裁剪/心率补捞/图表快照 100% 保留档位")
+    func trackPointLegacyDecodingAndPipelinePreservation() throws {
+        // 1. 旧版 TrackPoint JSON（不含 4 个档位键）无损解码
+        let legacyTrackJSON = """
+        {
+          "timestamp": 1796200000,
+          "latitude": 31.57,
+          "longitude": 120.28,
+          "altitude": 12.5,
+          "horizontalAccuracy": 5.0,
+          "speed": 8.5,
+          "heartRate": 148,
+          "estimatedPower": 195.0,
+          "grade": 1.2,
+          "distanceFromStart": 250.0,
+          "cadence": 88
+        }
+        """
+        let decodedLegacyPoint = try JSONDecoder().decode(TrackPoint.self, from: Data(legacyTrackJSON.utf8))
+        #expect(decodedLegacyPoint.frontGearIndex == nil)
+        #expect(decodedLegacyPoint.rearGearIndex == nil)
+        #expect(decodedLegacyPoint.frontGearTeeth == nil)
+        #expect(decodedLegacyPoint.rearGearTeeth == nil)
+        #expect(decodedLegacyPoint.cadence == 88)
+
+        // 旧版 RideSettings JSON 缺 di2DrivetrainConfig -> 平滑回退 .default1x52
+        let legacySettingsJSON = """
+        {
+          "riderWeightKg": 70.0,
+          "bikeWeightKg": 9.0,
+          "bikeType": "road"
+        }
+        """
+        let decodedSettings = try JSONDecoder().decode(RideSettings.self, from: Data(legacySettingsJSON.utf8))
+        #expect(decodedSettings.di2DrivetrainConfig == .default1x52)
+
+        // 2. 构造带档位轨迹点，验证 RideCropProcessor 与 RideHeartRateBackfillProcessor 100% 透传
+        let gearPoints: [TrackPoint] = (0..<8).map { idx in
+            TrackPoint(
+                timestamp: baseDate.addingTimeInterval(Double(idx)),
+                latitude: 31.57 + Double(idx) * 0.0001,
+                longitude: 120.28 + Double(idx) * 0.0001,
+                altitude: 10.0 + Double(idx) * 0.5,
+                horizontalAccuracy: 5.0,
+                speed: 8.5,
+                heartRate: nil,
+                estimatedPower: 185,
+                grade: 1.0,
+                distanceFromStart: Double(idx) * 8.5,
+                cadence: 86,
+                frontGearIndex: nil,
+                rearGearIndex: 7,
+                frontGearTeeth: 52,
+                rearGearTeeth: 17
+            )
+        }
+
+        // RideCropProcessor 裁剪保留档位
+        let cropped = try RideCropProcessor.crop(
+            trackPoints: gearPoints,
+            startIndex: 1,
+            endIndex: 6,
+            settings: .default
+        )
+        #expect(cropped.trackPoints.count == 6)
+        #expect(cropped.trackPoints.allSatisfy {
+            $0.frontGearIndex == nil
+                && $0.rearGearIndex == 7
+                && $0.frontGearTeeth == 52
+                && $0.rearGearTeeth == 17
+        })
+
+        // RideHeartRateBackfillProcessor.applyBackfill 回填心率时保留档位
+        let rawHRSamples = [
+            HeartRateRawSample(timestamp: baseDate, bpm: 142),
+            HeartRateRawSample(timestamp: baseDate.addingTimeInterval(7), bpm: 156),
+        ]
+        let backfill = RideHeartRateBackfillProcessor.applyBackfill(
+            trackPoints: gearPoints,
+            rawSamples: rawHRSamples,
+            startDate: baseDate,
+            endDate: baseDate.addingTimeInterval(7),
+            settings: .default
+        )
+        #expect(backfill.didBackfill == true)
+        #expect(backfill.trackPoints.allSatisfy {
+            $0.rearGearIndex == 7
+                && $0.frontGearTeeth == 52
+                && $0.rearGearTeeth == 17
+        })
+
+        // RideAnalyticsSnapshot.build 清洗路径保留档位
+        let snapshot = RideAnalyticsSnapshot.build(from: gearPoints)
+        #expect(snapshot.trackPoints.allSatisfy {
+            $0.rearGearIndex == 7
+                && $0.frontGearTeeth == 52
+                && $0.rearGearTeeth == 17
+        })
+    }
+
+    // MARK: - 9. CyclingSessionManager 实时档位写入与断连防污染集成测试
+
+    @Test("CyclingSessionManager 骑行中按传动配置将实时档位写入轨迹点，断连后立即清零绝不污染后续轨迹")
+    @MainActor
+    func sessionManagerRecordsLiveGearsAndClearsOnDisconnect() async throws {
+        let clock = Di2TestClock(baseDate)
+        let location = Di2TestLocationService()
+        let voice = Di2TestVoiceService()
+        let di2 = StubDi2ControllerService()
+        let manager = makeManager(clock: clock, location: location, voice: voice, di2: di2)
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        settings.audioCueMode = .off
+        settings.isAutoPauseEnabled = false
+        settings.pairedDi2Device = Di2DeviceBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "RDR7150 967"
+        )
+        settings.di2DrivetrainConfig = .default1x52
+
+        await manager.startRide(settings: settings)
+
+        // 先送入有效位置使 GPS 新鲜
+        let t1 = baseDate.addingTimeInterval(1)
+        clock.set(t1)
+        await location.emit(
+            LocationTelemetrySample(
+                timestamp: t1,
+                latitude: 31.5700,
+                longitude: 120.2800,
+                gpsAltitude: 10,
+                horizontalAccuracy: 5,
+                dopplerSpeed: 8.5,
+                speedAccuracy: 0.5
+            )
+        )
+        await waitForMainActorStreamDelivery()
+
+        // 1. 收到 Di2 连接 + 4 档（52×24T）
+        await di2.emitSample(
+            Di2TelemetrySample(
+                timestamp: t1,
+                connectionState: .connected,
+                gearState: Di2GearState(frontGearIndex: nil, rearGearIndex: 4, maxRearGears: 12)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+        #expect(manager.liveState.currentDi2Gear == Di2GearState(frontGearIndex: nil, rearGearIndex: 4, maxRearGears: 12))
+
+        manager.stepTick(at: t1)
+        let firstPoint = try #require(manager.liveState.trackPoints.last)
+        #expect(firstPoint.frontGearIndex == nil)
+        #expect(firstPoint.rearGearIndex == 4)
+        #expect(firstPoint.frontGearTeeth == 52)
+        #expect(firstPoint.rearGearTeeth == 24)
+
+        // 2. 换至 7 档（52×17T）并推进一步
+        let t2 = baseDate.addingTimeInterval(2)
+        clock.set(t2)
+        await location.emit(
+            LocationTelemetrySample(
+                timestamp: t2,
+                latitude: 31.5701,
+                longitude: 120.2800,
+                gpsAltitude: 10,
+                horizontalAccuracy: 5,
+                dopplerSpeed: 9.0,
+                speedAccuracy: 0.5
+            )
+        )
+        await di2.emitSample(
+            Di2TelemetrySample(
+                timestamp: t2,
+                connectionState: .connected,
+                gearState: Di2GearState(frontGearIndex: nil, rearGearIndex: 7, maxRearGears: 12)
+            )
+        )
+        await waitForMainActorStreamDelivery()
+
+        manager.stepTick(at: t2)
+        let secondPoint = try #require(manager.liveState.trackPoints.last)
+        #expect(secondPoint.rearGearIndex == 7)
+        #expect(secondPoint.frontGearTeeth == 52)
+        #expect(secondPoint.rearGearTeeth == 17)
+
+        // 3. 电变中途断连 -> currentDi2Gear 立即清零，后续轨迹点档位必须为 nil 绝不残留 7 档
+        let t3 = baseDate.addingTimeInterval(3)
+        clock.set(t3)
+        await location.emit(
+            LocationTelemetrySample(
+                timestamp: t3,
+                latitude: 31.5702,
+                longitude: 120.2800,
+                gpsAltitude: 10,
+                horizontalAccuracy: 5,
+                dopplerSpeed: 9.0,
+                speedAccuracy: 0.5
+            )
+        )
+        await di2.emitSample(
+            Di2TelemetrySample(
+                timestamp: t3,
+                connectionState: .connecting
+            )
+        )
+        await waitForMainActorStreamDelivery()
+        #expect(manager.liveState.currentDi2Gear == nil)
+
+        manager.stepTick(at: t3)
+        let thirdPoint = try #require(manager.liveState.trackPoints.last)
+        #expect(thirdPoint.frontGearIndex == nil)
+        #expect(thirdPoint.rearGearIndex == nil)
+        #expect(thirdPoint.frontGearTeeth == nil)
+        #expect(thirdPoint.rearGearTeeth == nil)
+
+        await manager.discardRide()
+        #expect(manager.liveState.currentDi2Gear == nil)
+    }
 }

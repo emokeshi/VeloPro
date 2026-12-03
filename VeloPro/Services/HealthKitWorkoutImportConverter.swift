@@ -552,7 +552,12 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
                     heartRate: old.heartRate,
                     estimatedPower: old.estimatedPower,
                     grade: old.grade,
-                    distanceFromStart: old.distanceFromStart
+                    distanceFromStart: old.distanceFromStart,
+                    cadence: old.cadence,
+                    frontGearIndex: old.frontGearIndex,
+                    rearGearIndex: old.rearGearIndex,
+                    frontGearTeeth: old.frontGearTeeth,
+                    rearGearTeeth: old.rearGearTeeth
                 )
             }
         }
@@ -577,7 +582,12 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
                 heartRate: old.heartRate,
                 estimatedPower: sanitizedPowers[index],
                 grade: old.grade,
-                distanceFromStart: old.distanceFromStart
+                distanceFromStart: old.distanceFromStart,
+                cadence: old.cadence,
+                frontGearIndex: old.frontGearIndex,
+                rearGearIndex: old.rearGearIndex,
+                frontGearTeeth: old.frontGearTeeth,
+                rearGearTeeth: old.rearGearTeeth
             )
         }
 

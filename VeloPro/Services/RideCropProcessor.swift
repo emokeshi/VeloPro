@@ -419,7 +419,11 @@ private extension TrackPoint {
             estimatedPower: estimatedPower,
             grade: grade,
             distanceFromStart: newDistance,
-            cadence: cadence
+            cadence: cadence,
+            frontGearIndex: frontGearIndex,
+            rearGearIndex: rearGearIndex,
+            frontGearTeeth: frontGearTeeth,
+            rearGearTeeth: rearGearTeeth
         )
     }
 }

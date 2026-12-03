@@ -30,6 +30,14 @@ nonisolated struct TrackPoint: Codable, Sendable, Equatable, Hashable, Identifia
     let distanceFromStart: Double
     /// 瞬时踏频（RPM，未连接踏频传感器或旧版轨迹文件缺省时为 nil）。
     let cadence: Int?
+    /// Shimano Di2 前拨当前档位索引（单盘无前拨或未连接电变时为 nil；双盘为 1...2）。
+    let frontGearIndex: Int?
+    /// Shimano Di2 后拨当前档位索引（1 = 最轻最大飞轮，12 = 最重 11T；未连接电变时为 nil）。
+    let rearGearIndex: Int?
+    /// Shimano Di2 前牙盘齿数（例如单盘 52T；未连接电变或旧版轨迹缺省时为 nil）。
+    let frontGearTeeth: Int?
+    /// Shimano Di2 后飞轮齿数（例如 34T...11T；未连接电变或旧版轨迹缺省时为 nil）。
+    let rearGearTeeth: Int?
 
     var id: TimeInterval {
         timestamp.timeIntervalSince1970
@@ -50,7 +58,11 @@ nonisolated struct TrackPoint: Codable, Sendable, Equatable, Hashable, Identifia
         estimatedPower: Double = 0,
         grade: Double = 0,
         distanceFromStart: Double = 0,
-        cadence: Int? = nil
+        cadence: Int? = nil,
+        frontGearIndex: Int? = nil,
+        rearGearIndex: Int? = nil,
+        frontGearTeeth: Int? = nil,
+        rearGearTeeth: Int? = nil
     ) {
         self.timestamp = timestamp
         self.latitude = latitude
@@ -63,5 +75,9 @@ nonisolated struct TrackPoint: Codable, Sendable, Equatable, Hashable, Identifia
         self.grade = grade
         self.distanceFromStart = distanceFromStart
         self.cadence = cadence
+        self.frontGearIndex = frontGearIndex
+        self.rearGearIndex = rearGearIndex
+        self.frontGearTeeth = frontGearTeeth
+        self.rearGearTeeth = rearGearTeeth
     }
 }

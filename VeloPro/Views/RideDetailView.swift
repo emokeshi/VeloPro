@@ -499,6 +499,7 @@ struct RideDetailView: View {
     @State private var analyticsVersion = 0
     @State private var resolvedHeartRateZoneSeconds: [String: TimeInterval]
     @State private var resolvedDisplayMetrics: RideDisplayMetrics
+    @State private var resolvedGearUsageSummary: RideGearUsageSummary?
     @State private var hasHeartRateData = false
     @State private var isLoadingTrack = true
     @State private var trackLoadFailed = false
@@ -687,6 +688,7 @@ struct RideDetailView: View {
                                 analytics: analytics,
                                 analyticsVersion: analyticsVersion,
                                 displayMetrics: resolvedDisplayMetrics,
+                                gearUsageSummary: resolvedGearUsageSummary,
                                 heartRateZoneSeconds: resolvedHeartRateZoneSeconds,
                                 settings: settingsStore.settings,
                                 postWorkoutRecovery: postWorkoutRecovery,
@@ -840,7 +842,11 @@ struct RideDetailView: View {
                 persistedMaxCadence: persistedMaxCadence
             )
             let hasHR = RouteColorizer.hasHeartRateData(in: snapshot.trackPoints)
-            return (snapshot, zones, metrics, hasHR)
+            let gearSummary = RideGearAnalyticsProcessor.analyze(
+                trackPoints: snapshot.trackPoints,
+                fallbackDrivetrain: settings.di2DrivetrainConfig
+            )
+            return (snapshot, zones, metrics, hasHR, gearSummary)
         }.value
 
         guard !Task.isCancelled else { return }
@@ -848,6 +854,7 @@ struct RideDetailView: View {
         resolvedHeartRateZoneSeconds = computed.1
         resolvedDisplayMetrics = computed.2
         hasHeartRateData = computed.3
+        resolvedGearUsageSummary = computed.4
         analyticsVersion += 1
         isLoadingTrack = false
     }
@@ -856,14 +863,20 @@ struct RideDetailView: View {
         let persisted = ride.heartRateZoneSeconds
         let points = analytics.trackPoints
         let updated = await Task.detached(priority: .userInitiated) {
-            HeartRateZoneAnalyzer.resolveZoneSeconds(
+            let zones = HeartRateZoneAnalyzer.resolveZoneSeconds(
                 persisted: persisted,
                 trackPoints: points,
                 settings: settings
             )
+            let gearSummary = RideGearAnalyticsProcessor.analyze(
+                trackPoints: points,
+                fallbackDrivetrain: settings.di2DrivetrainConfig
+            )
+            return (zones, gearSummary)
         }.value
         guard !Task.isCancelled else { return }
-        resolvedHeartRateZoneSeconds = updated
+        resolvedHeartRateZoneSeconds = updated.0
+        resolvedGearUsageSummary = updated.1
     }
 
     /// 异步读取骑行结束后 0~3 分钟的 HealthKit 心率恢复数据（无数据或未授权时静默为 `nil`）。
@@ -1740,6 +1753,7 @@ private struct RideDetailSheetContentView: View {
     let analytics: RideAnalyticsSnapshot
     let analyticsVersion: Int
     let displayMetrics: RideDisplayMetrics
+    let gearUsageSummary: RideGearUsageSummary?
     let heartRateZoneSeconds: [String: TimeInterval]
     let settings: RideSettings
     let postWorkoutRecovery: PostWorkoutHeartRateRecovery?
@@ -1782,6 +1796,10 @@ private struct RideDetailSheetContentView: View {
                 splits: analytics.splits,
                 isLoading: isLoadingTrack
             )
+
+            if let gearUsageSummary {
+                RideGearUsageCardView(summary: gearUsageSummary)
+            }
 
             RideAnalysisChartView(
                 ride: ride,
