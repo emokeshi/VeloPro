@@ -2,27 +2,21 @@
 //  ExternalDevicesSettingsView.swift
 //  VeloPro
 //
-//  三合一极简「外接设备」中心（心率来源 + BLE 踏频传感器 + Shimano Di2 电子变速）：
-//  - 严格遵循 VeloPro 石膏纸白 #F4F3EE / 哑光碳黑 #0B0B0D + 唯一品牌橙 #FC4C02 极简克制美学；
-//  - 已绑定态 8 秒休眠超时自动转为「待唤醒」，杜绝无限转圈；
-//  - 双层 BLE 防漏电守卫：非骑行态退后台与离页立即物理断连停扫，骑行进行中绝不误断骑行连接。
+//  外接设备管理中心（心率 / 踏频 / 电子变速）：
+//  - 对称两级架构：一级总览页轻量展示零射频，点进二级详情页按需验证连接；
+//  - 8 秒休眠超时转「待唤醒」并同步收口底层 BLE 挂起态，离页与退后台立即物理断连停扫；
+//  - 严格遵循石膏纸白 #F4F3EE / 哑光碳黑 #0B0B0D + 唯一品牌橙 #FC4C02 极简原生设置美学。
 //
 
 import Foundation
 import SwiftData
 import SwiftUI
 
-// MARK: - 顶部状态标签纯逻辑解析器（保留供集成测试复用）
+// MARK: - 顶部状态标签与首页副标题纯逻辑（供集成测试与设置首页共用）
 
-/// 踏频传感器顶部状态标签解析器。
+/// 踏频传感器状态标签解析器。
 nonisolated enum CadenceSettingsBadgeState: Equatable, Sendable {
-    case connected
-    case connecting
-    case awaitingWakeup
-    case disconnected
-    case wrongModeSpeedOnly
-    case bluetoothUnavailable
-    case scanning
+    case connected, connecting, awaitingWakeup, disconnected, wrongModeSpeedOnly, bluetoothUnavailable, scanning
 
     var label: String {
         switch self {
@@ -36,9 +30,7 @@ nonisolated enum CadenceSettingsBadgeState: Equatable, Sendable {
         }
     }
 
-    var showsSpinner: Bool {
-        self == .connecting || self == .scanning
-    }
+    var showsSpinner: Bool { self == .connecting || self == .scanning }
 
     static func resolve(
         connectionState: CadenceSensorConnectionState,
@@ -46,33 +38,19 @@ nonisolated enum CadenceSettingsBadgeState: Equatable, Sendable {
         isRidingSessionActive: Bool
     ) -> CadenceSettingsBadgeState {
         switch connectionState {
-        case .connected:
-            return .connected
-        case .connecting:
-            if !isRidingSessionActive && isAwaitingWakeup {
-                return .awaitingWakeup
-            }
-            return .connecting
-        case .scanning:
-            return .scanning
-        case .wrongModeSpeedOnly:
-            return .wrongModeSpeedOnly
-        case .bluetoothUnavailable:
-            return .bluetoothUnavailable
-        case .disconnected:
-            return isRidingSessionActive ? .disconnected : .awaitingWakeup
+        case .connected: .connected
+        case .connecting: (!isRidingSessionActive && isAwaitingWakeup) ? .awaitingWakeup : .connecting
+        case .scanning: .scanning
+        case .wrongModeSpeedOnly: .wrongModeSpeedOnly
+        case .bluetoothUnavailable: .bluetoothUnavailable
+        case .disconnected: isRidingSessionActive ? .disconnected : .awaitingWakeup
         }
     }
 }
 
-/// 电子变速顶部状态标签解析器。
+/// 电子变速状态标签解析器。
 nonisolated enum Di2SettingsBadgeState: Equatable, Sendable {
-    case connected
-    case connecting
-    case awaitingWakeup
-    case disconnected
-    case bluetoothUnavailable
-    case scanning
+    case connected, connecting, awaitingWakeup, disconnected, bluetoothUnavailable, scanning
 
     var label: String {
         switch self {
@@ -85,9 +63,7 @@ nonisolated enum Di2SettingsBadgeState: Equatable, Sendable {
         }
     }
 
-    var showsSpinner: Bool {
-        self == .connecting || self == .scanning
-    }
+    var showsSpinner: Bool { self == .connecting || self == .scanning }
 
     static func resolve(
         connectionState: Di2ConnectionState,
@@ -95,19 +71,11 @@ nonisolated enum Di2SettingsBadgeState: Equatable, Sendable {
         isRidingSessionActive: Bool
     ) -> Di2SettingsBadgeState {
         switch connectionState {
-        case .connected:
-            return .connected
-        case .connecting:
-            if !isRidingSessionActive && isAwaitingWakeup {
-                return .awaitingWakeup
-            }
-            return .connecting
-        case .scanning:
-            return .scanning
-        case .bluetoothUnavailable:
-            return .bluetoothUnavailable
-        case .disconnected:
-            return isRidingSessionActive ? .disconnected : .awaitingWakeup
+        case .connected: .connected
+        case .connecting: (!isRidingSessionActive && isAwaitingWakeup) ? .awaitingWakeup : .connecting
+        case .scanning: .scanning
+        case .bluetoothUnavailable: .bluetoothUnavailable
+        case .disconnected: isRidingSessionActive ? .disconnected : .awaitingWakeup
         }
     }
 }
@@ -124,7 +92,6 @@ nonisolated enum ExternalDevicesEntrySummary: Sendable {
         isRidingSessionActive: Bool
     ) -> String {
         var parts: [String] = []
-
         if pairedCadence != nil {
             if let cadenceBattery {
                 parts.append("踏频 \(cadenceBattery)%")
@@ -134,17 +101,16 @@ nonisolated enum ExternalDevicesEntrySummary: Sendable {
                 parts.append("踏频 已绑定")
             }
         }
-
         if pairedDi2 != nil {
             if let di2Battery {
-                parts.append("电变 \(di2Battery)%")
+                let prefix = pairedCadence == nil ? "电变主电池" : "主电池"
+                parts.append("\(prefix) \(di2Battery)%")
             } else if isRidingSessionActive {
                 parts.append("电变 \(di2State.displayName)")
             } else {
                 parts.append("电变 已绑定")
             }
         }
-
         return parts.isEmpty ? "未连接" : parts.joined(separator: " · ")
     }
 }
@@ -171,102 +137,35 @@ struct HeartRateBaselineSectionCard: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("最大心率")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(VeloPalette.primaryText)
-                    Text(settingsStore.settings.isMaxHeartRateLockedManually ? "手动锁定" : "自动校准")
-                        .font(.system(size: 12, weight: .medium))
-                        .tracking(0.4)
-                        .foregroundStyle(
-                            settingsStore.settings.isMaxHeartRateLockedManually
-                                ? VeloPalette.cyclingOrange
-                                : VeloPalette.secondaryText
-                        )
-                }
+            heartRateStepperRow(
+                title: "最大心率",
+                isManual: settingsStore.settings.isMaxHeartRateLockedManually,
+                value: settingsStore.settings.maxHeartRate,
+                range: HeartRateLimits.maxRange,
+                binding: maxHeartRateBinding
+            )
 
-                Spacer(minLength: 8)
+            HairlineDivider(axis: .horizontal).padding(.leading, 16)
 
-                VeloMetricValueText(
-                    value: "\(settingsStore.settings.maxHeartRate)",
-                    unit: "bpm",
-                    valueFontSize: 20,
-                    valueWeight: .bold,
-                    unitFontSize: 12,
-                    unitWeight: .medium,
-                    unitSpacing: 2
-                )
-
-                Stepper(
-                    "",
-                    value: maxHeartRateBinding,
-                    in: HeartRateLimits.maxRange,
-                    step: 1
-                )
-                .labelsHidden()
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            HairlineDivider(axis: .horizontal)
-                .padding(.leading, 16)
-
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("静息心率")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(VeloPalette.primaryText)
-                    Text(settingsStore.settings.isRestingHeartRateLockedManually ? "手动锁定" : "自动校准")
-                        .font(.system(size: 12, weight: .medium))
-                        .tracking(0.4)
-                        .foregroundStyle(
-                            settingsStore.settings.isRestingHeartRateLockedManually
-                                ? VeloPalette.cyclingOrange
-                                : VeloPalette.secondaryText
-                        )
-                }
-
-                Spacer(minLength: 8)
-
-                VeloMetricValueText(
-                    value: "\(settingsStore.settings.restingHeartRate)",
-                    unit: "bpm",
-                    valueFontSize: 20,
-                    valueWeight: .bold,
-                    unitFontSize: 12,
-                    unitWeight: .medium,
-                    unitSpacing: 2
-                )
-
-                Stepper(
-                    "",
-                    value: restingHeartRateBinding,
-                    in: HeartRateLimits.restingRange,
-                    step: 1
-                )
-                .labelsHidden()
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            heartRateStepperRow(
+                title: "静息心率",
+                isManual: settingsStore.settings.isRestingHeartRateLockedManually,
+                value: settingsStore.settings.restingHeartRate,
+                range: HeartRateLimits.restingRange,
+                binding: restingHeartRateBinding
+            )
 
             if hasManualHeartRateLock {
-                HairlineDivider(axis: .horizontal)
-                    .padding(.leading, 16)
+                HairlineDivider(axis: .horizontal).padding(.leading, 16)
 
-                Button {
-                    restoreAutomaticHeartRateCalibration()
-                } label: {
+                Button(action: restoreAutomaticHeartRateCalibration) {
                     HStack {
                         Text("恢复自动校准")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(VeloPalette.cyclingOrange)
-
                         Spacer()
-
                         if isResettingHeartRateCalibration {
-                            ProgressView()
-                                .tint(VeloPalette.cyclingOrange)
+                            ProgressView().tint(VeloPalette.cyclingOrange)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -278,6 +177,39 @@ struct HeartRateBaselineSectionCard: View {
             }
         }
         .veloCardChrome(cornerRadius: 20)
+    }
+
+    private func heartRateStepperRow(
+        title: String,
+        isManual: Bool,
+        value: Int,
+        range: ClosedRange<Int>,
+        binding: Binding<Int>
+    ) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(VeloPalette.primaryText)
+                Text(isManual ? "手动锁定" : "自动校准")
+                    .font(.system(size: 12, weight: .medium))
+                    .tracking(0.4)
+                    .foregroundStyle(isManual ? VeloPalette.cyclingOrange : VeloPalette.secondaryText)
+            }
+            Spacer(minLength: 8)
+            VeloMetricValueText(
+                value: "\(value)",
+                unit: "bpm",
+                valueFontSize: 20,
+                valueWeight: .bold,
+                unitFontSize: 12,
+                unitWeight: .medium,
+                unitSpacing: 2
+            )
+            Stepper("", value: binding, in: range, step: 1).labelsHidden()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     private var maxHeartRateBinding: Binding<Int> {
@@ -314,14 +246,10 @@ struct HeartRateBaselineSectionCard: View {
         HapticFeedback.light()
         isResettingHeartRateCalibration = true
         let service = healthKitService
-
         Task { @MainActor in
             let profile = await service.fetchBodyProfile()
             settingsStore.resetHeartRateCalibrationToAutomatic(bodyProfile: profile)
-            _ = await settingsStore.runHistoricalHeartRateCalibrationIfNeeded(
-                modelContext: modelContext,
-                force: true
-            )
+            _ = await settingsStore.runHistoricalHeartRateCalibrationIfNeeded(modelContext: modelContext, force: true)
             isResettingHeartRateCalibration = false
         }
     }
@@ -337,66 +265,42 @@ struct HeartRateBaselineSettingsView: View {
 
     @State private var isRequestingAuthorization = false
 
-    private var sourceStatusDisplay: (label: String, dotColor: Color, textColor: Color) {
+    private var sourceStatusDisplay: DeviceBadgeStyle {
         if sessionManager.liveState.heartRateSignalStatus == .active {
-            return ("已连接", VeloPalette.statusGreen, VeloPalette.statusGreen)
+            return .init(label: "已连接", showsSpinner: false, dotColor: VeloPalette.statusGreen, textColor: VeloPalette.statusGreen)
         }
         if isHeartRateAuthorized {
-            return ("已就绪", VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
+            return .init(label: "已就绪", showsSpinner: false, dotColor: VeloPalette.cyclingOrange, textColor: VeloPalette.cyclingOrange)
         }
-        return ("未授权", VeloPalette.secondaryText.opacity(0.45), VeloPalette.secondaryText)
+        return .init(label: "未授权", showsSpinner: false, dotColor: VeloPalette.secondaryText.opacity(0.45), textColor: VeloPalette.secondaryText)
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("心率来源")
-                        .font(.system(size: 13, weight: .semibold))
-                        .tracking(0.6)
-                        .foregroundStyle(VeloPalette.secondaryText)
-                        .padding(.horizontal, 4)
-
+                    DeviceSectionEyebrow(title: "心率来源")
                     VStack(spacing: 0) {
                         HStack(spacing: 12) {
                             Text("Apple 健康")
                                 .font(.system(size: 16, weight: .medium))
                                 .foregroundStyle(VeloPalette.primaryText)
-
                             Spacer(minLength: 8)
-
-                            let status = sourceStatusDisplay
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(status.dotColor)
-                                    .frame(width: 7, height: 7)
-
-                                Text(status.label)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(status.textColor)
-                            }
+                            DeviceStatusBadgeView(style: sourceStatusDisplay)
                         }
                         .padding(.horizontal, 16)
                         .frame(minHeight: 52)
 
                         if !isHeartRateAuthorized {
-                            HairlineDivider(axis: .horizontal)
-                                .padding(.leading, 16)
-
-                            Button {
-                                requestHealthAuthorization()
-                            } label: {
+                            HairlineDivider(axis: .horizontal).padding(.leading, 16)
+                            Button(action: requestHealthAuthorization) {
                                 HStack {
                                     Text("授权访问")
                                         .font(.system(size: 15, weight: .medium))
                                         .foregroundStyle(VeloPalette.cyclingOrange)
-
                                     Spacer()
-
                                     if isRequestingAuthorization {
-                                        ProgressView()
-                                            .scaleEffect(0.8)
-                                            .tint(VeloPalette.cyclingOrange)
+                                        ProgressView().scaleEffect(0.8).tint(VeloPalette.cyclingOrange)
                                     }
                                 }
                                 .padding(.horizontal, 16)
@@ -411,40 +315,23 @@ struct HeartRateBaselineSettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("心率基准")
-                        .font(.system(size: 13, weight: .semibold))
-                        .tracking(0.6)
-                        .foregroundStyle(VeloPalette.secondaryText)
-                        .padding(.horizontal, 4)
-
+                    DeviceSectionEyebrow(title: "心率基准")
                     HeartRateBaselineSectionCard(healthKitService: healthKitService)
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("心率区间")
-                        .font(.system(size: 13, weight: .semibold))
-                        .tracking(0.6)
-                        .foregroundStyle(VeloPalette.secondaryText)
-                        .padding(.horizontal, 4)
-
+                    DeviceSectionEyebrow(title: "心率区间")
                     VStack(spacing: 0) {
                         ForEach(Array(HeartRateZone.allCases.enumerated()), id: \.element.id) { index, zone in
                             if index > 0 {
-                                HairlineDivider(axis: .horizontal)
-                                    .padding(.leading, 16)
+                                HairlineDivider(axis: .horizontal).padding(.leading, 16)
                             }
-
                             HStack(spacing: 10) {
-                                Circle()
-                                    .fill(VeloPalette.heartRateZoneColor(zone))
-                                    .frame(width: 8, height: 8)
-
+                                Circle().fill(VeloPalette.heartRateZoneColor(zone)).frame(width: 8, height: 8)
                                 Text(zone.displayName)
                                     .font(.system(size: 15, weight: .medium))
                                     .foregroundStyle(VeloPalette.primaryText)
-
                                 Spacer(minLength: 8)
-
                                 Text(zone.bpmRangeText(for: settingsStore.settings))
                                     .font(.system(size: 14, weight: .medium))
                                     .monospacedDigit()
@@ -463,7 +350,7 @@ struct HeartRateBaselineSettingsView: View {
         }
         .scrollIndicators(.hidden)
         .background(VeloPalette.canvas.ignoresSafeArea())
-        .navigationTitle("心率基准")
+        .navigationTitle("心率")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarVisibility(.visible, for: .navigationBar)
         .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
@@ -479,15 +366,10 @@ struct HeartRateBaselineSettingsView: View {
         HapticFeedback.light()
         isRequestingAuthorization = true
         let service = healthKitService
-
         Task { @MainActor in
             defer { isRequestingAuthorization = false }
             let granted = (try? await service.requestAuthorization()) ?? false
-            let authorized: Bool = if granted {
-                true
-            } else {
-                await service.isWorkoutAuthorized()
-            }
+            let authorized = granted ? true : await service.isWorkoutAuthorized()
             isHeartRateAuthorized = authorized
             if authorized {
                 let profile = await service.fetchBodyProfile()
@@ -498,23 +380,11 @@ struct HeartRateBaselineSettingsView: View {
     }
 }
 
-// MARK: - 统一「外接设备」中心
+// MARK: - 一级页面：「外接设备」极简对称总览页
 
 struct ExternalDevicesSettingsView: View {
-    private static let wakeupTimeoutSeconds: Duration = .seconds(8)
-    private static let previewFeedbackThrottleSeconds: TimeInterval = 1.5
-
-    private enum ActiveScannerKind: String, Identifiable {
-        case cadence
-        case di2
-
-        var id: String { rawValue }
-    }
-
-    private enum RemoveTargetKind: String, Identifiable {
-        case cadence
-        case di2
-
+    private enum ScannerKind: String, Identifiable {
+        case cadence, di2
         var id: String { rawValue }
     }
 
@@ -527,48 +397,10 @@ struct ExternalDevicesSettingsView: View {
     private let voiceService: any VoiceAnnouncementServiceProtocol
     private let healthKitService: HealthKitWorkoutService
 
-    // 心率授权状态
     @State private var isHeartRateAuthorized = false
-
-    // 扫描弹窗状态
-    @State private var activeScannerKind: ActiveScannerKind?
-    @State private var removeAlertTarget: RemoveTargetKind?
-
-    // 踏频传感器验证态
-    @State private var isScanningCadence = false
-    @State private var isCadenceScanBluetoothUnavailable = false
-    @State private var discoveredCadenceSensors: [DiscoveredCadenceSensor] = []
-    @State private var cadenceVerificationConnectionState: CadenceSensorConnectionState = .disconnected
-    @State private var activeCadenceVerificationToken: UUID?
-    @State private var isCadenceAwaitingWakeup = false
-    @State private var userDidCancelCadenceVerification = false
-    @State private var didDisconnectCadenceForBackground = false
-    @State private var verificationCadence: Int?
-    @State private var verificationCadenceBatteryLevel: Int?
-    @State private var cadenceVerificationProcessor = CadenceMetricsProcessor()
-    @State private var hasReceivedVerificationCrankPacket = false
-    @State private var cadenceScanTask: Task<Void, Never>?
-    @State private var cadenceVerificationTask: Task<Void, Never>?
-    @State private var cadenceCoastingTickTask: Task<Void, Never>?
-    @State private var cadenceWakeupTimeoutTask: Task<Void, Never>?
-
-    // 电变验证与折叠状态
-    @State private var isScanningDi2 = false
-    @State private var isDi2ScanBluetoothUnavailable = false
-    @State private var discoveredDi2Devices: [DiscoveredDi2Device] = []
-    @State private var di2VerificationConnectionState: Di2ConnectionState = .disconnected
-    @State private var activeDi2VerificationToken: UUID?
-    @State private var isDi2AwaitingWakeup = false
-    @State private var userDidCancelDi2Verification = false
-    @State private var didDisconnectDi2ForBackground = false
-    @State private var verificationDi2BatteryLevel: Int?
-    @State private var verificationDi2GearState: Di2GearState?
-    @State private var verificationLastDi2ButtonEvent: Di2ButtonEvent?
-    @State private var lastDi2PreviewFeedbackDate: Date?
-    @State private var isDrivetrainExpanded = false
-    @State private var di2ScanTask: Task<Void, Never>?
-    @State private var di2VerificationTask: Task<Void, Never>?
-    @State private var di2WakeupTimeoutTask: Task<Void, Never>?
+    @State private var activeScanner: ScannerKind?
+    @State private var openCadenceDetailAfterPairing = false
+    @State private var openDi2DetailAfterPairing = false
 
     init(
         cadenceService: any CadenceSensorServiceProtocol = CoreBluetoothCadenceService.shared,
@@ -582,82 +414,9 @@ struct ExternalDevicesSettingsView: View {
         self.healthKitService = healthKitService
     }
 
-    private var pairedCadence: CadenceSensorBinding? {
-        settingsStore.settings.pairedCadenceSensor
-    }
-
-    private var pairedDi2: Di2DeviceBinding? {
-        settingsStore.settings.pairedDi2Device
-    }
-
-    private var isRidingSessionActive: Bool {
-        sessionManager.liveState.state.isActiveSession
-    }
-
-    // MARK: - 踏频派生显示
-
-    private var activeCadenceConnectionState: CadenceSensorConnectionState {
-        isRidingSessionActive ? sessionManager.liveState.cadenceConnectionState : cadenceVerificationConnectionState
-    }
-
-    private var cadenceBadgeState: CadenceSettingsBadgeState {
-        CadenceSettingsBadgeState.resolve(
-            connectionState: activeCadenceConnectionState,
-            isAwaitingWakeup: isCadenceAwaitingWakeup,
-            isRidingSessionActive: isRidingSessionActive
-        )
-    }
-
-    private var displayedCadence: Int? {
-        isRidingSessionActive ? sessionManager.liveState.currentCadence : verificationCadence
-    }
-
-    private var displayedCadenceBatteryLevel: Int? {
-        if isRidingSessionActive {
-            return sessionManager.liveState.cadenceBatteryLevel ?? pairedCadence?.lastBatteryLevel
-        }
-        return verificationCadenceBatteryLevel ?? pairedCadence?.lastBatteryLevel
-    }
-
-    // MARK: - 电变派生显示
-
-    private var activeDi2ConnectionState: Di2ConnectionState {
-        isRidingSessionActive ? sessionManager.liveState.di2ConnectionState : di2VerificationConnectionState
-    }
-
-    private var di2BadgeState: Di2SettingsBadgeState {
-        Di2SettingsBadgeState.resolve(
-            connectionState: activeDi2ConnectionState,
-            isAwaitingWakeup: isDi2AwaitingWakeup,
-            isRidingSessionActive: isRidingSessionActive
-        )
-    }
-
-    private var displayedDi2BatteryLevel: Int? {
-        if isRidingSessionActive {
-            return sessionManager.liveState.di2BatteryLevel ?? pairedDi2?.lastBatteryLevel
-        }
-        return verificationDi2BatteryLevel ?? pairedDi2?.lastBatteryLevel
-    }
-
-    private var displayedDi2GearState: Di2GearState? {
-        guard activeDi2ConnectionState == .connected else { return nil }
-        return isRidingSessionActive ? sessionManager.liveState.currentDi2Gear : verificationDi2GearState
-    }
-
-    private var displayedResolvedGear: Di2ResolvedGear? {
-        guard let gear = displayedDi2GearState else { return nil }
-        return settingsStore.settings.di2DrivetrainConfig.resolveGear(
-            frontIndex: gear.frontGearIndex,
-            rearIndex: gear.rearGearIndex
-        )
-    }
-
-    private var displayedLastDi2ButtonEvent: Di2ButtonEvent? {
-        isRidingSessionActive ? sessionManager.liveState.lastDi2ButtonEvent : verificationLastDi2ButtonEvent
-    }
-
-    // MARK: - Body
+    private var isRidingSessionActive: Bool { sessionManager.liveState.state.isActiveSession }
+    private var pairedCadence: CadenceSensorBinding? { settingsStore.settings.pairedCadenceSensor }
+    private var pairedDi2: Di2DeviceBinding? { settingsStore.settings.pairedDi2Device }
 
     var body: some View {
         ScrollView {
@@ -678,138 +437,397 @@ struct ExternalDevicesSettingsView: View {
         .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
         .task {
             isHeartRateAuthorized = await healthKitService.isWorkoutAuthorized()
-            if !isRidingSessionActive, scenePhase == .active {
-                if let sensor = pairedCadence {
-                    startCadenceVerificationConnection(to: sensor)
-                }
-                if let device = pairedDi2 {
-                    startDi2VerificationConnection(to: device)
-                }
-            }
         }
         .onChange(of: scenePhase) { _, newPhase in
-            handleScenePhaseChange(to: newPhase)
+            if newPhase == .background, !isRidingSessionActive {
+                activeScanner = nil
+            }
         }
-        .onDisappear {
-            cleanupOnDisappear()
+        .navigationDestination(isPresented: $openCadenceDetailAfterPairing) {
+            CadenceDeviceDetailView(cadenceService: cadenceService)
         }
-        .sheet(item: $activeScannerKind) { kind in
+        .navigationDestination(isPresented: $openDi2DetailAfterPairing) {
+            Di2DeviceDetailView(di2Service: di2Service, voiceService: voiceService)
+        }
+        .sheet(item: $activeScanner) { kind in
             scannerSheet(for: kind)
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
                 .presentationBackground(VeloPalette.canvas)
         }
-        .alert(
-            removeAlertTarget == .cadence ? "移除踏频传感器" : "移除电子变速",
-            isPresented: Binding(
-                get: { removeAlertTarget != nil },
-                set: { if !$0 { removeAlertTarget = nil } }
-            )
-        ) {
-            Button("取消", role: .cancel) {
-                removeAlertTarget = nil
-            }
-            Button("移除", role: .destructive) {
-                let target = removeAlertTarget
-                removeAlertTarget = nil
-                if target == .cadence {
-                    unbindPairedCadence()
-                } else if target == .di2 {
-                    unbindPairedDi2()
-                }
-            }
-        }
     }
 
-    // MARK: - 区块 1：心率
+    // MARK: - 3 个对称分组卡片
 
     private var heartRateSection: some View {
-        let status: (label: String, dot: Color, text: Color) = {
+        let style: DeviceBadgeStyle = {
             if sessionManager.liveState.heartRateSignalStatus == .active {
-                return ("已连接", VeloPalette.statusGreen, VeloPalette.statusGreen)
+                return .init(label: "已连接", showsSpinner: false, dotColor: VeloPalette.statusGreen, textColor: VeloPalette.statusGreen)
             }
             if isHeartRateAuthorized {
-                return ("已就绪", VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
+                return .init(label: "已就绪", showsSpinner: false, dotColor: VeloPalette.cyclingOrange, textColor: VeloPalette.cyclingOrange)
             }
-            return ("未授权", VeloPalette.secondaryText.opacity(0.45), VeloPalette.secondaryText)
+            return .init(label: "未授权", showsSpinner: false, dotColor: VeloPalette.secondaryText.opacity(0.45), textColor: VeloPalette.secondaryText)
         }()
 
         return VStack(alignment: .leading, spacing: 8) {
-            sectionEyebrow("心率")
-
+            DeviceSectionEyebrow(title: "心率")
             NavigationLink {
                 HeartRateBaselineSettingsView(
                     healthKitService: healthKitService,
                     isHeartRateAuthorized: $isHeartRateAuthorized
                 )
             } label: {
-                HStack(spacing: 12) {
-                    Text("Apple 健康")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(VeloPalette.primaryText)
-
-                    Spacer(minLength: 8)
-
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(status.dot)
-                            .frame(width: 7, height: 7)
-
-                        Text(status.label)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(status.text)
-                    }
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
-                }
-                .padding(.horizontal, 16)
-                .frame(minHeight: 54)
-                .veloCardChrome(cornerRadius: 20)
-                .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                DeviceOverviewNavigationRow(title: "Apple 健康", subtitle: nil, style: style)
             }
             .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.92))
         }
     }
 
-    // MARK: - 区块 2：踏频传感器
-
     private var cadenceSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            sectionEyebrow("踏频传感器")
-
+            DeviceSectionEyebrow(title: "踏频")
             if let sensor = pairedCadence {
-                pairedCadenceCard(sensor)
+                let state = isRidingSessionActive ? sessionManager.liveState.cadenceConnectionState : .disconnected
+                let badge = CadenceSettingsBadgeState.resolve(
+                    connectionState: state,
+                    isAwaitingWakeup: false,
+                    isRidingSessionActive: isRidingSessionActive
+                )
+                NavigationLink {
+                    CadenceDeviceDetailView(cadenceService: cadenceService)
+                } label: {
+                    DeviceOverviewNavigationRow(
+                        title: sensor.name,
+                        subtitle: cadenceOverviewSubtitle(for: sensor, state: state),
+                        style: DeviceBadgeStyle.cadence(badge)
+                    )
+                }
+                .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.92))
             } else {
-                addDeviceRowCard(
-                    title: "添加踏频传感器",
-                    disabled: isRidingSessionActive
-                ) {
+                DeviceAddRowCard(title: "添加踏频", disabled: isRidingSessionActive) {
                     HapticFeedback.light()
-                    activeScannerKind = .cadence
+                    activeScanner = .cadence
                 }
             }
         }
     }
 
-    private func pairedCadenceCard(_ sensor: CadenceSensorBinding) -> some View {
-        let badge = cadenceBadgeState
-        let style = cadenceBadgeStyle(for: badge)
+    private var di2Section: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DeviceSectionEyebrow(title: "电子变速")
+            if let device = pairedDi2 {
+                let state = isRidingSessionActive ? sessionManager.liveState.di2ConnectionState : .disconnected
+                let badge = Di2SettingsBadgeState.resolve(
+                    connectionState: state,
+                    isAwaitingWakeup: false,
+                    isRidingSessionActive: isRidingSessionActive
+                )
+                NavigationLink {
+                    Di2DeviceDetailView(di2Service: di2Service, voiceService: voiceService)
+                } label: {
+                    DeviceOverviewNavigationRow(
+                        title: device.name,
+                        subtitle: di2OverviewSubtitle(for: device, state: state),
+                        style: DeviceBadgeStyle.di2(badge)
+                    )
+                }
+                .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.92))
+            } else {
+                DeviceAddRowCard(title: "添加电变", disabled: isRidingSessionActive) {
+                    HapticFeedback.light()
+                    activeScanner = .di2
+                }
+            }
+        }
+    }
 
-        return VStack(spacing: 0) {
-            deviceCardHeader(
-                name: sensor.name,
-                badgeLabel: badge.label,
-                showsSpinner: badge.showsSpinner,
-                dotColor: style.dotColor,
-                textColor: style.textColor
+    // MARK: - 扫描与绑定
+
+    @ViewBuilder
+    private func scannerSheet(for kind: ScannerKind) -> some View {
+        switch kind {
+        case .cadence:
+            let service = cadenceService
+            BLEDeviceScannerSheet(
+                title: "添加踏频",
+                boundPeripheralUUID: pairedCadence?.peripheralUUID,
+                isDisabled: isRidingSessionActive,
+                startScanning: {
+                    let stream = await service.startScanning()
+                    return AsyncStream { continuation in
+                        let task = Task {
+                            for await list in stream {
+                                continuation.yield(list.map {
+                                    ScannedBLEDeviceItem(
+                                        peripheralUUID: $0.peripheralUUID,
+                                        name: $0.name,
+                                        normalizedRSSI: CadenceDiscoveryFilter.normalizedRSSI($0.rssi)
+                                    )
+                                })
+                            }
+                            continuation.finish()
+                        }
+                        continuation.onTermination = { _ in task.cancel() }
+                    }
+                },
+                stopScanning: { await service.stopScanning() },
+                isBluetoothUnavailable: { await service.currentConnectionState() == .bluetoothUnavailable },
+                onSelect: { item in
+                    guard !isRidingSessionActive else { return }
+                    let existing = settingsStore.settings.pairedCadenceSensor
+                    settingsStore.settings.pairedCadenceSensor = CadenceSensorBinding(
+                        peripheralUUID: item.peripheralUUID,
+                        name: item.name,
+                        lastBatteryLevel: existing?.peripheralUUID == item.peripheralUUID ? existing?.lastBatteryLevel : nil,
+                        lastBatteryUpdatedAt: existing?.peripheralUUID == item.peripheralUUID ? existing?.lastBatteryUpdatedAt : nil
+                    )
+                    activeScanner = nil
+                    openCadenceDetailAfterPairing = true
+                }
             )
+        case .di2:
+            let service = di2Service
+            BLEDeviceScannerSheet(
+                title: "添加电变",
+                boundPeripheralUUID: pairedDi2?.peripheralUUID,
+                isDisabled: isRidingSessionActive,
+                startScanning: {
+                    let stream = await service.startScanning()
+                    return AsyncStream { continuation in
+                        let task = Task {
+                            for await list in stream {
+                                continuation.yield(list.map {
+                                    ScannedBLEDeviceItem(
+                                        peripheralUUID: $0.peripheralUUID,
+                                        name: $0.name,
+                                        normalizedRSSI: Di2DiscoveryFilter.normalizedRSSI($0.rssi)
+                                    )
+                                })
+                            }
+                            continuation.finish()
+                        }
+                        continuation.onTermination = { _ in task.cancel() }
+                    }
+                },
+                stopScanning: { await service.stopScanning() },
+                isBluetoothUnavailable: { await service.currentConnectionState() == .bluetoothUnavailable },
+                onSelect: { item in
+                    guard !isRidingSessionActive else { return }
+                    let existing = settingsStore.settings.pairedDi2Device
+                    settingsStore.settings.pairedDi2Device = Di2DeviceBinding(
+                        peripheralUUID: item.peripheralUUID,
+                        name: item.name,
+                        lastBatteryLevel: existing?.peripheralUUID == item.peripheralUUID ? existing?.lastBatteryLevel : nil,
+                        lastBatteryUpdatedAt: existing?.peripheralUUID == item.peripheralUUID ? existing?.lastBatteryUpdatedAt : nil
+                    )
+                    activeScanner = nil
+                    openDi2DetailAfterPairing = true
+                }
+            )
+        }
+    }
 
-            if activeCadenceConnectionState == .wrongModeSpeedOnly {
-                inlineWarningRow(icon: "exclamationmark.triangle", message: "当前为速度模式，请切换为踏频模式", tint: VeloPalette.statusAmber)
-            } else if activeCadenceConnectionState == .bluetoothUnavailable {
-                inlineWarningRow(icon: "exclamationmark.circle", message: "请在系统设置中开启蓝牙", tint: VeloPalette.secondaryText)
+    private func cadenceOverviewSubtitle(for sensor: CadenceSensorBinding, state: CadenceSensorConnectionState) -> String? {
+        let battery = isRidingSessionActive ? (sessionManager.liveState.cadenceBatteryLevel ?? sensor.lastBatteryLevel) : sensor.lastBatteryLevel
+        var parts: [String] = []
+        if isRidingSessionActive, state == .connected, let rpm = sessionManager.liveState.currentCadence {
+            parts.append("\(rpm) RPM")
+        }
+        if let battery { parts.append("电量 \(battery)%") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func di2OverviewSubtitle(for device: Di2DeviceBinding, state: Di2ConnectionState) -> String? {
+        let battery = isRidingSessionActive ? (sessionManager.liveState.di2BatteryLevel ?? device.lastBatteryLevel) : device.lastBatteryLevel
+        var parts: [String] = []
+        if isRidingSessionActive, state == .connected, let gear = sessionManager.liveState.currentDi2Gear {
+            if let resolved = settingsStore.settings.di2DrivetrainConfig.resolveGear(
+                frontIndex: gear.frontGearIndex,
+                rearIndex: gear.rearGearIndex
+            ) {
+                parts.append(resolved.combinationText)
+            } else {
+                parts.append("\(gear.rearGearIndex)档")
+            }
+        }
+        if let battery { parts.append("主电池 \(battery)%") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - 二级页面 A：「踏频」详情页
+
+private struct CadenceDeviceDetailView: View {
+    private static let wakeupTimeoutSeconds: Duration = .seconds(8)
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(RideSettingsStore.self) private var settingsStore
+    @Environment(CyclingSessionManager.self) private var sessionManager
+
+    let cadenceService: any CadenceSensorServiceProtocol
+
+    @State private var verificationConnectionState: CadenceSensorConnectionState = .disconnected
+    @State private var activeVerificationToken: UUID?
+    @State private var isAwaitingWakeup = false
+    @State private var userDidCancelVerification = false
+    @State private var didDisconnectForBackground = false
+    @State private var verificationCadence: Int?
+    @State private var verificationBatteryLevel: Int?
+    @State private var cadenceProcessor = CadenceMetricsProcessor()
+    @State private var hasReceivedCrankPacket = false
+    @State private var verificationTask: Task<Void, Never>?
+    @State private var coastingTickTask: Task<Void, Never>?
+    @State private var wakeupTimeoutTask: Task<Void, Never>?
+    @State private var isScannerPresented = false
+    @State private var isRemoveAlertPresented = false
+
+    private var pairedSensor: CadenceSensorBinding? { settingsStore.settings.pairedCadenceSensor }
+    private var isRidingSessionActive: Bool { sessionManager.liveState.state.isActiveSession }
+    private var activeConnectionState: CadenceSensorConnectionState {
+        isRidingSessionActive ? sessionManager.liveState.cadenceConnectionState : verificationConnectionState
+    }
+    private var badgeState: CadenceSettingsBadgeState {
+        CadenceSettingsBadgeState.resolve(
+            connectionState: activeConnectionState,
+            isAwaitingWakeup: isAwaitingWakeup,
+            isRidingSessionActive: isRidingSessionActive
+        )
+    }
+    private var displayedCadence: Int? {
+        isRidingSessionActive ? sessionManager.liveState.currentCadence : verificationCadence
+    }
+    private var displayedBatteryLevel: Int? {
+        isRidingSessionActive
+            ? (sessionManager.liveState.cadenceBatteryLevel ?? pairedSensor?.lastBatteryLevel)
+            : (verificationBatteryLevel ?? pairedSensor?.lastBatteryLevel)
+    }
+
+    var body: some View {
+        ScrollView {
+            if let sensor = pairedSensor {
+                VStack(alignment: .leading, spacing: 22) {
+                    telemetryCard(for: sensor)
+                    DeviceActionGroupCard(
+                        isRidingSessionActive: isRidingSessionActive,
+                        isConnecting: badgeState == .connecting,
+                        onToggleConnection: {
+                            HapticFeedback.light()
+                            if badgeState == .connecting {
+                                userDidCancelVerification = true
+                                didDisconnectForBackground = false
+                                teardownVerification(awaitingWakeup: false, stopScan: false)
+                            } else {
+                                startVerificationConnection(to: sensor)
+                            }
+                        },
+                        onReplaceDevice: {
+                            HapticFeedback.light()
+                            teardownVerification(awaitingWakeup: false, stopScan: false)
+                            isScannerPresented = true
+                        },
+                        onRemoveDevice: {
+                            HapticFeedback.light()
+                            isRemoveAlertPresented = true
+                        }
+                    )
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 36)
+            }
+        }
+        .scrollIndicators(.hidden)
+        .background(VeloPalette.canvas.ignoresSafeArea())
+        .navigationTitle("踏频")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarVisibility(.visible, for: .navigationBar)
+        .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
+        .onAppear {
+            guard let sensor = pairedSensor else { dismiss(); return }
+            if !isRidingSessionActive, scenePhase == .active, activeVerificationToken == nil, !userDidCancelVerification {
+                startVerificationConnection(to: sensor)
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            handleScenePhaseChange(to: newPhase)
+        }
+        .onDisappear {
+            didDisconnectForBackground = false
+            teardownVerification(awaitingWakeup: false, stopScan: true, respectRideSession: true)
+        }
+        .sheet(isPresented: $isScannerPresented, onDismiss: {
+            if !isRidingSessionActive, scenePhase == .active, activeVerificationToken == nil,
+               !userDidCancelVerification, !isAwaitingWakeup, let sensor = pairedSensor {
+                startVerificationConnection(to: sensor)
+            }
+        }) {
+            let service = cadenceService
+            BLEDeviceScannerSheet(
+                title: "更换踏频",
+                boundPeripheralUUID: pairedSensor?.peripheralUUID,
+                isDisabled: isRidingSessionActive,
+                startScanning: {
+                    let stream = await service.startScanning()
+                    return AsyncStream { continuation in
+                        let task = Task {
+                            for await list in stream {
+                                continuation.yield(list.map {
+                                    ScannedBLEDeviceItem(
+                                        peripheralUUID: $0.peripheralUUID,
+                                        name: $0.name,
+                                        normalizedRSSI: CadenceDiscoveryFilter.normalizedRSSI($0.rssi)
+                                    )
+                                })
+                            }
+                            continuation.finish()
+                        }
+                        continuation.onTermination = { _ in task.cancel() }
+                    }
+                },
+                stopScanning: { await service.stopScanning() },
+                isBluetoothUnavailable: { await service.currentConnectionState() == .bluetoothUnavailable },
+                onSelect: { item in
+                    guard !isRidingSessionActive else { return }
+                    let existing = settingsStore.settings.pairedCadenceSensor
+                    let binding = CadenceSensorBinding(
+                        peripheralUUID: item.peripheralUUID,
+                        name: item.name,
+                        lastBatteryLevel: existing?.peripheralUUID == item.peripheralUUID ? existing?.lastBatteryLevel : nil,
+                        lastBatteryUpdatedAt: existing?.peripheralUUID == item.peripheralUUID ? existing?.lastBatteryUpdatedAt : nil
+                    )
+                    settingsStore.settings.pairedCadenceSensor = binding
+                    isScannerPresented = false
+                    startVerificationConnection(to: binding)
+                }
+            )
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(VeloPalette.canvas)
+        }
+        .alert("移除踏频传感器", isPresented: $isRemoveAlertPresented) {
+            Button("取消", role: .cancel) {}
+            Button("移除", role: .destructive) {
+                guard !isRidingSessionActive else { return }
+                userDidCancelVerification = false
+                didDisconnectForBackground = false
+                verificationBatteryLevel = nil
+                settingsStore.settings.pairedCadenceSensor = nil
+                teardownVerification(awaitingWakeup: false, stopScan: true)
+                dismiss()
+            }
+        }
+    }
+
+    private func telemetryCard(for sensor: CadenceSensorBinding) -> some View {
+        VStack(spacing: 0) {
+            DeviceMetricCardHeader(name: sensor.name, style: DeviceBadgeStyle.cadence(badgeState))
+
+            if activeConnectionState == .wrongModeSpeedOnly {
+                DeviceInlineWarningRow(icon: "exclamationmark.triangle", message: "当前为速度模式，请切换为踏频模式", tint: VeloPalette.statusAmber)
+            } else if activeConnectionState == .bluetoothUnavailable {
+                DeviceInlineWarningRow(icon: "exclamationmark.circle", message: "请在系统设置中开启蓝牙", tint: VeloPalette.secondaryText)
             }
 
             HairlineDivider(axis: .horizontal)
@@ -820,7 +838,6 @@ struct ExternalDevicesSettingsView: View {
                         .font(.system(size: 12, weight: .medium))
                         .tracking(0.6)
                         .foregroundStyle(VeloPalette.secondaryText)
-
                     VeloMetricValueText(
                         value: RideMetricsFormatter.cadence(displayedCadence),
                         unit: "RPM",
@@ -828,9 +845,7 @@ struct ExternalDevicesSettingsView: View {
                         valueWeight: .bold,
                         unitFontSize: 13,
                         unitWeight: .medium,
-                        valueColor: displayedCadence == nil
-                            ? VeloPalette.secondaryText.opacity(0.6)
-                            : VeloPalette.primaryText,
+                        valueColor: displayedCadence == nil ? VeloPalette.secondaryText.opacity(0.6) : VeloPalette.primaryText,
                         unitSpacing: 3
                     )
                 }
@@ -838,96 +853,366 @@ struct ExternalDevicesSettingsView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
 
-                HairlineDivider(axis: .vertical)
-                    .padding(.vertical, 14)
+                HairlineDivider(axis: .vertical).padding(.vertical, 14)
 
-                batteryColumn(
-                    level: displayedCadenceBatteryLevel,
+                DeviceBatteryMetricColumn(
+                    title: "电池",
+                    level: displayedBatteryLevel,
                     updatedAt: sensor.lastBatteryUpdatedAt,
                     lowThreshold: 15
                 )
-            }
-
-            HairlineDivider(axis: .horizontal)
-
-            if !isRidingSessionActive {
-                let isActivelyConnecting = (badge == .connecting)
-                cardActionRow(
-                    title: isActivelyConnecting ? "取消连接" : "重新连接",
-                    color: isActivelyConnecting ? VeloPalette.secondaryText : VeloPalette.cyclingOrange
-                ) {
-                    HapticFeedback.light()
-                    if isActivelyConnecting {
-                        cancelCadenceVerificationConnection()
-                    } else {
-                        startCadenceVerificationConnection(to: sensor)
-                    }
-                }
-
-                HairlineDivider(axis: .horizontal)
-                    .padding(.leading, 16)
-
-                cardActionRow(
-                    title: "更换传感器",
-                    color: VeloPalette.primaryText
-                ) {
-                    HapticFeedback.light()
-                    activeScannerKind = .cadence
-                }
-
-                HairlineDivider(axis: .horizontal)
-                    .padding(.leading, 16)
-            }
-
-            cardActionRow(
-                title: "移除",
-                color: isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.destructiveRed,
-                disabled: isRidingSessionActive
-            ) {
-                HapticFeedback.light()
-                removeAlertTarget = .cadence
             }
         }
         .veloCardChrome(cornerRadius: 20)
     }
 
-    // MARK: - 区块 3：电子变速
+    private func startVerificationConnection(to sensor: CadenceSensorBinding) {
+        guard !isRidingSessionActive else { return }
+        stopTasks()
 
-    private var di2Section: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            sectionEyebrow("电子变速")
+        let sessionToken = UUID()
+        activeVerificationToken = sessionToken
+        userDidCancelVerification = false
+        didDisconnectForBackground = false
+        verificationConnectionState = .connecting
+        isAwaitingWakeup = false
+        verificationCadence = nil
+        verificationBatteryLevel = nil
+        cadenceProcessor.reset()
+        hasReceivedCrankPacket = false
 
-            if let device = pairedDi2 {
-                pairedDi2Card(device)
-                di2LeftHoodButtonsCard
-            } else {
-                addDeviceRowCard(
-                    title: "添加电变",
-                    disabled: isRidingSessionActive
-                ) {
-                    HapticFeedback.light()
-                    activeScannerKind = .di2
+        wakeupTimeoutTask = Task { @MainActor in
+            try? await Task.sleep(for: Self.wakeupTimeoutSeconds)
+            guard !Task.isCancelled, activeVerificationToken == sessionToken, verificationConnectionState == .connecting else { return }
+            teardownVerification(awaitingWakeup: true, stopScan: false)
+        }
+
+        let service = cadenceService
+        let store = settingsStore
+        let expectedUUID = sensor.peripheralUUID
+        verificationTask = Task { @MainActor in
+            defer {
+                coastingTickTask?.cancel(); coastingTickTask = nil
+                wakeupTimeoutTask?.cancel(); wakeupTimeoutTask = nil
+            }
+            guard !Task.isCancelled else { return }
+
+            await service.setBatteryLevelHandler { level, updatedAt in
+                let clamped = min(100, max(0, level))
+                Task { @MainActor in
+                    guard var current = store.settings.pairedCadenceSensor, current.peripheralUUID == expectedUUID else { return }
+                    if current.lastBatteryLevel != clamped || current.lastBatteryUpdatedAt != updatedAt {
+                        current.lastBatteryLevel = clamped
+                        current.lastBatteryUpdatedAt = updatedAt
+                        store.settings.pairedCadenceSensor = current
+                    }
+                }
+            }
+            guard !Task.isCancelled else { return }
+
+            do {
+                let stream = try await service.connect(to: sensor, sessionToken: sessionToken)
+                if Task.isCancelled {
+                    await service.disconnectSettingsVerification(sessionToken: sessionToken)
+                    return
+                }
+                startCoastingTickTask()
+                for await sample in stream {
+                    guard !Task.isCancelled else { break }
+                    handleVerificationSample(sample, expectedUUID: expectedUUID)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    verificationConnectionState = .disconnected
+                    isAwaitingWakeup = false
+                    verificationCadence = nil
                 }
             }
         }
     }
 
-    private func pairedDi2Card(_ device: Di2DeviceBinding) -> some View {
-        let badge = di2BadgeState
-        let style = di2BadgeStyle(for: badge)
-        let config = settingsStore.settings.di2DrivetrainConfig
+    private func handleVerificationSample(_ sample: CadenceTelemetrySample, expectedUUID: String) {
+        verificationConnectionState = sample.connectionState
+        if let battery = sample.batteryLevel, (0...100).contains(battery) {
+            verificationBatteryLevel = battery
+            if var current = settingsStore.settings.pairedCadenceSensor, current.peripheralUUID == expectedUUID {
+                let changed = current.lastBatteryLevel != battery
+                let cooled = current.lastBatteryUpdatedAt.map { sample.timestamp.timeIntervalSince($0) >= 60 } ?? true
+                if changed || cooled {
+                    current.lastBatteryLevel = battery
+                    current.lastBatteryUpdatedAt = sample.timestamp
+                    settingsStore.settings.pairedCadenceSensor = current
+                }
+            }
+        }
 
-        return VStack(spacing: 0) {
-            deviceCardHeader(
-                name: device.name,
-                badgeLabel: badge.label,
-                showsSpinner: badge.showsSpinner,
-                dotColor: style.dotColor,
-                textColor: style.textColor
+        switch sample.connectionState {
+        case .connected:
+            isAwaitingWakeup = false
+            wakeupTimeoutTask?.cancel(); wakeupTimeoutTask = nil
+        case .connecting:
+            cadenceProcessor.resetAnchorForResumeOrReconnect()
+            verificationCadence = nil
+            hasReceivedCrankPacket = false
+            return
+        case .wrongModeSpeedOnly, .bluetoothUnavailable, .disconnected, .scanning:
+            isAwaitingWakeup = false
+            wakeupTimeoutTask?.cancel(); wakeupTimeoutTask = nil
+            cadenceProcessor.resetAnchorForResumeOrReconnect()
+            verificationCadence = nil
+            hasReceivedCrankPacket = false
+            return
+        }
+
+        if let crank = sample.crankMeasurement {
+            hasReceivedCrankPacket = true
+            verificationCadence = cadenceProcessor.ingest(crank, at: sample.timestamp).currentCadence
+        } else if !hasReceivedCrankPacket, let rpm = sample.currentCadence {
+            verificationCadence = rpm
+        }
+    }
+
+    private func startCoastingTickTask() {
+        coastingTickTask?.cancel()
+        coastingTickTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, verificationConnectionState == .connected, hasReceivedCrankPacket else { continue }
+                verificationCadence = cadenceProcessor.tick(at: Date()).currentCadence
+            }
+        }
+    }
+
+    private func handleScenePhaseChange(to newPhase: ScenePhase) {
+        guard !isRidingSessionActive else { return }
+        switch newPhase {
+        case .background:
+            isScannerPresented = false
+            didDisconnectForBackground = (activeVerificationToken != nil) && !userDidCancelVerification
+            teardownVerification(awaitingWakeup: false, stopScan: true)
+        case .active:
+            if didDisconnectForBackground, !userDidCancelVerification, activeVerificationToken == nil, let sensor = pairedSensor {
+                didDisconnectForBackground = false
+                startVerificationConnection(to: sensor)
+            }
+        default:
+            break
+        }
+    }
+
+    private func teardownVerification(
+        awaitingWakeup: Bool,
+        stopScan: Bool,
+        respectRideSession: Bool = false
+    ) {
+        let tokenToDisconnect = activeVerificationToken
+        activeVerificationToken = nil
+        stopTasks()
+        verificationConnectionState = .disconnected
+        isAwaitingWakeup = awaitingWakeup
+        verificationCadence = nil
+        cadenceProcessor.reset()
+        hasReceivedCrankPacket = false
+
+        let keepSessionAlive = respectRideSession && isRidingSessionActive
+        let service = cadenceService
+        Task {
+            if stopScan { await service.stopScanning() }
+            if !keepSessionAlive {
+                await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
+            }
+        }
+    }
+
+    private func stopTasks() {
+        verificationTask?.cancel(); verificationTask = nil
+        coastingTickTask?.cancel(); coastingTickTask = nil
+        wakeupTimeoutTask?.cancel(); wakeupTimeoutTask = nil
+    }
+}
+
+// MARK: - 二级页面 B：「电子变速」详情页
+
+private struct Di2DeviceDetailView: View {
+    private static let wakeupTimeoutSeconds: Duration = .seconds(8)
+    private static let previewFeedbackThrottleSeconds: TimeInterval = 1.5
+    private static let commonSingle1xTeethOptions: [Int] = [46, 48, 50, 52, 54, 56]
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(RideSettingsStore.self) private var settingsStore
+    @Environment(CyclingSessionManager.self) private var sessionManager
+
+    let di2Service: any Di2ControllerServiceProtocol
+    let voiceService: any VoiceAnnouncementServiceProtocol
+
+    @State private var verificationConnectionState: Di2ConnectionState = .disconnected
+    @State private var activeVerificationToken: UUID?
+    @State private var isAwaitingWakeup = false
+    @State private var userDidCancelVerification = false
+    @State private var didDisconnectForBackground = false
+    @State private var verificationBatteryLevel: Int?
+    @State private var verificationGearState: Di2GearState?
+    @State private var lastPreviewFeedbackDate: Date?
+    @State private var verificationTask: Task<Void, Never>?
+    @State private var wakeupTimeoutTask: Task<Void, Never>?
+    @State private var isScannerPresented = false
+    @State private var isRemoveAlertPresented = false
+
+    private var pairedDevice: Di2DeviceBinding? { settingsStore.settings.pairedDi2Device }
+    private var isRidingSessionActive: Bool { sessionManager.liveState.state.isActiveSession }
+    private var activeConnectionState: Di2ConnectionState {
+        isRidingSessionActive ? sessionManager.liveState.di2ConnectionState : verificationConnectionState
+    }
+    private var badgeState: Di2SettingsBadgeState {
+        Di2SettingsBadgeState.resolve(
+            connectionState: activeConnectionState,
+            isAwaitingWakeup: isAwaitingWakeup,
+            isRidingSessionActive: isRidingSessionActive
+        )
+    }
+    private var displayedBatteryLevel: Int? {
+        isRidingSessionActive
+            ? (sessionManager.liveState.di2BatteryLevel ?? pairedDevice?.lastBatteryLevel)
+            : (verificationBatteryLevel ?? pairedDevice?.lastBatteryLevel)
+    }
+    private var displayedGearState: Di2GearState? {
+        guard activeConnectionState == .connected else { return nil }
+        return isRidingSessionActive ? sessionManager.liveState.currentDi2Gear : verificationGearState
+    }
+    private var displayedResolvedGear: Di2ResolvedGear? {
+        guard let gear = displayedGearState else { return nil }
+        return settingsStore.settings.di2DrivetrainConfig.resolveGear(
+            frontIndex: gear.frontGearIndex,
+            rearIndex: gear.rearGearIndex
+        )
+    }
+
+    var body: some View {
+        ScrollView {
+            if let device = pairedDevice {
+                VStack(alignment: .leading, spacing: 22) {
+                    telemetryCard(for: device)
+                    settingsGroupCard
+                    DeviceActionGroupCard(
+                        isRidingSessionActive: isRidingSessionActive,
+                        isConnecting: badgeState == .connecting,
+                        onToggleConnection: {
+                            HapticFeedback.light()
+                            if badgeState == .connecting {
+                                userDidCancelVerification = true
+                                didDisconnectForBackground = false
+                                teardownVerification(awaitingWakeup: false, stopScan: false)
+                            } else {
+                                startVerificationConnection(to: device)
+                            }
+                        },
+                        onReplaceDevice: {
+                            HapticFeedback.light()
+                            teardownVerification(awaitingWakeup: false, stopScan: false)
+                            isScannerPresented = true
+                        },
+                        onRemoveDevice: {
+                            HapticFeedback.light()
+                            isRemoveAlertPresented = true
+                        }
+                    )
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 36)
+            }
+        }
+        .scrollIndicators(.hidden)
+        .background(VeloPalette.canvas.ignoresSafeArea())
+        .navigationTitle("电子变速")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarVisibility(.visible, for: .navigationBar)
+        .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
+        .onAppear {
+            guard let device = pairedDevice else { dismiss(); return }
+            if !isRidingSessionActive, scenePhase == .active, activeVerificationToken == nil, !userDidCancelVerification {
+                startVerificationConnection(to: device)
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            handleScenePhaseChange(to: newPhase)
+        }
+        .onDisappear {
+            didDisconnectForBackground = false
+            teardownVerification(awaitingWakeup: false, stopScan: true, respectRideSession: true)
+        }
+        .sheet(isPresented: $isScannerPresented, onDismiss: {
+            if !isRidingSessionActive, scenePhase == .active, activeVerificationToken == nil,
+               !userDidCancelVerification, !isAwaitingWakeup, let device = pairedDevice {
+                startVerificationConnection(to: device)
+            }
+        }) {
+            let service = di2Service
+            BLEDeviceScannerSheet(
+                title: "更换电变",
+                boundPeripheralUUID: pairedDevice?.peripheralUUID,
+                isDisabled: isRidingSessionActive,
+                startScanning: {
+                    let stream = await service.startScanning()
+                    return AsyncStream { continuation in
+                        let task = Task {
+                            for await list in stream {
+                                continuation.yield(list.map {
+                                    ScannedBLEDeviceItem(
+                                        peripheralUUID: $0.peripheralUUID,
+                                        name: $0.name,
+                                        normalizedRSSI: Di2DiscoveryFilter.normalizedRSSI($0.rssi)
+                                    )
+                                })
+                            }
+                            continuation.finish()
+                        }
+                        continuation.onTermination = { _ in task.cancel() }
+                    }
+                },
+                stopScanning: { await service.stopScanning() },
+                isBluetoothUnavailable: { await service.currentConnectionState() == .bluetoothUnavailable },
+                onSelect: { item in
+                    guard !isRidingSessionActive else { return }
+                    let existing = settingsStore.settings.pairedDi2Device
+                    let binding = Di2DeviceBinding(
+                        peripheralUUID: item.peripheralUUID,
+                        name: item.name,
+                        lastBatteryLevel: existing?.peripheralUUID == item.peripheralUUID ? existing?.lastBatteryLevel : nil,
+                        lastBatteryUpdatedAt: existing?.peripheralUUID == item.peripheralUUID ? existing?.lastBatteryUpdatedAt : nil
+                    )
+                    settingsStore.settings.pairedDi2Device = binding
+                    isScannerPresented = false
+                    startVerificationConnection(to: binding)
+                }
             )
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(VeloPalette.canvas)
+        }
+        .alert("移除电子变速", isPresented: $isRemoveAlertPresented) {
+            Button("取消", role: .cancel) {}
+            Button("移除", role: .destructive) {
+                guard !isRidingSessionActive else { return }
+                userDidCancelVerification = false
+                didDisconnectForBackground = false
+                verificationBatteryLevel = nil
+                settingsStore.settings.pairedDi2Device = nil
+                teardownVerification(awaitingWakeup: false, stopScan: true)
+                dismiss()
+            }
+        }
+    }
 
-            if activeDi2ConnectionState == .bluetoothUnavailable {
-                inlineWarningRow(icon: "exclamationmark.circle", message: "请在系统设置中开启蓝牙", tint: VeloPalette.secondaryText)
+    // MARK: - 遥测卡（档位 | 主电池）
+
+    private func telemetryCard(for device: Di2DeviceBinding) -> some View {
+        VStack(spacing: 0) {
+            DeviceMetricCardHeader(name: device.name, style: DeviceBadgeStyle.di2(badgeState))
+
+            if activeConnectionState == .bluetoothUnavailable {
+                DeviceInlineWarningRow(icon: "exclamationmark.circle", message: "请在系统设置中开启蓝牙", tint: VeloPalette.secondaryText)
             }
 
             HairlineDivider(axis: .horizontal)
@@ -939,7 +1224,7 @@ struct ExternalDevicesSettingsView: View {
                         .tracking(0.6)
                         .foregroundStyle(VeloPalette.secondaryText)
 
-                    if let gear = displayedDi2GearState, let resolved = displayedResolvedGear {
+                    if let gear = displayedGearState, let resolved = displayedResolvedGear {
                         VeloMetricValueText(
                             value: "\(resolved.frontTeeth)×\(resolved.rearTeeth)",
                             unit: "T",
@@ -951,13 +1236,12 @@ struct ExternalDevicesSettingsView: View {
                             unitColor: VeloPalette.cyclingOrange.opacity(0.85),
                             unitSpacing: 2
                         )
-
                         Text(liveGearSubtitleText(gear: gear, resolved: resolved))
                             .font(.system(size: 11, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(VeloPalette.secondaryText)
                             .lineLimit(1)
-                    } else if let gear = displayedDi2GearState {
+                    } else if let gear = displayedGearState {
                         VeloMetricValueText(
                             value: "\(gear.rearGearIndex)",
                             unit: "档",
@@ -982,307 +1266,123 @@ struct ExternalDevicesSettingsView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
 
-                HairlineDivider(axis: .vertical)
-                    .padding(.vertical, 14)
+                HairlineDivider(axis: .vertical).padding(.vertical, 14)
 
-                batteryColumn(
-                    level: displayedDi2BatteryLevel,
+                DeviceBatteryMetricColumn(
+                    title: "主电池",
+                    level: displayedBatteryLevel,
                     updatedAt: device.lastBatteryUpdatedAt,
                     lowThreshold: 20
                 )
-            }
-
-            HairlineDivider(axis: .horizontal)
-                .padding(.leading, 16)
-
-            HStack(spacing: 12) {
-                Text("最近按键")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(VeloPalette.secondaryText)
-
-                Spacer(minLength: 8)
-
-                Text(displayedLastDi2ButtonEvent?.displayText ?? "--")
-                    .font(.system(size: 15, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(
-                        displayedLastDi2ButtonEvent == nil
-                            ? VeloPalette.secondaryText.opacity(0.6)
-                            : VeloPalette.primaryText
-                    )
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 46)
-
-            HairlineDivider(axis: .horizontal)
-                .padding(.leading, 16)
-
-            // 折叠行：传动齿比（默认折叠显示如 52T · 11-34T）
-            Button {
-                HapticFeedback.light()
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    isDrivetrainExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Text("传动齿比")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(VeloPalette.primaryText)
-
-                    Spacer(minLength: 8)
-
-                    Text("\(config.chainring.displayLabel) · \(config.cassettePreset.displayLabel)")
-                        .font(.system(size: 14, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(VeloPalette.cyclingOrange)
-
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
-                        .rotationEffect(.degrees(isDrivetrainExpanded ? 180 : 0))
-                }
-                .padding(.horizontal, 16)
-                .frame(minHeight: 50)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
-
-            if isDrivetrainExpanded {
-                drivetrainConfigRows(config: config)
-            }
-
-            HairlineDivider(axis: .horizontal)
-
-            if !isRidingSessionActive {
-                let isActivelyConnecting = (badge == .connecting)
-                cardActionRow(
-                    title: isActivelyConnecting ? "取消连接" : "重新连接",
-                    color: isActivelyConnecting ? VeloPalette.secondaryText : VeloPalette.cyclingOrange
-                ) {
-                    HapticFeedback.light()
-                    if isActivelyConnecting {
-                        cancelDi2VerificationConnection()
-                    } else {
-                        startDi2VerificationConnection(to: device)
-                    }
-                }
-
-                HairlineDivider(axis: .horizontal)
-                    .padding(.leading, 16)
-
-                cardActionRow(
-                    title: "更换设备",
-                    color: VeloPalette.primaryText
-                ) {
-                    HapticFeedback.light()
-                    activeScannerKind = .di2
-                }
-
-                HairlineDivider(axis: .horizontal)
-                    .padding(.leading, 16)
-            }
-
-            cardActionRow(
-                title: "移除",
-                color: isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.destructiveRed,
-                disabled: isRidingSessionActive
-            ) {
-                HapticFeedback.light()
-                removeAlertTarget = .di2
             }
         }
         .veloCardChrome(cornerRadius: 20)
     }
 
-    @ViewBuilder
-    private func drivetrainConfigRows(config: Di2DrivetrainConfig) -> some View {
-        let isSingle = config.chainring.isSingle1x
+    // MARK: - 统一原生设置组（牙盘 / 飞轮 / 左握把按键）
 
-        HairlineDivider(axis: .horizontal)
-            .padding(.leading, 16)
+    private var settingsGroupCard: some View {
+        let config = settingsStore.settings.di2DrivetrainConfig
 
-        HStack(spacing: 12) {
-            Text("牙盘类型")
+        return VStack(spacing: 0) {
+            chainringMenuRow(config: config)
+            HairlineDivider(axis: .horizontal).padding(.leading, 16)
+            cassetteMenuRow(config: config)
+            HairlineDivider(axis: .horizontal).padding(.leading, 16)
+
+            NavigationLink {
+                Di2LeftHoodButtonsSettingsView()
+            } label: {
+                HStack(spacing: 12) {
+                    Text("左握把按键")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(VeloPalette.primaryText)
+                    Spacer(minLength: 8)
+                    Text(leftHoodSummaryText)
+                        .font(.system(size: 14, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(VeloPalette.secondaryText)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.92))
+        }
+        .veloCardChrome(cornerRadius: 20)
+    }
+
+    private func chainringMenuRow(config: Di2DrivetrainConfig) -> some View {
+        var singleOptions = Self.commonSingle1xTeethOptions
+        if case .single1x(let teeth) = config.chainring {
+            let clamped = Di2ChainringConfig.clampedSingleTeeth(teeth)
+            if !singleOptions.contains(clamped) {
+                singleOptions.append(clamped)
+                singleOptions.sort()
+            }
+        }
+        let currentLabel = config.chainring.isSingle1x
+            ? "单盘 \(config.chainring.displayLabel)"
+            : "双盘 \(config.chainring.displayLabel)"
+
+        return HStack(spacing: 12) {
+            Text("牙盘")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(VeloPalette.primaryText)
-
             Spacer(minLength: 8)
-
-            Picker(
-                "牙盘类型",
-                selection: Binding(
-                    get: { isSingle },
-                    set: { selectSingle in
-                        HapticFeedback.selection()
-                        var updated = settingsStore.settings.di2DrivetrainConfig
-                        if selectSingle {
-                            if !updated.chainring.isSingle1x {
-                                updated.chainring = .default1x
-                            }
-                        } else {
-                            if updated.chainring.isSingle1x {
-                                updated.chainring = .default2x
+            Menu {
+                Section("单盘") {
+                    ForEach(singleOptions, id: \.self) { teeth in
+                        let target = Di2ChainringConfig.single1x(teeth: teeth)
+                        Button {
+                            HapticFeedback.selection()
+                            settingsStore.settings.di2DrivetrainConfig.chainring = target
+                        } label: {
+                            if config.chainring == target {
+                                Label("单盘 \(teeth)T", systemImage: "checkmark")
+                            } else {
+                                Text("单盘 \(teeth)T")
                             }
                         }
-                        settingsStore.settings.di2DrivetrainConfig = updated
                     }
-                )
-            ) {
-                Text("单盘 1x").tag(true)
-                Text("双盘 2x").tag(false)
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 156)
-        }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 50)
-
-        HairlineDivider(axis: .horizontal)
-            .padding(.leading, 16)
-
-        switch config.chainring {
-        case .single1x(let teeth):
-            let currentTeeth = Di2ChainringConfig.clampedSingleTeeth(teeth)
-            let minTeeth = Di2ChainringConfig.single1xTeethRange.lowerBound
-            let maxTeeth = Di2ChainringConfig.single1xTeethRange.upperBound
-
-            HStack(spacing: 12) {
-                Text("牙盘齿数")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(VeloPalette.primaryText)
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 10) {
-                    Button {
-                        guard currentTeeth > minTeeth else { return }
-                        HapticFeedback.selection()
-                        var updated = settingsStore.settings.di2DrivetrainConfig
-                        updated.chainring = .single1x(teeth: currentTeeth - 1)
-                        settingsStore.settings.di2DrivetrainConfig = updated
-                    } label: {
-                        Image(systemName: "minus")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(
-                                currentTeeth > minTeeth
-                                    ? VeloPalette.primaryText
-                                    : VeloPalette.secondaryText.opacity(0.35)
-                            )
-                            .frame(width: 30, height: 30)
-                            .background(VeloPalette.secondaryControlFill, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(currentTeeth <= minTeeth)
-                    .accessibilityLabel("减少牙盘齿数")
-
-                    Menu {
-                        ForEach(Array(Di2ChainringConfig.single1xTeethRange), id: \.self) { option in
-                            Button {
-                                HapticFeedback.selection()
-                                var updated = settingsStore.settings.di2DrivetrainConfig
-                                updated.chainring = .single1x(teeth: option)
-                                settingsStore.settings.di2DrivetrainConfig = updated
-                            } label: {
-                                if option == currentTeeth {
-                                    Label("\(option)T", systemImage: "checkmark")
-                                } else {
-                                    Text("\(option)T")
-                                }
-                            }
-                        }
-                    } label: {
-                        Text("\(currentTeeth)T")
-                            .font(.system(size: 15, weight: .bold))
-                            .monospacedDigit()
-                            .foregroundStyle(VeloPalette.cyclingOrange)
-                            .frame(minWidth: 44, alignment: .center)
-                    }
-
-                    Button {
-                        guard currentTeeth < maxTeeth else { return }
-                        HapticFeedback.selection()
-                        var updated = settingsStore.settings.di2DrivetrainConfig
-                        updated.chainring = .single1x(teeth: currentTeeth + 1)
-                        settingsStore.settings.di2DrivetrainConfig = updated
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(
-                                currentTeeth < maxTeeth
-                                    ? VeloPalette.primaryText
-                                    : VeloPalette.secondaryText.opacity(0.35)
-                            )
-                            .frame(width: 30, height: 30)
-                            .background(VeloPalette.secondaryControlFill, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(currentTeeth >= maxTeeth)
-                    .accessibilityLabel("增加牙盘齿数")
                 }
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 50)
-
-        case .double2x:
-            HStack(spacing: 12) {
-                Text("牙盘规格")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(VeloPalette.primaryText)
-
-                Spacer(minLength: 8)
-
-                Menu {
+                Section("双盘") {
                     ForEach(Di2ChainringConfig.double2xPresets) { preset in
                         Button {
                             HapticFeedback.selection()
-                            var updated = settingsStore.settings.di2DrivetrainConfig
-                            updated.chainring = preset.config
-                            settingsStore.settings.di2DrivetrainConfig = updated
+                            settingsStore.settings.di2DrivetrainConfig.chainring = preset.config
                         } label: {
                             if config.chainring == preset.config {
-                                Label(preset.displayLabel, systemImage: "checkmark")
+                                Label("双盘 \(preset.displayLabel)", systemImage: "checkmark")
                             } else {
-                                Text(preset.displayLabel)
+                                Text("双盘 \(preset.displayLabel)")
                             }
                         }
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(config.chainring.displayLabel)
-                            .font(.system(size: 14, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(VeloPalette.cyclingOrange)
-
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
-                    }
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
                 }
+            } label: {
+                DeviceMenuValueLabel(text: currentLabel, isHighlighted: false)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 50)
         }
+        .padding(.horizontal, 16)
+        .frame(minHeight: 52)
+    }
 
-        HairlineDivider(axis: .horizontal)
-            .padding(.leading, 16)
-
+    private func cassetteMenuRow(config: Di2DrivetrainConfig) -> some View {
         HStack(spacing: 12) {
             Text("飞轮")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(VeloPalette.primaryText)
-
             Spacer(minLength: 8)
-
             Menu {
                 ForEach(Di2CassettePreset.allCases) { preset in
                     Button {
                         HapticFeedback.selection()
-                        var updated = settingsStore.settings.di2DrivetrainConfig
-                        updated.cassettePreset = preset
-                        settingsStore.settings.di2DrivetrainConfig = updated
+                        settingsStore.settings.di2DrivetrainConfig.cassettePreset = preset
                     } label: {
                         if config.cassettePreset == preset {
                             Label(preset.displayLabel, systemImage: "checkmark")
@@ -1292,129 +1392,288 @@ struct ExternalDevicesSettingsView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 5) {
-                    Text(config.cassettePreset.displayLabel)
-                        .font(.system(size: 14, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(VeloPalette.cyclingOrange)
-
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
-                }
-                .padding(.vertical, 6)
-                .contentShape(Rectangle())
+                DeviceMenuValueLabel(text: config.cassettePreset.displayLabel, isHighlighted: false)
             }
         }
         .padding(.horizontal, 16)
-        .frame(minHeight: 50)
+        .frame(minHeight: 52)
     }
 
-    private var di2LeftHoodButtonsCard: some View {
-        let slots: [(channel: Di2Channel, pressType: Di2PressType)] = [
-            (.ch1, .single),
-            (.ch1, .double),
-            (.ch1, .long),
-            (.ch2, .single),
-            (.ch2, .double),
-            (.ch2, .long),
+    private var leftHoodSummaryText: String {
+        let map = settingsStore.settings.di2ActionMap
+        let slots: [(Di2Channel, Di2PressType)] = [
+            (.ch1, .single), (.ch1, .double), (.ch1, .long),
+            (.ch2, .single), (.ch2, .double), (.ch2, .long),
         ]
+        let enabled = slots.filter { map.action(for: $0.0, pressType: $0.1) != .none }
+        if enabled.isEmpty { return "未设置" }
+        if enabled.count == 1, let only = enabled.first {
+            return "\(only.0.leftHoodTitle)\(only.1.displayName)"
+        }
+        return "已设 \(enabled.count) 项"
+    }
 
-        return VStack(alignment: .leading, spacing: 8) {
-            sectionEyebrow("左握把按键")
-                .padding(.top, 6)
+    private func liveGearSubtitleText(gear: Di2GearState, resolved: Di2ResolvedGear) -> String {
+        let ratioText = String(format: "%.2f", resolved.ratio)
+        if let frontIndex = gear.frontGearIndex {
+            return "前\(frontIndex) · 后\(gear.rearGearIndex)档 · \(ratioText)"
+        }
+        return "\(gear.rearGearIndex)档 · \(ratioText)"
+    }
 
-            VStack(spacing: 0) {
-                ForEach(Array(slots.enumerated()), id: \.offset) { index, slot in
-                    if index > 0 {
-                        HairlineDivider(axis: .horizontal)
-                            .padding(.leading, 16)
+    // MARK: - BLE 验证生命周期与 8s 干净收口
+
+    private func startVerificationConnection(to device: Di2DeviceBinding) {
+        guard !isRidingSessionActive else { return }
+        stopTasks()
+
+        let sessionToken = UUID()
+        activeVerificationToken = sessionToken
+        userDidCancelVerification = false
+        didDisconnectForBackground = false
+        verificationConnectionState = .connecting
+        isAwaitingWakeup = false
+        verificationBatteryLevel = nil
+        verificationGearState = nil
+
+        wakeupTimeoutTask = Task { @MainActor in
+            try? await Task.sleep(for: Self.wakeupTimeoutSeconds)
+            guard !Task.isCancelled, activeVerificationToken == sessionToken, verificationConnectionState == .connecting else { return }
+            teardownVerification(awaitingWakeup: true, stopScan: false)
+        }
+
+        let service = di2Service
+        let store = settingsStore
+        let expectedUUID = device.peripheralUUID
+        verificationTask = Task { @MainActor in
+            defer {
+                wakeupTimeoutTask?.cancel(); wakeupTimeoutTask = nil
+            }
+            guard !Task.isCancelled else { return }
+
+            await service.setBatteryLevelHandler { level, updatedAt in
+                let clamped = min(100, max(0, level))
+                Task { @MainActor in
+                    guard var current = store.settings.pairedDi2Device, current.peripheralUUID == expectedUUID else { return }
+                    if current.lastBatteryLevel != clamped || current.lastBatteryUpdatedAt != updatedAt {
+                        current.lastBatteryLevel = clamped
+                        current.lastBatteryUpdatedAt = updatedAt
+                        store.settings.pairedDi2Device = current
                     }
-                    di2ActionMappingRow(channel: slot.channel, pressType: slot.pressType)
+                }
+            }
+            guard !Task.isCancelled else { return }
+
+            do {
+                let stream = try await service.connect(to: device, sessionToken: sessionToken)
+                if Task.isCancelled {
+                    await service.disconnectSettingsVerification(sessionToken: sessionToken)
+                    return
+                }
+                for await sample in stream {
+                    guard !Task.isCancelled else { break }
+                    handleVerificationSample(sample, expectedUUID: expectedUUID)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    verificationConnectionState = .disconnected
+                    isAwaitingWakeup = false
+                }
+            }
+        }
+    }
+
+    private func handleVerificationSample(_ sample: Di2TelemetrySample, expectedUUID: String) {
+        verificationConnectionState = sample.connectionState
+        if sample.connectionState != .connected {
+            verificationGearState = nil
+        } else if let gear = sample.gearState {
+            verificationGearState = gear
+        }
+
+        if let battery = sample.batteryLevel, (0...100).contains(battery) {
+            verificationBatteryLevel = battery
+            if var current = settingsStore.settings.pairedDi2Device, current.peripheralUUID == expectedUUID {
+                if current.lastBatteryLevel != battery || current.lastBatteryUpdatedAt != sample.timestamp {
+                    current.lastBatteryLevel = battery
+                    current.lastBatteryUpdatedAt = sample.timestamp
+                    settingsStore.settings.pairedDi2Device = current
+                }
+            }
+        }
+
+        for event in sample.buttonEvents {
+            triggerPreviewFeedbackIfConfigured(for: event)
+        }
+
+        switch sample.connectionState {
+        case .connected, .bluetoothUnavailable, .disconnected, .scanning:
+            isAwaitingWakeup = false
+            wakeupTimeoutTask?.cancel(); wakeupTimeoutTask = nil
+        case .connecting:
+            break
+        }
+    }
+
+    private func triggerPreviewFeedbackIfConfigured(for event: Di2ButtonEvent) {
+        guard !isRidingSessionActive,
+              settingsStore.settings.di2ActionMap.action(for: event.channel, pressType: event.pressType) == .announceRideMetrics else {
+            return
+        }
+        if let lastDate = lastPreviewFeedbackDate,
+           event.timestamp.timeIntervalSince(lastDate) < Self.previewFeedbackThrottleSeconds {
+            return
+        }
+        lastPreviewFeedbackDate = event.timestamp
+        let voice = voiceService
+        Task { await voice.announce(.autoResumed, mode: .soundEffect) }
+    }
+
+    private func handleScenePhaseChange(to newPhase: ScenePhase) {
+        guard !isRidingSessionActive else { return }
+        switch newPhase {
+        case .background:
+            isScannerPresented = false
+            didDisconnectForBackground = (activeVerificationToken != nil) && !userDidCancelVerification
+            teardownVerification(awaitingWakeup: false, stopScan: true)
+        case .active:
+            if didDisconnectForBackground, !userDidCancelVerification, activeVerificationToken == nil, let device = pairedDevice {
+                didDisconnectForBackground = false
+                startVerificationConnection(to: device)
+            }
+        default:
+            break
+        }
+    }
+
+    private func teardownVerification(
+        awaitingWakeup: Bool,
+        stopScan: Bool,
+        respectRideSession: Bool = false
+    ) {
+        let tokenToDisconnect = activeVerificationToken
+        activeVerificationToken = nil
+        stopTasks()
+        verificationConnectionState = .disconnected
+        isAwaitingWakeup = awaitingWakeup
+        verificationGearState = nil
+
+        let keepSessionAlive = respectRideSession && isRidingSessionActive
+        let service = di2Service
+        Task {
+            if stopScan { await service.stopScanning() }
+            if !keepSessionAlive {
+                await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
+            }
+        }
+    }
+
+    private func stopTasks() {
+        verificationTask?.cancel(); verificationTask = nil
+        wakeupTimeoutTask?.cancel(); wakeupTimeoutTask = nil
+    }
+}
+
+// MARK: - 独立子页：「左握把按键」6 槽位映射
+
+private struct Di2LeftHoodButtonsSettingsView: View {
+    @Environment(RideSettingsStore.self) private var settingsStore
+    private let pressOrder: [Di2PressType] = [.single, .double, .long]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                channelSection(.ch1)
+                channelSection(.ch2)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 36)
+        }
+        .scrollIndicators(.hidden)
+        .background(VeloPalette.canvas.ignoresSafeArea())
+        .navigationTitle("左握把按键")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarVisibility(.visible, for: .navigationBar)
+        .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
+    }
+
+    private func channelSection(_ channel: Di2Channel) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DeviceSectionEyebrow(title: channel.leftHoodTitle)
+            VStack(spacing: 0) {
+                ForEach(Array(pressOrder.enumerated()), id: \.element.id) { index, pressType in
+                    if index > 0 {
+                        HairlineDivider(axis: .horizontal).padding(.leading, 16)
+                    }
+                    let currentAction = settingsStore.settings.di2ActionMap.action(for: channel, pressType: pressType)
+                    HStack(spacing: 12) {
+                        Text(pressType.displayName)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(VeloPalette.primaryText)
+                        Spacer(minLength: 8)
+                        Menu {
+                            ForEach(Di2Action.allCases) { option in
+                                Button {
+                                    HapticFeedback.selection()
+                                    settingsStore.settings.di2ActionMap.setAction(option, for: channel, pressType: pressType)
+                                } label: {
+                                    if option == currentAction {
+                                        Label(option.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(option.displayName)
+                                    }
+                                }
+                            }
+                        } label: {
+                            DeviceMenuValueLabel(text: currentAction.displayName, isHighlighted: currentAction != .none)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 50)
                 }
             }
             .veloCardChrome(cornerRadius: 20)
         }
     }
+}
 
-    private func di2ActionMappingRow(channel: Di2Channel, pressType: Di2PressType) -> some View {
-        let currentAction = settingsStore.settings.di2ActionMap.action(
-            for: channel,
-            pressType: pressType
-        )
+// MARK: - 通用 BLE 扫描选择弹窗与共享 UI 组件
 
-        return HStack(spacing: 12) {
-            Text("\(channel.leftHoodTitle) · \(pressType.displayName)")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(VeloPalette.primaryText)
+private struct ScannedBLEDeviceItem: Identifiable, Sendable {
+    let peripheralUUID: String
+    let name: String
+    let normalizedRSSI: Int
+    var id: String { peripheralUUID }
+}
 
-            Spacer(minLength: 8)
+private struct BLEDeviceScannerSheet: View {
+    let title: String
+    let boundPeripheralUUID: String?
+    let isDisabled: Bool
+    let startScanning: () async -> AsyncStream<[ScannedBLEDeviceItem]>
+    let stopScanning: () async -> Void
+    let isBluetoothUnavailable: () async -> Bool
+    let onSelect: (ScannedBLEDeviceItem) -> Void
 
-            Menu {
-                ForEach(Di2Action.allCases) { option in
-                    Button {
-                        HapticFeedback.light()
-                        var updatedMap = settingsStore.settings.di2ActionMap
-                        updatedMap.setAction(option, for: channel, pressType: pressType)
-                        settingsStore.settings.di2ActionMap = updatedMap
-                    } label: {
-                        if option == currentAction {
-                            Label(option.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(option.displayName)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Text(currentAction.displayName)
-                        .font(.system(size: 14, weight: currentAction == .none ? .regular : .semibold))
-                        .foregroundStyle(
-                            currentAction == .none
-                                ? VeloPalette.secondaryText
-                                : VeloPalette.cyclingOrange
-                        )
+    @State private var isScanning = false
+    @State private var bluetoothOff = false
+    @State private var items: [ScannedBLEDeviceItem] = []
+    @State private var scanTask: Task<Void, Never>?
 
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
-                }
-                .padding(.vertical, 6)
-                .contentShape(Rectangle())
-            }
-        }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 46)
-    }
-
-    // MARK: - 紧凑扫描选择弹窗
-
-    private func scannerSheet(for kind: ActiveScannerKind) -> some View {
-        let isCadence = (kind == .cadence)
-        let title = isCadence ? "添加踏频传感器" : "添加电变"
-        let isScanning = isCadence ? isScanningCadence : isScanningDi2
-        let isBluetoothOff = isCadence ? isCadenceScanBluetoothUnavailable : isDi2ScanBluetoothUnavailable
-
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center) {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
                 Text(title)
                     .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(VeloPalette.primaryText)
-
                 Spacer()
-
                 if isScanning {
-                    ProgressView()
-                        .scaleEffect(0.85)
-                        .tint(VeloPalette.cyclingOrange)
+                    ProgressView().scaleEffect(0.85).tint(VeloPalette.cyclingOrange)
                 } else {
                     Button("重新扫描") {
                         HapticFeedback.light()
-                        if isCadence {
-                            startCadenceScanning()
-                        } else {
-                            startDi2Scanning()
-                        }
+                        beginScan()
                     }
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(VeloPalette.cyclingOrange)
@@ -1425,45 +1684,55 @@ struct ExternalDevicesSettingsView: View {
 
             ScrollView {
                 VStack(spacing: 0) {
-                    if isCadence {
-                        if discoveredCadenceSensors.isEmpty {
-                            scannerPlaceholderRow(isScanning: isScanning, isBluetoothOff: isBluetoothOff)
-                        } else {
-                            ForEach(Array(discoveredCadenceSensors.enumerated()), id: \.element.id) { index, sensor in
-                                if index > 0 {
-                                    HairlineDivider(axis: .horizontal)
-                                        .padding(.leading, 16)
-                                }
-                                discoveredDeviceRow(
-                                    name: sensor.name,
-                                    isBound: pairedCadence?.peripheralUUID == sensor.peripheralUUID,
-                                    rssiBars: signalStrengthBars(for: CadenceDiscoveryFilter.normalizedRSSI(sensor.rssi))
-                                ) {
-                                    HapticFeedback.medium()
-                                    pairAndConnectCadence(sensor)
-                                    activeScannerKind = nil
-                                }
+                    if items.isEmpty {
+                        HStack(spacing: 8) {
+                            if bluetoothOff {
+                                Image(systemName: "exclamationmark.circle")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(VeloPalette.statusAmber)
+                                Text("请在系统设置中开启蓝牙")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(VeloPalette.secondaryText)
+                            } else {
+                                Text(isScanning ? "正在搜索附近设备…" : "未发现附近设备")
+                                    .font(.system(size: 14, weight: .regular))
+                                    .foregroundStyle(VeloPalette.secondaryText)
                             }
+                            Spacer(minLength: 0)
                         }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 54)
                     } else {
-                        if discoveredDi2Devices.isEmpty {
-                            scannerPlaceholderRow(isScanning: isScanning, isBluetoothOff: isBluetoothOff)
-                        } else {
-                            ForEach(Array(discoveredDi2Devices.enumerated()), id: \.element.id) { index, device in
-                                if index > 0 {
-                                    HairlineDivider(axis: .horizontal)
-                                        .padding(.leading, 16)
-                                }
-                                discoveredDeviceRow(
-                                    name: device.name,
-                                    isBound: pairedDi2?.peripheralUUID == device.peripheralUUID,
-                                    rssiBars: signalStrengthBars(for: Di2DiscoveryFilter.normalizedRSSI(device.rssi))
-                                ) {
-                                    HapticFeedback.medium()
-                                    pairAndConnectDi2(device)
-                                    activeScannerKind = nil
-                                }
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 {
+                                HairlineDivider(axis: .horizontal).padding(.leading, 16)
                             }
+                            Button {
+                                HapticFeedback.medium()
+                                endScan()
+                                onSelect(item)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Text(item.name)
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundStyle(VeloPalette.primaryText)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer(minLength: 8)
+                                    if boundPeripheralUUID == item.peripheralUUID {
+                                        Text("已绑定")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(VeloPalette.cyclingOrange)
+                                    } else {
+                                        DeviceSignalBarsIndicator(normalizedRSSI: item.normalizedRSSI)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 52)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
+                            .disabled(isDisabled)
                         }
                     }
                 }
@@ -1475,116 +1744,139 @@ struct ExternalDevicesSettingsView: View {
         .padding(.top, 22)
         .padding(.bottom, 16)
         .background(VeloPalette.canvas.ignoresSafeArea())
-        .task {
-            if isCadence {
-                startCadenceScanning()
-            } else {
-                startDi2Scanning()
+        .task { beginScan() }
+        .onDisappear { endScan() }
+    }
+
+    private func beginScan() {
+        guard !isDisabled else { return }
+        bluetoothOff = false
+        isScanning = true
+        items = []
+        scanTask?.cancel()
+        scanTask = Task { @MainActor in
+            let stream = await startScanning()
+            for await list in stream {
+                guard !Task.isCancelled else { break }
+                items = list
+                if !list.isEmpty { bluetoothOff = false }
             }
-        }
-        .onDisappear {
-            if isCadence {
-                stopCadenceScanning()
-            } else {
-                stopDi2Scanning()
+            if !Task.isCancelled {
+                isScanning = false
+                if await isBluetoothUnavailable() { bluetoothOff = true }
             }
         }
     }
 
-    @ViewBuilder
-    private func scannerPlaceholderRow(isScanning: Bool, isBluetoothOff: Bool) -> some View {
-        if isBluetoothOff {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.circle")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(VeloPalette.statusAmber)
+    private func endScan() {
+        isScanning = false
+        scanTask?.cancel()
+        scanTask = nil
+        Task { await stopScanning() }
+    }
+}
 
-                Text("请在系统设置中开启蓝牙")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(VeloPalette.secondaryText)
+private struct DeviceBadgeStyle {
+    let label: String
+    let showsSpinner: Bool
+    let dotColor: Color
+    let textColor: Color
 
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 54)
-        } else {
-            HStack {
-                Text(isScanning ? "正在搜索附近设备…" : "未发现附近设备")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(VeloPalette.secondaryText)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 54)
+    static func cadence(_ badge: CadenceSettingsBadgeState) -> DeviceBadgeStyle {
+        switch badge {
+        case .connected: .init(label: badge.label, showsSpinner: false, dotColor: VeloPalette.statusGreen, textColor: VeloPalette.statusGreen)
+        case .connecting, .scanning: .init(label: badge.label, showsSpinner: true, dotColor: VeloPalette.cyclingOrange, textColor: VeloPalette.cyclingOrange)
+        case .wrongModeSpeedOnly, .bluetoothUnavailable: .init(label: badge.label, showsSpinner: false, dotColor: VeloPalette.statusAmber, textColor: VeloPalette.statusAmber)
+        case .awaitingWakeup, .disconnected: .init(label: badge.label, showsSpinner: false, dotColor: VeloPalette.secondaryText.opacity(0.45), textColor: VeloPalette.secondaryText)
         }
     }
 
-    private func discoveredDeviceRow(
-        name: String,
-        isBound: Bool,
-        rssiBars: Int,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Text(name)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(VeloPalette.primaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 8)
-
-                if isBound {
-                    Text("已绑定")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(VeloPalette.cyclingOrange)
-                } else {
-                    DeviceSignalBarsIndicator(level: rssiBars)
-                }
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 52)
-            .contentShape(Rectangle())
+    static func di2(_ badge: Di2SettingsBadgeState) -> DeviceBadgeStyle {
+        switch badge {
+        case .connected: .init(label: badge.label, showsSpinner: false, dotColor: VeloPalette.statusGreen, textColor: VeloPalette.statusGreen)
+        case .connecting, .scanning: .init(label: badge.label, showsSpinner: true, dotColor: VeloPalette.cyclingOrange, textColor: VeloPalette.cyclingOrange)
+        case .bluetoothUnavailable: .init(label: badge.label, showsSpinner: false, dotColor: VeloPalette.statusAmber, textColor: VeloPalette.statusAmber)
+        case .awaitingWakeup, .disconnected: .init(label: badge.label, showsSpinner: false, dotColor: VeloPalette.secondaryText.opacity(0.45), textColor: VeloPalette.secondaryText)
         }
-        .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
-        .disabled(isRidingSessionActive)
     }
+}
 
-    // MARK: - 共享卡片组件
-
-    private func sectionEyebrow(_ title: String) -> some View {
+private struct DeviceSectionEyebrow: View {
+    let title: String
+    var body: some View {
         Text(title)
             .font(.system(size: 13, weight: .semibold))
             .tracking(0.6)
             .foregroundStyle(VeloPalette.secondaryText)
             .padding(.horizontal, 4)
     }
+}
 
-    private func addDeviceRowCard(
-        title: String,
-        disabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
+private struct DeviceStatusBadgeView: View {
+    let style: DeviceBadgeStyle
+    var body: some View {
+        HStack(spacing: 6) {
+            if style.showsSpinner {
+                ProgressView().scaleEffect(0.76).tint(VeloPalette.cyclingOrange)
+            } else {
+                Circle().fill(style.dotColor).frame(width: 7, height: 7)
+            }
+            Text(style.label)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(style.textColor)
+                .lineLimit(1)
+        }
+    }
+}
+
+private struct DeviceOverviewNavigationRow: View {
+    let title: String
+    let subtitle: String?
+    let style: DeviceBadgeStyle
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 13, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(VeloPalette.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 8)
+            DeviceStatusBadgeView(style: style)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, subtitle == nil ? 0 : 12)
+        .frame(minHeight: 54)
+        .veloCardChrome(cornerRadius: 20)
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
+private struct DeviceAddRowCard: View {
+    let title: String
+    let disabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let color = disabled ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.cyclingOrange
         Button(action: action) {
             HStack(spacing: 12) {
-                Text(title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(
-                        disabled
-                            ? VeloPalette.secondaryText.opacity(0.45)
-                            : VeloPalette.cyclingOrange
-                    )
-
+                Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(color)
                 Spacer()
-
-                Image(systemName: "plus")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(
-                        disabled
-                            ? VeloPalette.secondaryText.opacity(0.45)
-                            : VeloPalette.cyclingOrange
-                    )
+                Image(systemName: "plus").font(.system(size: 14, weight: .semibold)).foregroundStyle(color)
             }
             .padding(.horizontal, 16)
             .frame(minHeight: 54)
@@ -1594,69 +1886,60 @@ struct ExternalDevicesSettingsView: View {
         .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.92))
         .disabled(disabled)
     }
+}
 
-    private func deviceCardHeader(
-        name: String,
-        badgeLabel: String,
-        showsSpinner: Bool,
-        dotColor: Color,
-        textColor: Color
-    ) -> some View {
-        HStack(alignment: .center, spacing: 12) {
+private struct DeviceMetricCardHeader: View {
+    let name: String
+    let style: DeviceBadgeStyle
+
+    var body: some View {
+        HStack(spacing: 12) {
             Text(name)
                 .font(.system(size: 17, weight: .bold))
                 .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
-
             Spacer(minLength: 8)
-
-            HStack(spacing: 6) {
-                if showsSpinner {
-                    ProgressView()
-                        .scaleEffect(0.78)
-                        .tint(VeloPalette.cyclingOrange)
-                } else {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 7, height: 7)
-                }
-
-                Text(badgeLabel)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(textColor)
-                    .lineLimit(1)
-            }
+            DeviceStatusBadgeView(style: style)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 16)
     }
+}
 
-    private func inlineWarningRow(icon: String, message: String, tint: Color) -> some View {
+private struct DeviceInlineWarningRow: View {
+    let icon: String
+    let message: String
+    let tint: Color
+
+    var body: some View {
         VStack(spacing: 0) {
-            HairlineDivider(axis: .horizontal)
-                .padding(.leading, 16)
-
+            HairlineDivider(axis: .horizontal).padding(.leading, 16)
             HStack(spacing: 8) {
                 Image(systemName: icon)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(VeloPalette.statusAmber)
-
                 Text(message)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(tint)
                     .fixedSize(horizontal: false, vertical: true)
-
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
     }
+}
 
-    private func batteryColumn(level: Int?, updatedAt: Date?, lowThreshold: Int) -> some View {
+private struct DeviceBatteryMetricColumn: View {
+    let title: String
+    let level: Int?
+    let updatedAt: Date?
+    let lowThreshold: Int
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("电量")
+            Text(title)
                 .font(.system(size: 12, weight: .medium))
                 .tracking(0.6)
                 .foregroundStyle(VeloPalette.secondaryText)
@@ -1668,12 +1951,12 @@ struct ExternalDevicesSettingsView: View {
                 valueWeight: .bold,
                 unitFontSize: 14,
                 unitWeight: .medium,
-                valueColor: batteryValueColor(level, lowThreshold: lowThreshold),
+                valueColor: valueColor,
                 unitSpacing: 2
             )
 
-            if let updatedLabel = batteryUpdatedText(for: updatedAt) {
-                Text(updatedLabel)
+            if let syncLabel = Self.syncSubtitle(for: updatedAt) {
+                Text(syncLabel)
                     .font(.system(size: 11, weight: .regular))
                     .monospacedDigit()
                     .foregroundStyle(VeloPalette.secondaryText)
@@ -1685,733 +1968,101 @@ struct ExternalDevicesSettingsView: View {
         .padding(.vertical, 16)
     }
 
-    private func cardActionRow(
-        title: String,
-        color: Color,
-        disabled: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
+    private var valueColor: Color {
+        guard let level else { return VeloPalette.secondaryText.opacity(0.6) }
+        if level <= lowThreshold { return VeloPalette.destructiveRed }
+        if level <= lowThreshold + 10 { return VeloPalette.statusAmber }
+        return VeloPalette.primaryText
+    }
+
+    /// 精确展示上次同步时钟时间，彻底避免误导性的「刚刚」缓存字样。
+    private static func syncSubtitle(for updatedAt: Date?) -> String? {
+        guard let updatedAt else { return nil }
+        let calendar = Calendar.current
+        let c = calendar.dateComponents([.month, .day, .hour, .minute], from: updatedAt)
+        guard let hour = c.hour, let minute = c.minute else { return nil }
+        let timeText = String(format: "%02d:%02d", hour, minute)
+        if calendar.isDateInToday(updatedAt) {
+            return "上次同步 \(timeText)"
+        }
+        if let month = c.month, let day = c.day {
+            return "上次同步 \(month)月\(day)日 \(timeText)"
+        }
+        return "上次同步 \(timeText)"
+    }
+}
+
+private struct DeviceMenuValueLabel: View {
+    let text: String
+    let isHighlighted: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(text)
+                .font(.system(size: 14, weight: isHighlighted ? .semibold : .medium))
+                .monospacedDigit()
+                .foregroundStyle(isHighlighted ? VeloPalette.cyclingOrange : VeloPalette.secondaryText)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
+        }
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct DeviceActionGroupCard: View {
+    let isRidingSessionActive: Bool
+    let isConnecting: Bool
+    let onToggleConnection: () -> Void
+    let onReplaceDevice: () -> Void
+    let onRemoveDevice: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !isRidingSessionActive {
+                actionRow(
+                    title: isConnecting ? "取消连接" : "重新连接",
+                    color: isConnecting ? VeloPalette.secondaryText : VeloPalette.cyclingOrange,
+                    action: onToggleConnection
+                )
+                HairlineDivider(axis: .horizontal).padding(.leading, 16)
+                actionRow(title: "更换设备", color: VeloPalette.primaryText, action: onReplaceDevice)
+                HairlineDivider(axis: .horizontal).padding(.leading, 16)
+            }
+            actionRow(
+                title: "移除设备",
+                color: isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.destructiveRed,
+                disabled: isRidingSessionActive,
+                action: onRemoveDevice
+            )
+        }
+        .veloCardChrome(cornerRadius: 20)
+    }
+
+    private func actionRow(title: String, color: Color, disabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
-                Text(title)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(color)
-
+                Text(title).font(.system(size: 15, weight: .medium)).foregroundStyle(color)
                 Spacer()
             }
             .padding(.horizontal, 16)
-            .frame(minHeight: 48)
+            .frame(minHeight: 50)
             .contentShape(Rectangle())
         }
         .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
         .disabled(disabled)
     }
-
-    // MARK: - 踏频 BLE 扫描、验证与防漏电
-
-    private func startCadenceScanning() {
-        guard !isRidingSessionActive else { return }
-        stopCadenceVerificationTasks()
-        activeCadenceVerificationToken = nil
-        cadenceVerificationConnectionState = .disconnected
-        isCadenceAwaitingWakeup = false
-        verificationCadence = nil
-        hasReceivedVerificationCrankPacket = false
-
-        isCadenceScanBluetoothUnavailable = false
-        isScanningCadence = true
-        discoveredCadenceSensors = []
-
-        let service = cadenceService
-        cadenceScanTask?.cancel()
-        cadenceScanTask = Task { @MainActor in
-            let stream = await service.startScanning()
-            for await list in stream {
-                guard !Task.isCancelled else { break }
-                discoveredCadenceSensors = list
-                if !list.isEmpty {
-                    isCadenceScanBluetoothUnavailable = false
-                }
-            }
-            if !Task.isCancelled {
-                isScanningCadence = false
-                let currentState = await service.currentConnectionState()
-                if currentState == .bluetoothUnavailable {
-                    isCadenceScanBluetoothUnavailable = true
-                }
-            }
-        }
-    }
-
-    private func stopCadenceScanning() {
-        isScanningCadence = false
-        cadenceScanTask?.cancel()
-        cadenceScanTask = nil
-        let service = cadenceService
-        Task {
-            await service.stopScanning()
-        }
-    }
-
-    private func pairAndConnectCadence(_ discovered: DiscoveredCadenceSensor) {
-        guard !isRidingSessionActive else { return }
-        stopCadenceScanning()
-
-        let existing = settingsStore.settings.pairedCadenceSensor
-        let newBinding = CadenceSensorBinding(
-            peripheralUUID: discovered.peripheralUUID,
-            name: discovered.name,
-            lastBatteryLevel: existing?.peripheralUUID == discovered.peripheralUUID ? existing?.lastBatteryLevel : nil,
-            lastBatteryUpdatedAt: existing?.peripheralUUID == discovered.peripheralUUID ? existing?.lastBatteryUpdatedAt : nil
-        )
-        settingsStore.settings.pairedCadenceSensor = newBinding
-        startCadenceVerificationConnection(to: newBinding)
-    }
-
-    private func startCadenceVerificationConnection(to sensor: CadenceSensorBinding) {
-        guard !isRidingSessionActive else { return }
-        stopCadenceVerificationTasks()
-
-        let sessionToken = UUID()
-        activeCadenceVerificationToken = sessionToken
-        userDidCancelCadenceVerification = false
-        didDisconnectCadenceForBackground = false
-        cadenceVerificationConnectionState = .connecting
-        isCadenceAwaitingWakeup = false
-        verificationCadence = nil
-        verificationCadenceBatteryLevel = sensor.lastBatteryLevel
-        cadenceVerificationProcessor.reset()
-        hasReceivedVerificationCrankPacket = false
-        scheduleCadenceWakeupTimeout()
-
-        let service = cadenceService
-        let store = settingsStore
-        let expectedUUID = sensor.peripheralUUID
-        cadenceVerificationTask = Task { @MainActor in
-            defer {
-                cadenceCoastingTickTask?.cancel()
-                cadenceCoastingTickTask = nil
-                cadenceWakeupTimeoutTask?.cancel()
-                cadenceWakeupTimeoutTask = nil
-            }
-
-            guard !Task.isCancelled else { return }
-
-            await service.setBatteryLevelHandler { level, updatedAt in
-                let clamped = min(100, max(0, level))
-                Task { @MainActor in
-                    guard var current = store.settings.pairedCadenceSensor,
-                          current.peripheralUUID == expectedUUID else {
-                        return
-                    }
-                    if current.lastBatteryLevel != clamped || current.lastBatteryUpdatedAt != updatedAt {
-                        current.lastBatteryLevel = clamped
-                        current.lastBatteryUpdatedAt = updatedAt
-                        store.settings.pairedCadenceSensor = current
-                    }
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-
-            do {
-                let stream = try await service.connect(to: sensor, sessionToken: sessionToken)
-                if Task.isCancelled {
-                    await service.disconnectSettingsVerification(sessionToken: sessionToken)
-                    return
-                }
-                startCadenceCoastingTickTask()
-                for await sample in stream {
-                    guard !Task.isCancelled else { break }
-                    handleCadenceVerificationSample(sample, expectedUUID: expectedUUID)
-                }
-            } catch {
-                if !Task.isCancelled {
-                    cadenceVerificationConnectionState = .disconnected
-                    isCadenceAwaitingWakeup = false
-                    verificationCadence = nil
-                }
-            }
-        }
-    }
-
-    private func cancelCadenceVerificationConnection() {
-        guard !isRidingSessionActive else { return }
-        userDidCancelCadenceVerification = true
-        didDisconnectCadenceForBackground = false
-        let tokenToDisconnect = activeCadenceVerificationToken
-        activeCadenceVerificationToken = nil
-        stopCadenceVerificationTasks()
-        cadenceVerificationConnectionState = .disconnected
-        isCadenceAwaitingWakeup = false
-        verificationCadence = nil
-        cadenceVerificationProcessor.reset()
-        hasReceivedVerificationCrankPacket = false
-
-        let service = cadenceService
-        Task {
-            await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
-        }
-    }
-
-    private func scheduleCadenceWakeupTimeout() {
-        cadenceWakeupTimeoutTask?.cancel()
-        cadenceWakeupTimeoutTask = Task { @MainActor in
-            try? await Task.sleep(for: Self.wakeupTimeoutSeconds)
-            guard !Task.isCancelled else { return }
-            if cadenceVerificationConnectionState == .connecting {
-                isCadenceAwaitingWakeup = true
-            }
-        }
-    }
-
-    private func handleCadenceVerificationSample(
-        _ sample: CadenceTelemetrySample,
-        expectedUUID: String
-    ) {
-        cadenceVerificationConnectionState = sample.connectionState
-        if let battery = sample.batteryLevel {
-            persistCadenceBatteryLevel(battery, updatedAt: sample.timestamp, expectedUUID: expectedUUID)
-        }
-
-        switch sample.connectionState {
-        case .connected:
-            isCadenceAwaitingWakeup = false
-            cadenceWakeupTimeoutTask?.cancel()
-            cadenceWakeupTimeoutTask = nil
-        case .connecting:
-            cadenceVerificationProcessor.resetAnchorForResumeOrReconnect()
-            verificationCadence = nil
-            hasReceivedVerificationCrankPacket = false
-            return
-        case .wrongModeSpeedOnly, .bluetoothUnavailable, .disconnected, .scanning:
-            isCadenceAwaitingWakeup = false
-            cadenceWakeupTimeoutTask?.cancel()
-            cadenceWakeupTimeoutTask = nil
-            cadenceVerificationProcessor.resetAnchorForResumeOrReconnect()
-            verificationCadence = nil
-            hasReceivedVerificationCrankPacket = false
-            return
-        }
-
-        if let crank = sample.crankMeasurement {
-            hasReceivedVerificationCrankPacket = true
-            let snapshot = cadenceVerificationProcessor.ingest(crank, at: sample.timestamp)
-            verificationCadence = snapshot.currentCadence
-        } else if !hasReceivedVerificationCrankPacket, let rpm = sample.currentCadence {
-            verificationCadence = rpm
-        }
-    }
-
-    private func startCadenceCoastingTickTask() {
-        cadenceCoastingTickTask?.cancel()
-        cadenceCoastingTickTask = Task { @MainActor in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled else { break }
-                guard cadenceVerificationConnectionState == .connected,
-                      hasReceivedVerificationCrankPacket else {
-                    continue
-                }
-                let snapshot = cadenceVerificationProcessor.tick(at: Date())
-                verificationCadence = snapshot.currentCadence
-            }
-        }
-    }
-
-    private func persistCadenceBatteryLevel(
-        _ level: Int,
-        updatedAt: Date,
-        expectedUUID: String
-    ) {
-        guard (0...100).contains(level) else { return }
-        verificationCadenceBatteryLevel = level
-        guard var current = settingsStore.settings.pairedCadenceSensor,
-              current.peripheralUUID == expectedUUID else {
-            return
-        }
-        let levelChanged = current.lastBatteryLevel != level
-        let cooldownElapsed = current.lastBatteryUpdatedAt.map {
-            updatedAt.timeIntervalSince($0) >= 60
-        } ?? true
-        if levelChanged || cooldownElapsed {
-            current.lastBatteryLevel = level
-            current.lastBatteryUpdatedAt = updatedAt
-            settingsStore.settings.pairedCadenceSensor = current
-        }
-    }
-
-    private func unbindPairedCadence() {
-        guard !isRidingSessionActive else { return }
-        userDidCancelCadenceVerification = false
-        didDisconnectCadenceForBackground = false
-        let tokenToDisconnect = activeCadenceVerificationToken
-        activeCadenceVerificationToken = nil
-        stopCadenceScanning()
-        stopCadenceVerificationTasks()
-        cadenceVerificationConnectionState = .disconnected
-        isCadenceAwaitingWakeup = false
-        verificationCadence = nil
-        verificationCadenceBatteryLevel = nil
-        hasReceivedVerificationCrankPacket = false
-        settingsStore.settings.pairedCadenceSensor = nil
-
-        let service = cadenceService
-        Task {
-            await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
-        }
-    }
-
-    private func stopCadenceVerificationTasks() {
-        cadenceVerificationTask?.cancel()
-        cadenceVerificationTask = nil
-        cadenceCoastingTickTask?.cancel()
-        cadenceCoastingTickTask = nil
-        cadenceWakeupTimeoutTask?.cancel()
-        cadenceWakeupTimeoutTask = nil
-    }
-
-    // MARK: - 电变 BLE 扫描、验证与防漏电
-
-    private func startDi2Scanning() {
-        guard !isRidingSessionActive else { return }
-        stopDi2VerificationTasks()
-        activeDi2VerificationToken = nil
-        di2VerificationConnectionState = .disconnected
-        isDi2AwaitingWakeup = false
-        verificationDi2GearState = nil
-        verificationLastDi2ButtonEvent = nil
-
-        isDi2ScanBluetoothUnavailable = false
-        isScanningDi2 = true
-        discoveredDi2Devices = []
-
-        let service = di2Service
-        di2ScanTask?.cancel()
-        di2ScanTask = Task { @MainActor in
-            let stream = await service.startScanning()
-            for await list in stream {
-                guard !Task.isCancelled else { break }
-                discoveredDi2Devices = list
-                if !list.isEmpty {
-                    isDi2ScanBluetoothUnavailable = false
-                }
-            }
-            if !Task.isCancelled {
-                isScanningDi2 = false
-                let currentState = await service.currentConnectionState()
-                if currentState == .bluetoothUnavailable {
-                    isDi2ScanBluetoothUnavailable = true
-                }
-            }
-        }
-    }
-
-    private func stopDi2Scanning() {
-        isScanningDi2 = false
-        di2ScanTask?.cancel()
-        di2ScanTask = nil
-        let service = di2Service
-        Task {
-            await service.stopScanning()
-        }
-    }
-
-    private func pairAndConnectDi2(_ discovered: DiscoveredDi2Device) {
-        guard !isRidingSessionActive else { return }
-        stopDi2Scanning()
-
-        let existing = settingsStore.settings.pairedDi2Device
-        let newBinding = Di2DeviceBinding(
-            peripheralUUID: discovered.peripheralUUID,
-            name: discovered.name,
-            lastBatteryLevel: existing?.peripheralUUID == discovered.peripheralUUID ? existing?.lastBatteryLevel : nil,
-            lastBatteryUpdatedAt: existing?.peripheralUUID == discovered.peripheralUUID ? existing?.lastBatteryUpdatedAt : nil
-        )
-        settingsStore.settings.pairedDi2Device = newBinding
-        startDi2VerificationConnection(to: newBinding)
-    }
-
-    private func startDi2VerificationConnection(to device: Di2DeviceBinding) {
-        guard !isRidingSessionActive else { return }
-        stopDi2VerificationTasks()
-
-        let sessionToken = UUID()
-        activeDi2VerificationToken = sessionToken
-        userDidCancelDi2Verification = false
-        didDisconnectDi2ForBackground = false
-        di2VerificationConnectionState = .connecting
-        isDi2AwaitingWakeup = false
-        verificationDi2BatteryLevel = device.lastBatteryLevel
-        verificationDi2GearState = nil
-        verificationLastDi2ButtonEvent = nil
-        scheduleDi2WakeupTimeout()
-
-        let service = di2Service
-        let store = settingsStore
-        let expectedUUID = device.peripheralUUID
-        di2VerificationTask = Task { @MainActor in
-            defer {
-                di2WakeupTimeoutTask?.cancel()
-                di2WakeupTimeoutTask = nil
-            }
-
-            guard !Task.isCancelled else { return }
-
-            await service.setBatteryLevelHandler { level, updatedAt in
-                let clamped = min(100, max(0, level))
-                Task { @MainActor in
-                    guard var current = store.settings.pairedDi2Device,
-                          current.peripheralUUID == expectedUUID else {
-                        return
-                    }
-                    if current.lastBatteryLevel != clamped || current.lastBatteryUpdatedAt != updatedAt {
-                        current.lastBatteryLevel = clamped
-                        current.lastBatteryUpdatedAt = updatedAt
-                        store.settings.pairedDi2Device = current
-                    }
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-
-            do {
-                let stream = try await service.connect(to: device, sessionToken: sessionToken)
-                if Task.isCancelled {
-                    await service.disconnectSettingsVerification(sessionToken: sessionToken)
-                    return
-                }
-                for await sample in stream {
-                    guard !Task.isCancelled else { break }
-                    handleDi2VerificationSample(sample, expectedUUID: expectedUUID)
-                }
-            } catch {
-                if !Task.isCancelled {
-                    di2VerificationConnectionState = .disconnected
-                    isDi2AwaitingWakeup = false
-                }
-            }
-        }
-    }
-
-    private func cancelDi2VerificationConnection() {
-        guard !isRidingSessionActive else { return }
-        userDidCancelDi2Verification = true
-        didDisconnectDi2ForBackground = false
-        let tokenToDisconnect = activeDi2VerificationToken
-        activeDi2VerificationToken = nil
-        stopDi2VerificationTasks()
-        di2VerificationConnectionState = .disconnected
-        isDi2AwaitingWakeup = false
-        verificationDi2GearState = nil
-
-        let service = di2Service
-        Task {
-            await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
-        }
-    }
-
-    private func scheduleDi2WakeupTimeout() {
-        di2WakeupTimeoutTask?.cancel()
-        di2WakeupTimeoutTask = Task { @MainActor in
-            try? await Task.sleep(for: Self.wakeupTimeoutSeconds)
-            guard !Task.isCancelled else { return }
-            if di2VerificationConnectionState == .connecting {
-                isDi2AwaitingWakeup = true
-            }
-        }
-    }
-
-    private func handleDi2VerificationSample(
-        _ sample: Di2TelemetrySample,
-        expectedUUID: String
-    ) {
-        di2VerificationConnectionState = sample.connectionState
-        if sample.connectionState != .connected {
-            verificationDi2GearState = nil
-        } else if let gear = sample.gearState {
-            verificationDi2GearState = gear
-        }
-
-        if let battery = sample.batteryLevel {
-            persistDi2BatteryLevel(battery, updatedAt: sample.timestamp, expectedUUID: expectedUUID)
-        }
-
-        for event in sample.buttonEvents {
-            verificationLastDi2ButtonEvent = event
-            triggerDi2PreviewFeedbackIfConfigured(for: event)
-        }
-
-        switch sample.connectionState {
-        case .connected:
-            isDi2AwaitingWakeup = false
-            di2WakeupTimeoutTask?.cancel()
-            di2WakeupTimeoutTask = nil
-        case .connecting:
-            break
-        case .bluetoothUnavailable, .disconnected, .scanning:
-            isDi2AwaitingWakeup = false
-            di2WakeupTimeoutTask?.cancel()
-            di2WakeupTimeoutTask = nil
-        }
-    }
-
-    private func triggerDi2PreviewFeedbackIfConfigured(for event: Di2ButtonEvent) {
-        guard !isRidingSessionActive else { return }
-        let action = settingsStore.settings.di2ActionMap.action(
-            for: event.channel,
-            pressType: event.pressType
-        )
-        guard action == .announceRideMetrics else { return }
-        if let lastDate = lastDi2PreviewFeedbackDate,
-           event.timestamp.timeIntervalSince(lastDate) < Self.previewFeedbackThrottleSeconds {
-            return
-        }
-        lastDi2PreviewFeedbackDate = event.timestamp
-        let voice = voiceService
-        Task {
-            await voice.announce(.autoResumed, mode: .soundEffect)
-        }
-    }
-
-    private func persistDi2BatteryLevel(
-        _ level: Int,
-        updatedAt: Date,
-        expectedUUID: String
-    ) {
-        guard (0...100).contains(level) else { return }
-        verificationDi2BatteryLevel = level
-        guard var current = settingsStore.settings.pairedDi2Device,
-              current.peripheralUUID == expectedUUID else {
-            return
-        }
-        let levelChanged = current.lastBatteryLevel != level
-        let cooldownElapsed = current.lastBatteryUpdatedAt.map {
-            updatedAt.timeIntervalSince($0) >= 60
-        } ?? true
-        if levelChanged || cooldownElapsed {
-            current.lastBatteryLevel = level
-            current.lastBatteryUpdatedAt = updatedAt
-            settingsStore.settings.pairedDi2Device = current
-        }
-    }
-
-    private func unbindPairedDi2() {
-        guard !isRidingSessionActive else { return }
-        userDidCancelDi2Verification = false
-        didDisconnectDi2ForBackground = false
-        let tokenToDisconnect = activeDi2VerificationToken
-        activeDi2VerificationToken = nil
-        stopDi2Scanning()
-        stopDi2VerificationTasks()
-        di2VerificationConnectionState = .disconnected
-        isDi2AwaitingWakeup = false
-        verificationDi2BatteryLevel = nil
-        verificationDi2GearState = nil
-        verificationLastDi2ButtonEvent = nil
-        settingsStore.settings.pairedDi2Device = nil
-
-        let service = di2Service
-        Task {
-            await service.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
-        }
-    }
-
-    private func stopDi2VerificationTasks() {
-        di2VerificationTask?.cancel()
-        di2VerificationTask = nil
-        di2WakeupTimeoutTask?.cancel()
-        di2WakeupTimeoutTask = nil
-    }
-
-    // MARK: - 双设备协同退后台 / 离页双层防漏电守卫
-
-    private func handleScenePhaseChange(to newPhase: ScenePhase) {
-        switch newPhase {
-        case .background:
-            guard !isRidingSessionActive else { return }
-            activeScannerKind = nil
-
-            let shouldResumeCadence = (activeCadenceVerificationToken != nil)
-                && !userDidCancelCadenceVerification
-                && !isScanningCadence
-            didDisconnectCadenceForBackground = shouldResumeCadence
-
-            let shouldResumeDi2 = (activeDi2VerificationToken != nil)
-                && !userDidCancelDi2Verification
-                && !isScanningDi2
-            didDisconnectDi2ForBackground = shouldResumeDi2
-
-            isScanningCadence = false
-            cadenceScanTask?.cancel()
-            cadenceScanTask = nil
-            let cadenceToken = activeCadenceVerificationToken
-            activeCadenceVerificationToken = nil
-            stopCadenceVerificationTasks()
-            cadenceVerificationConnectionState = .disconnected
-            isCadenceAwaitingWakeup = false
-            verificationCadence = nil
-            cadenceVerificationProcessor.reset()
-            hasReceivedVerificationCrankPacket = false
-
-            isScanningDi2 = false
-            di2ScanTask?.cancel()
-            di2ScanTask = nil
-            let di2Token = activeDi2VerificationToken
-            activeDi2VerificationToken = nil
-            stopDi2VerificationTasks()
-            di2VerificationConnectionState = .disconnected
-            isDi2AwaitingWakeup = false
-            verificationDi2GearState = nil
-
-            let cService = cadenceService
-            let dService = di2Service
-            Task {
-                await cService.stopScanning()
-                await cService.disconnectSettingsVerification(sessionToken: cadenceToken)
-                await dService.stopScanning()
-                await dService.disconnectSettingsVerification(sessionToken: di2Token)
-            }
-
-        case .active:
-            guard !isRidingSessionActive else { return }
-
-            if !userDidCancelCadenceVerification,
-               !isScanningCadence,
-               activeCadenceVerificationToken == nil,
-               didDisconnectCadenceForBackground,
-               let sensor = pairedCadence {
-                didDisconnectCadenceForBackground = false
-                startCadenceVerificationConnection(to: sensor)
-            }
-
-            if !userDidCancelDi2Verification,
-               !isScanningDi2,
-               activeDi2VerificationToken == nil,
-               didDisconnectDi2ForBackground,
-               let device = pairedDi2 {
-                didDisconnectDi2ForBackground = false
-                startDi2VerificationConnection(to: device)
-            }
-
-        case .inactive:
-            break
-        @unknown default:
-            break
-        }
-    }
-
-    private func cleanupOnDisappear() {
-        didDisconnectCadenceForBackground = false
-        didDisconnectDi2ForBackground = false
-
-        isScanningCadence = false
-        cadenceScanTask?.cancel()
-        cadenceScanTask = nil
-        let cadenceToken = activeCadenceVerificationToken
-        activeCadenceVerificationToken = nil
-        stopCadenceVerificationTasks()
-
-        isScanningDi2 = false
-        di2ScanTask?.cancel()
-        di2ScanTask = nil
-        let di2Token = activeDi2VerificationToken
-        activeDi2VerificationToken = nil
-        verificationDi2GearState = nil
-        stopDi2VerificationTasks()
-
-        let keepSessionAlive = isRidingSessionActive
-        let cService = cadenceService
-        let dService = di2Service
-        Task {
-            await cService.stopScanning()
-            await dService.stopScanning()
-            if !keepSessionAlive {
-                await cService.disconnectSettingsVerification(sessionToken: cadenceToken)
-                await dService.disconnectSettingsVerification(sessionToken: di2Token)
-            }
-        }
-    }
-
-    // MARK: - 视觉辅助
-
-    private func cadenceBadgeStyle(
-        for badge: CadenceSettingsBadgeState
-    ) -> (dotColor: Color, textColor: Color) {
-        switch badge {
-        case .connected:
-            return (VeloPalette.statusGreen, VeloPalette.statusGreen)
-        case .connecting, .scanning:
-            return (VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
-        case .wrongModeSpeedOnly, .bluetoothUnavailable:
-            return (VeloPalette.statusAmber, VeloPalette.statusAmber)
-        case .awaitingWakeup, .disconnected:
-            return (VeloPalette.secondaryText.opacity(0.45), VeloPalette.secondaryText)
-        }
-    }
-
-    private func di2BadgeStyle(
-        for badge: Di2SettingsBadgeState
-    ) -> (dotColor: Color, textColor: Color) {
-        switch badge {
-        case .connected:
-            return (VeloPalette.statusGreen, VeloPalette.statusGreen)
-        case .connecting, .scanning:
-            return (VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
-        case .bluetoothUnavailable:
-            return (VeloPalette.statusAmber, VeloPalette.statusAmber)
-        case .awaitingWakeup, .disconnected:
-            return (VeloPalette.secondaryText.opacity(0.45), VeloPalette.secondaryText)
-        }
-    }
-
-    private func liveGearSubtitleText(
-        gear: Di2GearState,
-        resolved: Di2ResolvedGear
-    ) -> String {
-        let ratioText = String(format: "%.2f", resolved.ratio)
-        if let frontIndex = gear.frontGearIndex {
-            return "前\(frontIndex) · 后\(gear.rearGearIndex)档 · \(ratioText)"
-        }
-        return "\(gear.rearGearIndex)档 · \(ratioText)"
-    }
-
-    private func batteryValueColor(_ level: Int?, lowThreshold: Int) -> Color {
-        guard let level else {
-            return VeloPalette.secondaryText.opacity(0.6)
-        }
-        if level <= lowThreshold {
-            return VeloPalette.destructiveRed
-        }
-        if level <= lowThreshold + 10 {
-            return VeloPalette.statusAmber
-        }
-        return VeloPalette.primaryText
-    }
-
-    private func batteryUpdatedText(for updatedAt: Date?) -> String? {
-        guard let updatedAt else { return nil }
-        let elapsed = Date().timeIntervalSince(updatedAt)
-        if elapsed >= -5 && elapsed < 60 {
-            return "刚刚"
-        }
-        return RideMetricsFormatter.relativeRideDate(updatedAt)
-    }
-
-    private func signalStrengthBars(for normalizedRSSI: Int) -> Int {
-        if normalizedRSSI >= -65 {
-            return 3
-        }
-        if normalizedRSSI >= -82 {
-            return 2
-        }
-        return 1
-    }
 }
 
-/// 极简三格信号强度指示条。
 private struct DeviceSignalBarsIndicator: View {
-    let level: Int
+    let normalizedRSSI: Int
+
+    private var level: Int {
+        if normalizedRSSI >= -65 { return 3 }
+        if normalizedRSSI >= -82 { return 2 }
+        return 1
+    }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 2.5) {

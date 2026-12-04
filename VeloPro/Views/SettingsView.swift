@@ -535,11 +535,7 @@ struct SettingsView: View {
                     Text(subtitle)
                         .font(.system(size: 13, weight: .medium))
                         .monospacedDigit()
-                        .foregroundStyle(
-                            hasAnyPaired
-                                ? VeloPalette.cyclingOrange
-                                : VeloPalette.secondaryText
-                        )
+                        .foregroundStyle(VeloPalette.secondaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }

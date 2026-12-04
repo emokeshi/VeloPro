@@ -404,7 +404,7 @@ struct VoiceCueNeuralTTSTests {
         #expect(timeoutSnapshot.0.isEmpty)
         #expect(timeoutSnapshot.1 == [
             NeuralRecordingSpeechDriver.SpokenRecord(
-                text: "电变电量偏低，剩余 15%",
+                text: RideMetricsSpeechFormatter.lowDi2BatteryText(percent: 15),
                 languageCode: "zh-CN",
                 speakerStyle: .male
             ),
@@ -486,7 +486,7 @@ struct VoiceCueNeuralTTSTests {
         #expect(allFixed.contains("已暂停"))
         #expect(allFixed.contains("继续骑行"))
         #expect(allFixed.contains("骑行结束"))
-        #expect(allFixed.contains("电变电量偏低，剩余 20%"))
+        #expect(allFixed.contains(RideMetricsSpeechFormatter.lowDi2BatteryText(percent: 20)))
         #expect(allFixed.contains("已骑行 1 公里"))
         #expect(allFixed.contains("已骑行 20 公里"))
 

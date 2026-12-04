@@ -10,7 +10,7 @@
 //    与指数退避重连（1s -> 2s -> 5s），重连时自动重置 ShimanoDi2ButtonParser 基线；
 //  - 极致省电特征白名单：无论是骑行态（.rideSession）还是设置页验证态，均严格只发现并订阅
 //    0x2AC1 实时档位状态与 0x2AC2 D-FLY 按键（绝不触碰 0x2AC0/0x2AC3/0x2AC4），
-//    0x2A19 电量仅在建连 1.8s 后单次避峰读取（零定时轮询）。
+//    0x2A19 主电池电量仅在建连 1.8s 后单次避峰直读（零定时轮询、零纽扣电池平滑器滞后）。
 //
 
 @preconcurrency import CoreBluetooth
@@ -293,6 +293,12 @@ actor CoreBluetoothDi2Service: Di2ControllerServiceProtocol {
         await driver.simulateGearNotificationForTesting(data, at: timestamp)
     }
 
+    /// 诊断与单元测试用：模拟 `0x2A19` 主电池原始报文，验证直读更新无平滑卡滞。
+    func simulateBatteryValueForTesting(_ data: Data, at timestamp: Date = Date()) async {
+        guard let driver else { return }
+        await driver.simulateBatteryValueForTesting(data, at: timestamp)
+    }
+
     private func ensureDriver() -> CoreBluetoothDi2Driver {
         if let driver {
             return driver
@@ -373,10 +379,10 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     private var activePeripheral: CBPeripheral?
     private var gearStateCharacteristic: CBCharacteristic?
     private var buttonCharacteristic: CBCharacteristic?
+    private var primaryBatteryService: CBService?
     private var batteryLevelCharacteristic: CBCharacteristic?
 
     private var latestBatteryLevel: Int?
-    private var batterySmoother = CadenceBatteryLevelSmoother()
     private var buttonParser = ShimanoDi2ButtonParser()
     private var gearDeduplicator = ShimanoDi2GearDeduplicator()
     private var discoveredDevices: [String: DiscoveredDi2Device] = [:]
@@ -546,7 +552,6 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             self.buttonParser.resetBaseline()
             self.gearDeduplicator.reset()
             self.latestBatteryLevel = nil
-            self.batterySmoother.reset(initialStableLevel: binding.lastBatteryLevel)
 
             self.handlePendingConnectionForCurrentCentralStateLocked()
         }
@@ -608,6 +613,18 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             bleQueue.async {
                 self.ingestGearNotificationLocked(
+                    data: data,
+                    at: timestamp
+                )
+                continuation.resume()
+            }
+        }
+    }
+
+    func simulateBatteryValueForTesting(_ data: Data, at timestamp: Date) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            bleQueue.async {
+                self.ingestBatteryValueLocked(
                     data: data,
                     at: timestamp
                 )
@@ -774,6 +791,8 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         consecutiveConnectFailureCount = 0
         cancelPendingReconnectWorkItemLocked()
         cancelPendingBatteryReadWorkItemLocked()
+        primaryBatteryService = nil
+        batteryLevelCharacteristic = nil
         connectionState = .connected
         buttonParser.resetBaseline()
         gearDeduplicator.reset()
@@ -833,6 +852,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             activePeripheral = nil
             gearStateCharacteristic = nil
             buttonCharacteristic = nil
+            primaryBatteryService = nil
             batteryLevelCharacteristic = nil
         }
         buttonParser.resetBaseline()
@@ -909,6 +929,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         activePeripheral = nil
         gearStateCharacteristic = nil
         buttonCharacteristic = nil
+        primaryBatteryService = nil
         batteryLevelCharacteristic = nil
         buttonParser.resetBaseline()
         gearDeduplicator.reset()
@@ -947,9 +968,9 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
 
         gearStateCharacteristic = nil
         buttonCharacteristic = nil
+        primaryBatteryService = nil
         batteryLevelCharacteristic = nil
         latestBatteryLevel = nil
-        batterySmoother.reset()
         buttonParser.resetBaseline()
         gearDeduplicator.reset()
         connectionState = isUserScanning ? .scanning : .disconnected
@@ -982,9 +1003,9 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
 
         gearStateCharacteristic = nil
         buttonCharacteristic = nil
+        primaryBatteryService = nil
         batteryLevelCharacteristic = nil
         latestBatteryLevel = nil
-        batterySmoother.reset()
         buttonParser.resetBaseline()
         gearDeduplicator.reset()
         connectionState = .disconnected
@@ -1045,6 +1066,21 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         )
     }
 
+    private func ingestBatteryValueLocked(
+        data: Data,
+        at now: Date
+    ) {
+        guard let rawLevel = Di2DiscoveryFilter.parseBatteryLevel(data) else { return }
+        latestBatteryLevel = rawLevel
+        flushBatteryReadWaitersLocked(with: rawLevel)
+        batteryLevelHandler?(rawLevel, now)
+        emitTelemetryLocked(
+            timestamp: now,
+            connectionState: connectionState,
+            batteryLevel: rawLevel
+        )
+    }
+
     // MARK: - CBCentralManagerDelegate
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -1076,6 +1112,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             activePeripheral = nil
             gearStateCharacteristic = nil
             buttonCharacteristic = nil
+            primaryBatteryService = nil
             batteryLevelCharacteristic = nil
             buttonParser.resetBaseline()
             gearDeduplicator.reset()
@@ -1113,6 +1150,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             activePeripheral = nil
             gearStateCharacteristic = nil
             buttonCharacteristic = nil
+            primaryBatteryService = nil
             batteryLevelCharacteristic = nil
             buttonParser.resetBaseline()
             gearDeduplicator.reset()
@@ -1257,6 +1295,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         cancelPendingNotifyRetriesLocked()
         gearStateCharacteristic = nil
         buttonCharacteristic = nil
+        primaryBatteryService = nil
         batteryLevelCharacteristic = nil
         buttonParser.resetBaseline()
         gearDeduplicator.reset()
@@ -1298,16 +1337,22 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         }
         guard error == nil, let services = peripheral.services else { return }
 
-        // 优先处理 Shimano 0x18EF，其次标准电池服务 0x180F
+        // 优先处理 Shimano 0x18EF，其次标准电池服务 0x180F（若有多个 0x180F 仅选主服务，避免互相覆盖）
         let prioritizedServices = services.sorted { lhs, rhs in
             Self.serviceDiscoveryPriority(lhs.uuid) < Self.serviceDiscoveryPriority(rhs.uuid)
         }
+        let batteryServices = prioritizedServices.filter { $0.uuid == Self.batteryServiceUUID }
+        let selectedPrimaryBatteryService = batteryServices.first(where: { $0.isPrimary }) ?? batteryServices.first
+        primaryBatteryService = selectedPrimaryBatteryService
+
         for service in prioritizedServices {
             if service.uuid == Self.shimanoServiceUUID {
                 let targetCBUUIDs = Di2BLEConnectionGuard.targetShimanoCharacteristicUUIDs
                     .map { CBUUID(string: $0) }
                 peripheral.discoverCharacteristics(targetCBUUIDs, for: service)
-            } else if service.uuid == Self.batteryServiceUUID {
+            } else if service.uuid == Self.batteryServiceUUID,
+                      let selectedPrimaryBatteryService,
+                      service === selectedPrimaryBatteryService {
                 peripheral.discoverCharacteristics([Self.batteryLevelCharacteristicUUID], for: service)
             }
         }
@@ -1347,6 +1392,9 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                 }
             }
         } else if service.uuid == Self.batteryServiceUUID {
+            if let primaryBatteryService, service !== primaryBatteryService {
+                return
+            }
             for characteristic in characteristics where characteristic.uuid == Self.batteryLevelCharacteristicUUID {
                 batteryLevelCharacteristic = characteristic
                 if characteristic.properties.contains(.notify) {
@@ -1355,6 +1403,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                 if characteristic.properties.contains(.read) {
                     scheduleDeferredBatteryReadLocked(for: peripheral, characteristic: characteristic)
                 }
+                break
             }
         }
     }
@@ -1446,18 +1495,15 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         } else if characteristic.uuid == Self.gearStateCharacteristicUUID {
             ingestGearNotificationLocked(data: data, at: now)
         } else if characteristic.uuid == Self.batteryLevelCharacteristicUUID {
-            guard let rawLevel = Di2DiscoveryFilter.parseBatteryLevel(data),
-                  let smoothed = batterySmoother.ingest(rawLevel, at: now) else { return }
-            latestBatteryLevel = smoothed.smoothedLevel
-            flushBatteryReadWaitersLocked(with: smoothed.smoothedLevel)
-            if smoothed.didChangeDisplayLevel || smoothed.shouldPersist {
-                batteryLevelHandler?(smoothed.smoothedLevel, now)
-                emitTelemetryLocked(
-                    timestamp: now,
-                    connectionState: connectionState,
-                    batteryLevel: smoothed.smoothedLevel
-                )
+            if let boundBatteryChar = batteryLevelCharacteristic, boundBatteryChar !== characteristic {
+                return
             }
+            if let primaryBatteryService,
+               let charService = characteristic.service,
+               charService !== primaryBatteryService {
+                return
+            }
+            ingestBatteryValueLocked(data: data, at: now)
         }
     }
 }

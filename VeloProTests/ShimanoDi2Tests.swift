@@ -617,7 +617,7 @@ struct ShimanoDi2Tests {
         )
         #expect(coastingText == "5.0 公里，均速 22.0，心率 140")
 
-        #expect(RideMetricsSpeechFormatter.lowDi2BatteryText(percent: 20) == "电变电量偏低，剩余 20%")
+        #expect(RideMetricsSpeechFormatter.lowDi2BatteryText(percent: 20) == "电变主电池电量偏低，剩余 20%")
 
         // VoiceCueService 主动按键播报与低电量提醒直接调用 speak，不受 .off 静默
         let driver = RecordingSpeechAudioDriver()
@@ -634,7 +634,7 @@ struct ShimanoDi2Tests {
         await voiceService.announceLowDi2Battery(percent: 15)
         #expect(driver.spokenTexts == [
             "24.5 公里，均速 28.4，心率 152，踏频 88",
-            "电变电量偏低，剩余 15%",
+            "电变主电池电量偏低，剩余 15%",
         ])
 
         // 严格确认未加入 Apple Music 权限声明
@@ -1080,6 +1080,64 @@ struct ShimanoDi2Tests {
         ])
     }
 
+    @Test("CoreBluetoothDi2Service 对 0x2A19 主电池 100→99/90 真实直读不卡滞并过滤越界异常字节")
+    func di2MainBatteryDirectReadDoesNotLagAt100() async throws {
+        final class BatteryRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var levels: [Int] = []
+
+            func record(_ level: Int) {
+                lock.lock()
+                levels.append(level)
+                lock.unlock()
+            }
+
+            func snapshot() -> [Int] {
+                lock.lock()
+                defer { lock.unlock() }
+                return levels
+            }
+        }
+
+        let service = CoreBluetoothDi2Service()
+        let recorder = BatteryRecorder()
+        await service.setBatteryLevelHandler { level, _ in
+            recorder.record(level)
+        }
+
+        let device = Di2DeviceBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "RDR7150 967",
+            lastBatteryLevel: 100
+        )
+        let stream = try await service.startSessionMonitoring(for: device)
+
+        let deadline = Date().addingTimeInterval(0.3)
+        while await service.currentConnectionState() == .connecting, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        let collector = Task { () -> [Int] in
+            var received: [Int] = []
+            for await sample in stream {
+                if let battery = sample.batteryLevel {
+                    received.append(battery)
+                }
+            }
+            return received
+        }
+
+        await service.simulateBatteryValueForTesting(Data([99]), at: baseDate.addingTimeInterval(1.8))
+        await service.simulateBatteryValueForTesting(Data([101]), at: baseDate.addingTimeInterval(2.0))
+        await service.simulateBatteryValueForTesting(Data([90]), at: baseDate.addingTimeInterval(3.0))
+
+        await service.disconnect()
+        let streamLevels = await collector.value
+
+        #expect(recorder.snapshot() == [99, 90])
+        #expect(streamLevels == [99, 90])
+    }
+
     // MARK: - 7. E-TUBE 齿比分析引擎（RideGearAnalyticsProcessor）测试
 
     @Test("RideGearAnalyticsProcessor 精准计算换挡防抖、主力齿比、12 档占比、剔除红灯静止点并联动均速与非零均踏频")
@@ -1477,7 +1535,7 @@ struct ShimanoDi2Tests {
             liveBatteryLevel: 82,
             cachedBatteryLevel: 80
         )
-        #expect(connected == .init(detailText: "已连接 · 52×17T · 82%", tone: .connected))
+        #expect(connected == .init(detailText: "52×17T · 主电池 82%", tone: .connected))
 
         // 低电量（<= 20%）触发红警标记
         let lowBattery = Di2QuickStatusFormatter.format(
@@ -1487,7 +1545,7 @@ struct ShimanoDi2Tests {
             liveBatteryLevel: 18,
             cachedBatteryLevel: 50
         )
-        #expect(lowBattery == .init(detailText: "已连接 · 52×24T · 18%", tone: .lowBattery))
+        #expect(lowBattery == .init(detailText: "52×24T · 主电池 18%", tone: .lowBattery))
 
         // 未连上时回退上次缓存电量，不显示虚假实时档位
         let disconnectedWithCache = Di2QuickStatusFormatter.format(
@@ -1497,7 +1555,7 @@ struct ShimanoDi2Tests {
             liveBatteryLevel: nil,
             cachedBatteryLevel: 65
         )
-        #expect(disconnectedWithCache == .init(detailText: "未连接 · 65%", tone: .neutral))
+        #expect(disconnectedWithCache == .init(detailText: "主电池 65%", tone: .neutral))
 
         let btUnavailable = Di2QuickStatusFormatter.format(
             connectionState: .bluetoothUnavailable,

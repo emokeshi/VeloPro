@@ -174,7 +174,7 @@ nonisolated enum RideMetricsSpeechFormatter: Sendable {
 
     static func lowDi2BatteryText(percent: Int) -> String {
         let clamped = min(100, max(0, percent))
-        return "电变电量偏低，剩余 \(clamped)%"
+        return "电变主电池电量偏低，剩余 \(clamped)%"
     }
 
     static func kilometerMilestoneText(kilometers: Int) -> String {
@@ -984,7 +984,7 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         )
     }
 
-    /// 电变低电量语音提醒（如 `电变电量偏低，剩余 20%`，同样压低背景音乐不打断播放）。
+    /// 电变主电池低电量语音提醒（如 `电变主电池电量偏低，剩余 20%`，同样压低背景音乐不打断播放）。
     func announceLowDi2Battery(percent: Int) async {
         await announceLowDi2Battery(percent: percent, speakerStyle: .female, serverSettings: nil)
     }

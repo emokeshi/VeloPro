@@ -1037,14 +1037,14 @@ nonisolated enum Di2QuickStatusFormatter: Sendable {
         cachedBatteryLevel: Int?
     ) -> DisplayState {
         let battery = liveBatteryLevel ?? cachedBatteryLevel
-        let batteryText = battery.map { "\($0)%" }
+        let batteryText = battery.map { "主电池 \($0)%" }
         let isLowBattery = (battery ?? 100) <= 20
 
         switch connectionState {
         case .bluetoothUnavailable:
             return DisplayState(detailText: "蓝牙不可用", tone: .warning)
         case .connected:
-            var parts: [String] = ["已连接"]
+            var parts: [String] = []
             if let currentGear {
                 if let resolved = drivetrainConfig.resolveGear(
                     frontIndex: currentGear.frontGearIndex,
@@ -1054,6 +1054,8 @@ nonisolated enum Di2QuickStatusFormatter: Sendable {
                 } else {
                     parts.append("\(currentGear.rearGearIndex)档")
                 }
+            } else {
+                parts.append("已连接")
             }
             if let batteryText {
                 parts.append(batteryText)
@@ -1072,7 +1074,7 @@ nonisolated enum Di2QuickStatusFormatter: Sendable {
         case .disconnected:
             if let batteryText {
                 return DisplayState(
-                    detailText: "未连接 · \(batteryText)",
+                    detailText: batteryText,
                     tone: isLowBattery ? .lowBattery : .neutral
                 )
             }
