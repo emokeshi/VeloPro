@@ -60,6 +60,7 @@ private final class NeuralRecordingSpeechDriver: SpeechAudioDriverProtocol {
     }
 
     var shouldAcceptAudioPlayback: Bool = true
+    var forcedAudioPlaybackOutcome: AudioPlaybackOutcome?
     private(set) var playedEffects: [SoundEffectCueSpec] = []
     private(set) var playedAudioData: [Data] = []
     private(set) var spokenCalls: [SpokenRecord] = []
@@ -72,6 +73,14 @@ private final class NeuralRecordingSpeechDriver: SpeechAudioDriverProtocol {
     func playAudioData(_ data: Data) -> Bool {
         playedAudioData.append(data)
         return shouldAcceptAudioPlayback
+    }
+
+    func playAudioDataWithOutcome(_ data: Data) -> AudioPlaybackOutcome {
+        playedAudioData.append(data)
+        if let forcedAudioPlaybackOutcome {
+            return forcedAudioPlaybackOutcome
+        }
+        return shouldAcceptAudioPlayback ? .played : .decodeFailed
     }
 
     func speak(_ text: String, languageCode: String) {
@@ -89,11 +98,24 @@ private final class NeuralRecordingSpeechDriver: SpeechAudioDriverProtocol {
 
 @MainActor
 private final class MockAudioSessionController: AudioSessionControlling {
+    var primaryActivationError: (any Error)?
+    var fallbackActivationError: (any Error)?
     private(set) var activateCount = 0
+    private(set) var fallbackActivateCount = 0
     private(set) var deactivateCount = 0
 
     func activateVoicePromptDucking() throws {
         activateCount += 1
+        if let primaryActivationError {
+            throw primaryActivationError
+        }
+    }
+
+    func activateVoicePromptFallbackMixing() throws {
+        fallbackActivateCount += 1
+        if let fallbackActivationError {
+            throw fallbackActivationError
+        }
     }
 
     func deactivateVoicePromptDucking() {
@@ -591,5 +613,77 @@ struct VoiceCueNeuralTTSTests {
         #expect(lowBatteryStyles[0].1 == .male)
 
         await manager.discardRide()
+    }
+
+    @Test("Info.plist 声明 audio / location / bluetooth-central 后台模式，保障锁屏语音播报不被系统拦截")
+    func infoPlistDeclaresAudioBackgroundModeForLockScreenVoiceCues() {
+        let backgroundModes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        #expect(backgroundModes.contains("audio"))
+        #expect(backgroundModes.contains("location"))
+        #expect(backgroundModes.contains("bluetooth-central"))
+    }
+
+    @Test("AVAudioSession 首次 Ducking 激活报错（如 561015905）时自动降级重试混音激活，播放结束后仍正常释放")
+    @MainActor
+    func audioDriverFallsBackWhenPrimaryAudioSessionActivationFails() {
+        let sessionController = MockAudioSessionController()
+        sessionController.primaryActivationError = NSError(
+            domain: NSOSStatusErrorDomain,
+            code: Int(AVAudioSession.ErrorCode.cannotStartPlaying.rawValue)
+        )
+        let driver = SystemSpeechAudioDriver(audioSessionController: sessionController)
+
+        driver.speak("18.6 公里，均速 29.2", languageCode: "zh-CN", speakerStyle: .female)
+        #expect(sessionController.activateCount == 1)
+        #expect(sessionController.fallbackActivateCount == 1)
+
+        // 降级激活成功后，结束/停止必须释放会话
+        driver.stopAll()
+        #expect(sessionController.deactivateCount == 1)
+    }
+
+    @Test("本地已缓存 MP3 遇临时播放受限时保留有效预缓存文件，并直接切换本地语音兜底不浪费在线请求")
+    func playbackUnavailablePreservesCachedMP3AndFallsBackDirectlyToLocalSpeech() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cacheStore = VoiceTTSCacheStore(baseDirectoryURL: tempDir)
+        let cachedMP3 = Data("ID3-VALID-PINNED-PAUSE".utf8)
+        try await cacheStore.saveAudio(
+            cachedMP3,
+            for: VoiceCue.autoPaused.spokenText,
+            style: .female,
+            isPinned: true
+        )
+
+        let client = MockNeuralTTSClient(behavior: .success(Data("UNUSED-ONLINE-MP3".utf8)))
+        let driver = await MainActor.run {
+            let mock = NeuralRecordingSpeechDriver()
+            mock.forcedAudioPlaybackOutcome = .playbackUnavailable
+            return mock
+        }
+        let settings = makeServerSettings(style: .female)
+        let service = VoiceCueService(
+            cacheStore: cacheStore,
+            ttsClient: client,
+            defaultServerSettings: settings,
+            driverFactory: { driver }
+        )
+
+        await service.announce(.autoPaused, mode: .voice, speakerStyle: .female, serverSettings: settings)
+
+        let requests = await client.requests
+        let stillCached = await cacheStore.hasCachedAudio(for: VoiceCue.autoPaused.spokenText, style: .female)
+        let snapshot = await MainActor.run { (driver.playedAudioData, driver.spokenCalls) }
+        #expect(requests.isEmpty)
+        #expect(stillCached == true)
+        #expect(snapshot.0 == [cachedMP3])
+        #expect(snapshot.1 == [
+            NeuralRecordingSpeechDriver.SpokenRecord(
+                text: VoiceCue.autoPaused.spokenText,
+                languageCode: "zh-CN",
+                speakerStyle: .female
+            ),
+        ])
     }
 }

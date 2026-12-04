@@ -136,6 +136,11 @@ nonisolated enum Di2BLEConnectionGuard: Sendable {
         return reconnectBackoffScheduleSeconds[index]
     }
 
+    /// 后台蓝牙扫描与系统已连接检索必须显式传入非空 Shimano 主服务 UUID（iOS 后台蓝牙禁止传 `nil`）。
+    static let targetScanServiceUUIDs: [String] = [
+        ShimanoDi2UUIDs.shimanoService,
+    ]
+
     /// 严格限定仅发现与订阅 `0x2AC1` 实时档位与 `0x2AC2` D-FLY 按键（骑行态与设置页验证态均不触碰 `0x2AC0`/`0x2AC3`/`0x2AC4`）。
     static let targetShimanoCharacteristicUUIDs: [String] = [
         ShimanoDi2UUIDs.gearStateCharacteristic,
@@ -304,12 +309,18 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "BLEDi2")
 
     private static let shimanoServiceUUID = CBUUID(string: ShimanoDi2UUIDs.shimanoService)
+    private static let targetScanServiceCBUUIDs: [CBUUID] = Di2BLEConnectionGuard.targetScanServiceUUIDs.map {
+        CBUUID(string: $0)
+    }
     private static let gearStateCharacteristicUUID = CBUUID(string: ShimanoDi2UUIDs.gearStateCharacteristic)
     private static let buttonCharacteristicUUID = CBUUID(string: ShimanoDi2UUIDs.dFlyButtonCharacteristic)
     private static let batteryServiceUUID = CBUUID(string: ShimanoDi2UUIDs.batteryService)
     private static let batteryLevelCharacteristicUUID = CBUUID(string: ShimanoDi2UUIDs.batteryLevelCharacteristic)
     /// 延后首次主动读电量时长（秒），避开 GATT 握手与 Bonding 射频峰值压降。
     private static let initialBatteryReadDelaySeconds: TimeInterval = 1.8
+    /// `0x2AC2` / `0x2AC1` 订阅若因重连瞬时加密未完成报错，最多自动重试次数与间隔。
+    private static let maxNotifyRetryCount: Int = 3
+    private static let notifyRetryDelaySeconds: TimeInterval = 0.8
 
     private enum ConnectionMode {
         case none
@@ -355,6 +366,8 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     private var consecutiveConnectFailureCount = 0
     private var pendingReconnectWorkItem: DispatchWorkItem?
     private var pendingBatteryReadWorkItem: DispatchWorkItem?
+    private var pendingNotifyRetryWorkItems: [CBUUID: DispatchWorkItem] = [:]
+    private var notifyRetryCounts: [CBUUID: Int] = [:]
     private var backgroundObserver: (any NSObjectProtocol)?
 
     private var activePeripheral: CBPeripheral?
@@ -404,6 +417,9 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         }
         pendingReconnectWorkItem?.cancel()
         pendingBatteryReadWorkItem?.cancel()
+        for workItem in pendingNotifyRetryWorkItems.values {
+            workItem.cancel()
+        }
     }
 
     // MARK: - 公开线程安全入口（全部转发至 bleQueue）
@@ -507,6 +523,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         bleQueue.async {
             self.cancelPendingReconnectWorkItemLocked()
             self.cancelPendingBatteryReadWorkItemLocked()
+            self.cancelPendingNotifyRetriesLocked()
             self.consecutiveConnectFailureCount = 0
             self.telemetryContinuation?.finish()
             self.telemetryStreamToken = token
@@ -680,10 +697,11 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             if let buttonChar = buttonCharacteristic, !buttonChar.isNotifying {
                 existing.setNotifyValue(true, for: buttonChar)
             }
+            if gearStateCharacteristic == nil || buttonCharacteristic == nil || batteryLevelCharacteristic == nil {
+                existing.discoverServices([Self.shimanoServiceUUID, Self.batteryServiceUUID])
+            }
             if let batteryChar = batteryLevelCharacteristic {
                 scheduleDeferredBatteryReadLocked(for: existing, characteristic: batteryChar)
-            } else {
-                existing.discoverServices([Self.shimanoServiceUUID, Self.batteryServiceUUID])
             }
             return
         }
@@ -704,7 +722,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         }
 
         // 策略 2：检查系统级已连接 Shimano Di2 外设列表，严格校验唯一 UUID
-        let systemConnected = centralManager.retrieveConnectedPeripherals(withServices: [Self.shimanoServiceUUID])
+        let systemConnected = centralManager.retrieveConnectedPeripherals(withServices: Self.targetScanServiceCBUUIDs)
         if let matched = systemConnected.first(where: {
             Di2DiscoveryFilter.matchesTargetPeripheral(discoveredUUID: $0.identifier, boundUUID: targetUUID)
         }) {
@@ -773,7 +791,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     private func beginCentralScanLocked(allowDuplicates: Bool) {
         guard centralManager.state == .poweredOn else { return }
         centralManager.scanForPeripherals(
-            withServices: [Self.shimanoServiceUUID],
+            withServices: Self.targetScanServiceCBUUIDs,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: allowDuplicates]
         )
     }
@@ -795,6 +813,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
 
     private func cancelPeripheralConnectionLocked(_ peripheral: CBPeripheral) {
         cancelPendingBatteryReadWorkItemLocked()
+        cancelPendingNotifyRetriesLocked()
         if peripheral.state == .connected {
             if let gearChar = gearStateCharacteristic, gearChar.isNotifying {
                 peripheral.setNotifyValue(false, for: gearChar)
@@ -828,6 +847,14 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     private func cancelPendingBatteryReadWorkItemLocked() {
         pendingBatteryReadWorkItem?.cancel()
         pendingBatteryReadWorkItem = nil
+    }
+
+    private func cancelPendingNotifyRetriesLocked() {
+        for workItem in pendingNotifyRetryWorkItems.values {
+            workItem.cancel()
+        }
+        pendingNotifyRetryWorkItems.removeAll()
+        notifyRetryCounts.removeAll()
     }
 
     private func scheduleDeferredBatteryReadLocked(
@@ -874,6 +901,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         guard !connectionMode.isRideSession else { return }
         cancelPendingReconnectWorkItemLocked()
         cancelPendingBatteryReadWorkItemLocked()
+        cancelPendingNotifyRetriesLocked()
         connectionMode = .none
         isTargetReconnectScanning = false
         hasConnectedOnceInCurrentSession = false
@@ -902,6 +930,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
 
         cancelPendingReconnectWorkItemLocked()
         cancelPendingBatteryReadWorkItemLocked()
+        cancelPendingNotifyRetriesLocked()
         connectionMode = .none
         isTargetReconnectScanning = false
         hasConnectedOnceInCurrentSession = false
@@ -935,6 +964,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     private func performFullPhysicalDisconnectLocked() {
         cancelPendingReconnectWorkItemLocked()
         cancelPendingBatteryReadWorkItemLocked()
+        cancelPendingNotifyRetriesLocked()
         connectionMode = .none
         isTargetReconnectScanning = false
         isUserScanning = false
@@ -1039,6 +1069,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                 cancelPendingReconnectWorkItemLocked()
             }
             cancelPendingBatteryReadWorkItemLocked()
+            cancelPendingNotifyRetriesLocked()
             consecutiveConnectFailureCount = 0
             isTargetReconnectScanning = false
             activePeripheral?.delegate = nil
@@ -1075,6 +1106,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                 cancelPendingReconnectWorkItemLocked()
             }
             cancelPendingBatteryReadWorkItemLocked()
+            cancelPendingNotifyRetriesLocked()
             consecutiveConnectFailureCount = 0
             isTargetReconnectScanning = false
             activePeripheral?.delegate = nil
@@ -1222,6 +1254,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         }
 
         cancelPendingBatteryReadWorkItemLocked()
+        cancelPendingNotifyRetriesLocked()
         gearStateCharacteristic = nil
         buttonCharacteristic = nil
         batteryLevelCharacteristic = nil
@@ -1324,6 +1357,64 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                 }
             }
         }
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateNotificationStateFor characteristic: CBCharacteristic,
+        error: (any Error)?
+    ) {
+        guard Di2BLEConnectionGuard.shouldHandlePeripheralEvent(
+            peripheralUUID: peripheral.identifier,
+            activePeripheralUUID: activePeripheral?.identifier
+        ) else {
+            return
+        }
+        let charUUID = characteristic.uuid
+        guard charUUID == Self.buttonCharacteristicUUID || charUUID == Self.gearStateCharacteristicUUID else {
+            return
+        }
+
+        if let error {
+            Self.logger.warning("BLE Di2 failed to subscribe characteristic \(charUUID.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            guard connectionMode.isRideSession,
+                  centralManager.state == .poweredOn,
+                  peripheral.state == .connected,
+                  !characteristic.isNotifying else {
+                return
+            }
+            let currentRetries = notifyRetryCounts[charUUID] ?? 0
+            guard currentRetries < Self.maxNotifyRetryCount else { return }
+            notifyRetryCounts[charUUID] = currentRetries + 1
+            pendingNotifyRetryWorkItems[charUUID]?.cancel()
+
+            let expectedScope = connectionMode.sessionScope
+            let peripheralUUID = peripheral.identifier
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingNotifyRetryWorkItems.removeValue(forKey: charUUID)
+                guard self.connectionMode.sessionScope == expectedScope,
+                      self.centralManager.state == .poweredOn,
+                      let active = self.activePeripheral,
+                      active.identifier == peripheralUUID,
+                      active.state == .connected else {
+                    return
+                }
+                let targetChar: CBCharacteristic? = (charUUID == Self.buttonCharacteristicUUID)
+                    ? self.buttonCharacteristic
+                    : self.gearStateCharacteristic
+                if let targetChar, !targetChar.isNotifying {
+                    active.setNotifyValue(true, for: targetChar)
+                }
+            }
+            pendingNotifyRetryWorkItems[charUUID] = workItem
+            bleQueue.asyncAfter(deadline: .now() + Self.notifyRetryDelaySeconds, execute: workItem)
+            return
+        }
+
+        notifyRetryCounts.removeValue(forKey: charUUID)
+        pendingNotifyRetryWorkItems[charUUID]?.cancel()
+        pendingNotifyRetryWorkItems.removeValue(forKey: charUUID)
     }
 
     func peripheral(

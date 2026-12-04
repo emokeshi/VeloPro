@@ -1464,6 +1464,10 @@ struct ShimanoDi2Tests {
             ShimanoDi2UUIDs.gearStateCharacteristic,
             ShimanoDi2UUIDs.dFlyButtonCharacteristic,
         ])
+        // 后台蓝牙扫描与系统已连接检索必须显式携带非空 Shimano 主服务 UUID（禁止传 nil）
+        #expect(Di2BLEConnectionGuard.targetScanServiceUUIDs == [
+            ShimanoDi2UUIDs.shimanoService,
+        ])
 
         // 2. 骑行快捷面板电变状态格式化
         let connected = Di2QuickStatusFormatter.format(
@@ -1559,5 +1563,47 @@ struct ShimanoDi2Tests {
         #expect((await voice.liveMetricsAnnouncements).isEmpty)
         #expect((await voice.lowBatteryAnnouncements).isEmpty)
         #expect(try modelContext.fetchCount(FetchDescriptor<RideRecord>()) == countAfterFinish)
+    }
+
+    @Test("无论声音提示设置为默认提示音（.soundEffect）还是语音（.voice），按下 Di2 左握把均无条件触发实时播报")
+    @MainActor
+    func di2ButtonAnnouncementTriggersUnconditionallyInSoundEffectAndVoiceModes() async {
+        for mode in [AudioCueMode.soundEffect, AudioCueMode.voice] {
+            let clock = Di2TestClock(baseDate)
+            let location = Di2TestLocationService()
+            let voice = Di2TestVoiceService()
+            let di2 = StubDi2ControllerService()
+            let manager = makeManager(clock: clock, location: location, voice: voice, di2: di2)
+
+            var settings = RideSettings.default
+            settings.enableAutoSync = false
+            settings.audioCueMode = mode
+            settings.pairedDi2Device = Di2DeviceBinding(
+                peripheralUUID: UUID().uuidString,
+                name: "RD-R7150"
+            )
+            settings.di2ActionMap = .default
+
+            await manager.startRide(settings: settings)
+            manager.liveState.totalDistance = 12_300
+            manager.liveState.averageMovingSpeed = 27.0 / 3.6
+
+            let pressTime = baseDate.addingTimeInterval(4.0)
+            await di2.emitSample(
+                Di2TelemetrySample(
+                    timestamp: pressTime,
+                    connectionState: .connected,
+                    buttonEvents: [Di2ButtonEvent(channel: .ch1, pressType: .single, timestamp: pressTime)]
+                )
+            )
+            await waitForMainActorStreamDelivery()
+            await manager.flushPendingEffects()
+
+            let announcements = await voice.liveMetricsAnnouncements
+            #expect(announcements.count == 1)
+            #expect(announcements.first?.distanceMeters == 12_300)
+
+            await manager.discardRide()
+        }
     }
 }

@@ -9,6 +9,7 @@ import AudioToolbox
 import AVFAudio
 import CryptoKit
 import Foundation
+import OSLog
 import UIKit
 
 /// 清脆系统短提示音与轻量触感映射（暂停与恢复使用不同轻音区分，不中断背景音乐）。
@@ -454,17 +455,28 @@ nonisolated final class URLSessionNeuralTTSClient: NeuralTTSClientProtocol, Send
     }
 }
 
-/// 音频会话压低（Ducking）控制协议（便于单测确定性验证不打断背景音乐与结束恢复原音量）。
+/// 音频会话压低（Ducking）控制协议（便于单测确定性验证不打断背景音乐、后台激活失败降级重试与结束恢复原音量）。
 @MainActor
 protocol AudioSessionControlling: AnyObject, Sendable {
     func activateVoicePromptDucking() throws
+    func activateVoicePromptFallbackMixing() throws
     func deactivateVoicePromptDucking()
 }
 
+extension AudioSessionControlling {
+    func activateVoicePromptFallbackMixing() throws {
+        try activateVoicePromptDucking()
+    }
+}
+
 /// 系统默认 `AVAudioSession` 压低控制器：
-/// 严格遵守 `.playback` + `.voicePrompt` + `[.duckOthers, .mixWithOthers]`，结束立即释放并通知外部播放器恢复音量。
+/// - 首选 `.playback` + `.voicePrompt` + `[.duckOthers, .mixWithOthers]`，无损压低网易云等背景音乐且忽略静音键；
+/// - 锁屏后台若遇 `.voicePrompt` / `.duckOthers` 路由或会话冲突，自动降级重置并依次尝试 `.spokenAudio` 与 `[.mixWithOthers]`；
+/// - 仅在播报数秒内按需激活，结束立即 `setActive(false, options: [.notifyOthersOnDeactivation])` 释放，平时零耗电。
 @MainActor
 final class SystemAudioSessionController: AudioSessionControlling {
+    private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "VoiceCue")
+
     private let audioSession: AVAudioSession
 
     init(audioSession: AVAudioSession = .sharedInstance()) {
@@ -480,9 +492,51 @@ final class SystemAudioSessionController: AudioSessionControlling {
         try audioSession.setActive(true, options: [])
     }
 
-    func deactivateVoicePromptDucking() {
-        try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+    func activateVoicePromptFallbackMixing() throws {
+        // 先尝试清理可能残留的旧音频会话状态，避免后台冲突持续卡死
+        do {
+            try audioSession.setActive(false, options: [])
+        } catch {
+            let nsError = error as NSError
+            Self.logger.debug("Pre-fallback AVAudioSession reset ignored (domain=\(nsError.domain, privacy: .public), code=\(nsError.code))")
+        }
+
+        do {
+            try audioSession.setCategory(
+                .playback,
+                mode: .spokenAudio,
+                options: [.duckOthers, .mixWithOthers]
+            )
+            try audioSession.setActive(true, options: [])
+            return
+        } catch {
+            let nsError = error as NSError
+            Self.logger.warning("SpokenAudio fallback activation failed (domain=\(nsError.domain, privacy: .public), code=\(nsError.code)): \(error.localizedDescription, privacy: .public)")
+        }
+
+        try audioSession.setCategory(
+            .playback,
+            mode: .default,
+            options: [.mixWithOthers]
+        )
+        try audioSession.setActive(true, options: [])
     }
+
+    func deactivateVoicePromptDucking() {
+        do {
+            try audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+        } catch {
+            let nsError = error as NSError
+            Self.logger.warning("Failed to deactivate AVAudioSession (domain=\(nsError.domain, privacy: .public), code=\(nsError.code)): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+}
+
+/// MP3 音频数据播放结果，用于区分文件解码损坏与临时音频路由/会话受限（避免误删有效离线预缓存）。
+nonisolated enum AudioPlaybackOutcome: Sendable, Equatable {
+    case played
+    case decodeFailed
+    case playbackUnavailable
 }
 
 /// 可注入测试替身的音频与语音提示驱动协议。
@@ -490,6 +544,7 @@ final class SystemAudioSessionController: AudioSessionControlling {
 protocol SpeechAudioDriverProtocol: AnyObject, Sendable {
     func playSoundEffect(_ spec: SoundEffectCueSpec)
     func playAudioData(_ data: Data) -> Bool
+    func playAudioDataWithOutcome(_ data: Data) -> AudioPlaybackOutcome
     func speak(_ text: String, languageCode: String)
     func speak(_ text: String, languageCode: String, speakerStyle: VoiceCueSpeakerStyle)
     func stopAll()
@@ -498,24 +553,32 @@ protocol SpeechAudioDriverProtocol: AnyObject, Sendable {
 extension SpeechAudioDriverProtocol {
     func playAudioData(_ data: Data) -> Bool { false }
 
+    func playAudioDataWithOutcome(_ data: Data) -> AudioPlaybackOutcome {
+        playAudioData(data) ? .played : .decodeFailed
+    }
+
     func speak(_ text: String, languageCode: String, speakerStyle: VoiceCueSpeakerStyle) {
         speak(text, languageCode: languageCode)
     }
 }
 
-/// 默认系统提示音、神经网络 MP3 播放器与调优本地人声兜底驱动。
+/// 默认系统提示音、神经网络 MP3 播放器与调优本地人声兜底驱动（严格绑定 `@MainActor` 主 RunLoop）。
 /// - 提示音模式：直接播放轻脆 iOS 系统短音 + `UINotificationFeedbackGenerator` 触感，完全不中断背景音乐；
 /// - MP3 / 人声模式：统一通过 `.playback` + `.voicePrompt` + `[.duckOthers, .mixWithOthers]` 短暂压低背景音乐，
-///   播放完成、取消或异常后立即 `setActive(false, options: [.notifyOthersOnDeactivation])` 恢复原音量。
+///   后台激活报错自动降级重试（`.spokenAudio` / `[.mixWithOthers]`），并配超时看门狗防后台回调丢失卡死会话。
 @MainActor
 final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
+    private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "VoiceCue")
     static let naturalSpeechRate: Float = 0.51
 
     private let synthesizer: AVSpeechSynthesizer
     private let audioSessionController: any AudioSessionControlling
     private var audioPlayer: AVAudioPlayer?
+    private var activeUtteranceID: ObjectIdentifier?
     private var activePlaybackToken: UInt64 = 0
     private var isAudioSessionActive = false
+    private var deactivationWatchdogTask: Task<Void, Never>?
+    private nonisolated(unsafe) var interruptionObserver: (any NSObjectProtocol)?
 
     init(
         synthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer(),
@@ -524,7 +587,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         self.synthesizer = synthesizer
         self.audioSessionController = SystemAudioSessionController(audioSession: audioSession)
         super.init()
-        self.synthesizer.delegate = self
+        configureSynthesizerAndObservers()
     }
 
     init(
@@ -534,7 +597,33 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         self.synthesizer = synthesizer
         self.audioSessionController = audioSessionController
         super.init()
-        self.synthesizer.delegate = self
+        configureSynthesizerAndObservers()
+    }
+
+    deinit {
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+    }
+
+    private func configureSynthesizerAndObservers() {
+        synthesizer.delegate = self
+        synthesizer.usesApplicationAudioSession = true
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard let rawType,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType),
+                  type == .began else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.handleAudioSessionInterruptionBegan()
+            }
+        }
     }
 
     func playSoundEffect(_ spec: SoundEffectCueSpec) {
@@ -550,33 +639,50 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     }
 
     func playAudioData(_ data: Data) -> Bool {
-        guard !data.isEmpty else { return false }
+        playAudioDataWithOutcome(data) == .played
+    }
+
+    func playAudioDataWithOutcome(_ data: Data) -> AudioPlaybackOutcome {
+        guard !data.isEmpty else { return .decodeFailed }
 
         let player: AVAudioPlayer
         do {
             player = try AVAudioPlayer(data: data)
         } catch {
-            return false
+            Self.logger.warning("Failed to decode TTS MP3 data (\(data.count) bytes): \(error.localizedDescription, privacy: .public)")
+            return .decodeFailed
         }
 
         activePlaybackToken &+= 1
+        let playbackToken = activePlaybackToken
+        cancelDeactivationWatchdog()
         stopCurrentAudioPlayerWithoutDeactivating()
+        activeUtteranceID = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
 
-        activateDuckingSession()
+        _ = activateDuckingSessionWithFallback()
 
         player.delegate = self
+        player.volume = 1.0
         player.prepareToPlay()
-        guard player.play() else {
-            player.delegate = nil
-            deactivateDuckingSession()
-            return false
+        if !player.play() {
+            Self.logger.warning("AVAudioPlayer.play() returned false on first attempt; retrying with fallback audio session")
+            _ = activateFallbackSessionOnly()
+            player.prepareToPlay()
+            guard player.play() else {
+                Self.logger.error("AVAudioPlayer.play() failed after fallback session retry")
+                player.delegate = nil
+                deactivateDuckingSession()
+                return .playbackUnavailable
+            }
         }
 
         audioPlayer = player
-        return true
+        let watchdogSeconds = max(8.0, min(30.0, player.duration + 4.0))
+        schedulePlaybackCompletionWatchdog(token: playbackToken, timeoutSeconds: watchdogSeconds)
+        return .played
     }
 
     func speak(_ text: String, languageCode: String) {
@@ -585,29 +691,40 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 
     func speak(_ text: String, languageCode: String, speakerStyle: VoiceCueSpeakerStyle) {
         activePlaybackToken &+= 1
+        let playbackToken = activePlaybackToken
+        cancelDeactivationWatchdog()
         stopCurrentAudioPlayerWithoutDeactivating()
+        activeUtteranceID = nil
 
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
 
-        activateDuckingSession()
+        _ = activateDuckingSessionWithFallback()
 
         let formattedText = LocalSpeechUtteranceFormatter.format(text)
-        let utterance = AVSpeechUtterance(string: formattedText.isEmpty ? text : formattedText)
+        let effectiveText = formattedText.isEmpty ? text : formattedText
+        let utterance = AVSpeechUtterance(string: effectiveText)
         utterance.voice = SpeechVoiceSelector.bestSystemVoice(
             for: languageCode,
             preferredStyle: speakerStyle
         )
         utterance.rate = Self.naturalSpeechRate
         utterance.pitchMultiplier = 1.0
+        utterance.volume = 1.0
         utterance.postUtteranceDelay = 0.04
+        activeUtteranceID = ObjectIdentifier(utterance)
         synthesizer.speak(utterance)
+
+        let watchdogSeconds = max(10.0, min(30.0, Double(effectiveText.count) * 0.45 + 6.0))
+        schedulePlaybackCompletionWatchdog(token: playbackToken, timeoutSeconds: watchdogSeconds)
     }
 
     func stopAll() {
         activePlaybackToken &+= 1
+        cancelDeactivationWatchdog()
         stopCurrentAudioPlayerWithoutDeactivating()
+        activeUtteranceID = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -619,14 +736,16 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         let finishedID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            self?.handleAudioPlayerCompleted(playerID: finishedID)
+            self?.handleAudioPlayerCompleted(playerID: finishedID, successfully: flag)
         }
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
         let failedID = ObjectIdentifier(player)
+        let errorDescription = error?.localizedDescription ?? "unknown"
         Task { @MainActor [weak self] in
-            self?.handleAudioPlayerCompleted(playerID: failedID)
+            Self.logger.warning("AVAudioPlayer decode error: \(errorDescription, privacy: .public)")
+            self?.handleAudioPlayerCompleted(playerID: failedID, successfully: false)
         }
     }
 
@@ -636,8 +755,9 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         _ synthesizer: AVSpeechSynthesizer,
         didFinish utterance: AVSpeechUtterance
     ) {
+        let finishedID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.handleUtteranceCompleted()
+            self?.handleUtteranceCompleted(utteranceID: finishedID)
         }
     }
 
@@ -645,12 +765,13 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         _ synthesizer: AVSpeechSynthesizer,
         didCancel utterance: AVSpeechUtterance
     ) {
+        let cancelledID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.handleUtteranceCompleted()
+            self?.handleUtteranceCompleted(utteranceID: cancelledID)
         }
     }
 
-    // MARK: - 音频会话压低（Ducking）控制
+    // MARK: - 音频会话压低（Ducking）控制与后台超时保险
 
     private func stopCurrentAudioPlayerWithoutDeactivating() {
         guard let existing = audioPlayer else { return }
@@ -659,30 +780,87 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         audioPlayer = nil
     }
 
-    private func activateDuckingSession() {
+    @discardableResult
+    private func activateDuckingSessionWithFallback() -> Bool {
         do {
             try audioSessionController.activateVoicePromptDucking()
             isAudioSessionActive = true
+            return true
         } catch {
-            // 模拟器或音频路由受限场景静默降级，不中断骑行记录
-            isAudioSessionActive = false
+            let nsError = error as NSError
+            Self.logger.warning("Primary AVAudioSession ducking activation failed (domain=\(nsError.domain, privacy: .public), code=\(nsError.code)): \(error.localizedDescription, privacy: .public)")
+            return activateFallbackSessionOnly()
         }
     }
 
-    private func handleAudioPlayerCompleted(playerID: ObjectIdentifier) {
+    @discardableResult
+    private func activateFallbackSessionOnly() -> Bool {
+        do {
+            try audioSessionController.activateVoicePromptFallbackMixing()
+            isAudioSessionActive = true
+            return true
+        } catch {
+            let nsError = error as NSError
+            Self.logger.error("Fallback AVAudioSession activation also failed (domain=\(nsError.domain, privacy: .public), code=\(nsError.code)): \(error.localizedDescription, privacy: .public)")
+            isAudioSessionActive = false
+            return false
+        }
+    }
+
+    private func schedulePlaybackCompletionWatchdog(token: UInt64, timeoutSeconds: TimeInterval) {
+        cancelDeactivationWatchdog()
+        let timeoutMs = max(500, Int((timeoutSeconds * 1000.0).rounded()))
+        deactivationWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(timeoutMs))
+            guard !Task.isCancelled, let self, self.activePlaybackToken == token else { return }
+            Self.logger.warning("Voice playback completion watchdog fired after \(timeoutSeconds, format: .fixed(precision: 1))s; cleaning up stuck audio session")
+            self.stopCurrentAudioPlayerWithoutDeactivating()
+            self.activeUtteranceID = nil
+            if self.synthesizer.isSpeaking {
+                self.synthesizer.stopSpeaking(at: .immediate)
+            }
+            self.deactivateDuckingSession()
+        }
+    }
+
+    private func cancelDeactivationWatchdog() {
+        deactivationWatchdogTask?.cancel()
+        deactivationWatchdogTask = nil
+    }
+
+    private func handleAudioSessionInterruptionBegan() {
+        Self.logger.info("AVAudioSession interruption began; releasing active voice playback state")
+        activePlaybackToken &+= 1
+        cancelDeactivationWatchdog()
+        stopCurrentAudioPlayerWithoutDeactivating()
+        activeUtteranceID = nil
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        isAudioSessionActive = false
+    }
+
+    private func handleAudioPlayerCompleted(playerID: ObjectIdentifier, successfully: Bool) {
         guard let currentPlayer = audioPlayer,
               ObjectIdentifier(currentPlayer) == playerID else {
             return
         }
+        if !successfully {
+            Self.logger.warning("AVAudioPlayer finished unsuccessfully")
+        }
         currentPlayer.delegate = nil
         audioPlayer = nil
-        if !synthesizer.isSpeaking {
+        if activeUtteranceID == nil, !synthesizer.isSpeaking {
+            cancelDeactivationWatchdog()
             deactivateDuckingSession()
         }
     }
 
-    private func handleUtteranceCompleted() {
+    private func handleUtteranceCompleted(utteranceID: ObjectIdentifier) {
+        guard activeUtteranceID == utteranceID else { return }
+        activeUtteranceID = nil
         guard audioPlayer == nil, !synthesizer.isSpeaking else { return }
+        cancelDeactivationWatchdog()
         deactivateDuckingSession()
     }
 
@@ -697,6 +875,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 /// - 支持默认清脆提示音、云端真人级神经网络人声（本地永久预缓存 -> 1.2 秒极速在线合成 -> 调优本地兜底）与关闭模式；
 /// - 新播报到达时自动取消尚未开播的在途旧网络请求，彻底杜绝过时播报排队堆叠。
 actor VoiceCueService: VoiceAnnouncementServiceProtocol {
+    private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "VoiceCue")
     static let defaultOnlineTimeoutSeconds: TimeInterval = 1.2
     static let defaultPrewarmTimeoutSeconds: TimeInterval = 4.0
 
@@ -920,15 +1099,20 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         inFlightSynthesisTask = nil
 
         // Step A：0ms 命中本地持久化缓存（固定短句永久离线可用 + 动态近期短句复用）
+        var shouldSkipOnlineSynthesis = false
         if let cachedMP3 = await cacheStore.loadAudio(for: speechText, style: speakerStyle) {
             guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
-            let didPlayCached = await playMP3OnDriver(cachedMP3)
-            if didPlayCached {
+            switch await playMP3OnDriverWithOutcome(cachedMP3) {
+            case .played:
                 return
-            }
-            // 若缓存文件损坏或底层播放器拒绝，静默清理损坏项并回退继续
-            if ttsClient != nil {
-                await cacheStore.removeAudio(for: speechText, style: speakerStyle)
+            case .decodeFailed:
+                // 仅当缓存 MP3 本身无法解码时才清理损坏项并回退继续
+                if ttsClient != nil {
+                    await cacheStore.removeAudio(for: speechText, style: speakerStyle)
+                }
+            case .playbackUnavailable:
+                // 缓存文件完好但底层 MP3 播放受限：保留有效缓存并跳过无意义的在线重下，直接走本地兜底
+                shouldSkipOnlineSynthesis = true
             }
         }
 
@@ -936,7 +1120,8 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
 
         // Step B：1.2s 硬超时在线云端神经 TTS 合成
         let effectiveSettings = serverSettings ?? defaultServerSettings
-        if let ttsClient,
+        if !shouldSkipOnlineSynthesis,
+           let ttsClient,
            let effectiveSettings,
            effectiveSettings.hasConfiguredServer,
            !effectiveSettings.serverAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -965,8 +1150,8 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
                     style: speakerStyle
                 )
                 guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
-                let didPlayOnline = await playMP3OnDriver(fetchedAudio)
-                if didPlayOnline {
+                let outcome = await playMP3OnDriverWithOutcome(fetchedAudio)
+                if outcome == .played {
                     return
                 }
             }
@@ -981,10 +1166,10 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         }
     }
 
-    private func playMP3OnDriver(_ data: Data) async -> Bool {
+    private func playMP3OnDriverWithOutcome(_ data: Data) async -> AudioPlaybackOutcome {
         let activeDriver = await ensureDriver()
         return await MainActor.run {
-            activeDriver.playAudioData(data)
+            activeDriver.playAudioDataWithOutcome(data)
         }
     }
 
@@ -1010,12 +1195,19 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         let timeoutMs = max(50, Int((timeoutSeconds * 1000.0).rounded()))
         return await withTaskGroup(of: Data?.self) { group in
             group.addTask {
-                try? await client.synthesize(
-                    text: text,
-                    style: style,
-                    settings: settings,
-                    timeoutSeconds: timeoutSeconds
-                )
+                do {
+                    return try await client.synthesize(
+                        text: text,
+                        style: style,
+                        settings: settings,
+                        timeoutSeconds: timeoutSeconds
+                    )
+                } catch is CancellationError {
+                    return nil
+                } catch {
+                    Self.logger.info("Online neural TTS synthesis unavailable; falling back to local speech: \(error.localizedDescription, privacy: .public)")
+                    return nil
+                }
             }
             group.addTask {
                 try? await Task.sleep(for: .milliseconds(timeoutMs))
