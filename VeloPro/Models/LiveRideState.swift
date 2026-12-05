@@ -690,6 +690,16 @@ nonisolated protocol VoiceAnnouncementServiceProtocol: Sendable {
         speakerStyle: VoiceCueSpeakerStyle,
         serverSettings: RideSettings?
     ) async
+    func announceLiveRideMetrics(
+        distanceMeters: Double,
+        averageSpeedKmh: Double,
+        currentSpeedKmh: Double,
+        speedMode: Di2SpeedAnnouncementMode,
+        heartRateBpm: Int?,
+        cadenceRpm: Int?,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async
     func announceLowDi2Battery(percent: Int) async
     func announceLowDi2Battery(
         percent: Int,
@@ -736,6 +746,27 @@ nonisolated extension VoiceAnnouncementServiceProtocol {
             averageSpeedKmh: averageSpeedKmh,
             heartRateBpm: heartRateBpm,
             cadenceRpm: cadenceRpm
+        )
+    }
+
+    func announceLiveRideMetrics(
+        distanceMeters: Double,
+        averageSpeedKmh: Double,
+        currentSpeedKmh: Double,
+        speedMode: Di2SpeedAnnouncementMode,
+        heartRateBpm: Int?,
+        cadenceRpm: Int?,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async {
+        let selectedSpeedKmh = speedMode == .currentSpeed ? currentSpeedKmh : averageSpeedKmh
+        await announceLiveRideMetrics(
+            distanceMeters: distanceMeters,
+            averageSpeedKmh: selectedSpeedKmh,
+            heartRateBpm: heartRateBpm,
+            cadenceRpm: cadenceRpm,
+            speakerStyle: speakerStyle,
+            serverSettings: serverSettings
         )
     }
 

@@ -372,9 +372,9 @@ struct VoiceCueNeuralTTSTests {
         #expect(snapshot.1.isEmpty)
     }
 
-    @Test("在线合成超过 1.2s 硬超时或服务端返回 502/504 时无缝回退本地调优语音兜底")
+    @Test("在线合成超过 1.8s 硬超时或服务端返回 502/504 时无缝回退本地调优语音兜底")
     func onlineTimeoutAndServerFailureFallbackToLocalSpeech() async throws {
-        #expect(VoiceCueService.defaultOnlineTimeoutSeconds == 1.2)
+        #expect(VoiceCueService.defaultOnlineTimeoutSeconds == 1.8)
 
         let tempDir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -559,8 +559,19 @@ struct VoiceCueNeuralTTSTests {
         driver.stopAll()
         #expect(sessionController.deactivateCount == 1)
 
-        // 本地中文数字停顿格式化校验
+        // 校验 AVAudioSession 主路径与降级路径均优先锁死 [.duckOthers, .mixWithOthers] 且含安全增益常量
+        #expect(SystemAudioSessionController.primaryConfiguration.mode == .voicePrompt)
+        #expect(SystemAudioSessionController.primaryConfiguration.options.contains(.duckOthers))
+        #expect(SystemAudioSessionController.primaryConfiguration.options.contains(.mixWithOthers))
+        #expect(SystemAudioSessionController.fallbackConfigurations.first?.mode == .spokenAudio)
+        #expect(SystemAudioSessionController.fallbackConfigurations.first?.options.contains(.duckOthers) == true)
+        #expect(SystemAudioSessionController.fallbackConfigurations.first?.options.contains(.mixWithOthers) == true)
+        #expect(SystemSpeechAudioDriver.naturalSpeechRate == 0.49)
+        #expect(SystemSpeechAudioDriver.mp3BoostGainDecibels >= 6.0)
+
+        // 本地中文数字停顿格式化校验（均速与时速）
         #expect(LocalSpeechUtteranceFormatter.format("24.5 公里，均速 28.4，心率 152，踏频 88") == "24.5公里，均速28.4，心率152，踏频88")
+        #expect(LocalSpeechUtteranceFormatter.format("24.5 公里，时速 31.2，心率 152") == "24.5公里，时速31.2，心率152")
     }
 
     @Test("CyclingSessionManager 将设置的男声/女声风格完整透传至自动启停、Di2 实时报数与低电量提醒")

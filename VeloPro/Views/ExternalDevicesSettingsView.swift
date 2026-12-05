@@ -1583,6 +1583,7 @@ private struct Di2LeftHoodButtonsSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                speedModeSection
                 channelSection(.ch1)
                 channelSection(.ch2)
             }
@@ -1596,6 +1597,40 @@ private struct Di2LeftHoodButtonsSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarVisibility(.visible, for: .navigationBar)
         .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
+    }
+
+    private var speedModeSection: some View {
+        let currentMode = settingsStore.settings.di2SpeedAnnouncementMode
+        return VStack(alignment: .leading, spacing: 8) {
+            DeviceSectionEyebrow(title: "实时播报")
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Text("播报速度")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(VeloPalette.primaryText)
+                    Spacer(minLength: 8)
+                    Menu {
+                        ForEach(Di2SpeedAnnouncementMode.allCases) { option in
+                            Button {
+                                HapticFeedback.selection()
+                                settingsStore.settings.di2SpeedAnnouncementMode = option
+                            } label: {
+                                if option == currentMode {
+                                    Label(option.displayName, systemImage: "checkmark")
+                                } else {
+                                    Text(option.displayName)
+                                }
+                            }
+                        }
+                    } label: {
+                        DeviceMenuValueLabel(text: currentMode.displayName, isHighlighted: true)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 50)
+            }
+            .veloCardChrome(cornerRadius: 20)
+        }
     }
 
     private func channelSection(_ channel: Di2Channel) -> some View {

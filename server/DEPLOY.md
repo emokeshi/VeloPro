@@ -68,7 +68,16 @@ LLM_MAX_CONCURRENCY=2
 # LLM_MAX_TOKENS=2048
 # LLM_THINKING_MODE=disabled   # 仅对智谱思考模型生效：disabled / enabled / omit
 
-# 4. 可选：数据根目录（Docker Compose 内默认 /app/data，对应宿主机 ./data）
+# 4. 云端语音播报 TTS（阿里云百炼 CosyVoice v3-flash；未配置 DASHSCOPE_API_KEY 时返回 503，客户端自动极速回退本地语音）
+TTS_PROVIDER=dashscope
+DASHSCOPE_API_KEY=请替换为阿里云百炼API密钥
+# 可选：百炼业务空间与模型/音色覆写（以下为默认值）
+# DASHSCOPE_WORKSPACE_ID=
+# COSYVOICE_MODEL=cosyvoice-v3-flash
+# COSYVOICE_VOICE_FEMALE=longanhuan_v3
+# COSYVOICE_VOICE_MALE=longanyang
+
+# 5. 可选：数据根目录（Docker Compose 内默认 /app/data，对应宿主机 ./data）
 # VELOPRO_DATA_DIR=/app/data
 EOF
 chmod 600 /opt/velopro-server/.env

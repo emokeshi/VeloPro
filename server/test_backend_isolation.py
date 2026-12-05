@@ -4037,24 +4037,78 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         )
         self.assertEqual(r_bad_voice.status_code, 422)
 
-        # 3. Mock edge_tts.Communicate to verify female/male mapping, sanitization, and shared cache hit
-        recorded_calls: list[tuple[str, str, str]] = []
+        # 3. Missing DASHSCOPE_API_KEY must return clean 503 Service Unavailable
+        env_keys = (
+            "TTS_PROVIDER",
+            "VELOPRO_TTS_PROVIDER",
+            "DASHSCOPE_API_KEY",
+            "DASHSCOPE_WORKSPACE_ID",
+            "COSYVOICE_MODEL",
+            "COSYVOICE_VOICE_FEMALE",
+            "COSYVOICE_VOICE_MALE",
+        )
+        saved_env = {key: os.environ.get(key) for key in env_keys}
+        for key in env_keys:
+            os.environ.pop(key, None)
 
-        class _FakeCommunicate:
-            def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
-                self.text = text
+        res_missing_key = self.client.post(
+            "/api/tts",
+            headers=self._sync_headers(self.USER_A),
+            json={"text": "已暂停", "voice": "female"},
+        )
+        self.assertEqual(res_missing_key.status_code, 503, res_missing_key.text)
+
+        # 4. Mock dashscope SpeechSynthesizer to verify CosyVoice v3-flash, volume=100, female/male voices, and cache isolation
+        recorded_calls: list[dict[str, object]] = []
+        fake_format = types.SimpleNamespace(MP3_22050HZ_MONO_256KBPS="MP3_22050HZ_MONO_256KBPS")
+        fake_dashscope = types.SimpleNamespace(
+            api_key=None,
+            base_websocket_api_url="wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+        )
+
+        class _FakeSynthesizer:
+            def __init__(
+                self,
+                *,
+                model: str,
+                voice: str,
+                format: object,
+                volume: int,
+                speech_rate: float,
+                workspace: str | None = None,
+            ) -> None:
+                self.model = model
                 self.voice = voice
-                self.rate = rate
-                recorded_calls.append((text, voice, rate))
+                self.format = format
+                self.volume = volume
+                self.speech_rate = speech_rate
+                self.workspace = workspace
 
-            async def stream(self):
-                yield {"type": "WordBoundary", "text": self.text}
-                yield {"type": "audio", "data": f"ID3-MP3:{self.voice}:{self.text}".encode("utf-8")}
+            def call(self, text: str, timeout_millis: int | None = None) -> bytes:
+                recorded_calls.append(
+                    {
+                        "text": text,
+                        "model": self.model,
+                        "voice": self.voice,
+                        "format": self.format,
+                        "volume": self.volume,
+                        "speech_rate": self.speech_rate,
+                        "workspace": self.workspace,
+                        "timeout_millis": timeout_millis,
+                        "api_key": fake_dashscope.api_key,
+                    }
+                )
+                return f"ID3-MP3:{self.model}:{self.voice}:{text}".encode("utf-8")
 
-        original_edge_tts = server_main.edge_tts
-        server_main.edge_tts = types.SimpleNamespace(Communicate=_FakeCommunicate)
+        original_dashscope = server_main.dashscope
+        original_synth = server_main.DashScopeSpeechSynthesizer
+        original_format = server_main.DashScopeAudioFormat
+        server_main.dashscope = fake_dashscope
+        server_main.DashScopeSpeechSynthesizer = _FakeSynthesizer
+        server_main.DashScopeAudioFormat = fake_format
+        os.environ["DASHSCOPE_API_KEY"] = "test-dashscope-key"
         try:
-            # Default voice omits 'voice' -> female (zh-CN-XiaoxiaoNeural); emoji & control chars stripped
+            # Default voice omits 'voice' -> female (longanhuan_v3), model cosyvoice-v3-flash, volume=100
             res_female_1 = self.client.post(
                 "/api/tts",
                 headers=self._sync_headers(self.USER_A),
@@ -4063,11 +4117,17 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             self.assertEqual(res_female_1.status_code, 200, res_female_1.text)
             self.assertTrue(res_female_1.headers["content-type"].startswith("audio/mpeg"))
             self.assertEqual(res_female_1.headers.get("x-tts-cache"), "MISS")
-            self.assertEqual(res_female_1.content, "ID3-MP3:zh-CN-XiaoxiaoNeural:已暂停".encode("utf-8"))
+            self.assertEqual(
+                res_female_1.content,
+                "ID3-MP3:cosyvoice-v3-flash:longanhuan_v3:已暂停".encode("utf-8"),
+            )
             self.assertEqual(len(recorded_calls), 1)
-            self.assertEqual(recorded_calls[0][0], "已暂停")
-            self.assertEqual(recorded_calls[0][1], "zh-CN-XiaoxiaoNeural")
-            self.assertEqual(recorded_calls[0][2], server_main.TTS_DEFAULT_RATE)
+            self.assertEqual(recorded_calls[0]["text"], "已暂停")
+            self.assertEqual(recorded_calls[0]["model"], "cosyvoice-v3-flash")
+            self.assertEqual(recorded_calls[0]["voice"], "longanhuan_v3")
+            self.assertEqual(recorded_calls[0]["volume"], 100)
+            self.assertAlmostEqual(float(recorded_calls[0]["speech_rate"]), 1.08, places=2)
+            self.assertEqual(recorded_calls[0]["api_key"], "test-dashscope-key")
 
             # Second request for same phrase from USER_B -> hits shared static disk cache (0 extra upstream calls)
             res_female_2 = self.client.post(
@@ -4080,7 +4140,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             self.assertEqual(res_female_2.content, res_female_1.content)
             self.assertEqual(len(recorded_calls), 1)
 
-            # Male voice maps to zh-CN-YunxiNeural and caches under tts_cache/male/
+            # Male voice maps to longanyang and caches under tts_cache/dashscope_male/
             res_male = self.client.post(
                 "/api/tts",
                 headers=self._sync_headers(self.USER_A),
@@ -4088,45 +4148,79 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             )
             self.assertEqual(res_male.status_code, 200, res_male.text)
             self.assertEqual(res_male.headers.get("x-tts-cache"), "MISS")
-            self.assertEqual(res_male.content, "ID3-MP3:zh-CN-YunxiNeural:继续骑行".encode("utf-8"))
-            self.assertEqual(recorded_calls[1][1], "zh-CN-YunxiNeural")
+            self.assertEqual(
+                res_male.content,
+                "ID3-MP3:cosyvoice-v3-flash:longanyang:继续骑行".encode("utf-8"),
+            )
+            self.assertEqual(recorded_calls[1]["voice"], "longanyang")
+            self.assertEqual(recorded_calls[1]["volume"], 100)
+
+            # Changing model isolates cache key (must MISS instead of returning old model's audio)
+            os.environ["COSYVOICE_MODEL"] = "cosyvoice-v3-plus"
+            res_female_other_model = self.client.post(
+                "/api/tts",
+                headers=self._sync_headers(self.USER_A),
+                json={"text": "已暂停", "voice": "female"},
+            )
+            self.assertEqual(res_female_other_model.status_code, 200, res_female_other_model.text)
+            self.assertEqual(res_female_other_model.headers.get("x-tts-cache"), "MISS")
+            self.assertEqual(
+                res_female_other_model.content,
+                "ID3-MP3:cosyvoice-v3-plus:longanhuan_v3:已暂停".encode("utf-8"),
+            )
 
             cache_root = server_main.get_tts_cache_dir()
-            self.assertEqual(len(list((cache_root / "female").glob("*.mp3"))), 1)
-            self.assertEqual(len(list((cache_root / "male").glob("*.mp3"))), 1)
+            self.assertEqual(len(list((cache_root / "dashscope_female").glob("*.mp3"))), 2)
+            self.assertEqual(len(list((cache_root / "dashscope_male").glob("*.mp3"))), 1)
             # Must NOT create user DB directories just for TTS requests
             self.assertFalse((server_main.get_users_dir() / self.USER_A).exists())
             self.assertFalse((server_main.get_users_dir() / self.USER_B).exists())
         finally:
-            server_main.edge_tts = original_edge_tts
+            server_main.dashscope = original_dashscope
+            server_main.DashScopeSpeechSynthesizer = original_synth
+            server_main.DashScopeAudioFormat = original_format
+            for key, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
     def test_50_tts_upstream_timeout_504_and_failure_502(self) -> None:
-        import asyncio
+        import time
         import types
 
-        class _SlowCommunicate:
-            def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
-                self.text = text
-                self.voice = voice
-                self.rate = rate
+        fake_format = types.SimpleNamespace(MP3_22050HZ_MONO_256KBPS="MP3_22050HZ_MONO_256KBPS")
+        fake_dashscope = types.SimpleNamespace(
+            api_key=None,
+            base_websocket_api_url="wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+        )
 
-            async def stream(self):
-                await asyncio.sleep(1.0)
-                yield {"type": "audio", "data": b"late-audio"}
-
-        class _FailingCommunicate:
-            def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
+        class _SlowSynthesizer:
+            def __init__(self, **kwargs: object) -> None:
                 pass
 
-            async def stream(self):
-                raise RuntimeError("synthetic upstream disconnect")
-                yield {"type": "audio", "data": b""}  # pragma: no cover
+            def call(self, text: str, timeout_millis: int | None = None) -> bytes:
+                time.sleep(0.8)
+                return b"late-audio"
 
-        original_edge_tts = server_main.edge_tts
-        old_timeout_env = os.environ.get("VELOPRO_TTS_TIMEOUT_SECONDS")
-        os.environ["VELOPRO_TTS_TIMEOUT_SECONDS"] = "0.2"
+        class _FailingSynthesizer:
+            def __init__(self, **kwargs: object) -> None:
+                pass
+
+            def call(self, text: str, timeout_millis: int | None = None) -> bytes:
+                raise RuntimeError("synthetic upstream disconnect")
+
+        original_dashscope = server_main.dashscope
+        original_synth = server_main.DashScopeSpeechSynthesizer
+        original_format = server_main.DashScopeAudioFormat
+        old_timeout_env = os.environ.get("TTS_TIMEOUT_SECONDS")
+        old_key_env = os.environ.get("DASHSCOPE_API_KEY")
+        os.environ["TTS_TIMEOUT_SECONDS"] = "0.2"
+        os.environ["DASHSCOPE_API_KEY"] = "test-dashscope-key"
+        server_main.dashscope = fake_dashscope
+        server_main.DashScopeAudioFormat = fake_format
         try:
-            server_main.edge_tts = types.SimpleNamespace(Communicate=_SlowCommunicate)
+            server_main.DashScopeSpeechSynthesizer = _SlowSynthesizer
             res_timeout = self.client.post(
                 "/api/tts",
                 headers=self._sync_headers(self.USER_A),
@@ -4135,7 +4229,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             self.assertEqual(res_timeout.status_code, 504, res_timeout.text)
             self.assertNotIn("超时测试短句", res_timeout.text)
 
-            server_main.edge_tts = types.SimpleNamespace(Communicate=_FailingCommunicate)
+            server_main.DashScopeSpeechSynthesizer = _FailingSynthesizer
             res_error = self.client.post(
                 "/api/tts",
                 headers=self._sync_headers(self.USER_A),
@@ -4144,11 +4238,17 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             self.assertEqual(res_error.status_code, 502, res_error.text)
             self.assertNotIn("异常测试短句", res_error.text)
         finally:
-            server_main.edge_tts = original_edge_tts
+            server_main.dashscope = original_dashscope
+            server_main.DashScopeSpeechSynthesizer = original_synth
+            server_main.DashScopeAudioFormat = original_format
             if old_timeout_env is None:
-                os.environ.pop("VELOPRO_TTS_TIMEOUT_SECONDS", None)
+                os.environ.pop("TTS_TIMEOUT_SECONDS", None)
             else:
-                os.environ["VELOPRO_TTS_TIMEOUT_SECONDS"] = old_timeout_env
+                os.environ["TTS_TIMEOUT_SECONDS"] = old_timeout_env
+            if old_key_env is None:
+                os.environ.pop("DASHSCOPE_API_KEY", None)
+            else:
+                os.environ["DASHSCOPE_API_KEY"] = old_key_env
 
 
 if __name__ == "__main__":

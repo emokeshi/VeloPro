@@ -4,8 +4,8 @@
 //
 //  Shimano Di2 BLE（Service 000018EF-... / 0x2AC1 档位状态 / 0x2AC2 D-FLY 按键）报文解析工具：
 //  - 纯值类型、零 CoreBluetooth 依赖、全链路 nonisolated Sendable，便于确定性单元测试；
-//  - 首包仅建立各通道基线绝不误触发；后续逐通道比对变化，同时兼容「归零再触发」与「低 4 位递增连按」；
-//  - 严格忽略未映射（0xF0）与释放态（0x00）以及不足 3 字节的异常短包。
+//  - 兼容 2 字节（[counter, ch1] 含实车紧缩帧如 15 03 -> 16 03 -> 17 03）与 3–5 字节报文；
+//  - 空闲态（0x00）与未映射（0xF0）静默建基线，首包若已是真实按压第 1 下立刻触发绝不吞键，同时对同态重复帧去重。
 //
 
 import Foundation
@@ -26,57 +26,92 @@ nonisolated enum ShimanoDi2UUIDs: Sendable {
 
 /// Shimano Di2 `0x2AC2` D-FLY 按键报文有状态解析器。
 ///
-/// 标准 5 字节载荷布局：`[counter, ch1, ch2, ch3, ch4]`（安全兼容 `>= 3` 字节，短包返回空数组）。
+/// 载荷布局兼容：
+/// - 2 字节格式：`[counter, ch1]`（同时兼容高 4 位按键码 `0x10`/`0x20`/`0x40` 与实车紧缩非零帧如 `15 03 -> 16 03 -> 17 03`）；
+/// - 3–5 字节格式：`[counter, ch1, ch2, ...]`；不足 2 字节的异常短包返回空数组。
 /// 每通道字节高 4 位 `(byte & 0xF0)` 含义：
 /// - `0x00`：释放态（仅更新基线，不触发事件）
 /// - `0xF0`：未映射通道（忽略）
 /// - `0x10`：单击（`.single`）
 /// - `0x20`：长按（`.long`）
 /// - `0x40`：双击（`.double`）
+/// 首包为空闲（`0x00`）或未映射（`0xF0`）时静默建基线；首包若已是真实按压指令，第 1 下立即触发绝不吞键，同时对后续同态重复帧去重。
 nonisolated struct ShimanoDi2ButtonParser: Sendable {
     private static let channelOrder: [Di2Channel] = [.ch1, .ch2, .ch3, .ch4]
 
-    private var hasEstablishedBaseline = false
     private var lastChannelBytes: [Di2Channel: UInt8] = [:]
+    private var lastCompactTwoByteFrame: (counter: UInt8, payload: UInt8)?
 
     init() {}
 
-    /// 断连或重连时调用，清空已建立的通道基线，防止重连首包误触发历史按键。
+    /// 断连或重连时调用，清空已建立的通道基线，确保重连后按下的第 1 下可立即触发。
     mutating func resetBaseline() {
-        hasEstablishedBaseline = false
         lastChannelBytes.removeAll(keepingCapacity: true)
+        lastCompactTwoByteFrame = nil
     }
 
     /// 解析一帧 `0x2AC2` 报文并返回本次新触发的按键事件列表。
     mutating func parse(_ data: Data, at timestamp: Date = Date()) -> [Di2ButtonEvent] {
-        // 至少包含 [counter, ch1, ch2] 共 3 字节；异常短包直接忽略且不破坏已有基线
-        guard data.count >= 3 else { return [] }
+        // 至少包含 [counter, ch1] 共 2 字节；0/1 字节异常短包直接忽略且不破坏已有基线
+        guard data.count >= 2 else { return [] }
 
         let bytes = Array(data)
-        let availableChannelCount = min(Self.channelOrder.count, bytes.count - 1)
 
-        // 首包仅建立通道基线，绝不触发按键事件
-        if !hasEstablishedBaseline {
-            for index in 0..<availableChannelCount {
-                let channel = Self.channelOrder[index]
-                lastChannelBytes[channel] = bytes[index + 1]
+        // 2 字节格式：[counter, ch1]
+        if bytes.count == 2 {
+            let counter = bytes[0]
+            let ch1Byte = bytes[1]
+
+            // 标准高 4 位按键码（0x10 单击 / 0x20 长按 / 0x40 双击）
+            if let pressType = Self.decodePressType(from: ch1Byte) {
+                lastCompactTwoByteFrame = nil
+                guard lastChannelBytes[.ch1] != ch1Byte else { return [] }
+                lastChannelBytes[.ch1] = ch1Byte
+                return [
+                    Di2ButtonEvent(
+                        channel: .ch1,
+                        pressType: pressType,
+                        timestamp: timestamp
+                    )
+                ]
             }
-            hasEstablishedBaseline = true
-            return []
+
+            // 空闲态（0x00）或未映射（0xF0...0xFF）：静默建立/刷新基线，不触发事件
+            if ch1Byte == 0x00 || (ch1Byte & 0xF0) == 0xF0 {
+                lastCompactTwoByteFrame = nil
+                lastChannelBytes[.ch1] = ch1Byte
+                return []
+            }
+
+            // 实车 2 字节紧缩按键帧（例如 15 03 -> 16 03 -> 17 03）：非空闲且非未映射，按 (counter, payload) 去重并立即触发 Ch1 单击
+            if let previous = lastCompactTwoByteFrame,
+               previous.counter == counter,
+               previous.payload == ch1Byte {
+                return []
+            }
+            lastCompactTwoByteFrame = (counter, ch1Byte)
+            lastChannelBytes[.ch1] = ch1Byte
+            return [
+                Di2ButtonEvent(
+                    channel: .ch1,
+                    pressType: .single,
+                    timestamp: timestamp
+                )
+            ]
         }
+
+        // 3–5 字节标准格式：[counter, ch1, ch2, ...]
+        lastCompactTwoByteFrame = nil
+        let availableChannelCount = min(Self.channelOrder.count, bytes.count - 1)
 
         var events: [Di2ButtonEvent] = []
         for index in 0..<availableChannelCount {
             let channel = Self.channelOrder[index]
             let currentByte = bytes[index + 1]
 
-            guard let previousByte = lastChannelBytes[channel] else {
-                // 若此前仅收到短于 5 字节的包，新出现的通道首帧仅建基线
-                lastChannelBytes[channel] = currentByte
+            if let previousByte = lastChannelBytes[channel], currentByte == previousByte {
                 continue
             }
-
-            guard currentByte != previousByte else { continue }
             lastChannelBytes[channel] = currentByte
 
             if let pressType = Self.decodePressType(from: currentByte) {

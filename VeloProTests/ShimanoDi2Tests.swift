@@ -332,16 +332,20 @@ struct ShimanoDi2Tests {
 
     // MARK: - 1. ShimanoDi2ButtonParser 全边界解析测试
 
-    @Test("ShimanoDi2ButtonParser 首包仅建基线不触发，完整解析 Ch1/Ch2 单双击与长按")
+    @Test("ShimanoDi2ButtonParser 首包真实按键立即触发不吞键，完整解析 Ch1/Ch2 单双击与长按并去重同态帧")
     func parserEstablishesBaselineAndParsesSingleDoubleLongPresses() {
         var parser = ShimanoDi2ButtonParser()
         let t0 = baseDate
 
-        // 首包哪怕带有非零高 4 位也仅建基线，绝不误触发历史按键
-        let baselineEvents = parser.parse(Data([0x01, 0x11, 0x41, 0xF0, 0xF0]), at: t0)
-        #expect(baselineEvents.isEmpty)
+        // 首包若已是真实按压（0x11 / 0x41），第 1 下立刻触发绝不吞键
+        let firstPressEvents = parser.parse(Data([0x01, 0x11, 0x41, 0xF0, 0xF0]), at: t0)
+        #expect(firstPressEvents.count == 2)
+        #expect(firstPressEvents[0].channel == .ch1)
+        #expect(firstPressEvents[0].pressType == .single)
+        #expect(firstPressEvents[1].channel == .ch2)
+        #expect(firstPressEvents[1].pressType == .double)
 
-        // 相同通道值重复到达不触发
+        // 相同通道值重复到达正常去重不重复触发
         let repeatEvents = parser.parse(Data([0x02, 0x11, 0x41, 0xF0, 0xF0]), at: t0.addingTimeInterval(1))
         #expect(repeatEvents.isEmpty)
 
@@ -380,17 +384,40 @@ struct ShimanoDi2Tests {
         #expect(ch2Long.first?.pressType == .long)
     }
 
-    @Test("ShimanoDi2ButtonParser 忽略未映射 0xF0 与释放态 0x00，兼容归零再按、低 4 位递增连按、3 字节短帧与基线重置")
+    @Test("ShimanoDi2ButtonParser 兼容 2 字节报文（含 15 03 -> 16 03 -> 17 03）、忽略 0xF0/0x00 与重连首下即响")
     func parserIgnoresUnmappedReleasedShortPacketsAndHandlesReset() {
         var parser = ShimanoDi2ButtonParser()
         let t0 = baseDate
 
-        // 短包（< 3 字节）直接忽略且不建立脏基线
+        // 0/1 字节异常短包直接忽略且不建立脏基线
         #expect(parser.parse(Data(), at: t0).isEmpty)
         #expect(parser.parse(Data([0x01]), at: t0).isEmpty)
-        #expect(parser.parse(Data([0x01, 0x11]), at: t0).isEmpty)
 
-        // 合法 3 字节首包建立 Ch1/Ch2 基线
+        // 2 字节空闲（0x00）与未映射（0xF0）仅静默建基线，不触发
+        #expect(parser.parse(Data([0x01, 0x00]), at: t0).isEmpty)
+        #expect(parser.parse(Data([0x02, 0xF0]), at: t0).isEmpty)
+
+        // 2 字节标准高 4 位按键首下立即触发，且同态重复去重
+        let twoByteSingle = parser.parse(Data([0x03, 0x11]), at: t0.addingTimeInterval(0.5))
+        #expect(twoByteSingle.count == 1)
+        #expect(twoByteSingle.first?.channel == .ch1)
+        #expect(twoByteSingle.first?.pressType == .single)
+        #expect(parser.parse(Data([0x04, 0x11]), at: t0.addingTimeInterval(0.6)).isEmpty)
+
+        // 实车 2 字节紧缩按键帧 15 03 -> 16 03 -> 17 03 每次均触发，完全相同帧去重
+        var compactParser = ShimanoDi2ButtonParser()
+        let c1 = compactParser.parse(Data([0x15, 0x03]), at: t0)
+        #expect(c1.count == 1)
+        #expect(c1.first?.channel == .ch1)
+        #expect(c1.first?.pressType == .single)
+        #expect(compactParser.parse(Data([0x15, 0x03]), at: t0.addingTimeInterval(0.1)).isEmpty)
+        let c2 = compactParser.parse(Data([0x16, 0x03]), at: t0.addingTimeInterval(1))
+        #expect(c2.count == 1)
+        let c3 = compactParser.parse(Data([0x17, 0x03]), at: t0.addingTimeInterval(2))
+        #expect(c3.count == 1)
+
+        // 合法 3 字节空闲首包建立 Ch1/Ch2 基线
+        parser.resetBaseline()
         #expect(parser.parse(Data([0x01, 0x00, 0x00]), at: t0).isEmpty)
 
         // 连续低 4 位递增连按：0x11 -> 0x12 -> 0x13 每次都必须触发
@@ -410,21 +437,13 @@ struct ShimanoDi2Tests {
         #expect(repressed.first?.channel == .ch1)
         #expect(repressed.first?.pressType == .single)
 
-        // 中途异常 2 字节短包不影响既有基线
-        #expect(parser.parse(Data([0x06, 0x20]), at: t0.addingTimeInterval(5)).isEmpty)
-        let afterShort = parser.parse(Data([0x07, 0x13, 0xF1, 0xF2, 0xF3]), at: t0.addingTimeInterval(6))
-        #expect(afterShort.count == 1)
-        #expect(afterShort.first?.pressType == .single)
-
-        // 重置基线后，下一包重新作为基线绝不触发，再下一包正常触发
+        // 重置基线（模拟重连）后，第 1 下真实按键立即触发绝不吞键，随后同态重复去重
         parser.resetBaseline()
-        let postResetBaseline = parser.parse(Data([0x08, 0x14, 0x21, 0xF0, 0xF0]), at: t0.addingTimeInterval(7))
-        #expect(postResetBaseline.isEmpty)
-
-        let postResetPress = parser.parse(Data([0x09, 0x15, 0x21, 0xF0, 0xF0]), at: t0.addingTimeInterval(8))
-        #expect(postResetPress.count == 1)
-        #expect(postResetPress.first?.channel == .ch1)
-        #expect(postResetPress.first?.pressType == .single)
+        let postResetFirstPress = parser.parse(Data([0x08, 0x14, 0x00, 0xF0, 0xF0]), at: t0.addingTimeInterval(7))
+        #expect(postResetFirstPress.count == 1)
+        #expect(postResetFirstPress.first?.channel == .ch1)
+        #expect(postResetFirstPress.first?.pressType == .single)
+        #expect(parser.parse(Data([0x09, 0x14, 0x00, 0xF0, 0xF0]), at: t0.addingTimeInterval(8)).isEmpty)
     }
 
     // MARK: - 2. Di2ButtonActionMap 与旧版 RideSettings JSON 兼容测试
@@ -468,9 +487,10 @@ struct ShimanoDi2Tests {
         let decodedLegacy = try JSONDecoder().decode(RideSettings.self, from: Data(legacyJSON.utf8))
         #expect(decodedLegacy.pairedDi2Device == nil)
         #expect(decodedLegacy.di2ActionMap == .default)
+        #expect(decodedLegacy.di2SpeedAnnouncementMode == .averageSpeed)
         #expect(decodedLegacy.riderWeightKg == 68.5)
 
-        // 含 Di2 绑定与自定义按键映射的 RideSettings 往返持久化
+        // 含 Di2 绑定、播报速度模式与自定义按键映射的 RideSettings 往返持久化
         var withDi2 = decodedLegacy
         withDi2.pairedDi2Device = Di2DeviceBinding(
             peripheralUUID: UUID().uuidString,
@@ -479,10 +499,12 @@ struct ShimanoDi2Tests {
             lastBatteryUpdatedAt: baseDate
         )
         withDi2.di2ActionMap = customMap
+        withDi2.di2SpeedAnnouncementMode = .currentSpeed
         let reEncoded = try JSONEncoder().encode(withDi2)
         let reDecoded = try JSONDecoder().decode(RideSettings.self, from: reEncoded)
         #expect(reDecoded.pairedDi2Device == withDi2.pairedDi2Device)
         #expect(reDecoded.di2ActionMap == customMap)
+        #expect(reDecoded.di2SpeedAnnouncementMode == .currentSpeed)
     }
 
     // MARK: - 3. CoreBluetoothDi2Service 惰性初始化与双层退后台防漏电测试
@@ -590,7 +612,7 @@ struct ShimanoDi2Tests {
     @Test("VoiceCueService 实时数据语音短句智能省略缺失指标，且主动播报不受声音模式关闭限制，Info.plist 零 Apple Music 权限")
     @MainActor
     func speechFormattingVoiceDriverAndNoAppleMusicPermission() async {
-        // 全指标完整短句
+        // 全指标完整短句（平均速度 vs 当前时速）
         let fullText = RideMetricsSpeechFormatter.liveRideMetricsText(
             distanceMeters: 24_500,
             averageSpeedKmh: 28.4,
@@ -598,6 +620,16 @@ struct ShimanoDi2Tests {
             cadenceRpm: 88
         )
         #expect(fullText == "24.5 公里，均速 28.4，心率 152，踏频 88")
+
+        let currentSpeedText = RideMetricsSpeechFormatter.liveRideMetricsText(
+            distanceMeters: 24_500,
+            averageSpeedKmh: 28.4,
+            currentSpeedKmh: 31.2,
+            speedMode: .currentSpeed,
+            heartRateBpm: 152,
+            cadenceRpm: 88
+        )
+        #expect(currentSpeedText == "24.5 公里，时速 31.2，心率 152，踏频 88")
 
         // 无心率无踏频智能省略
         let minimalText = RideMetricsSpeechFormatter.liveRideMetricsText(
@@ -763,8 +795,9 @@ struct ShimanoDi2Tests {
         #expect(firstBatch.first?.heartRateBpm == 152)
         #expect(firstBatch.first?.cadenceRpm == 88)
 
-        // 4. 0.8s 内连按 Ch1 单击 -> 被 1.5s 防抖节流拦截，不重复播报
-        let tPressBounce = tPress1.addingTimeInterval(0.8)
+        // 4. 0.4s 内连按 Ch1 单击 -> 被 0.7s 防抖节流拦截，不重复播报
+        #expect(CyclingSessionManager.di2AnnouncementThrottleSeconds == 0.7)
+        let tPressBounce = tPress1.addingTimeInterval(0.4)
         await di2.emitSample(
             Di2TelemetrySample(
                 timestamp: tPressBounce,
@@ -777,7 +810,7 @@ struct ShimanoDi2Tests {
         #expect((await voice.liveMetricsAnnouncements).count == 1)
 
         // 5. 按下默认映射为 .none 的 Ch2 单击 -> 不触发播报
-        let tPressCh2 = tPress1.addingTimeInterval(2.0)
+        let tPressCh2 = tPress1.addingTimeInterval(1.0)
         await di2.emitSample(
             Di2TelemetrySample(
                 timestamp: tPressCh2,
@@ -789,8 +822,8 @@ struct ShimanoDi2Tests {
         await manager.flushPendingEffects()
         #expect((await voice.liveMetricsAnnouncements).count == 1)
 
-        // 6. 超过 1.5s 后再次按下 Ch1 单击 -> 正常触发第二次播报
-        let tPress2 = tPress1.addingTimeInterval(2.5)
+        // 6. 超过 0.7s 后再次按下 Ch1 单击 -> 正常触发第二次播报
+        let tPress2 = tPress1.addingTimeInterval(1.2)
         await di2.emitSample(
             Di2TelemetrySample(
                 timestamp: tPress2,

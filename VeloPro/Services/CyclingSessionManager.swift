@@ -54,7 +54,7 @@ final class CyclingSessionManager {
     /// 超过该时长未收到新有效定位点即判定为 GPS 丢星/长隧道态：衰减瞬时速度与坡度并停止追加入口重复轨迹点。
     static let gpsSignalStalenessThresholdSeconds: TimeInterval = 5.0
     /// Di2 主动按键语音播报防连按抖动节流间隔（秒）。
-    static let di2AnnouncementThrottleSeconds: TimeInterval = 1.5
+    static let di2AnnouncementThrottleSeconds: TimeInterval = 0.7
     /// 电变开骑低电量提醒阈值（<= 20% 每趟骑行仅提醒一次）。
     static let lowDi2BatteryThresholdPercent: Int = 20
     private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "CyclingSession")
@@ -1351,6 +1351,8 @@ final class CyclingSessionManager {
 
             let distanceMeters = liveState.totalDistance
             let averageSpeedKmh = max(0, liveState.averageMovingSpeed * 3.6)
+            let currentSpeedKmh = max(0, liveState.currentSpeed * 3.6)
+            let speedMode = currentSettings.di2SpeedAnnouncementMode
             let heartRateBpm: Int? = (liveState.heartRateSignalStatus == .active)
                 ? liveState.currentHeartRate
                 : nil
@@ -1359,6 +1361,8 @@ final class CyclingSessionManager {
             enqueueLiveMetricsAnnouncement(
                 distanceMeters: distanceMeters,
                 averageSpeedKmh: averageSpeedKmh,
+                currentSpeedKmh: currentSpeedKmh,
+                speedMode: speedMode,
                 heartRateBpm: heartRateBpm,
                 cadenceRpm: cadenceRpm
             )
@@ -1853,6 +1857,8 @@ final class CyclingSessionManager {
     private func enqueueLiveMetricsAnnouncement(
         distanceMeters: Double,
         averageSpeedKmh: Double,
+        currentSpeedKmh: Double,
+        speedMode: Di2SpeedAnnouncementMode,
         heartRateBpm: Int?,
         cadenceRpm: Int?
     ) {
@@ -1865,6 +1871,8 @@ final class CyclingSessionManager {
             await voiceService.announceLiveRideMetrics(
                 distanceMeters: distanceMeters,
                 averageSpeedKmh: averageSpeedKmh,
+                currentSpeedKmh: currentSpeedKmh,
+                speedMode: speedMode,
                 heartRateBpm: heartRateBpm,
                 cadenceRpm: cadenceRpm,
                 speakerStyle: speakerStyle,

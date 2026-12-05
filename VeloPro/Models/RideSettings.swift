@@ -45,7 +45,7 @@ nonisolated enum AudioCueMode: String, Codable, CaseIterable, Sendable, Identifi
     }
 }
 
-/// 语音播报人声风格（云端神经网络人声映射：女声 Xiaoxiao / 男声 Yunxi）。
+/// 语音播报人声风格（云端 CosyVoice 真人神经网络人声映射：女声 / 男声）。
 nonisolated enum VoiceCueSpeakerStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     case female
     case male
@@ -372,6 +372,21 @@ nonisolated enum Di2Action: String, Codable, CaseIterable, Identifiable, Sendabl
         switch self {
         case .none: "无"
         case .announceRideMetrics: "实时播报"
+        }
+    }
+}
+
+/// Di2 按键实时播报速度指标模式（平均速度 / 当前时速）。
+nonisolated enum Di2SpeedAnnouncementMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case averageSpeed
+    case currentSpeed
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .averageSpeed: "平均速度"
+        case .currentSpeed: "当前时速"
         }
     }
 }
@@ -726,6 +741,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
     var pairedDi2Device: Di2DeviceBinding?
     /// Shimano Di2 左握把 D-FLY 按键动作映射表（旧版设置 JSON 缺省时自动回退默认预设）。
     var di2ActionMap: Di2ButtonActionMap
+    /// Shimano Di2 按键播报速度口径（默认平均速度；旧版设置 JSON 缺省时自动回退 `.averageSpeed`）。
+    var di2SpeedAnnouncementMode: Di2SpeedAnnouncementMode
     /// Shimano Di2 传动齿比配置（默认单盘 52T + 11-34T 12 速飞轮，旧版设置 JSON 缺省时自动回退默认）。
     var di2DrivetrainConfig: Di2DrivetrainConfig
     /// 本地用户档案（车种/体重/车重/心率基线/锁定态/踏频设备摘要）最后一次变更的 UTC 时间戳（双向同步冲突裁决依据）。
@@ -765,6 +782,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         pairedCadenceSensor: CadenceSensorBinding? = nil,
         pairedDi2Device: Di2DeviceBinding? = nil,
         di2ActionMap: Di2ButtonActionMap = .default,
+        di2SpeedAnnouncementMode: Di2SpeedAnnouncementMode = .averageSpeed,
         di2DrivetrainConfig: Di2DrivetrainConfig = .default1x52,
         profileUpdatedAt: Date? = nil,
         hasCompletedHistoricalHeartRateCalibration: Bool = false
@@ -796,6 +814,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         self.pairedCadenceSensor = pairedCadenceSensor
         self.pairedDi2Device = pairedDi2Device
         self.di2ActionMap = di2ActionMap
+        self.di2SpeedAnnouncementMode = di2SpeedAnnouncementMode
         self.di2DrivetrainConfig = di2DrivetrainConfig
         self.profileUpdatedAt = profileUpdatedAt
         self.hasCompletedHistoricalHeartRateCalibration = hasCompletedHistoricalHeartRateCalibration
@@ -830,6 +849,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         case pairedCadenceSensor
         case pairedDi2Device
         case di2ActionMap
+        case di2SpeedAnnouncementMode
         case di2DrivetrainConfig
         case profileUpdatedAt
         case hasCompletedHistoricalHeartRateCalibration
@@ -956,6 +976,10 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
             Di2ButtonActionMap.self,
             forKey: .di2ActionMap
         ) ?? defaults.di2ActionMap
+        self.di2SpeedAnnouncementMode = (try? container.decodeIfPresent(
+            Di2SpeedAnnouncementMode.self,
+            forKey: .di2SpeedAnnouncementMode
+        )) ?? defaults.di2SpeedAnnouncementMode
         self.di2DrivetrainConfig = try container.decodeIfPresent(
             Di2DrivetrainConfig.self,
             forKey: .di2DrivetrainConfig
@@ -999,6 +1023,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         try container.encodeIfPresent(pairedCadenceSensor, forKey: .pairedCadenceSensor)
         try container.encodeIfPresent(pairedDi2Device, forKey: .pairedDi2Device)
         try container.encode(di2ActionMap, forKey: .di2ActionMap)
+        try container.encode(di2SpeedAnnouncementMode, forKey: .di2SpeedAnnouncementMode)
         try container.encode(di2DrivetrainConfig, forKey: .di2DrivetrainConfig)
         try container.encodeIfPresent(profileUpdatedAt, forKey: .profileUpdatedAt)
         try container.encode(

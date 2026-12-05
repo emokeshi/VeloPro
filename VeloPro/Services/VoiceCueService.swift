@@ -140,6 +140,7 @@ nonisolated enum LocalSpeechUtteranceFormatter: Sendable {
         return trimmed
             .replacingOccurrences(of: " 公里", with: "公里")
             .replacingOccurrences(of: "均速 ", with: "均速")
+            .replacingOccurrences(of: "时速 ", with: "时速")
             .replacingOccurrences(of: "心率 ", with: "心率")
             .replacingOccurrences(of: "踏频 ", with: "踏频")
             .replacingOccurrences(of: "剩余 ", with: "剩余")
@@ -152,16 +153,22 @@ nonisolated enum RideMetricsSpeechFormatter: Sendable {
     static func liveRideMetricsText(
         distanceMeters: Double,
         averageSpeedKmh: Double,
+        currentSpeedKmh: Double? = nil,
+        speedMode: Di2SpeedAnnouncementMode = .averageSpeed,
         heartRateBpm: Int?,
         cadenceRpm: Int?
     ) -> String {
         let safeDistanceKm = max(0, distanceMeters.isFinite ? distanceMeters / 1000.0 : 0)
-        let safeAvgSpeedKmh = max(0, averageSpeedKmh.isFinite ? averageSpeedKmh : 0)
+        let rawSpeedKmh = speedMode == .currentSpeed
+            ? (currentSpeedKmh ?? averageSpeedKmh)
+            : averageSpeedKmh
+        let safeSpeedKmh = max(0, rawSpeedKmh.isFinite ? rawSpeedKmh : 0)
+        let speedLabel = speedMode == .currentSpeed ? "时速" : "均速"
         let posixLocale = Locale(identifier: "en_US_POSIX")
 
         var parts: [String] = [
             String(format: "%.1f 公里", locale: posixLocale, safeDistanceKm),
-            String(format: "均速 %.1f", locale: posixLocale, safeAvgSpeedKmh),
+            String(format: "%@ %.1f", locale: posixLocale, speedLabel, safeSpeedKmh),
         ]
         if let heartRateBpm, heartRateBpm > 0 {
             parts.append("心率 \(heartRateBpm)")
@@ -471,11 +478,28 @@ extension AudioSessionControlling {
 
 /// 系统默认 `AVAudioSession` 压低控制器：
 /// - 首选 `.playback` + `.voicePrompt` + `[.duckOthers, .mixWithOthers]`，无损压低网易云等背景音乐且忽略静音键；
-/// - 锁屏后台若遇 `.voicePrompt` / `.duckOthers` 路由或会话冲突，自动降级重置并依次尝试 `.spokenAudio` 与 `[.mixWithOthers]`；
+/// - 锁屏后台降级路径优先保留 `[.duckOthers, .mixWithOthers]`（依次尝试 `.spokenAudio` -> `.default`），
+///   仅在系统连 `.duckOthers` 本身都报权限错误时才兜底 `[.mixWithOthers]`；
 /// - 仅在播报数秒内按需激活，结束立即 `setActive(false, options: [.notifyOthersOnDeactivation])` 释放，平时零耗电。
 @MainActor
 final class SystemAudioSessionController: AudioSessionControlling {
     private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "VoiceCue")
+
+    nonisolated struct SessionConfiguration: Equatable, Sendable {
+        let mode: AVAudioSession.Mode
+        let options: AVAudioSession.CategoryOptions
+    }
+
+    nonisolated static let primaryConfiguration = SessionConfiguration(
+        mode: .voicePrompt,
+        options: [.duckOthers, .mixWithOthers]
+    )
+
+    nonisolated static let fallbackConfigurations: [SessionConfiguration] = [
+        SessionConfiguration(mode: .spokenAudio, options: [.duckOthers, .mixWithOthers]),
+        SessionConfiguration(mode: .default, options: [.duckOthers, .mixWithOthers]),
+        SessionConfiguration(mode: .default, options: [.mixWithOthers]),
+    ]
 
     private let audioSession: AVAudioSession
 
@@ -486,8 +510,8 @@ final class SystemAudioSessionController: AudioSessionControlling {
     func activateVoicePromptDucking() throws {
         try audioSession.setCategory(
             .playback,
-            mode: .voicePrompt,
-            options: [.duckOthers, .mixWithOthers]
+            mode: Self.primaryConfiguration.mode,
+            options: Self.primaryConfiguration.options
         )
         try audioSession.setActive(true, options: [])
     }
@@ -501,25 +525,25 @@ final class SystemAudioSessionController: AudioSessionControlling {
             Self.logger.debug("Pre-fallback AVAudioSession reset ignored (domain=\(nsError.domain, privacy: .public), code=\(nsError.code))")
         }
 
-        do {
-            try audioSession.setCategory(
-                .playback,
-                mode: .spokenAudio,
-                options: [.duckOthers, .mixWithOthers]
-            )
-            try audioSession.setActive(true, options: [])
-            return
-        } catch {
-            let nsError = error as NSError
-            Self.logger.warning("SpokenAudio fallback activation failed (domain=\(nsError.domain, privacy: .public), code=\(nsError.code)): \(error.localizedDescription, privacy: .public)")
+        var lastError: (any Error)?
+        for config in Self.fallbackConfigurations {
+            do {
+                try audioSession.setCategory(
+                    .playback,
+                    mode: config.mode,
+                    options: config.options
+                )
+                try audioSession.setActive(true, options: [])
+                return
+            } catch {
+                lastError = error
+                let nsError = error as NSError
+                Self.logger.warning("Fallback AVAudioSession activation failed (mode=\(config.mode.rawValue, privacy: .public), duck=\(config.options.contains(.duckOthers)), domain=\(nsError.domain, privacy: .public), code=\(nsError.code)): \(error.localizedDescription, privacy: .public)")
+            }
         }
-
-        try audioSession.setCategory(
-            .playback,
-            mode: .default,
-            options: [.mixWithOthers]
-        )
-        try audioSession.setActive(true, options: [])
+        if let lastError {
+            throw lastError
+        }
     }
 
     func deactivateVoicePromptDucking() {
@@ -562,18 +586,23 @@ extension SpeechAudioDriverProtocol {
     }
 }
 
-/// 默认系统提示音、神经网络 MP3 播放器与调优本地人声兜底驱动（严格绑定 `@MainActor` 主 RunLoop）。
+/// 默认系统提示音、响度增益神经网络 MP3 播放器与调优本地人声兜底驱动（严格绑定 `@MainActor` 主 RunLoop）。
 /// - 提示音模式：直接播放轻脆 iOS 系统短音 + `UINotificationFeedbackGenerator` 触感，完全不中断背景音乐；
-/// - MP3 / 人声模式：统一通过 `.playback` + `.voicePrompt` + `[.duckOthers, .mixWithOthers]` 短暂压低背景音乐，
-///   后台激活报错自动降级重试（`.spokenAudio` / `[.mixWithOthers]`），并配超时看门狗防后台回调丢失卡死会话。
+/// - MP3 模式：优先通过 `AVAudioEngine` + `AVAudioUnitEQ(+6dB)` + `PeakLimiter` 安全抬升响度不破音，异常时平滑回退 `AVAudioPlayer(volume: 1.0)`；
+/// - 会话切换时预留 40ms 压低缓冲，确保网易云等背景音乐平滑压低后再发出第一音节，并配超时看门狗防后台卡死会话。
 @MainActor
 final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "VoiceCue")
-    static let naturalSpeechRate: Float = 0.51
+    static let naturalSpeechRate: Float = 0.49
+    static let duckingSettleDelaySeconds: TimeInterval = 0.04
+    static let mp3BoostGainDecibels: Float = 6.0
 
     private let synthesizer: AVSpeechSynthesizer
     private let audioSessionController: any AudioSessionControlling
     private var audioPlayer: AVAudioPlayer?
+    private var audioEngine: AVAudioEngine?
+    private var audioPlayerNode: AVAudioPlayerNode?
+    private var audioTempFileURL: URL?
     private var activeUtteranceID: ObjectIdentifier?
     private var activePlaybackToken: UInt64 = 0
     private var isAudioSessionActive = false
@@ -645,13 +674,16 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     func playAudioDataWithOutcome(_ data: Data) -> AudioPlaybackOutcome {
         guard !data.isEmpty else { return .decodeFailed }
 
-        let player: AVAudioPlayer
+        let fallbackPlayer: AVAudioPlayer
         do {
-            player = try AVAudioPlayer(data: data)
+            fallbackPlayer = try AVAudioPlayer(data: data)
         } catch {
             Self.logger.warning("Failed to decode TTS MP3 data (\(data.count) bytes): \(error.localizedDescription, privacy: .public)")
             return .decodeFailed
         }
+
+        let needsDuckingSettle = !isAudioSessionActive
+        let settleDelay = needsDuckingSettle ? Self.duckingSettleDelaySeconds : 0
 
         activePlaybackToken &+= 1
         let playbackToken = activePlaybackToken
@@ -664,23 +696,41 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 
         _ = activateDuckingSessionWithFallback()
 
-        player.delegate = self
-        player.volume = 1.0
-        player.prepareToPlay()
-        if !player.play() {
+        // 优先走 AVAudioEngine + AVAudioUnitEQ(+6dB) + PeakLimiter 安全响度增益链路
+        if startGainBoostedEnginePlayback(
+            data: data,
+            token: playbackToken,
+            settleDelay: settleDelay
+        ) {
+            let watchdogSeconds = max(8.0, min(30.0, fallbackPlayer.duration + 4.0))
+            schedulePlaybackCompletionWatchdog(token: playbackToken, timeoutSeconds: watchdogSeconds)
+            return .played
+        }
+
+        // 平滑回退 AVAudioPlayer(volume: 1.0)
+        fallbackPlayer.delegate = self
+        fallbackPlayer.volume = 1.0
+        fallbackPlayer.prepareToPlay()
+        let startedPrimary = settleDelay > 0
+            ? fallbackPlayer.play(atTime: fallbackPlayer.deviceCurrentTime + settleDelay)
+            : fallbackPlayer.play()
+        if !startedPrimary {
             Self.logger.warning("AVAudioPlayer.play() returned false on first attempt; retrying with fallback audio session")
             _ = activateFallbackSessionOnly()
-            player.prepareToPlay()
-            guard player.play() else {
+            fallbackPlayer.prepareToPlay()
+            let startedRetry = settleDelay > 0
+                ? fallbackPlayer.play(atTime: fallbackPlayer.deviceCurrentTime + settleDelay)
+                : fallbackPlayer.play()
+            guard startedRetry else {
                 Self.logger.error("AVAudioPlayer.play() failed after fallback session retry")
-                player.delegate = nil
+                fallbackPlayer.delegate = nil
                 deactivateDuckingSession()
                 return .playbackUnavailable
             }
         }
 
-        audioPlayer = player
-        let watchdogSeconds = max(8.0, min(30.0, player.duration + 4.0))
+        audioPlayer = fallbackPlayer
+        let watchdogSeconds = max(8.0, min(30.0, fallbackPlayer.duration + 4.0))
         schedulePlaybackCompletionWatchdog(token: playbackToken, timeoutSeconds: watchdogSeconds)
         return .played
     }
@@ -690,6 +740,8 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     }
 
     func speak(_ text: String, languageCode: String, speakerStyle: VoiceCueSpeakerStyle) {
+        let needsDuckingSettle = !isAudioSessionActive
+
         activePlaybackToken &+= 1
         let playbackToken = activePlaybackToken
         cancelDeactivationWatchdog()
@@ -712,6 +764,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         utterance.rate = Self.naturalSpeechRate
         utterance.pitchMultiplier = 1.0
         utterance.volume = 1.0
+        utterance.preUtteranceDelay = needsDuckingSettle ? Self.duckingSettleDelaySeconds : 0
         utterance.postUtteranceDelay = 0.04
         activeUtteranceID = ObjectIdentifier(utterance)
         synthesizer.speak(utterance)
@@ -773,7 +826,98 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 
     // MARK: - 音频会话压低（Ducking）控制与后台超时保险
 
+    private func startGainBoostedEnginePlayback(
+        data: Data,
+        token: UInt64,
+        settleDelay: TimeInterval
+    ) -> Bool {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appending(path: "velopro_tts_\(token)_\(UUID().uuidString).mp3", directoryHint: .notDirectory)
+        do {
+            try data.write(to: tempURL, options: [.atomic])
+            let audioFile = try AVAudioFile(forReading: tempURL)
+            guard audioFile.length > 0 else {
+                try? FileManager.default.removeItem(at: tempURL)
+                return false
+            }
+
+            let engine = AVAudioEngine()
+            let playerNode = AVAudioPlayerNode()
+            let eqNode = AVAudioUnitEQ(numberOfBands: 0)
+            eqNode.globalGain = Self.mp3BoostGainDecibels
+
+            let limiterDesc = AudioComponentDescription(
+                componentType: kAudioUnitType_Effect,
+                componentSubType: kAudioUnitSubType_PeakLimiter,
+                componentManufacturer: kAudioUnitManufacturer_Apple,
+                componentFlags: 0,
+                componentFlagsMask: 0
+            )
+            let limiterNode = AVAudioUnitEffect(audioComponentDescription: limiterDesc)
+
+            engine.attach(playerNode)
+            engine.attach(eqNode)
+            engine.attach(limiterNode)
+
+            let format = audioFile.processingFormat
+            engine.connect(playerNode, to: eqNode, format: format)
+            engine.connect(eqNode, to: limiterNode, format: format)
+            engine.connect(limiterNode, to: engine.mainMixerNode, format: format)
+            engine.mainMixerNode.outputVolume = 1.0
+
+            engine.prepare()
+            try engine.start()
+
+            playerNode.scheduleFile(audioFile, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleBoostedPlaybackCompleted(token: token)
+                }
+            }
+
+            if settleDelay > 0 {
+                let startSeconds = AVAudioTime.seconds(forHostTime: mach_absolute_time()) + settleDelay
+                let startTime = AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: startSeconds))
+                playerNode.play(at: startTime)
+            } else {
+                playerNode.play()
+            }
+
+            audioEngine = engine
+            audioPlayerNode = playerNode
+            audioTempFileURL = tempURL
+            return true
+        } catch {
+            Self.logger.warning("AVAudioEngine boosted playback unavailable; falling back to AVAudioPlayer: \(error.localizedDescription, privacy: .public)")
+            try? FileManager.default.removeItem(at: tempURL)
+            return false
+        }
+    }
+
+    private func handleBoostedPlaybackCompleted(token: UInt64) {
+        guard activePlaybackToken == token else { return }
+        stopBoostedAudioEngineWithoutDeactivating()
+        if audioPlayer == nil, activeUtteranceID == nil, !synthesizer.isSpeaking {
+            cancelDeactivationWatchdog()
+            deactivateDuckingSession()
+        }
+    }
+
+    private func stopBoostedAudioEngineWithoutDeactivating() {
+        audioPlayerNode?.stop()
+        audioPlayerNode = nil
+        if let engine = audioEngine {
+            engine.stop()
+            engine.reset()
+            audioEngine = nil
+        }
+        if let tempURL = audioTempFileURL {
+            try? FileManager.default.removeItem(at: tempURL)
+            audioTempFileURL = nil
+        }
+    }
+
     private func stopCurrentAudioPlayerWithoutDeactivating() {
+        stopBoostedAudioEngineWithoutDeactivating()
         guard let existing = audioPlayer else { return }
         existing.delegate = nil
         existing.stop()
@@ -850,7 +994,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         }
         currentPlayer.delegate = nil
         audioPlayer = nil
-        if activeUtteranceID == nil, !synthesizer.isSpeaking {
+        if activeUtteranceID == nil, audioEngine == nil, !synthesizer.isSpeaking {
             cancelDeactivationWatchdog()
             deactivateDuckingSession()
         }
@@ -859,7 +1003,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     private func handleUtteranceCompleted(utteranceID: ObjectIdentifier) {
         guard activeUtteranceID == utteranceID else { return }
         activeUtteranceID = nil
-        guard audioPlayer == nil, !synthesizer.isSpeaking else { return }
+        guard audioPlayer == nil, audioEngine == nil, !synthesizer.isSpeaking else { return }
         cancelDeactivationWatchdog()
         deactivateDuckingSession()
     }
@@ -872,11 +1016,11 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 }
 
 /// 骑行声音提示服务：
-/// - 支持默认清脆提示音、云端真人级神经网络人声（本地永久预缓存 -> 1.2 秒极速在线合成 -> 调优本地兜底）与关闭模式；
+/// - 支持默认清脆提示音、云端真人级神经网络人声（本地永久预缓存 -> 1.8 秒极速在线合成 -> 调优本地兜底）与关闭模式；
 /// - 新播报到达时自动取消尚未开播的在途旧网络请求，彻底杜绝过时播报排队堆叠。
 actor VoiceCueService: VoiceAnnouncementServiceProtocol {
     private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "VoiceCue")
-    static let defaultOnlineTimeoutSeconds: TimeInterval = 1.2
+    static let defaultOnlineTimeoutSeconds: TimeInterval = 1.8
     static let defaultPrewarmTimeoutSeconds: TimeInterval = 4.0
 
     static let shared = VoiceCueService(
@@ -971,9 +1115,33 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         speakerStyle: VoiceCueSpeakerStyle,
         serverSettings: RideSettings?
     ) async {
+        await announceLiveRideMetrics(
+            distanceMeters: distanceMeters,
+            averageSpeedKmh: averageSpeedKmh,
+            currentSpeedKmh: averageSpeedKmh,
+            speedMode: serverSettings?.di2SpeedAnnouncementMode ?? .averageSpeed,
+            heartRateBpm: heartRateBpm,
+            cadenceRpm: cadenceRpm,
+            speakerStyle: speakerStyle,
+            serverSettings: serverSettings
+        )
+    }
+
+    func announceLiveRideMetrics(
+        distanceMeters: Double,
+        averageSpeedKmh: Double,
+        currentSpeedKmh: Double,
+        speedMode: Di2SpeedAnnouncementMode,
+        heartRateBpm: Int?,
+        cadenceRpm: Int?,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async {
         let speechText = RideMetricsSpeechFormatter.liveRideMetricsText(
             distanceMeters: distanceMeters,
             averageSpeedKmh: averageSpeedKmh,
+            currentSpeedKmh: currentSpeedKmh,
+            speedMode: speedMode,
             heartRateBpm: heartRateBpm,
             cadenceRpm: cadenceRpm
         )
@@ -1082,7 +1250,7 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         }
     }
 
-    // MARK: - 统一双通道播报管线（本地缓存 -> 1.2s 云端神经 TTS -> 调优本地兜底）
+    // MARK: - 统一双通道播报管线（本地缓存 -> 1.8s 云端神经 TTS -> 调优本地兜底）
 
     private func speakWithNeuralPipeline(
         _ rawText: String,
@@ -1118,7 +1286,7 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
 
         guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
 
-        // Step B：1.2s 硬超时在线云端神经 TTS 合成
+        // Step B：1.8s 硬超时在线云端神经 TTS 合成
         let effectiveSettings = serverSettings ?? defaultServerSettings
         if !shouldSkipOnlineSynthesis,
            let ttsClient,

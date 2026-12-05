@@ -34,9 +34,13 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 try:
-    import edge_tts
+    import dashscope
+    from dashscope.audio.tts_v2 import AudioFormat as DashScopeAudioFormat
+    from dashscope.audio.tts_v2 import SpeechSynthesizer as DashScopeSpeechSynthesizer
 except ImportError:  # pragma: no cover
-    edge_tts = None  # type: ignore[assignment]
+    dashscope = None  # type: ignore[assignment]
+    DashScopeAudioFormat = None  # type: ignore[assignment]
+    DashScopeSpeechSynthesizer = None  # type: ignore[assignment]
 
 logger = logging.getLogger("velopro.server")
 logging.basicConfig(
@@ -84,14 +88,15 @@ DEFAULT_RIDER_WEIGHT_KG = 70.0
 DEFAULT_BIKE_WEIGHT_KG = 9.0
 DEFAULT_RIDER_TOTAL_MASS_KG = 79.0
 
-TTS_DEFAULT_PROVIDER = "edge-tts"
-TTS_VOICE_MAP: dict[str, str] = {
-    "female": "zh-CN-XiaoxiaoNeural",
-    "male": "zh-CN-YunxiNeural",
-}
-TTS_DEFAULT_RATE = "+4%"
+TTS_DEFAULT_PROVIDER = "dashscope"
+DASHSCOPE_DEFAULT_WS_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+COSYVOICE_DEFAULT_MODEL = "cosyvoice-v3-flash"
+COSYVOICE_DEFAULT_VOICE_FEMALE = "longanhuan_v3"
+COSYVOICE_DEFAULT_VOICE_MALE = "longanyang"
+COSYVOICE_DEFAULT_VOLUME = 100
+COSYVOICE_DEFAULT_SPEECH_RATE = 1.08
 TTS_MAX_TEXT_LENGTH = 160
-TTS_UPSTREAM_TIMEOUT_SECONDS = 3.0
+TTS_UPSTREAM_TIMEOUT_SECONDS = 3.5
 TTS_CACHE_MAX_ENTRIES = 300
 TTS_CACHE_MAX_TEXT_LENGTH = 80
 _TTS_COORD_LIKE_RE = re.compile(r"(?:纬度|经度|-?\d{1,3}\.\d{4,}|https?://)", re.IGNORECASE)
@@ -1058,17 +1063,61 @@ class TTSSynthesizeRequest(BaseModel):
     voice: Literal["female", "male"] = "female"
 
 
+def _get_dashscope_api_key() -> str:
+    return os.environ.get("DASHSCOPE_API_KEY", "").strip()
+
+
+def _get_dashscope_workspace_id() -> str | None:
+    raw = os.environ.get("DASHSCOPE_WORKSPACE_ID", "").strip()
+    return raw or None
+
+
 def _get_tts_provider_name() -> str:
-    return os.environ.get("VELOPRO_TTS_PROVIDER", TTS_DEFAULT_PROVIDER).strip().lower() or TTS_DEFAULT_PROVIDER
+    explicit = (
+        os.environ.get("TTS_PROVIDER", "").strip()
+        or os.environ.get("VELOPRO_TTS_PROVIDER", "").strip()
+    ).lower()
+    if explicit:
+        return explicit
+    if _get_dashscope_api_key():
+        return "dashscope"
+    return TTS_DEFAULT_PROVIDER
 
 
-def _get_tts_rate() -> str:
-    raw = os.environ.get("VELOPRO_TTS_RATE", TTS_DEFAULT_RATE).strip()
-    return raw if raw else TTS_DEFAULT_RATE
+def _get_cosyvoice_model() -> str:
+    raw = os.environ.get("COSYVOICE_MODEL", COSYVOICE_DEFAULT_MODEL).strip()
+    return raw or COSYVOICE_DEFAULT_MODEL
+
+
+def _get_cosyvoice_volume() -> int:
+    raw = os.environ.get("COSYVOICE_VOLUME", "").strip()
+    if not raw:
+        return COSYVOICE_DEFAULT_VOLUME
+    try:
+        parsed = int(raw)
+        return max(0, min(100, parsed))
+    except ValueError:
+        return COSYVOICE_DEFAULT_VOLUME
+
+
+def _get_cosyvoice_speech_rate() -> float:
+    raw = os.environ.get("COSYVOICE_SPEECH_RATE", "").strip()
+    if not raw:
+        return COSYVOICE_DEFAULT_SPEECH_RATE
+    try:
+        parsed = float(raw)
+        if not math.isfinite(parsed):
+            return COSYVOICE_DEFAULT_SPEECH_RATE
+        return max(0.5, min(2.0, parsed))
+    except ValueError:
+        return COSYVOICE_DEFAULT_SPEECH_RATE
 
 
 def _get_tts_timeout_seconds() -> float:
-    raw = os.environ.get("VELOPRO_TTS_TIMEOUT_SECONDS", "").strip()
+    raw = (
+        os.environ.get("TTS_TIMEOUT_SECONDS", "").strip()
+        or os.environ.get("VELOPRO_TTS_TIMEOUT_SECONDS", "").strip()
+    )
     if not raw:
         return TTS_UPSTREAM_TIMEOUT_SECONDS
     try:
@@ -1112,13 +1161,22 @@ def _sanitize_tts_text(raw_text: str) -> str:
 
 def _resolve_tts_voice(raw_voice: str) -> tuple[str, str]:
     voice_key = (raw_voice or "female").strip().lower()
-    voice_id = TTS_VOICE_MAP.get(voice_key)
-    if voice_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Unsupported TTS voice; expected 'female' or 'male'",
+    if voice_key == "female":
+        voice_id = (
+            os.environ.get("COSYVOICE_VOICE_FEMALE", COSYVOICE_DEFAULT_VOICE_FEMALE).strip()
+            or COSYVOICE_DEFAULT_VOICE_FEMALE
         )
-    return voice_key, voice_id
+        return voice_key, voice_id
+    if voice_key == "male":
+        voice_id = (
+            os.environ.get("COSYVOICE_VOICE_MALE", COSYVOICE_DEFAULT_VOICE_MALE).strip()
+            or COSYVOICE_DEFAULT_VOICE_MALE
+        )
+        return voice_key, voice_id
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail="Unsupported TTS voice; expected 'female' or 'male'",
+    )
 
 
 def _is_tts_text_cacheable(cleaned_text: str) -> bool:
@@ -1131,14 +1189,17 @@ def _tts_cache_file_path(
     *,
     voice_key: str,
     provider: str,
+    model: str,
     voice_id: str,
-    rate: str,
+    volume: int,
+    speech_rate: float,
     cleaned_text: str,
 ) -> Path:
+    safe_provider = re.sub(r"[^a-z0-9_-]", "", provider.lower()) or "tts"
     digest = hashlib.sha256(
-        f"{provider}|{voice_id}|{rate}|{cleaned_text}".encode("utf-8")
+        f"{provider}|{model}|{voice_id}|{volume}|{speech_rate:.2f}|{cleaned_text}".encode("utf-8")
     ).hexdigest()
-    return get_tts_cache_dir() / voice_key / f"{digest}.mp3"
+    return get_tts_cache_dir() / f"{safe_provider}_{voice_key}" / f"{digest}.mp3"
 
 
 def _read_tts_cache_sync(path: Path) -> bytes | None:
@@ -1195,32 +1256,72 @@ def _write_tts_cache_sync(path: Path, audio_bytes: bytes) -> None:
                 tmp_path.unlink(missing_ok=True)
 
 
-async def _synthesize_edge_tts_audio(*, text: str, voice_id: str, rate: str) -> bytes:
-    if edge_tts is None:
-        raise RuntimeError("edge-tts package is not installed")
-    communicate = edge_tts.Communicate(text, voice_id, rate=rate)
-    audio_chunks: list[bytes] = []
-    async for chunk in communicate.stream():
-        if isinstance(chunk, dict) and chunk.get("type") == "audio":
-            data = chunk.get("data")
-            if isinstance(data, (bytes, bytearray)) and data:
-                audio_chunks.append(bytes(data))
-    audio_bytes = b"".join(audio_chunks)
-    if not audio_bytes:
+def _synthesize_dashscope_tts_sync(
+    *,
+    text: str,
+    model: str,
+    voice_id: str,
+    volume: int,
+    speech_rate: float,
+    api_key: str,
+    workspace_id: str | None,
+    timeout_seconds: float,
+) -> bytes:
+    if dashscope is None or DashScopeSpeechSynthesizer is None or DashScopeAudioFormat is None:
+        raise RuntimeError("dashscope package is not installed")
+
+    dashscope.api_key = api_key
+    custom_ws_url = os.environ.get("DASHSCOPE_BASE_WEBSOCKET_URL", "").strip()
+    if custom_ws_url:
+        dashscope.base_websocket_api_url = custom_ws_url
+    elif workspace_id:
+        dashscope.base_websocket_api_url = (
+            getattr(dashscope, "base_websocket_api_url", None) or DASHSCOPE_DEFAULT_WS_URL
+        )
+
+    synth_kwargs: dict[str, Any] = {
+        "model": model,
+        "voice": voice_id,
+        "format": DashScopeAudioFormat.MP3_22050HZ_MONO_256KBPS,
+        "volume": volume,
+        "speech_rate": speech_rate,
+    }
+    if workspace_id:
+        synth_kwargs["workspace"] = workspace_id
+
+    synthesizer = DashScopeSpeechSynthesizer(**synth_kwargs)
+    timeout_millis = max(200, int(round(timeout_seconds * 1000)))
+    audio_bytes = synthesizer.call(text, timeout_millis=timeout_millis)
+    if not isinstance(audio_bytes, (bytes, bytearray)) or not audio_bytes:
         raise RuntimeError("TTS provider returned empty audio stream")
-    return audio_bytes
+    return bytes(audio_bytes)
 
 
 async def synthesize_tts_with_provider(
     *,
     text: str,
+    model: str,
     voice_id: str,
-    rate: str,
+    volume: int,
+    speech_rate: float,
     provider: str,
+    api_key: str,
+    workspace_id: str | None,
+    timeout_seconds: float,
 ) -> bytes:
-    """Extensible TTS provider dispatcher (defaults to edge-tts; ready for commercial providers via env)."""
-    if provider == "edge-tts":
-        return await _synthesize_edge_tts_audio(text=text, voice_id=voice_id, rate=rate)
+    """Extensible TTS provider dispatcher (defaults to Alibaba Bailian CosyVoice via dashscope)."""
+    if provider == "dashscope":
+        return await asyncio.to_thread(
+            _synthesize_dashscope_tts_sync,
+            text=text,
+            model=model,
+            voice_id=voice_id,
+            volume=volume,
+            speech_rate=speech_rate,
+            api_key=api_key,
+            workspace_id=workspace_id,
+            timeout_seconds=timeout_seconds,
+        )
     raise RuntimeError(f"Unsupported TTS provider: {provider}")
 
 
@@ -1232,20 +1333,32 @@ async def synthesize_tts(
     body: TTSSynthesizeRequest,
     _user_id: Annotated[str, Depends(resolve_user_id)],
 ) -> Response:
-    """Synthesize neural Chinese speech MP3 with shared static disk cache and strict upstream timeout."""
+    """Synthesize CosyVoice Chinese speech MP3 with isolated shared disk cache and strict upstream timeout."""
     cleaned_text = _sanitize_tts_text(body.text)
     voice_key, voice_id = _resolve_tts_voice(body.voice)
     provider = _get_tts_provider_name()
-    rate = _get_tts_rate()
+    model = _get_cosyvoice_model()
+    volume = _get_cosyvoice_volume()
+    speech_rate = _get_cosyvoice_speech_rate()
     timeout_seconds = _get_tts_timeout_seconds()
+    api_key = _get_dashscope_api_key()
+    workspace_id = _get_dashscope_workspace_id()
+
+    if provider == "dashscope" and not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="TTS service is not configured",
+        )
 
     cacheable = _is_tts_text_cacheable(cleaned_text)
     cache_path = (
         _tts_cache_file_path(
             voice_key=voice_key,
             provider=provider,
+            model=model,
             voice_id=voice_id,
-            rate=rate,
+            volume=volume,
+            speech_rate=speech_rate,
             cleaned_text=cleaned_text,
         )
         if cacheable
@@ -1268,16 +1381,22 @@ async def synthesize_tts(
         audio_bytes = await asyncio.wait_for(
             synthesize_tts_with_provider(
                 text=cleaned_text,
+                model=model,
                 voice_id=voice_id,
-                rate=rate,
+                volume=volume,
+                speech_rate=speech_rate,
                 provider=provider,
+                api_key=api_key,
+                workspace_id=workspace_id,
+                timeout_seconds=timeout_seconds,
             ),
             timeout=timeout_seconds,
         )
     except asyncio.TimeoutError as exc:
         logger.warning(
-            "TTS upstream synthesis timed out: provider=%s voice=%s text_len=%d timeout=%.2fs",
+            "TTS upstream synthesis timed out: provider=%s model=%s voice=%s text_len=%d timeout=%.2fs",
             provider,
+            model,
             voice_key,
             len(cleaned_text),
             timeout_seconds,
@@ -1290,8 +1409,9 @@ async def synthesize_tts(
         raise
     except Exception as exc:
         logger.warning(
-            "TTS upstream synthesis failed: provider=%s voice=%s text_len=%d error=%s",
+            "TTS upstream synthesis failed: provider=%s model=%s voice=%s text_len=%d error=%s",
             provider,
+            model,
             voice_key,
             len(cleaned_text),
             type(exc).__name__,
