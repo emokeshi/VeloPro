@@ -53,8 +53,8 @@ final class CyclingSessionManager {
     static let checkpointIntervalSeconds: TimeInterval = 15.0
     /// 超过该时长未收到新有效定位点即判定为 GPS 丢星/长隧道态：衰减瞬时速度与坡度并停止追加入口重复轨迹点。
     static let gpsSignalStalenessThresholdSeconds: TimeInterval = 5.0
-    /// Di2 主动按键语音播报防连按抖动节流间隔（秒）。
-    static let di2AnnouncementThrottleSeconds: TimeInterval = 0.7
+    /// Di2 主动按键语音播报防重按抖动节流间隔（秒），保护在途云端 TTS 合成不被误连按取消。
+    static let di2AnnouncementThrottleSeconds: TimeInterval = 2.0
     /// 电变开骑低电量提醒阈值（<= 20% 每趟骑行仅提醒一次）。
     static let lowDi2BatteryThresholdPercent: Int = 20
     private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "CyclingSession")

@@ -4041,9 +4041,13 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         env_keys = (
             "TTS_PROVIDER",
             "VELOPRO_TTS_PROVIDER",
+            "TTS_TIMEOUT_SECONDS",
+            "VELOPRO_TTS_TIMEOUT_SECONDS",
             "DASHSCOPE_API_KEY",
             "DASHSCOPE_WORKSPACE_ID",
             "COSYVOICE_MODEL",
+            "COSYVOICE_AUDIO_FORMAT",
+            "COSYVOICE_SPEECH_RATE",
             "COSYVOICE_VOICE_FEMALE",
             "COSYVOICE_VOICE_MALE",
         )
@@ -4058,9 +4062,12 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         )
         self.assertEqual(res_missing_key.status_code, 503, res_missing_key.text)
 
-        # 4. Mock dashscope SpeechSynthesizer to verify CosyVoice v3-flash, volume=100, female/male voices, and cache isolation
+        # 4. Mock dashscope SpeechSynthesizer to verify CosyVoice v3-flash, 128kbps format, 6.0s timeout, volume=100, and cache isolation
         recorded_calls: list[dict[str, object]] = []
-        fake_format = types.SimpleNamespace(MP3_22050HZ_MONO_256KBPS="MP3_22050HZ_MONO_256KBPS")
+        fake_format = types.SimpleNamespace(
+            MP3_16000HZ_MONO_128KBPS="MP3_16000HZ_MONO_128KBPS",
+            MP3_22050HZ_MONO_256KBPS="MP3_22050HZ_MONO_256KBPS",
+        )
         fake_dashscope = types.SimpleNamespace(
             api_key=None,
             base_websocket_api_url="wss://dashscope.aliyuncs.com/api-ws/v1/inference",
@@ -4125,9 +4132,33 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             self.assertEqual(recorded_calls[0]["text"], "已暂停")
             self.assertEqual(recorded_calls[0]["model"], "cosyvoice-v3-flash")
             self.assertEqual(recorded_calls[0]["voice"], "longanhuan_v3")
+            self.assertEqual(recorded_calls[0]["format"], "MP3_16000HZ_MONO_128KBPS")
             self.assertEqual(recorded_calls[0]["volume"], 100)
-            self.assertAlmostEqual(float(recorded_calls[0]["speech_rate"]), 1.08, places=2)
+            self.assertAlmostEqual(float(recorded_calls[0]["speech_rate"]), 1.12, places=2)
+            self.assertEqual(recorded_calls[0]["timeout_millis"], 6000)
             self.assertEqual(recorded_calls[0]["api_key"], "test-dashscope-key")
+            self.assertNotEqual(
+                server_main._tts_cache_file_path(
+                    voice_key="female",
+                    provider="dashscope",
+                    model="cosyvoice-v3-flash",
+                    voice_id="longanhuan_v3",
+                    audio_format="MP3_16000HZ_MONO_128KBPS",
+                    volume=100,
+                    speech_rate=1.12,
+                    cleaned_text="已暂停",
+                ),
+                server_main._tts_cache_file_path(
+                    voice_key="female",
+                    provider="dashscope",
+                    model="cosyvoice-v3-flash",
+                    voice_id="longanhuan_v3",
+                    audio_format="MP3_22050HZ_MONO_256KBPS",
+                    volume=100,
+                    speech_rate=1.12,
+                    cleaned_text="已暂停",
+                ),
+            )
 
             # Second request for same phrase from USER_B -> hits shared static disk cache (0 extra upstream calls)
             res_female_2 = self.client.post(
@@ -4189,7 +4220,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         import time
         import types
 
-        fake_format = types.SimpleNamespace(MP3_22050HZ_MONO_256KBPS="MP3_22050HZ_MONO_256KBPS")
+        fake_format = types.SimpleNamespace(MP3_16000HZ_MONO_128KBPS="MP3_16000HZ_MONO_128KBPS")
         fake_dashscope = types.SimpleNamespace(
             api_key=None,
             base_websocket_api_url="wss://dashscope.aliyuncs.com/api-ws/v1/inference",

@@ -1016,12 +1016,13 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 }
 
 /// 骑行声音提示服务：
-/// - 支持默认清脆提示音、云端真人级神经网络人声（本地永久预缓存 -> 1.8 秒极速在线合成 -> 调优本地兜底）与关闭模式；
+/// - 支持默认清脆提示音、云端真人级神经网络人声（本地永久预缓存 -> 4.5 秒在线合成 -> 调优本地兜底）与关闭模式；
+/// - 音频会话压低（Ducking）仅在拿到可解码 MP3 或切入本地兜底准备发声的一瞬间按需激活，等待云端返回期间绝不提前压低背景音乐；
 /// - 新播报到达时自动取消尚未开播的在途旧网络请求，彻底杜绝过时播报排队堆叠。
 actor VoiceCueService: VoiceAnnouncementServiceProtocol {
     private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "VoiceCue")
-    static let defaultOnlineTimeoutSeconds: TimeInterval = 1.8
-    static let defaultPrewarmTimeoutSeconds: TimeInterval = 4.0
+    static let defaultOnlineTimeoutSeconds: TimeInterval = 4.5
+    static let defaultPrewarmTimeoutSeconds: TimeInterval = 6.0
 
     static let shared = VoiceCueService(
         cacheStore: .shared,
@@ -1250,7 +1251,7 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         }
     }
 
-    // MARK: - 统一双通道播报管线（本地缓存 -> 1.8s 云端神经 TTS -> 调优本地兜底）
+    // MARK: - 统一双通道播报管线（本地缓存 -> 4.5s 云端神经 TTS -> 调优本地兜底）
 
     private func speakWithNeuralPipeline(
         _ rawText: String,
@@ -1286,7 +1287,7 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
 
         guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
 
-        // Step B：1.8s 硬超时在线云端神经 TTS 合成
+        // Step B：4.5s 硬超时在线云端神经 TTS 合成（等待网络返回期间绝不提前激活 Ducking 压低背景音乐）
         let effectiveSettings = serverSettings ?? defaultServerSettings
         if !shouldSkipOnlineSynthesis,
            let ttsClient,

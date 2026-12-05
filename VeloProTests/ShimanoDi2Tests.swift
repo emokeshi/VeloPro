@@ -795,9 +795,9 @@ struct ShimanoDi2Tests {
         #expect(firstBatch.first?.heartRateBpm == 152)
         #expect(firstBatch.first?.cadenceRpm == 88)
 
-        // 4. 0.4s 内连按 Ch1 单击 -> 被 0.7s 防抖节流拦截，不重复播报
-        #expect(CyclingSessionManager.di2AnnouncementThrottleSeconds == 0.7)
-        let tPressBounce = tPress1.addingTimeInterval(0.4)
+        // 4. 1.2s 内连按 Ch1 单击 -> 被 2.0s 防抖节流拦截，保护在途合成不被误取消
+        #expect(CyclingSessionManager.di2AnnouncementThrottleSeconds == 2.0)
+        let tPressBounce = tPress1.addingTimeInterval(1.2)
         await di2.emitSample(
             Di2TelemetrySample(
                 timestamp: tPressBounce,
@@ -822,8 +822,8 @@ struct ShimanoDi2Tests {
         await manager.flushPendingEffects()
         #expect((await voice.liveMetricsAnnouncements).count == 1)
 
-        // 6. 超过 0.7s 后再次按下 Ch1 单击 -> 正常触发第二次播报
-        let tPress2 = tPress1.addingTimeInterval(1.2)
+        // 6. 超过 2.0s 后再次按下 Ch1 单击 -> 正常触发第二次播报
+        let tPress2 = tPress1.addingTimeInterval(2.2)
         await di2.emitSample(
             Di2TelemetrySample(
                 timestamp: tPress2,

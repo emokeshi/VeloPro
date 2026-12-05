@@ -93,10 +93,11 @@ DASHSCOPE_DEFAULT_WS_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
 COSYVOICE_DEFAULT_MODEL = "cosyvoice-v3-flash"
 COSYVOICE_DEFAULT_VOICE_FEMALE = "longanhuan_v3"
 COSYVOICE_DEFAULT_VOICE_MALE = "longanyang"
+COSYVOICE_DEFAULT_AUDIO_FORMAT = "MP3_16000HZ_MONO_128KBPS"
 COSYVOICE_DEFAULT_VOLUME = 100
-COSYVOICE_DEFAULT_SPEECH_RATE = 1.08
+COSYVOICE_DEFAULT_SPEECH_RATE = 1.12
 TTS_MAX_TEXT_LENGTH = 160
-TTS_UPSTREAM_TIMEOUT_SECONDS = 3.5
+TTS_UPSTREAM_TIMEOUT_SECONDS = 6.0
 TTS_CACHE_MAX_ENTRIES = 300
 TTS_CACHE_MAX_TEXT_LENGTH = 80
 _TTS_COORD_LIKE_RE = re.compile(r"(?:纬度|经度|-?\d{1,3}\.\d{4,}|https?://)", re.IGNORECASE)
@@ -1089,6 +1090,13 @@ def _get_cosyvoice_model() -> str:
     return raw or COSYVOICE_DEFAULT_MODEL
 
 
+def _get_cosyvoice_audio_format_name() -> str:
+    raw = os.environ.get("COSYVOICE_AUDIO_FORMAT", "").strip().upper()
+    if raw and DashScopeAudioFormat is not None and hasattr(DashScopeAudioFormat, raw):
+        return raw
+    return COSYVOICE_DEFAULT_AUDIO_FORMAT
+
+
 def _get_cosyvoice_volume() -> int:
     raw = os.environ.get("COSYVOICE_VOLUME", "").strip()
     if not raw:
@@ -1191,13 +1199,14 @@ def _tts_cache_file_path(
     provider: str,
     model: str,
     voice_id: str,
+    audio_format: str = COSYVOICE_DEFAULT_AUDIO_FORMAT,
     volume: int,
     speech_rate: float,
     cleaned_text: str,
 ) -> Path:
     safe_provider = re.sub(r"[^a-z0-9_-]", "", provider.lower()) or "tts"
     digest = hashlib.sha256(
-        f"{provider}|{model}|{voice_id}|{volume}|{speech_rate:.2f}|{cleaned_text}".encode("utf-8")
+        f"{provider}|{model}|{voice_id}|{audio_format}|{volume}|{speech_rate:.2f}|{cleaned_text}".encode("utf-8")
     ).hexdigest()
     return get_tts_cache_dir() / f"{safe_provider}_{voice_key}" / f"{digest}.mp3"
 
@@ -1261,6 +1270,7 @@ def _synthesize_dashscope_tts_sync(
     text: str,
     model: str,
     voice_id: str,
+    audio_format: str = COSYVOICE_DEFAULT_AUDIO_FORMAT,
     volume: int,
     speech_rate: float,
     api_key: str,
@@ -1279,10 +1289,14 @@ def _synthesize_dashscope_tts_sync(
             getattr(dashscope, "base_websocket_api_url", None) or DASHSCOPE_DEFAULT_WS_URL
         )
 
+    audio_format_value = getattr(DashScopeAudioFormat, audio_format, None)
+    if audio_format_value is None:
+        raise RuntimeError(f"Unsupported DashScope audio format: {audio_format}")
+
     synth_kwargs: dict[str, Any] = {
         "model": model,
         "voice": voice_id,
-        "format": DashScopeAudioFormat.MP3_22050HZ_MONO_256KBPS,
+        "format": audio_format_value,
         "volume": volume,
         "speech_rate": speech_rate,
     }
@@ -1302,6 +1316,7 @@ async def synthesize_tts_with_provider(
     text: str,
     model: str,
     voice_id: str,
+    audio_format: str = COSYVOICE_DEFAULT_AUDIO_FORMAT,
     volume: int,
     speech_rate: float,
     provider: str,
@@ -1316,6 +1331,7 @@ async def synthesize_tts_with_provider(
             text=text,
             model=model,
             voice_id=voice_id,
+            audio_format=audio_format,
             volume=volume,
             speech_rate=speech_rate,
             api_key=api_key,
@@ -1338,6 +1354,7 @@ async def synthesize_tts(
     voice_key, voice_id = _resolve_tts_voice(body.voice)
     provider = _get_tts_provider_name()
     model = _get_cosyvoice_model()
+    audio_format = _get_cosyvoice_audio_format_name()
     volume = _get_cosyvoice_volume()
     speech_rate = _get_cosyvoice_speech_rate()
     timeout_seconds = _get_tts_timeout_seconds()
@@ -1357,6 +1374,7 @@ async def synthesize_tts(
             provider=provider,
             model=model,
             voice_id=voice_id,
+            audio_format=audio_format,
             volume=volume,
             speech_rate=speech_rate,
             cleaned_text=cleaned_text,
@@ -1383,6 +1401,7 @@ async def synthesize_tts(
                 text=cleaned_text,
                 model=model,
                 voice_id=voice_id,
+                audio_format=audio_format,
                 volume=volume,
                 speech_rate=speech_rate,
                 provider=provider,

@@ -372,9 +372,10 @@ struct VoiceCueNeuralTTSTests {
         #expect(snapshot.1.isEmpty)
     }
 
-    @Test("在线合成超过 1.8s 硬超时或服务端返回 502/504 时无缝回退本地调优语音兜底")
+    @Test("在线合成超过 4.5s 硬超时或服务端返回 502/504 时无缝回退本地调优语音兜底")
     func onlineTimeoutAndServerFailureFallbackToLocalSpeech() async throws {
-        #expect(VoiceCueService.defaultOnlineTimeoutSeconds == 1.8)
+        #expect(VoiceCueService.defaultOnlineTimeoutSeconds == 4.5)
+        #expect(VoiceCueService.defaultPrewarmTimeoutSeconds == 6.0)
 
         let tempDir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -511,6 +512,7 @@ struct VoiceCueNeuralTTSTests {
         await service.prewarmFixedVoiceCuesIfNeeded(style: .female, serverSettings: settings)
         let firstPassRequests = await client.requests
         #expect(firstPassRequests.count == allFixed.count - preseeded.count)
+        #expect(firstPassRequests.first?.timeoutSeconds == VoiceCueService.defaultPrewarmTimeoutSeconds)
         for phrase in preseeded {
             #expect(!firstPassRequests.contains(where: { $0.text == phrase }))
         }
