@@ -832,6 +832,7 @@ struct RideCropView: View {
         let end = endIndex
         let settings = settingsStore.settings
         let origCalories = ride.activeCalories
+        let hadRemoteCopy = ride.syncStatus == .synced || (ride.serverId?.isEmpty == false)
 
         do {
             let result = try await Task.detached(priority: .userInitiated) {
@@ -845,6 +846,18 @@ struct RideCropView: View {
             }.value
 
             let savedPath = try await trackStore.saveTrackPoints(result.trackPoints, for: ride.id)
+
+            let didStartShiftSignificantly: Bool = {
+                guard let oldStart = points.first,
+                      let newStart = result.trackPoints.first,
+                      oldStart.latitude.isFinite, oldStart.longitude.isFinite,
+                      newStart.latitude.isFinite, newStart.longitude.isFinite else {
+                    return false
+                }
+                let oldLocation = CLLocation(latitude: oldStart.latitude, longitude: oldStart.longitude)
+                let newLocation = CLLocation(latitude: newStart.latitude, longitude: newStart.longitude)
+                return oldLocation.distance(from: newLocation) > 500.0
+            }()
 
             ride.startDate = result.startDate
             ride.endDate = result.endDate
@@ -866,6 +879,9 @@ struct RideCropView: View {
             ride.maxCadence = result.maxCadence
             ride.trackFileRelativePath = savedPath
             ride.trackPointCount = result.trackPoints.count
+            if didStartShiftSignificantly {
+                ride.locationName = nil
+            }
             ride.updatedAt = Date()
 
             let isTooShort = RideRecord.shouldExcludeFromCloudSync(
@@ -874,13 +890,29 @@ struct RideCropView: View {
                 trackPointCount: result.trackPoints.count
             )
             ride.syncStatus = isTooShort ? .localOnly : .pendingUpload
+            if isTooShort {
+                ride.serverId = nil
+                ride.syncedAt = nil
+            }
 
             try modelContext.save()
 
-            await RideRouteSnapshotStore.shared.removeSnapshots(for: ride.id)
-            await RideAnalysisService.shared.deleteCachedReport(for: ride.id)
+            let rideID = ride.id
+            await RideRouteSnapshotStore.shared.removeSnapshots(for: rideID)
+            await RideAnalysisService.shared.deleteCachedReport(for: rideID)
 
-            if settings.enableAutoSync, settings.hasConfiguredServer, !isTooShort {
+            if isTooShort, hadRemoteCopy, settings.hasConfiguredServer {
+                // 原云端同步记录被裁至同步阈值以下时，对称入队远端删除墓碑并尝试立即清除云端未裁剪幽灵副本
+                let tombstoneStore = RideSyncTombstoneStore.shared
+                tombstoneStore.addPendingDeleteRideID(rideID)
+                let service = syncService
+                Task {
+                    let deleted = await service.deleteRemoteRide(rideID: rideID, settings: settings)
+                    if deleted {
+                        tombstoneStore.removePendingDeleteRideID(rideID)
+                    }
+                }
+            } else if settings.enableAutoSync, settings.hasConfiguredServer, !isTooShort {
                 let targetRide = ride
                 let croppedPoints = result.trackPoints
                 let service = syncService

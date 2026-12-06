@@ -80,7 +80,7 @@ struct RideScreenView: View {
                 }
             }
         }
-        .onChange(of: settingsStore.settings) { oldSettings, updatedSettings in
+        .onChange(of: settingsStore.settings, initial: true) { oldSettings, updatedSettings in
             sessionManager.syncPreferences(updatedSettings)
             if liveState.state.isActiveSession,
                oldSettings.isScreenLockEnabled != updatedSettings.isScreenLockEnabled {
@@ -558,7 +558,7 @@ struct RideScreenView: View {
                     icon: "speaker.wave.2",
                     iconColor: .primary,
                     title: "声音提示",
-                    detail: settingsStore.settings.audioCueMode.displayName,
+                    detail: settingsStore.settings.audioCueStatusText,
                     detailColor: settingsStore.settings.audioCueMode.isEnabled
                         ? VeloPalette.cyclingOrange
                         : .secondary

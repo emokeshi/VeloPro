@@ -487,9 +487,11 @@ struct VoiceCueNeuralTTSTests {
         #expect(allFixed.contains("已暂停"))
         #expect(allFixed.contains("继续骑行"))
         #expect(allFixed.contains("骑行结束"))
-        #expect(allFixed.contains(RideMetricsSpeechFormatter.lowDi2BatteryText(percent: 20)))
-        #expect(allFixed.contains("已骑行 1 公里"))
-        #expect(allFixed.contains("已骑行 20 公里"))
+        #expect(allFixed.contains(RideMetricsSpeechFormatter.lowDi2BatteryText()))
+        #expect(allFixed.contains(RideMetricsSpeechFormatter.lowDi2BatteryText(percent: 18)))
+        #expect(!allFixed.contains("已骑行 1 公里"))
+        #expect(!allFixed.contains("已骑行 20 公里"))
+        #expect(allFixed.count == 6)
 
         // 预先写入前 2 条固定短句
         let preseeded = Array(allFixed.prefix(2))
@@ -596,12 +598,26 @@ struct VoiceCueNeuralTTSTests {
         maleSettings.pairedDi2Device = Di2DeviceBinding(peripheralUUID: UUID().uuidString, name: "RDR7150")
 
         await manager.startRide(settings: maleSettings)
+        await manager.flushPendingEffects()
         let now = Date()
         await di2Stub.emit(
             Di2TelemetrySample(
                 timestamp: now,
                 connectionState: .connected,
                 batteryLevel: 15,
+                gearState: nil,
+                buttonEvents: []
+            )
+        )
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        await manager.flushPendingEffects()
+        await di2Stub.emit(
+            Di2TelemetrySample(
+                timestamp: now,
+                connectionState: .connected,
+                batteryLevel: nil,
                 gearState: nil,
                 buttonEvents: [
                     Di2ButtonEvent(channel: .ch1, pressType: .single, timestamp: now),
@@ -611,6 +627,7 @@ struct VoiceCueNeuralTTSTests {
         for _ in 0..<5 {
             await Task.yield()
         }
+        await manager.flushPendingEffects()
         manager.manualPause()
         await manager.flushPendingEffects()
 

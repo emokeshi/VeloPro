@@ -224,6 +224,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
     private let nowProvider: @Sendable () -> Date
     private let memoryCache = Mutex<[String: RideAnalysisReport]>([:])
     private let inflightPrefetchKeys = Mutex<Set<String>>([])
+    private let activePrefetchTasks = Mutex<[UUID: Task<Void, Never>]>([:])
 
     static func makeDefaultSession() -> URLSession {
         let configuration = URLSessionConfiguration.default
@@ -392,8 +393,21 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
     }
 
     func clearAllCachedReports() async {
+        cancelAllPrefetches()
         memoryCache.withLock { $0.removeAll() }
         await cacheStore.clearAll()
+    }
+
+    func cancelAllPrefetches() {
+        let tasksToCancel = activePrefetchTasks.withLock { tasks -> [Task<Void, Never>] in
+            let current = Array(tasks.values)
+            tasks.removeAll()
+            return current
+        }
+        for task in tasksToCancel {
+            task.cancel()
+        }
+        inflightPrefetchKeys.withLock { $0.removeAll() }
     }
 
     @MainActor
@@ -532,11 +546,24 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
 
         guard !candidates.isEmpty else { return }
 
-        await runSerialPrefetch(
-            snapshots: Array(candidates),
-            userID: activeUserID,
-            settings: settings
-        )
+        let batchID = UUID()
+        let snapshotList = Array(candidates)
+        let prefetchTask = Task<Void, Never> { [self] in
+            defer {
+                self.activePrefetchTasks.withLock { _ = $0.removeValue(forKey: batchID) }
+            }
+            await self.runSerialPrefetch(
+                snapshots: snapshotList,
+                userID: activeUserID,
+                settings: settings
+            )
+        }
+        activePrefetchTasks.withLock { $0[batchID] = prefetchTask }
+        await withTaskCancellationHandler {
+            await prefetchTask.value
+        } onCancel: {
+            prefetchTask.cancel()
+        }
     }
 
     private func runSerialPrefetch(

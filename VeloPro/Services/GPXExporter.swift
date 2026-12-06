@@ -31,10 +31,48 @@ nonisolated struct GPXExporter: GPXExportServiceProtocol, Sendable {
     static let garminTrackPointExtensionNamespace = "http://www.garmin.com/xmlschemas/TrackPointExtension/v1"
     static let xmlSchemaInstanceNamespace = "http://www.w3.org/2001/XMLSchema-instance"
 
+    static let temporaryExportDirectoryName = "VeloProGPXExports"
+    static let staleTemporaryExportAgeSeconds: TimeInterval = 3600
+
     private let outputDirectoryURL: URL?
 
     init(outputDirectoryURL: URL? = nil) {
         self.outputDirectoryURL = outputDirectoryURL
+    }
+
+    static func defaultTemporaryExportDirectoryURL() -> URL {
+        FileManager.default.temporaryDirectory
+            .appending(path: temporaryExportDirectoryName, directoryHint: .isDirectory)
+    }
+
+    /// 安全删除由默认临时分享目录导出的 `.gpx` 文件（绝不误删外部自定义目录文件）。
+    static func cleanupTemporaryExportedFile(at url: URL) {
+        let managedDirPath = defaultTemporaryExportDirectoryURL().standardizedFileURL.path(percentEncoded: false)
+        let targetPath = url.standardizedFileURL.path(percentEncoded: false)
+        guard targetPath.hasPrefix(managedDirPath + "/") else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// 清理默认临时分享目录中早于 `maxAgeSeconds` 的残留 `.gpx` 文件（兜底异常闪退残留）。
+    static func cleanupStaleTemporaryExports(
+        maxAgeSeconds: TimeInterval = GPXExporter.staleTemporaryExportAgeSeconds,
+        now: Date = Date()
+    ) {
+        let directory = defaultTemporaryExportDirectoryURL()
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let cutoff = now.addingTimeInterval(-max(0, maxAgeSeconds))
+        for fileURL in entries where fileURL.pathExtension.lowercased() == "gpx" {
+            let modified = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            if modified <= cutoff {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }
     }
 
     func generateGPXData(title: String, startDate: Date, trackPoints: [TrackPoint]) throws -> Data {
@@ -135,7 +173,13 @@ nonisolated struct GPXExporter: GPXExportServiceProtocol, Sendable {
     /// 将骑行轨迹导出为临时目录下的标准 `.gpx` 文件并返回文件 URL。
     func exportGPXFile(title: String, startDate: Date, trackPoints: [TrackPoint]) throws -> URL {
         let data = try generateGPXData(title: title, startDate: startDate, trackPoints: trackPoints)
-        let directory = outputDirectoryURL ?? FileManager.default.temporaryDirectory
+        let directory: URL
+        if let outputDirectoryURL {
+            directory = outputDirectoryURL
+        } else {
+            Self.cleanupStaleTemporaryExports()
+            directory = Self.defaultTemporaryExportDirectoryURL()
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
         let fileName = Self.makeSafeFilename(title: title, startDate: startDate)

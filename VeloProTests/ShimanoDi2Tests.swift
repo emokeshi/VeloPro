@@ -649,7 +649,8 @@ struct ShimanoDi2Tests {
         )
         #expect(coastingText == "5.0 公里，均速 22.0，心率 140")
 
-        #expect(RideMetricsSpeechFormatter.lowDi2BatteryText(percent: 20) == "电变主电池电量偏低，剩余 20%")
+        #expect(RideMetricsSpeechFormatter.lowDi2BatteryText() == "电变主电池电量偏低")
+        #expect(RideMetricsSpeechFormatter.lowDi2BatteryText(percent: 18) == "电变主电池电量偏低")
 
         // VoiceCueService 主动按键播报与低电量提醒直接调用 speak，不受 .off 静默
         let driver = RecordingSpeechAudioDriver()
@@ -666,7 +667,7 @@ struct ShimanoDi2Tests {
         await voiceService.announceLowDi2Battery(percent: 15)
         #expect(driver.spokenTexts == [
             "24.5 公里，均速 28.4，心率 152，踏频 88",
-            "电变主电池电量偏低，剩余 15%",
+            "电变主电池电量偏低",
         ])
 
         // 严格确认未加入 Apple Music 权限声明

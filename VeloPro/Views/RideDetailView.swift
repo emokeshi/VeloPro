@@ -523,6 +523,7 @@ struct RideDetailView: View {
     // GPX 导出、海报工坊与裁剪弹窗
     @State private var isExportingGPX = false
     @State private var exportedShareItem: ExportedGPXShareItem?
+    @State private var pendingCleanupGPXFileURL: URL?
     @State private var exportErrorMessage: String?
     @State private var isPresentingCropSheet = false
     @State private var isPresentingPosterStudio = false
@@ -725,6 +726,7 @@ struct RideDetailView: View {
                 ) {
                     Task {
                         await loadTrackAnalytics()
+                        await resolveLocationNameIfNeeded()
                     }
                 }
             }
@@ -736,7 +738,12 @@ struct RideDetailView: View {
                     syncService: syncService
                 )
             }
-            .sheet(item: $exportedShareItem) { item in
+            .sheet(item: $exportedShareItem, onDismiss: {
+                if let urlToClean = pendingCleanupGPXFileURL {
+                    pendingCleanupGPXFileURL = nil
+                    GPXExporter.cleanupTemporaryExportedFile(at: urlToClean)
+                }
+            }) { item in
                 GPXActivityShareSheet(fileURL: item.url)
             }
             .alert(
@@ -950,7 +957,11 @@ struct RideDetailView: View {
             let fileURL = try await Task.detached(priority: .userInitiated) {
                 try await exporter.exportGPXFile(for: payload)
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                GPXExporter.cleanupTemporaryExportedFile(at: fileURL)
+                return
+            }
+            pendingCleanupGPXFileURL = fileURL
             exportedShareItem = ExportedGPXShareItem(url: fileURL)
         } catch {
             guard !Task.isCancelled else { return }
@@ -2069,9 +2080,15 @@ private struct RideDetailTitleRowView: View {
         if !trimmed.isEmpty, trimmed != ride.title {
             let previousUpdatedAt = ride.updatedAt
             let updateDate = Date()
+            let shouldSyncRemotely = ride.syncStatus != .localOnly
+                && !RideRecord.shouldExcludeFromCloudSync(
+                    totalDistance: ride.totalDistance,
+                    movingTime: ride.movingTime,
+                    trackPointCount: ride.trackPointCount
+                )
             ride.title = trimmed
             ride.updatedAt = updateDate
-            if ride.syncStatus == .synced {
+            if ride.syncStatus == .synced && shouldSyncRemotely {
                 ride.syncStatus = .pendingUpload
             }
             try? modelContext.save()
@@ -2086,7 +2103,7 @@ private struct RideDetailTitleRowView: View {
                     to: updateDate
                 )
                 await RideAnalysisService.shared.rebindCachedReportUpdatedAt(for: rideID, to: updateDate)
-                guard settings.hasConfiguredServer else { return }
+                guard shouldSyncRemotely, settings.hasConfiguredServer else { return }
                 let synced = await service.updateRemoteTitle(
                     rideID: rideID,
                     title: trimmed,

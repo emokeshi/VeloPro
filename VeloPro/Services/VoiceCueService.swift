@@ -144,12 +144,13 @@ nonisolated enum LocalSpeechUtteranceFormatter: Sendable {
             .replacingOccurrences(of: "心率 ", with: "心率")
             .replacingOccurrences(of: "踏频 ", with: "踏频")
             .replacingOccurrences(of: "剩余 ", with: "剩余")
-            .replacingOccurrences(of: "已骑行 ", with: "已骑行")
     }
 }
 
-/// 实时数据播报、里程播报与电变低电量提示短句格式化器（纯逻辑，便于确定性单元测试）。
+/// 实时数据播报与电变低电量提示短句格式化器（纯逻辑，便于确定性单元测试）。
 nonisolated enum RideMetricsSpeechFormatter: Sendable {
+    static let lowDi2BatteryPhrase = "电变主电池电量偏低"
+
     static func liveRideMetricsText(
         distanceMeters: Double,
         averageSpeedKmh: Double,
@@ -179,37 +180,29 @@ nonisolated enum RideMetricsSpeechFormatter: Sendable {
         return parts.joined(separator: "，")
     }
 
-    static func lowDi2BatteryText(percent: Int) -> String {
-        let clamped = min(100, max(0, percent))
-        return "电变主电池电量偏低，剩余 \(clamped)%"
+    /// 电变主电池低电量通用固定提示语（纳入离线永久预缓存，任意低电量百分比均可 100% 命中真人神经语音）。
+    static func lowDi2BatteryText() -> String {
+        lowDi2BatteryPhrase
     }
 
-    static func kilometerMilestoneText(kilometers: Int) -> String {
-        let safeKm = max(1, kilometers)
-        return "已骑行 \(safeKm) 公里"
+    static func lowDi2BatteryText(percent: Int) -> String {
+        _ = percent
+        return lowDi2BatteryPhrase
     }
 }
 
 /// 离线永久预缓存固定短句清单（永不被动态 LRU 淘汰，保障隧道/无网自动启停与电变预警仍为真人级神经语音）。
 nonisolated enum VoiceFixedPhraseCatalog: Sendable {
-    static let lowDi2BatteryPercents: [Int] = [20, 15, 10, 5]
-    static let kilometerMilestones: [Int] = Array(1...20)
-
-    /// 按优先级排列的固定短句集合（自动去重）：核心骑行状态 -> 切换人声试听 -> 电变低电量 -> 1~20 整公里里程。
+    /// 按优先级排列的固定短句集合（自动去重）：核心骑行状态 -> 切换人声试听 -> 电变低电量通用提醒。
     static func fixedPhrases(for style: VoiceCueSpeakerStyle) -> [String] {
-        var phrases: [String] = [
+        let phrases: [String] = [
             VoiceCue.rideStarted.spokenText,
             VoiceCue.autoPaused.spokenText,
             VoiceCue.autoResumed.spokenText,
             VoiceCue.rideFinished.spokenText,
             style.previewSpokenText,
+            RideMetricsSpeechFormatter.lowDi2BatteryText(),
         ]
-        for percent in lowDi2BatteryPercents {
-            phrases.append(RideMetricsSpeechFormatter.lowDi2BatteryText(percent: percent))
-        }
-        for km in kilometerMilestones {
-            phrases.append(RideMetricsSpeechFormatter.kilometerMilestoneText(kilometers: km))
-        }
 
         var seen = Set<String>()
         return phrases.filter { phrase in
@@ -238,22 +231,29 @@ nonisolated enum VoiceFixedPhraseCatalog: Sendable {
     }
 }
 
-/// 神经网络语音本地磁盘缓存（`Application Support/VeloPro/TTSCache/<style>/<sha256>.mp3`）。
+/// 神经网络语音本地磁盘缓存（`Application Support/VeloPro/TTSCache/<cacheNamespace>/<style>/<sha256>.mp3`）。
+/// - 通过显式代际命名空间隔离不同引擎/码率版本，首次访问或冷启动时自动清扫历史旧子目录（如旧版无版本号 `female`/`male` 或旧引擎目录）；
 /// - 固定短句永久常驻，绝不淘汰；
 /// - 动态短句（如实时报数）按修改时间执行轻量化 LRU 淘汰（默认单音色上限 60 条）。
 actor VoiceTTSCacheStore {
     static let shared = VoiceTTSCacheStore()
+    static let currentCacheNamespace = "v2_cosyvoice_128k"
     static let defaultMaxDynamicEntriesPerStyle: Int = 60
 
     private let cacheDirectoryName = "VeloPro/TTSCache"
     private let baseDirectoryURL: URL?
+    private let cacheNamespace: String
     private let maxDynamicEntriesPerStyle: Int
+    private var hasCleanedLegacyNamespaces = false
 
     init(
         baseDirectoryURL: URL? = nil,
+        cacheNamespace: String = VoiceTTSCacheStore.currentCacheNamespace,
         maxDynamicEntriesPerStyle: Int = VoiceTTSCacheStore.defaultMaxDynamicEntriesPerStyle
     ) {
         self.baseDirectoryURL = baseDirectoryURL
+        let trimmed = cacheNamespace.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.cacheNamespace = trimmed.isEmpty ? Self.currentCacheNamespace : trimmed
         self.maxDynamicEntriesPerStyle = max(1, maxDynamicEntriesPerStyle)
     }
 
@@ -262,8 +262,13 @@ actor VoiceTTSCacheStore {
         return baseURL.appending(path: cacheDirectoryName, directoryHint: .isDirectory)
     }
 
-    nonisolated func styleDirectoryURL(for style: VoiceCueSpeakerStyle) throws -> URL {
+    nonisolated func namespaceDirectoryURL() throws -> URL {
         try cacheRootDirectoryURL()
+            .appending(path: cacheNamespace, directoryHint: .isDirectory)
+    }
+
+    nonisolated func styleDirectoryURL(for style: VoiceCueSpeakerStyle) throws -> URL {
+        try namespaceDirectoryURL()
             .appending(path: style.rawValue, directoryHint: .isDirectory)
     }
 
@@ -273,7 +278,30 @@ actor VoiceTTSCacheStore {
             .appending(path: "\(hash).mp3", directoryHint: .notDirectory)
     }
 
+    /// 清扫 `TTSCache/` 根目录中所有不属于当前活跃命名空间的历史旧缓存目录与残留文件（幂等安全）。
+    func cleanupLegacyNamespacesIfNeeded() {
+        guard !hasCleanedLegacyNamespaces else { return }
+        cleanupLegacyNamespaces()
+    }
+
+    func cleanupLegacyNamespaces() {
+        hasCleanedLegacyNamespaces = true
+        guard let rootURL = try? cacheRootDirectoryURL(),
+              FileManager.default.fileExists(atPath: rootURL.path(percentEncoded: false)),
+              let entries = try? FileManager.default.contentsOfDirectory(
+                at: rootURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+              ) else {
+            return
+        }
+        for entryURL in entries where entryURL.lastPathComponent != cacheNamespace {
+            try? FileManager.default.removeItem(at: entryURL)
+        }
+    }
+
     func hasCachedAudio(for text: String, style: VoiceCueSpeakerStyle) -> Bool {
+        cleanupLegacyNamespacesIfNeeded()
         guard let url = try? fileURL(for: text, style: style) else { return false }
         let path = url.path(percentEncoded: false)
         guard FileManager.default.fileExists(atPath: path),
@@ -285,6 +313,7 @@ actor VoiceTTSCacheStore {
     }
 
     func loadAudio(for text: String, style: VoiceCueSpeakerStyle) -> Data? {
+        cleanupLegacyNamespacesIfNeeded()
         guard let url = try? fileURL(for: text, style: style) else { return nil }
         let path = url.path(percentEncoded: false)
         guard FileManager.default.fileExists(atPath: path),
@@ -309,6 +338,7 @@ actor VoiceTTSCacheStore {
         style: VoiceCueSpeakerStyle,
         isPinned: Bool? = nil
     ) throws {
+        cleanupLegacyNamespacesIfNeeded()
         guard !data.isEmpty else { return }
         let url = try fileURL(for: text, style: style)
         let directoryURL = url.deletingLastPathComponent()
@@ -616,7 +646,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         self.synthesizer = synthesizer
         self.audioSessionController = SystemAudioSessionController(audioSession: audioSession)
         super.init()
-        configureSynthesizerAndObservers()
+        configureSynthesizer()
     }
 
     init(
@@ -626,7 +656,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         self.synthesizer = synthesizer
         self.audioSessionController = audioSessionController
         super.init()
-        configureSynthesizerAndObservers()
+        configureSynthesizer()
     }
 
     deinit {
@@ -635,9 +665,13 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         }
     }
 
-    private func configureSynthesizerAndObservers() {
+    private func configureSynthesizer() {
         synthesizer.delegate = self
         synthesizer.usesApplicationAudioSession = true
+    }
+
+    private func registerInterruptionObserverIfNeeded() {
+        guard interruptionObserver == nil else { return }
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: nil,
@@ -653,6 +687,12 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
                 self?.handleAudioSessionInterruptionBegan()
             }
         }
+    }
+
+    private func removeInterruptionObserver() {
+        guard let observer = interruptionObserver else { return }
+        NotificationCenter.default.removeObserver(observer)
+        interruptionObserver = nil
     }
 
     func playSoundEffect(_ spec: SoundEffectCueSpec) {
@@ -782,6 +822,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
             synthesizer.stopSpeaking(at: .immediate)
         }
         deactivateDuckingSession()
+        removeInterruptionObserver()
     }
 
     // MARK: - AVAudioPlayerDelegate
@@ -926,6 +967,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 
     @discardableResult
     private func activateDuckingSessionWithFallback() -> Bool {
+        registerInterruptionObserverIfNeeded()
         do {
             try audioSessionController.activateVoicePromptDucking()
             isAudioSessionActive = true
@@ -939,6 +981,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 
     @discardableResult
     private func activateFallbackSessionOnly() -> Bool {
+        registerInterruptionObserverIfNeeded()
         do {
             try audioSessionController.activateVoicePromptFallbackMixing()
             isAudioSessionActive = true
@@ -947,6 +990,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
             let nsError = error as NSError
             Self.logger.error("Fallback AVAudioSession activation also failed (domain=\(nsError.domain, privacy: .public), code=\(nsError.code)): \(error.localizedDescription, privacy: .public)")
             isAudioSessionActive = false
+            removeInterruptionObserver()
             return false
         }
     }
@@ -982,6 +1026,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
             synthesizer.stopSpeaking(at: .immediate)
         }
         isAudioSessionActive = false
+        removeInterruptionObserver()
     }
 
     private func handleAudioPlayerCompleted(playerID: ObjectIdentifier, successfully: Bool) {
@@ -1009,6 +1054,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     }
 
     private func deactivateDuckingSession() {
+        removeInterruptionObserver()
         guard isAudioSessionActive else { return }
         isAudioSessionActive = false
         audioSessionController.deactivateVoicePromptDucking()
@@ -1153,7 +1199,7 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         )
     }
 
-    /// 电变主电池低电量语音提醒（如 `电变主电池电量偏低，剩余 20%`，同样压低背景音乐不打断播放）。
+    /// 电变主电池低电量语音提醒（统一固定单句 `电变主电池电量偏低`，100% 命中离线预缓存并压低背景音乐不打断播放）。
     func announceLowDi2Battery(percent: Int) async {
         await announceLowDi2Battery(percent: percent, speakerStyle: .female, serverSettings: nil)
     }
@@ -1163,21 +1209,8 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         speakerStyle: VoiceCueSpeakerStyle,
         serverSettings: RideSettings?
     ) async {
-        let speechText = RideMetricsSpeechFormatter.lowDi2BatteryText(percent: percent)
-        await speakWithNeuralPipeline(
-            speechText,
-            speakerStyle: speakerStyle,
-            serverSettings: serverSettings
-        )
-    }
-
-    /// 整公里里程语音播报（如 `已骑行 5 公里`，优先命中本地永久预缓存）。
-    func announceKilometerMilestone(
-        _ kilometers: Int,
-        speakerStyle: VoiceCueSpeakerStyle = .female,
-        serverSettings: RideSettings? = nil
-    ) async {
-        let speechText = RideMetricsSpeechFormatter.kilometerMilestoneText(kilometers: kilometers)
+        _ = percent
+        let speechText = RideMetricsSpeechFormatter.lowDi2BatteryText()
         await speakWithNeuralPipeline(
             speechText,
             speakerStyle: speakerStyle,
@@ -1197,11 +1230,12 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         )
     }
 
-    /// 后台静默补齐指定人声尚未缓存的固定短句并永久保存在 `TTSCache`（已存在则直接跳过，零重复请求）。
+    /// 后台静默补齐指定人声尚未缓存的固定短句并永久保存在 `TTSCache`（自动清扫旧代际缓存，已存在则直接跳过，零重复请求）。
     func prewarmFixedVoiceCuesIfNeeded(
         style: VoiceCueSpeakerStyle,
         serverSettings: RideSettings
     ) async {
+        await cacheStore.cleanupLegacyNamespacesIfNeeded()
         guard let ttsClient,
               serverSettings.hasConfiguredServer,
               !serverSettings.serverAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1305,7 +1339,11 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
                 )
             }
             inFlightSynthesisTask = synthesisTask
-            let fetchedAudio = await synthesisTask.value
+            let fetchedAudio = await withTaskCancellationHandler {
+                await synthesisTask.value
+            } onCancel: {
+                synthesisTask.cancel()
+            }
             if generation == activeSpeechGeneration {
                 inFlightSynthesisTask = nil
             }

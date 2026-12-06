@@ -202,6 +202,7 @@ struct MainTabView: View {
                 await reconcileUserProfileIfNeeded(ignoreCooldown: true)
             }
             guard !Task.isCancelled else { return }
+            await VoiceTTSCacheStore.shared.cleanupLegacyNamespacesIfNeeded()
             let latestSettings = settingsStore.settings
             if latestSettings.hasConfiguredServer {
                 await VoiceCueService.shared.prewarmFixedVoiceCuesIfNeeded(
@@ -242,8 +243,12 @@ struct MainTabView: View {
             Button("继续骑行") {
                 selectedTab = .ride
                 pendingCheckpoint = nil
+                let latestSettings = settingsStore.settings
                 Task { @MainActor in
-                    await sessionManager.resumeFromCheckpoint(checkpoint)
+                    await sessionManager.resumeFromCheckpoint(
+                        checkpoint,
+                        latestSettings: latestSettings
+                    )
                 }
             }
             .disabled(isResolvingCheckpoint || sessionManager.isSaving)

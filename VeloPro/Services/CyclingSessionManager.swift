@@ -62,6 +62,7 @@ final class CyclingSessionManager {
     let liveState: LiveRideState
 
     private(set) var currentSettings: RideSettings = .default
+    private var hasSyncedLatestPreferences = false
     private(set) var lastErrorMessage: String?
     private(set) var isSaving = false
     /// 若 `finishRide` 在停止传感器与结算指标后因本地落盘异常失败，标记存在待重试的已结算快照。
@@ -220,6 +221,7 @@ final class CyclingSessionManager {
 
         lastErrorMessage = nil
         currentSettings = settings
+        hasSyncedLatestPreferences = true
         cancelAllTasks()
 
         let locationAuthorized = await locationService.requestAuthorization()
@@ -692,10 +694,21 @@ final class CyclingSessionManager {
         let previousBoundUUID = currentSettings.pairedCadenceSensor?.peripheralUUID
         let previousBoundDi2UUID = currentSettings.pairedDi2Device?.peripheralUUID
         currentSettings = settings
+        hasSyncedLatestPreferences = true
         guard liveState.state.isActiveSession else { return }
         autoPauseController.updateSettings(settings)
         powerEstimator.updateSettings(settings)
         heartRateProcessor.updateSettings(settings)
+
+        // 若骑行处于自动暂停态且用户主动关闭自动暂停开关，立即平滑恢复至骑行态，绝不永久卡死
+        if liveState.state == .autoPaused, !settings.isAutoPauseEnabled {
+            let resumeDate = nowProvider()
+            let isGpsFresh = latestAcceptedLocationSample.map {
+                resumeDate.timeIntervalSince($0.timestamp) <= Self.gpsSignalStalenessThresholdSeconds
+            } ?? false
+            autoPauseController.reset()
+            transitionFromAutoPausedToRiding(at: resumeDate, isGpsFresh: isGpsFresh)
+        }
 
         // 若骑行中途主动解绑踏频传感器，立即释放连接
         if previousBoundUUID != nil, settings.pairedCadenceSensor == nil, isCadenceMonitoringActive {
@@ -781,13 +794,28 @@ final class CyclingSessionManager {
     }
 
     /// 从断点热恢复全部历史轨迹、时间、距离、爬升与传感器状态并继续骑行。
-    func resumeFromCheckpoint(_ checkpoint: RideCheckpoint) async {
+    /// - Note: 保留用户当前最新的实时偏好（语音人声、Di2 键位/速度口径/齿比、蓝牙绑定等），
+    ///   绝不再用崩溃前旧 `checkpoint.settings` 整包回滚用户崩溃后修改的新设置。
+    func resumeFromCheckpoint(
+        _ checkpoint: RideCheckpoint,
+        latestSettings: RideSettings? = nil
+    ) async {
         guard !liveState.state.isActiveSession, !isStarting, !isSaving else { return }
         isStarting = true
         defer { isStarting = false }
 
         lastErrorMessage = nil
-        currentSettings = checkpoint.settings
+        let effectiveSettings: RideSettings
+        if let latestSettings {
+            effectiveSettings = latestSettings
+            currentSettings = latestSettings
+            hasSyncedLatestPreferences = true
+        } else if hasSyncedLatestPreferences {
+            effectiveSettings = currentSettings
+        } else {
+            effectiveSettings = checkpoint.settings
+            currentSettings = checkpoint.settings
+        }
         cancelAllTasks()
 
         let locationAuthorized = await locationService.requestAuthorization()
@@ -844,13 +872,13 @@ final class CyclingSessionManager {
             totalElevationLoss: checkpoint.totalElevationLoss,
             currentAltitude: checkpoint.currentAltitude
         )
-        heartRateProcessor.restore(from: checkpoint.heartRateStats, settings: checkpoint.settings)
+        heartRateProcessor.restore(from: checkpoint.heartRateStats, settings: effectiveSettings)
         applyHeartRateSnapshot(heartRateProcessor.snapshot())
         cadenceProcessor.restore(from: checkpoint.trackPoints)
         applyCadenceSnapshot(cadenceProcessor.snapshot)
-        powerEstimator.restore(from: checkpoint.powerStats, settings: checkpoint.settings)
+        powerEstimator.restore(from: checkpoint.powerStats, settings: effectiveSettings)
         applyPowerSnapshot(powerEstimator.snapshot())
-        autoPauseController = AutoPauseController(settings: checkpoint.settings)
+        autoPauseController = AutoPauseController(settings: effectiveSettings)
 
         lastTickDate = resumeNow
         lastCheckpointDate = resumeNow
@@ -885,8 +913,8 @@ final class CyclingSessionManager {
         }
 
         startLocationTask(locationStream)
-        await startCadenceMonitoringIfPaired(using: checkpoint.settings)
-        await startDi2MonitoringIfPaired(using: checkpoint.settings)
+        await startCadenceMonitoringIfPaired(using: effectiveSettings)
+        await startDi2MonitoringIfPaired(using: effectiveSettings)
         enqueueVoiceCue(.autoResumed)
 
         let rideID = liveState.rideID
@@ -1060,8 +1088,14 @@ final class CyclingSessionManager {
         return record
     }
 
-    /// 主动舍弃未结束的断点文件。
+    /// 主动舍弃未结束的断点文件，并对称清理残留实时活动与系统侧僵尸 HealthKit 体能会话。
     func discardPendingCheckpoint() async {
+        pendingLiveActivityCommand = nil
+        let inFlightLiveActivityTask = liveActivityWorkerTask
+        liveActivityWorkerTask = nil
+        await inFlightLiveActivityTask?.value
+        await liveActivityService.end(finalState: nil)
+        await workoutService.prewarmAndCleanupOrphanedSessions()
         try? await checkpointStore.clearCheckpoint()
     }
 
@@ -1837,14 +1871,19 @@ final class CyclingSessionManager {
         }
     }
 
+    private func schedulePreemptiveVoiceEffect(_ operation: @escaping @Sendable () async -> Void) {
+        pendingVoiceEffectTask?.cancel()
+        pendingVoiceEffectTask = Task {
+            guard !Task.isCancelled else { return }
+            await operation()
+        }
+    }
+
     private func enqueueVoiceCue(_ cue: VoiceCue) {
         let mode = currentSettings.audioCueMode
         let speakerStyle = currentSettings.voiceCueSpeakerStyle
         let settingsSnapshot = currentSettings
-        let previous = pendingVoiceEffectTask
-        pendingVoiceEffectTask = Task { [voiceService] in
-            await previous?.value
-            guard !Task.isCancelled else { return }
+        schedulePreemptiveVoiceEffect { [voiceService] in
             await voiceService.announce(
                 cue,
                 mode: mode,
@@ -1864,10 +1903,7 @@ final class CyclingSessionManager {
     ) {
         let speakerStyle = currentSettings.voiceCueSpeakerStyle
         let settingsSnapshot = currentSettings
-        let previous = pendingVoiceEffectTask
-        pendingVoiceEffectTask = Task { [voiceService] in
-            await previous?.value
-            guard !Task.isCancelled else { return }
+        schedulePreemptiveVoiceEffect { [voiceService] in
             await voiceService.announceLiveRideMetrics(
                 distanceMeters: distanceMeters,
                 averageSpeedKmh: averageSpeedKmh,
@@ -1884,10 +1920,7 @@ final class CyclingSessionManager {
     private func enqueueLowDi2BatteryAnnouncement(percent: Int) {
         let speakerStyle = currentSettings.voiceCueSpeakerStyle
         let settingsSnapshot = currentSettings
-        let previous = pendingVoiceEffectTask
-        pendingVoiceEffectTask = Task { [voiceService] in
-            await previous?.value
-            guard !Task.isCancelled else { return }
+        schedulePreemptiveVoiceEffect { [voiceService] in
             await voiceService.announceLowDi2Battery(
                 percent: percent,
                 speakerStyle: speakerStyle,

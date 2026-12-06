@@ -1032,6 +1032,34 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         )
     }
 
+    /// 声音提示统一状态文案（语音模式下展示人声，如 `语音 · 女声` / `语音 · 男声`，供设置页与快捷面板共用）。
+    var audioCueStatusText: String {
+        if audioCueMode == .voice {
+            return "语音 · \(voiceCueSpeakerStyle.displayName)"
+        }
+        return audioCueMode.displayName
+    }
+
+    /// 切换云端同步账号时，系统性将全部用户专属档案字段复位至初始默认值（保留本机设备绑定与交互偏好），
+    /// 作为唯一重置数据源防止旧账号档案字段残留串库。
+    mutating func resetUserProfileForAccountSwitch() {
+        let defaults = RideSettings.default
+        riderWeightKg = defaults.riderWeightKg
+        hasCustomRiderWeight = defaults.hasCustomRiderWeight
+        bikeWeightKg = defaults.bikeWeightKg
+        bikeType = defaults.bikeType
+        rollingResistanceCoefficient = defaults.rollingResistanceCoefficient
+        dragAreaCdA = defaults.dragAreaCdA
+        maxHeartRate = defaults.maxHeartRate
+        restingHeartRate = defaults.restingHeartRate
+        observedLowestActiveHeartRate = nil
+        observedPeakHeartRate = nil
+        isMaxHeartRateLockedManually = false
+        isRestingHeartRateLockedManually = false
+        profileUpdatedAt = nil
+        hasCompletedHistoricalHeartRateCalibration = false
+    }
+
     /// 比较双端需要云同步的 `UserProfile` 核心字段是否一致（用于自动推进 `profileUpdatedAt` 与防抖上云）。
     func hasSameSyncedProfile(as other: RideSettings) -> Bool {
         guard bikeType == other.bikeType,
@@ -1111,22 +1139,18 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         return (z2Lower, z3Lower, z4Lower, z5Lower)
     }
 
-    /// 根据当前最大心率与静息心率，按 Karvonen 储备心率法（HRR）计算指定心率所属区间。
+    /// 根据当前最大心率与静息心率，直接基于 `heartRateZoneBoundaries()` 整点边界（SSOT）归类所属区间，
+    /// 彻底消除界面边界展示与算法浮点截断分裂。
     func heartRateZone(for heartRate: Int) -> HeartRateZone {
-        let maxHR = max(100, maxHeartRate)
-        let restHR = min(max(30, restingHeartRate), maxHR - 1)
-        let hrr = Double(max(1, maxHR - restHR))
-        let hr = Double(heartRate)
-        let rest = Double(restHR)
-
-        switch hr {
-        case ..<(rest + 0.60 * hrr):
+        let bounds = heartRateZoneBoundaries()
+        switch heartRate {
+        case ..<bounds.z2Lower:
             return .z1
-        case (rest + 0.60 * hrr)..<(rest + 0.70 * hrr):
+        case bounds.z2Lower..<bounds.z3Lower:
             return .z2
-        case (rest + 0.70 * hrr)..<(rest + 0.80 * hrr):
+        case bounds.z3Lower..<bounds.z4Lower:
             return .z3
-        case (rest + 0.80 * hrr)..<(rest + 0.90 * hrr):
+        case bounds.z4Lower..<bounds.z5Lower:
             return .z4
         default:
             return .z5

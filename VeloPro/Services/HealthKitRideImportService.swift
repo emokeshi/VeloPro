@@ -32,6 +32,7 @@ final class HealthKitRideImportService {
     private let trackStore: any TrackFileStoreProtocol
     private let syncService: any RideSyncServiceProtocol
     private let tombstoneStore: RideSyncTombstoneStore
+    private let analysisService: any RideAnalysisServiceProtocol
     private let cooldownInterval: TimeInterval
     private let nowProvider: @Sendable () -> Date
     private let healthDataAvailabilityCheck: @Sendable () -> Bool
@@ -44,6 +45,7 @@ final class HealthKitRideImportService {
         trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
         syncService: any RideSyncServiceProtocol = RideSyncService.shared,
         tombstoneStore: RideSyncTombstoneStore = .shared,
+        analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared,
         cooldownInterval: TimeInterval = 60.0,
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         healthDataAvailabilityCheck: @escaping @Sendable () -> Bool = { HKHealthStore.isHealthDataAvailable() },
@@ -52,6 +54,7 @@ final class HealthKitRideImportService {
         self.trackStore = trackStore
         self.syncService = syncService
         self.tombstoneStore = tombstoneStore
+        self.analysisService = analysisService
         self.cooldownInterval = max(0, cooldownInterval)
         self.nowProvider = nowProvider
         self.healthDataAvailabilityCheck = healthDataAvailabilityCheck
@@ -259,6 +262,7 @@ final class HealthKitRideImportService {
                 existingRecord.updatedAt = nowProvider()
 
                 await RideRouteSnapshotStore.shared.removeSnapshots(for: existingRecord.id)
+                await analysisService.deleteCachedReport(for: existingRecord.id)
                 importedPairs.append((existingRecord, payload.trackPoints))
                 continue
             }

@@ -16,6 +16,17 @@ import UIKit
 /// 切换同步账号（`X-User-Id`）的本地彻底隔离清理与云端全量拉取协调器（便于单元测试）。
 @MainActor
 enum RideAccountSwitchCoordinator {
+    enum SwitchError: LocalizedError, Sendable, Equatable {
+        case activeRideInProgress
+
+        var errorDescription: String? {
+            switch self {
+            case .activeRideInProgress:
+                return "骑行进行中无法切换账号"
+            }
+        }
+    }
+
     struct SwitchResult: Sendable, Equatable {
         let previousUserID: String
         let newUserID: String
@@ -40,14 +51,28 @@ enum RideAccountSwitchCoordinator {
         identityStore: any RideUserIdentityStoreProtocol,
         syncService: any RideSyncServiceProtocol,
         trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
-        analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared
+        analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared,
+        checkpointStore: any RideCheckpointStoreProtocol = RideCheckpointStore.shared,
+        snapshotStore: RideRouteSnapshotStore = .shared,
+        isRideSessionActive: Bool = false
     ) async throws -> SwitchResult {
+        guard !isRideSessionActive else {
+            throw SwitchError.activeRideInProgress
+        }
+
         let previousUserID = identityStore.currentUserID()
         guard let normalizedTarget = RideUserIdentityStore.normalizedValidUserID(from: targetUserID) else {
             throw RideSyncError.invalidResponse
         }
 
-        // 1. 清空旧账号在本机的 SwiftData 骑行记录、轨迹文件与路线缩略图缓存
+        // 0. 第一时间取消全部在途轨迹拉取与后台 AI 预热，避免旧账号异步回调回写污染新账号
+        syncService.cancelAllInFlightTrackFetches()
+        analysisService.cancelAllPrefetches()
+
+        // 1. 清理未结束骑行断点，杜绝旧账号崩溃断点在切号后弹给新账号
+        try? await checkpointStore.clearCheckpoint()
+
+        // 2. 清空旧账号在本机的 SwiftData 骑行记录、轨迹文件与全量路线缩略图内存/磁盘缓存
         let existingRides = try modelContext.fetch(FetchDescriptor<RideRecord>())
         let clearedRideCount = existingRides.count
         let tracksToDelete: [(rideID: UUID, path: String)] = existingRides.map {
@@ -63,24 +88,21 @@ enum RideAccountSwitchCoordinator {
             if !item.path.isEmpty {
                 try? await trackStore.deleteTrackFile(relativePath: item.path)
             }
-            await RideRouteSnapshotStore.shared.removeSnapshots(for: item.rideID)
         }
+        await snapshotStore.clearAllSnapshots()
 
-        // 2. 清空旧账号本地 AI 分析缓存
+        // 3. 清空旧账号本地 AI 分析内存与磁盘缓存
         await analysisService.clearCachedReports(forUserID: previousUserID)
 
-        // 3. 切换新 X-User-Id 并重置新账号增量游标
+        // 4. 切换新 X-User-Id 并重置新账号增量游标
         guard identityStore.importUserID(normalizedTarget) else {
             throw RideSyncError.invalidResponse
         }
         syncService.clearIncrementalSyncCursor()
 
-        // 4. 若已配置服务器，重置旧账号心率观测缓存，先拉取新账号档案再执行 forceFullSync 全量拉取新账号数据与墓碑
+        // 5. 系统性将全部用户专属档案字段复位至初始默认值（单数据源），再按需从云端拉取新账号档案与全量记录
         var resetSettings = settingsStore.settings
-        resetSettings.observedPeakHeartRate = nil
-        resetSettings.observedLowestActiveHeartRate = nil
-        resetSettings.profileUpdatedAt = nil
-        resetSettings.hasCompletedHistoricalHeartRateCalibration = false
+        resetSettings.resetUserProfileForAccountSwitch()
         settingsStore.applySynchronizedProfile(resetSettings)
 
         var didSyncRemotely = false
@@ -293,11 +315,7 @@ struct SettingsView: View {
     // MARK: - 2. 声音提示
 
     private var audioCueStatusText: String {
-        let mode = settingsStore.settings.audioCueMode
-        if mode == .voice {
-            return "语音 · \(settingsStore.settings.voiceCueSpeakerStyle.displayName)"
-        }
-        return mode.displayName
+        settingsStore.settings.audioCueStatusText
     }
 
     private var audioCueTile: some View {
@@ -642,6 +660,7 @@ struct SettingsView: View {
     private var cloudSyncActionSheet: some View {
         let activeStatusText = cloudSyncSheetStatusMessage ?? cloudSyncStatus.text
         let isBusy = isSyncingNow || isReimportingHealthKit || isClearingRemoteData
+        let isRideActive = sessionManager.liveState.state.isActiveSession
         let displayUserID = currentSyncUserID.isEmpty ? identityStore.currentUserID() : currentSyncUserID
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -764,10 +783,14 @@ struct SettingsView: View {
                 } label: {
                     Text("切换 ID")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(VeloPalette.secondaryText)
+                        .foregroundStyle(
+                            isRideActive
+                                ? VeloPalette.secondaryText.opacity(0.45)
+                                : VeloPalette.secondaryText
+                        )
                 }
                 .buttonStyle(.plain)
-                .disabled(isBusy)
+                .disabled(isBusy || isRideActive)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
@@ -990,6 +1013,12 @@ struct SettingsView: View {
     }
 
     private func prepareImportedSyncUserIDSwitch() {
+        guard !sessionManager.liveState.state.isActiveSession else {
+            syncTransientIsHighlighted = false
+            cloudSyncSheetStatusTone = .error
+            cloudSyncSheetStatusMessage = "骑行中无法切换账号"
+            return
+        }
         let previousUserID = identityStore.currentUserID()
         guard let normalized = RideUserIdentityStore.normalizedValidUserID(from: switchUserIDInput) else {
             syncTransientIsHighlighted = false
@@ -1011,6 +1040,12 @@ struct SettingsView: View {
 
     private func applyImportedSyncUserID() {
         guard !isSyncingNow, !isReimportingHealthKit, !isClearingRemoteData else { return }
+        guard !sessionManager.liveState.state.isActiveSession else {
+            syncTransientIsHighlighted = false
+            cloudSyncSheetStatusTone = .error
+            cloudSyncSheetStatusMessage = "骑行中无法切换账号"
+            return
+        }
         let targetUserID = pendingSwitchUserID.isEmpty ? switchUserIDInput : pendingSwitchUserID
         pendingSwitchUserID = ""
         guard let normalizedTarget = RideUserIdentityStore.normalizedValidUserID(from: targetUserID) else {
@@ -1027,6 +1062,7 @@ struct SettingsView: View {
 
         let activeIdentityStore = identityStore
         let activeSyncService = syncService
+        let isRideActive = sessionManager.liveState.state.isActiveSession
 
         Task { @MainActor in
             defer { isSyncingNow = false }
@@ -1036,13 +1072,18 @@ struct SettingsView: View {
                     modelContext: modelContext,
                     settingsStore: settingsStore,
                     identityStore: activeIdentityStore,
-                    syncService: activeSyncService
+                    syncService: activeSyncService,
+                    isRideSessionActive: isRideActive
                 )
                 currentSyncUserID = result.newUserID
                 syncTransientIsHighlighted = true
                 syncTransientStatus = result.didSyncRemotely ? "已切换并同步" : "已切换 ID"
                 cloudSyncSheetStatusTone = .highlighted
                 cloudSyncSheetStatusMessage = result.didSyncRemotely ? "已切换并同步" : "已切换 ID"
+            } catch RideAccountSwitchCoordinator.SwitchError.activeRideInProgress {
+                syncTransientIsHighlighted = false
+                cloudSyncSheetStatusTone = .error
+                cloudSyncSheetStatusMessage = "骑行中无法切换账号"
             } catch {
                 currentSyncUserID = activeIdentityStore.currentUserID()
                 syncTransientIsHighlighted = false

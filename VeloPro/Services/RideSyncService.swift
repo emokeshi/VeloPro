@@ -59,10 +59,15 @@ nonisolated enum RideUserProfileMerger: Sendable {
         }
         if let riderWeight = remoteProfile.riderWeightKg,
            riderWeight.isFinite,
-           (30.0...200.0).contains(riderWeight),
-           abs(updated.riderWeightKg - riderWeight) >= 0.05 {
-            updated.riderWeightKg = riderWeight
-            didChange = true
+           (30.0...200.0).contains(riderWeight) {
+            if abs(updated.riderWeightKg - riderWeight) >= 0.05 {
+                updated.riderWeightKg = riderWeight
+                didChange = true
+            }
+            if !updated.hasCustomRiderWeight {
+                updated.hasCustomRiderWeight = true
+                didChange = true
+            }
         }
         if let bikeWeight = remoteProfile.bikeWeightKg,
            bikeWeight.isFinite,
@@ -224,6 +229,24 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         lastSyncState.withLock { cache in
             cache[userID] = .some(nil)
             userDefaults.removeObject(forKey: StorageKey.lastIncrementalSyncAt(for: userID))
+        }
+    }
+
+    func cancelInFlightTrackFetch(for rideID: UUID) {
+        let removed = inFlightTrackFetches.withLock { tasks in
+            tasks.removeValue(forKey: rideID)
+        }
+        removed?.task.cancel()
+    }
+
+    func cancelAllInFlightTrackFetches() {
+        let allTasks = inFlightTrackFetches.withLock { tasks -> [Task<[TrackPoint], Error>] in
+            let current = tasks.values.map(\.task)
+            tasks.removeAll()
+            return current
+        }
+        for task in allTasks {
+            task.cancel()
         }
     }
 

@@ -170,6 +170,9 @@ nonisolated struct AutoPauseController: Sendable {
     ) -> AutoPauseTransition {
         guard configuration.isEnabled else {
             clearDebounceTimers()
+            if currentState == .autoPaused {
+                return .autoResume
+            }
             return .none
         }
 

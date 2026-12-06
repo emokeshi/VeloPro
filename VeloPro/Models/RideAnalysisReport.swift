@@ -498,15 +498,16 @@ nonisolated struct RideAnalysisHighlightItem: Identifiable, Sendable, Equatable,
     }
 }
 
-/// 骑行分析生理上下文指纹（覆盖用户最大/静息心率基线、训练后 3 分钟恢复心率可用态、踏频与电变档位统计）。
+/// 骑行分析生理上下文指纹（覆盖用户最大/静息心率基线、训练后 3 分钟恢复心率可用态、车型、踏频与电变档位统计）。
 /// - 保持 `schemaVersion == 4` 协议兼容；
-/// - 当恢复心率就绪/更新、用户修改心率基线或轨迹包含电变档位数据时触发缓存精确失效重算；
-/// - 无档位历史记录指纹字符串 100% 保持原样不变，绝不令已有无档位报告失效；
+/// - 默认公路车（`.road`）省略 `bike=` 段，不改车型对历史 v4 报告零影响；切换车型后附加 `bike=<type>` 自动触发缓存刷新；
+/// - 当恢复心率就绪/更新、用户修改心率基线/车型或轨迹包含电变档位数据时触发缓存精确失效重算；
 /// - 当后台预热或离线读取未携带恢复心率或尚未解码档位时，绝不将已含更完整上下文的报告降级覆写。
 nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable {
     let maxHeartRate: Int
     let restingHeartRate: Int
     let recoveryToken: String
+    let bikeType: BikeType
     let cadenceToken: String
     let gearToken: String
 
@@ -528,6 +529,9 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
             "rhr=\(restingHeartRate)",
             "rec=\(recoveryToken)",
         ]
+        if bikeType != .road {
+            parts.append("bike=\(bikeType.rawValue)")
+        }
         if hasCadence {
             parts.append("cad=\(cadenceToken)")
         }
@@ -617,6 +621,7 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         maxHeartRate: Int,
         restingHeartRate: Int,
         recoveryToken: String = "none",
+        bikeType: BikeType = .road,
         cadenceToken: String = "none",
         gearToken: String = "none"
     ) {
@@ -627,6 +632,7 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         self.maxHeartRate = bounds.maxHeartRate
         self.restingHeartRate = bounds.restingHeartRate
         self.recoveryToken = recoveryToken.isEmpty ? "none" : recoveryToken
+        self.bikeType = bikeType
         self.cadenceToken = cadenceToken.isEmpty ? "none" : cadenceToken
         self.gearToken = gearToken.isEmpty ? "none" : gearToken
     }
@@ -656,6 +662,7 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
             maxHeartRate: settings.maxHeartRate,
             restingHeartRate: settings.restingHeartRate,
             recoveryToken: token,
+            bikeType: settings.bikeType,
             cadenceToken: cadToken,
             gearToken: resolvedGearToken
         )
@@ -667,6 +674,7 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         var parsedMaxHR: Int?
         var parsedRestHR: Int?
         var parsedRec: String?
+        var parsedBike: BikeType = .road
         var parsedCad: String?
         var parsedGear: String?
         for segment in trimmed.split(separator: "|") {
@@ -681,6 +689,11 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
                 parsedRestHR = Int(value)
             case "rec":
                 parsedRec = value
+            case "bike":
+                guard let decodedBike = BikeType(rawValue: value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+                    return nil
+                }
+                parsedBike = decodedBike
             case "cad":
                 parsedCad = value
             case "gear":
@@ -699,26 +712,31 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
             maxHeartRate: maxHR,
             restingHeartRate: restHR,
             recoveryToken: rec,
+            bikeType: parsedBike,
             cadenceToken: parsedCad ?? "none",
             gearToken: parsedGear ?? "none"
         )
     }
 
-    /// 判断已缓存报告的生理、踏频与电变档位上下文指纹是否满足当前请求的上下文要求。
+    /// 判断已缓存报告的生理、车型、踏频与电变档位上下文指纹是否满足当前请求的上下文要求。
     static func matches(
         cachedFingerprint: String?,
         expected: RideAnalysisContextFingerprint
     ) -> Bool {
         let trimmed = cachedFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if trimmed.isEmpty {
-            // 向下兼容未记录指纹的旧缓存：无恢复心率、无踏频且无档位请求允许命中；任一上下文就绪则自动刷新
-            return !expected.hasRecovery && !expected.hasCadence && !expected.hasGear
+            // 向下兼容未记录指纹的旧缓存：默认公路车且无恢复心率/踏频/档位请求允许命中；任一上下文就绪或车型变更则自动刷新
+            return !expected.hasRecovery
+                && !expected.hasCadence
+                && !expected.hasGear
+                && expected.bikeType == .road
         }
         guard let cached = RideAnalysisContextFingerprint(rawValue: trimmed) else {
             return false
         }
         guard cached.maxHeartRate == expected.maxHeartRate,
               cached.restingHeartRate == expected.restingHeartRate,
+              cached.bikeType == expected.bikeType,
               cached.cadenceToken == expected.cadenceToken else {
             return false
         }
@@ -959,6 +977,7 @@ nonisolated protocol RideAnalysisServiceProtocol: Sendable {
     func clearCachedReports(forUserID userID: String) async
     func cleanupLegacyFlatCache() async
     func clearAllCachedReports() async
+    func cancelAllPrefetches()
 
     @MainActor
     func cachedReportIfAvailable(for ride: RideRecord) -> RideAnalysisReport?
@@ -998,6 +1017,8 @@ nonisolated protocol RideAnalysisServiceProtocol: Sendable {
 }
 
 nonisolated extension RideAnalysisServiceProtocol {
+    func cancelAllPrefetches() {}
+
     @MainActor
     func memoryCachedReportIfAvailable(for ride: RideRecord) -> RideAnalysisReport? {
         nil

@@ -533,6 +533,20 @@ actor RideRouteSnapshotStore {
         )
     }
 
+    /// 彻底清空全部在途渲染任务、内存位图缓存与磁盘快照目录（用于账号切换彻底隔离）。
+    func clearAllSnapshots() {
+        let allEntries = Array(inFlightTasks.values)
+        inFlightTasks.removeAll()
+        for entry in allEntries {
+            entry.task.cancel()
+        }
+        memoryCache.removeAll()
+        if let directoryURL = effectiveSnapshotsDirectoryURL,
+           FileManager.default.fileExists(atPath: directoryURL.path(percentEncoded: false)) {
+            try? FileManager.default.removeItem(at: directoryURL)
+        }
+    }
+
     // MARK: - 内存 LRU 维护
 
     private func evictStaleMemoryEntries(for rideID: UUID, keepingPrefix: String) {

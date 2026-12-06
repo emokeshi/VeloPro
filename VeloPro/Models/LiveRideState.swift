@@ -623,6 +623,9 @@ nonisolated protocol HeartRateWorkoutServiceProtocol: Sendable {
         activeCaloriesKcal: Double,
         routeLocations: [CLLocation]
     ) async throws -> UUID?
+
+    /// 静默预热并异步清理系统侧遗留僵尸 `HKWorkoutSession`。
+    func prewarmAndCleanupOrphanedSessions() async
 }
 
 nonisolated extension HeartRateWorkoutServiceProtocol {
@@ -647,6 +650,8 @@ nonisolated extension HeartRateWorkoutServiceProtocol {
     ) async throws -> UUID? {
         nil
     }
+
+    func prewarmAndCleanupOrphanedSessions() async {}
 }
 
 /// 声音提示短指令（严格限制 2~4 字工具型提示）。
@@ -1088,6 +1093,8 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
         resetLocalSyncStatus: Bool
     ) async throws
     func clearIncrementalSyncCursor()
+    func cancelInFlightTrackFetch(for rideID: UUID)
+    func cancelAllInFlightTrackFetches()
 }
 
 extension RideSyncServiceProtocol {
@@ -1168,4 +1175,6 @@ extension RideSyncServiceProtocol {
     }
 
     nonisolated func clearIncrementalSyncCursor() {}
+    nonisolated func cancelInFlightTrackFetch(for rideID: UUID) {}
+    nonisolated func cancelAllInFlightTrackFetches() {}
 }

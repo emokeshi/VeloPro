@@ -582,6 +582,8 @@ def _startup_storage_maintenance_sync() -> None:
     get_data_dir().mkdir(parents=True, exist_ok=True)
     get_users_dir().mkdir(parents=True, exist_ok=True)
     get_tts_cache_dir().mkdir(parents=True, exist_ok=True)
+    with _tts_cache_lock:
+        _cleanup_stale_tts_cache_locked()
     ensure_admin_meta_db()
 
     # 保留根目录原有 data/velopro.db 与 data/tracks/ 作为安全存档，仅维护 users/<user_id>/ 隔离库
@@ -1193,6 +1195,10 @@ def _is_tts_text_cacheable(cleaned_text: str) -> bool:
     return _TTS_COORD_LIKE_RE.search(cleaned_text) is None
 
 
+def _sanitize_tts_cache_token(raw: str, fallback: str) -> str:
+    return re.sub(r"[^a-z0-9_-]", "", (raw or "").strip().lower()) or fallback
+
+
 def _tts_cache_file_path(
     *,
     voice_key: str,
@@ -1204,11 +1210,61 @@ def _tts_cache_file_path(
     speech_rate: float,
     cleaned_text: str,
 ) -> Path:
-    safe_provider = re.sub(r"[^a-z0-9_-]", "", provider.lower()) or "tts"
+    safe_provider = _sanitize_tts_cache_token(provider, "tts")
+    safe_format = _sanitize_tts_cache_token(audio_format, "mp3")
     digest = hashlib.sha256(
         f"{provider}|{model}|{voice_id}|{audio_format}|{volume}|{speech_rate:.2f}|{cleaned_text}".encode("utf-8")
     ).hexdigest()
-    return get_tts_cache_dir() / f"{safe_provider}_{voice_key}" / f"{digest}.mp3"
+    return get_tts_cache_dir() / f"{safe_provider}_{voice_key}" / f"{safe_format}_{digest}.mp3"
+
+
+def _cleanup_stale_tts_cache_locked(
+    *,
+    active_provider: str | None = None,
+    active_audio_format: str | None = None,
+) -> None:
+    """清扫不属于当前活跃 TTS provider 与音频格式命名空间的历史旧缓存目录/文件（如旧 edge_female / 256kbps 缓存）。"""
+    cache_root = get_tts_cache_dir()
+    if not cache_root.exists():
+        return
+    resolved_provider = active_provider if active_provider is not None else _get_tts_provider_name()
+    resolved_format = active_audio_format if active_audio_format is not None else _get_cosyvoice_audio_format_name()
+    safe_provider = _sanitize_tts_cache_token(resolved_provider, "tts")
+    safe_format = _sanitize_tts_cache_token(resolved_format, "mp3")
+    active_dirs = {f"{safe_provider}_female", f"{safe_provider}_male"}
+    expected_prefix = f"{safe_format}_"
+
+    try:
+        top_entries = list(cache_root.iterdir())
+    except OSError:
+        return
+
+    for entry in top_entries:
+        if not entry.is_dir() or entry.name not in active_dirs:
+            try:
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+
+        try:
+            sub_entries = list(entry.iterdir())
+        except OSError:
+            continue
+        for child in sub_entries:
+            if child.name.startswith("."):
+                continue
+            if not child.is_file() or child.suffix.lower() != ".mp3" or not child.name.startswith(expected_prefix):
+                try:
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def _read_tts_cache_sync(path: Path) -> bytes | None:
@@ -1233,6 +1289,7 @@ def _evict_tts_cache_lru_locked(max_entries: int = TTS_CACHE_MAX_ENTRIES) -> Non
     cache_root = get_tts_cache_dir()
     if not cache_root.exists():
         return
+    _cleanup_stale_tts_cache_locked()
     entries: list[tuple[float, Path]] = []
     for mp3_path in cache_root.glob("*/*.mp3"):
         try:
@@ -1490,12 +1547,20 @@ def upsert_ride(
 
     with get_user_db(paths) as conn:
         existing_row = conn.execute(
-            "SELECT id, track_point_count, average_cadence, max_cadence FROM rides WHERE id = ?;",
+            """
+            SELECT id, start_date, end_date, total_distance, moving_time, elapsed_time,
+                   track_point_count, average_cadence, max_cadence
+            FROM rides WHERE id = ?;
+            """,
             (ride_id,),
         ).fetchone()
         if existing_row is None and hk_uuid_str is not None:
             existing_hk_row = conn.execute(
-                "SELECT id, track_point_count, average_cadence, max_cadence FROM rides WHERE healthkit_workout_uuid = ? ORDER BY start_date ASC LIMIT 1;",
+                """
+                SELECT id, start_date, end_date, total_distance, moving_time, elapsed_time,
+                       track_point_count, average_cadence, max_cadence
+                FROM rides WHERE healthkit_workout_uuid = ? ORDER BY start_date ASC LIMIT 1;
+                """,
                 (hk_uuid_str,),
             ).fetchone()
             if existing_hk_row is not None:
@@ -1508,6 +1573,26 @@ def upsert_ride(
                     ride_id,
                 )
         existing_db_count = int(existing_row["track_point_count"] or 0) if existing_row is not None else 0
+
+        did_track_or_time_change = False
+        if existing_row is not None:
+            prev_start = str(existing_row["start_date"] or "")
+            prev_end = str(existing_row["end_date"] or "")
+            prev_dist = float(existing_row["total_distance"] or 0.0)
+            prev_moving = float(existing_row["moving_time"] or 0.0)
+            prev_elapsed = float(existing_row["elapsed_time"] or 0.0)
+            if (
+                prev_start != start_date_str
+                or prev_end != end_date_str
+                or abs(prev_dist - float(payload.totalDistance)) > 0.5
+                or abs(prev_moving - float(payload.movingTime)) > 0.5
+                or abs(prev_elapsed - float(payload.elapsedTime)) > 0.5
+                or (incoming_track_count > 0 and incoming_track_count != existing_db_count)
+            ):
+                did_track_or_time_change = True
+
+        if did_track_or_time_change:
+            _analysis_scheduler.cancel_ride_threadsafe(user_id, ride_id)
 
         if incoming_track_count > 0:
             write_tracks_gzip_atomic(paths, ride_id, payload.trackPoints)
@@ -1603,6 +1688,8 @@ def upsert_ride(
                 synced_at,
             ),
         )
+        if did_track_or_time_change:
+            conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (ride_id,))
         conn.commit()
         cached_report_row = conn.execute(
             """
@@ -5425,18 +5512,20 @@ def _build_analysis_context_fingerprint(
     max_cadence: int | None = None,
     gear_token: str | None = None,
 ) -> str:
-    """构建与 iOS `RideAnalysisContextFingerprint` 完全对齐的生理、踏频与电变档位上下文指纹。"""
+    """构建与 iOS `RideAnalysisContextFingerprint` 完全对齐的生理、车型、踏频与电变档位上下文指纹。"""
     raw_max_hr = (profile or {}).get("max_hr")
     raw_rest_hr = (profile or {}).get("rest_hr")
-    clean_max, clean_rest, _ = _sanitize_profile_inputs(
+    raw_bike_type = (profile or {}).get("bike_type")
+    clean_max, clean_rest, clean_bike = _sanitize_profile_inputs(
         int(raw_max_hr) if raw_max_hr is not None else None,
         int(raw_rest_hr) if raw_rest_hr is not None else None,
-        None,
+        str(raw_bike_type) if raw_bike_type is not None else None,
     )
     max_hr = clean_max if clean_max is not None else DEFAULT_MAX_HR
     rest_hr = clean_rest if clean_rest is not None else DEFAULT_REST_HR
     if rest_hr >= max_hr - 10:
         rest_hr = min(FALLBACK_REST_HR, max_hr - 20)
+    bike_type = clean_bike or "road"
 
     sanitized_recovery = (
         _sanitize_post_workout_recovery(
@@ -5459,6 +5548,8 @@ def _build_analysis_context_fingerprint(
         rec_token = "none"
 
     parts = [f"mhr={max_hr}", f"rhr={rest_hr}", f"rec={rec_token}"]
+    if bike_type != "road":
+        parts.append(f"bike={bike_type}")
 
     clean_avg_cad = _sanitize_cadence_value(average_cadence, allow_zero=False)
     clean_max_cad = _sanitize_cadence_value(max_cadence, allow_zero=False)
@@ -5476,7 +5567,7 @@ def _build_analysis_context_fingerprint(
     return "|".join(parts)
 
 
-def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str, str, str] | None:
+def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str, str, str, str] | None:
     if not raw:
         return None
     trimmed = raw.strip()
@@ -5494,9 +5585,15 @@ def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str,
         rec = parsed["rec"]
         if not rec:
             return None
+        if "bike" in parsed:
+            bike = parsed["bike"].strip().lower()
+            if bike not in VALID_BIKE_TYPES:
+                return None
+        else:
+            bike = "road"
         cad = parsed.get("cad") or "none"
         gear = parsed.get("gear") or "none"
-        return mhr, rhr, rec, cad, gear
+        return mhr, rhr, rec, bike, cad, gear
     except (KeyError, ValueError):
         return None
 
@@ -5510,21 +5607,26 @@ def _analysis_context_fingerprint_matches(
     expected_parsed = _parse_analysis_context_fingerprint(expected_fingerprint)
     if expected_parsed is None:
         return True
-    exp_mhr, exp_rhr, exp_rec, exp_cad, exp_gear = expected_parsed
+    exp_mhr, exp_rhr, exp_rec, exp_bike, exp_cad, exp_gear = expected_parsed
     exp_has_recovery = exp_rec != "none"
     exp_has_cadence = exp_cad != "none"
     exp_has_gear = exp_gear != "none"
 
     cached_trimmed = (cached_fingerprint or "").strip()
     if not cached_trimmed:
-        # 向下兼容未记录指纹的旧缓存：无恢复心率、无踏频且无档位请求允许命中；任一上下文就绪时自动刷新
-        return (not exp_has_recovery) and (not exp_has_cadence) and (not exp_has_gear)
+        # 向下兼容未记录指纹的旧缓存：默认公路车且无恢复心率/踏频/档位请求允许命中；任一上下文就绪或车型变更时自动刷新
+        return (
+            (not exp_has_recovery)
+            and (not exp_has_cadence)
+            and (not exp_has_gear)
+            and (exp_bike == "road")
+        )
 
     cached_parsed = _parse_analysis_context_fingerprint(cached_trimmed)
     if cached_parsed is None:
         return False
-    c_mhr, c_rhr, c_rec, c_cad, c_gear = cached_parsed
-    if c_mhr != exp_mhr or c_rhr != exp_rhr:
+    c_mhr, c_rhr, c_rec, c_bike, c_cad, c_gear = cached_parsed
+    if c_mhr != exp_mhr or c_rhr != exp_rhr or c_bike != exp_bike:
         return False
     if exp_cad != c_cad:
         return False

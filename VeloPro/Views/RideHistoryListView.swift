@@ -154,7 +154,7 @@ struct RideHistoryListView: View {
             .prefix(RideAnalysisService.maxPrefetchCount)
             .map { "\($0.id.uuidString):\(Int($0.updatedAt.timeIntervalSince1970))" }
             .joined(separator: ",")
-        return "\(analysisService.currentUserID())|\(settingsStore.settings.hasConfiguredServer)|\(settingsStore.settings.maxHeartRate)|\(settingsStore.settings.restingHeartRate)|\(topKeys)"
+        return "\(analysisService.currentUserID())|\(settingsStore.settings.hasConfiguredServer)|\(settingsStore.settings.maxHeartRate)|\(settingsStore.settings.restingHeartRate)|\(settingsStore.settings.bikeType.rawValue)|\(topKeys)"
     }
 
     var body: some View {
@@ -628,6 +628,9 @@ struct RideHistoryListView: View {
         let shouldDeleteRemotely = ride.syncStatus != .localOnly
         let settings = settingsStore.settings
         let tombstoneStore = RideSyncTombstoneStore.shared
+
+        // 立即取消该骑行可能在途的云端轨迹下载任务，避免删除后后台下载完成反向回写孤儿轨迹文件
+        syncService.cancelInFlightTrackFetch(for: rideID)
 
         if let healthKitWorkoutUUID {
             tombstoneStore.addIgnoredHealthKitWorkoutUUID(healthKitWorkoutUUID)
