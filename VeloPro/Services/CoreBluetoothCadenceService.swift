@@ -2,11 +2,11 @@
 //  CoreBluetoothCadenceService.swift
 //  VeloPro
 //
-//  标准 Bluetooth SIG Cycling Speed and Cadence (0x1816 / 0x2A5B) 与 Battery Service (0x180F / 0x2A19) 原生硬件服务：
-//  - 惰性初始化 CBCentralManager：未绑定且未主动扫描时绝不初始化、不弹窗、不扫描、不连接；
-//  - 防串连铁律：骑行态严格按唯一 boundUUID 定向连接与过滤，丢弃周边所有其他踏频器广播；
-//  - 休眠保护铁律：骑行结束、放弃或离开设置页（非骑行中）立即 stopScan + cancelPeripheralConnection 彻底物理断连；
-//  - 严格并发安全：所有 CoreBluetooth 状态与回调完全封闭在专用串行 DispatchQueue，零 MainActor.assumeIsolated。
+//  标准 Bluetooth SIG Cycling Speed and Cadence (0x1816 / 0x2A5B) 与 Battery Service (0x180F / 0x2A19) 服务：
+//  - 惰性初始化 CBCentralManager（未绑定且未主动扫描时不初始化）；
+//  - 骑行态严格按 boundUUID 定向连接与过滤；
+//  - 骑行结束、放弃或非骑行态离页时立即停扫并物理断连；
+//  - 所有 CoreBluetooth 状态与回调收敛在专用串行 DispatchQueue。
 //
 
 @preconcurrency import CoreBluetooth

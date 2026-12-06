@@ -15,8 +15,6 @@ import SwiftData
 nonisolated enum CyclingSessionError: Error, Sendable, Equatable {
     case sessionNotActive
     case saveInProgress
-    case locationAuthorizationDenied
-    case locationTrackingFailed(String)
 }
 
 /// Strava 风格默认中文骑行标题生成器。
@@ -1159,7 +1157,7 @@ final class CyclingSessionManager {
     }
 
     private func startCadenceMonitoringIfPaired(using settings: RideSettings) async {
-        // 防串连与零打扰铁律：未绑定踏频传感器时绝不触碰 CoreBluetooth（零初始化、零扫描、零弹窗）
+        // 未绑定踏频传感器时不触碰 CoreBluetooth
         guard let boundSensor = settings.pairedCadenceSensor else {
             isCadenceMonitoringActive = false
             hasReceivedRawCrankPacket = false
@@ -1291,7 +1289,7 @@ final class CyclingSessionManager {
     }
 
     private func startDi2MonitoringIfPaired(using settings: RideSettings) async {
-        // 防串连与零打扰铁律：未绑定 Di2 设备时绝不触碰 CoreBluetooth
+        // 未绑定 Di2 设备时不触碰 CoreBluetooth
         guard let boundDevice = settings.pairedDi2Device else {
             isDi2MonitoringActive = false
             liveState.currentDi2Gear = nil

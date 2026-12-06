@@ -31,22 +31,6 @@ nonisolated enum RouteColorMode: String, CaseIterable, Identifiable, Sendable, H
         case .classicOrange: "经典骑行橙"
         }
     }
-
-    var legendLowLabel: String {
-        switch self {
-        case .speed: "慢"
-        case .heartRate: "低"
-        case .classicOrange: ""
-        }
-    }
-
-    var legendHighLabel: String {
-        switch self {
-        case .speed: "快"
-        case .heartRate: "高"
-        case .classicOrange: ""
-        }
-    }
 }
 
 /// 平台无关的 RGBA 颜色值（Sendable，便于纯逻辑计算与单元测试验证亮度单调性）。
@@ -293,18 +277,6 @@ nonisolated enum RouteColorizer: Sendable {
             }
         }
         return palette[palette.count - 1].color
-    }
-
-    /// 返回图例渐变条使用的有序色标数组。
-    static func legendColors(for mode: RouteColorMode) -> [RouteRGBA] {
-        switch mode {
-        case .speed:
-            return speedPalette.map(\.color)
-        case .heartRate:
-            return heartRatePalette.map(\.color)
-        case .classicOrange:
-            return [classicOrangeRGBA, classicOrangeRGBA]
-        }
     }
 
     /// 为轨迹点序列构建完整的彩色渐变采样与 `MKGradientPolylineRenderer` 色标集合。

@@ -310,11 +310,6 @@ actor RideRouteSnapshotStore {
         memoryCache.count
     }
 
-    /// 清空内存中的位图 LRU 缓存，同时保留 `crisp_v7` 磁盘缓存以便后续滚动无感恢复。
-    nonisolated func purgeMemoryCache() {
-        memoryCache.removeAll()
-    }
-
     /// 直接写入内存位图缓存（供内部与单元测试验证 LRU / 内存告警淘汰行为）。
     nonisolated func storeInMemoryCache(
         _ image: UIImage,

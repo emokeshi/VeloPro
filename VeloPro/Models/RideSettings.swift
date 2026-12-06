@@ -16,7 +16,7 @@ nonisolated enum BuiltInServerConfig: Sendable {
 nonisolated enum AudioCueMode: String, Codable, CaseIterable, Sendable, Identifiable {
     /// 默认：清脆克制的 iOS 系统短提示音 + 轻触感反馈（不打断背景音乐）。
     case soundEffect
-    /// 高品质中文自然人声短指令播报（优先 .premium -> .enhanced）。
+    /// 中文自然人声短指令播报（优先云端神经网络人声，不可用时回退本地系统人声）。
     case voice
     /// 关闭声音提示。
     case off
@@ -133,7 +133,7 @@ nonisolated enum BikeType: String, Codable, CaseIterable, Sendable, Identifiable
     }
 }
 
-/// 心率训练区间（基于最大心率百分比划分）。
+/// 心率训练区间（基于 Karvonen 储备心率法划分）。
 nonisolated enum HeartRateZone: String, Codable, CaseIterable, Sendable, Identifiable {
     case z1 = "Z1"
     case z2 = "Z2"

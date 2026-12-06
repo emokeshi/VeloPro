@@ -2,11 +2,7 @@
 //  HeartRateZoneChartView.swift
 //  VeloPro
 //
-//  1:1 复刻苹果健身 5 区间心率分布：
-//  - 左：区间 1~区间 5（苹果五色双模式自适应文字）
-//  - 中：圆角胶囊进度条（0 时长时显示一颗 8pt 对应色实心圆点）+ 紧贴其后的等宽时长（1:27:24 / 02:30 / 00:00）
-//  - 右：基于当前 RideSettings Karvonen HRR 实时算出的精确心率范围（<146 次/分、146–157 次/分 … 183+ 次/分）
-//  - 底部一行淡灰小字：每个心率区间的估计时间。
+//  5 区间心率分布图（左：区间标签；中：进度条与时长；右：Karvonen HRR 心率范围）。
 //
 
 import Foundation
@@ -42,11 +38,6 @@ struct HeartRateZoneChartView: View {
                 ForEach(entries) { entry in
                     zoneRow(entry)
                 }
-
-                Text("每个心率区间的估计时间。")
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 4)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }

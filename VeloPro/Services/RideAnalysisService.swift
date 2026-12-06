@@ -56,7 +56,7 @@ actor RideAnalysisCacheStore {
             .appending(path: "\(rideID.uuidString).json", directoryHint: .notDirectory)
     }
 
-    /// 后台 actor 内安全读取本地已落盘的 `v3` 有效缓存（严格校验用户归属与 Schema 版本，严禁在 `@MainActor` 同步调用）。
+    /// 后台 actor 内安全读取本地已落盘的 `v4` 有效缓存（校验用户归属与 Schema 版本，不在 `@MainActor` 同步调用）。
     private func readFromDisk(for rideID: UUID, userID: String) -> RideAnalysisReport? {
         guard let url = try? fileURL(for: rideID, userID: userID),
               FileManager.default.fileExists(atPath: url.path(percentEncoded: false)),
@@ -149,14 +149,6 @@ actor RideAnalysisCacheStore {
             return
         }
         try? FileManager.default.removeItem(at: userDir)
-    }
-
-    func clearAll() {
-        guard let rootURL = try? reportsRootDirectoryURL(),
-              FileManager.default.fileExists(atPath: rootURL.path(percentEncoded: false)) else {
-            return
-        }
-        try? FileManager.default.removeItem(at: rootURL)
     }
 }
 
@@ -378,11 +370,6 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         }
     }
 
-    func clearCachedReportsForCurrentUser() async {
-        let activeUserID = identityStore.currentUserID()
-        await clearCachedReports(forUserID: activeUserID)
-    }
-
     func clearCachedReports(forUserID userID: String) async {
         clearMemoryCache(forUserID: userID)
         await cacheStore.clearUser(userID)
@@ -390,12 +377,6 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
 
     func cleanupLegacyFlatCache() async {
         await cacheStore.cleanupLegacyFlatFiles()
-    }
-
-    func clearAllCachedReports() async {
-        cancelAllPrefetches()
-        memoryCache.withLock { $0.removeAll() }
-        await cacheStore.clearAll()
     }
 
     func cancelAllPrefetches() {
@@ -427,7 +408,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
             gearSummary: gearUsageSummary
         )
 
-        // 1. 优先命中当前用户本地 v3 缓存（严格校验 userID 归属、rideUpdatedAt 新鲜度与生理上下文指纹；离线秒开）
+        // 1. 优先命中当前用户本地 v4 缓存（校验 userID 归属、rideUpdatedAt 与上下文指纹）
         if !forceRefresh {
             if let inMemory = memoryCachedReport(for: ride.id, userID: requestUserID),
                inMemory.isValidCache(
@@ -474,7 +455,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
             }
         }
 
-        // 3. 拉取云端 v3 分析报告（若服务端返回 404 且本地记录有效，兜底补传一次后重试）
+        // 3. 拉取云端 v4 分析报告（服务端返回 404 且本地记录有效时兜底补传一次后重试）
         do {
             let report = try await requestRemoteAnalysis(
                 rideID: ride.id,
@@ -511,7 +492,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         }
     }
 
-    /// 活动页加载或下拉同步完成后，后台低优先级串行为当前用户最近最多 5 条尚无本地 v3 缓存的有效已同步骑行静默落盘。
+    /// 活动页加载或下拉同步完成后，后台低优先级串行为当前用户最近最多 5 条尚无本地 v4 缓存的有效已同步骑行静默落盘。
     /// 对于结束距今不足 210 秒（3.5 分钟）的新骑行自动延后跳过，避免在 3 分钟恢复心率落位前提前锁死无恢复心率的缓存。
     @MainActor
     func prefetchRecentReports(

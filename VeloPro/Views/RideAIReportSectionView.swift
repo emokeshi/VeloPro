@@ -2,11 +2,7 @@
 //  RideAIReportSectionView.swift
 //  VeloPro
 //
-//  v4 运动仪器编辑简报风格“骑行分析”卡片（4 层视觉结构 + 克制一次性弹簧微动效）：
-//  1. 丝滑加载态：完整卡片骨架轮廓 + 遵循 accessibilityReduceMotion 的原生呼吸微光；
-//  2. 默认展示态：语义圆点定调标题 + 3 列无框 0.5pt 竖线速览条 + 精炼总评 + 较近 30 天双向零轴微条 & 强度分布 4 段细条；
-//  3. 流畅展开态：前后半程速度/心率对比双条 + 踏频效率 3 段细条 + 3 条结构化大数字洞察 + 品牌橙 2.5pt 竖线行动处方；
-//  4. 零嵌套灰盒、零 Emoji、零紫星与霓虹渐变、零持续高频重绘，严守 RideDetailView 120Hz 抽屉手势契约。
+//  v4 运动仪器简报风格“骑行分析”卡片（骨架加载态、3 列速览、对比微条、结构化洞察与行动建议）。
 //
 
 import Foundation
@@ -163,7 +159,7 @@ struct RideAIReportSectionView: View {
                 .padding(.bottom, quickStats.isEmpty ? 10 : 12)
             }
 
-            // 2. 3 列无框等宽速览条（0.5pt 竖线自然分隔，绝不套灰盒）
+            // 2. 3 列无框等宽速览条（0.5pt 竖线分隔）
             if !quickStats.isEmpty {
                 quickStatsStrip(quickStats)
                     .padding(.bottom, 12)
@@ -851,7 +847,7 @@ struct RideAIReportSectionView: View {
         .accessibilityElement(children: .combine)
     }
 
-    // MARK: - 行动处方（2.5pt 品牌橙竖线轻盈托起，零嵌套灰盒）
+    // MARK: - 行动建议（2.5pt 品牌橙竖线引导）
 
     private func actionPrescriptionSection(
         nextTarget: RideAnalysisNextRideTarget?,

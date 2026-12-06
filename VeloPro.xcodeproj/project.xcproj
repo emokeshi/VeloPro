@@ -27,7 +27,6 @@
       ],
     },
     { "kind": "folder", "path": "VeloProTests", "target-membership": [ "VeloProTests" ] },
-    { "kind": "folder", "path": "VeloProUITests", "target-membership": [ "VeloProUITests" ] },
     { "kind": "folder", "path": "Shared", "target-membership": [ "VeloPro", "VeloProWidgetExtension" ] },
     {
       "kind": "folder",
@@ -62,7 +61,6 @@
       "children": [
         { "path": "<PRODUCTS>/VeloPro.app", "id": "9318CB9F30B2BF5900299733", "type": "wrapper.application", "index": false },
         { "path": "<PRODUCTS>/VeloProTests.xctest", "id": "9318CBAE30B2BF5C00299733", "type": "wrapper.cfbundle", "index": false },
-        { "path": "<PRODUCTS>/VeloProUITests.xctest", "id": "9318CBB830B2BF5C00299733", "type": "wrapper.cfbundle", "index": false },
         { "path": "<PRODUCTS>/VeloProWidgetExtension.appex", "id": "9314314530B2D8AC0005D79C", "type": "wrapper.app-extension", "index": false, "target-membership": [ { "build-phase": "VeloPro/copy/Embed Foundation Extensions", "header-preservation": "remove-on-copy" } ] },
       ],
     },
@@ -191,37 +189,6 @@
         "SWIFT_VERSION": "5.0",
         "TARGETED_DEVICE_FAMILY": "1,2",
         "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/VeloPro.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/VeloPro",
-      },
-    }, {
-      "name": "VeloProUITests",
-      "id": "9318CBB730B2BF5C00299733",
-      "product": "Products/VeloProUITests.xctest",
-      "product-type": "bundle.ui-testing",
-      "test-host-target": "VeloPro",
-      "dependencies": [
-        "VeloPro",
-      ],
-      "build-phases": [
-        "compile-sources",
-        "frameworks",
-        "resources",
-      ],
-      "build-settings": {
-        "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "1",
-        "DEVELOPMENT_TEAM": "YOUR_TEAM_ID",
-        "GENERATE_INFOPLIST_FILE": "YES",
-        "IPHONEOS_DEPLOYMENT_TARGET": "26.0",
-        "MARKETING_VERSION": "1.0",
-        "PRODUCT_BUNDLE_IDENTIFIER": "com.aaron.VeloProUITests",
-        "PRODUCT_NAME": "$(TARGET_NAME)",
-        "STRING_CATALOG_GENERATE_SYMBOLS": "NO",
-        "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
-        "SWIFT_EMIT_LOC_STRINGS": "NO",
-        "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
-        "SWIFT_VERSION": "5.0",
-        "TARGETED_DEVICE_FAMILY": "1,2",
-        "TEST_TARGET_NAME": "VeloPro",
       },
     }, {
       "name": "VeloProWidgetExtension",

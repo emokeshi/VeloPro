@@ -3,7 +3,6 @@
 //  VeloPro
 //
 //  高德 3D 地图共享 UIKit 矢量标注渲染器、外观样式工具、自定义蓝点雷达视图与视口拟合辅助。
-//  严格遵循 Swift 6.4 并发安全、零 Emoji、骑行橙 #FC4C02 唯一品牌色规范。
 //
 
 import CoreGraphics
@@ -15,7 +14,7 @@ import UIKit
 @preconcurrency import MAMapKit
 #endif
 
-// MARK: - 共享矢量标注图标缓存（零 Emoji，3x 高清离屏矢量绘制）
+// MARK: - 共享矢量标注图标缓存（3x 离屏矢量绘制）
 
 @MainActor
 enum VeloAmapMarkerImages {

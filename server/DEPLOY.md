@@ -57,7 +57,7 @@ ADMIN_SESSION_SECRET=请替换为随机签名密钥
 # 可选：管理后台登录失败退避秒数
 # ADMIN_LOGIN_FAIL_DELAY=1.0
 
-# 3. AI 骑行分析（Schema v3，OpenAI 兼容协议，支持按需切换主/备模型）
+# 3. AI 骑行分析（Schema v4，OpenAI 兼容协议，支持按需切换主/备模型）
 LLM_API_KEY=请替换为对应平台的API密钥
 LLM_API_BASE=https://open.bigmodel.cn/api/paas/v4
 LLM_MODEL=glm-4.7-flash

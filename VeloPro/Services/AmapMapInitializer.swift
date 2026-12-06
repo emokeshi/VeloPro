@@ -203,14 +203,6 @@ nonisolated enum AmapMapConfiguration: Sendable {
 enum AmapMapInitializer {
     private(set) static var isInitialized: Bool = false
 
-    static var isSDKAvailable: Bool {
-        #if canImport(MAMapKit) && canImport(AMapFoundationKit)
-        true
-        #else
-        false
-        #endif
-    }
-
     static func initializeIfNeeded() {
         guard !isInitialized else { return }
         isInitialized = true

@@ -229,7 +229,7 @@ struct VeloProServiceContractTests {
     func speedDisplayModeDefaultsToAverageAndTogglesToCurrent() {
         var mode = RideSpeedDisplayMode.defaultMode
         #expect(mode == .average)
-        #expect(mode.label == "平均速度 (公里/小时)")
+        #expect(mode.label == "平均速度 km/h")
 
         // 停下休息时 currentSpeed == 0，默认仍展示非零移动均速
         let avgDisplay = mode.resolvedSpeedMetersPerSecond(
@@ -241,7 +241,7 @@ struct VeloProServiceContractTests {
         // 轻点切换为实时速度
         mode.toggle()
         #expect(mode == .current)
-        #expect(mode.label == "实时速度 (公里/小时)")
+        #expect(mode.label == "实时速度 km/h")
         let currentDisplay = mode.resolvedSpeedMetersPerSecond(
             averageMovingSpeed: 18.5 / 3.6,
             currentSpeed: 26.2 / 3.6

@@ -2139,38 +2139,3 @@ private struct GPXActivityShareSheet: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
-
-/// 低调的单行云端同步状态标记（供历史列表等页面复用）。
-struct RideSyncStatusLabel: View {
-    let status: RideSyncStatus
-
-    private var iconName: String {
-        switch status {
-        case .localOnly: "internaldrive"
-        case .pendingUpload: "icloud.and.arrow.up"
-        case .synced: "checkmark.icloud"
-        case .failed: "exclamationmark.icloud"
-        }
-    }
-
-    private var tintColor: Color {
-        switch status {
-        case .localOnly, .pendingUpload:
-            .secondary
-        case .synced:
-            VeloPalette.statusGreen
-        case .failed:
-            VeloPalette.statusAmber
-        }
-    }
-
-    var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: iconName)
-                .font(.system(size: 11, weight: .medium))
-            Text(status.displayName)
-                .font(.system(size: 11, weight: .medium))
-        }
-        .foregroundStyle(tintColor)
-    }
-}

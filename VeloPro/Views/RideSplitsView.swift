@@ -2,10 +2,7 @@
 //  RideSplitsView.swift
 //  VeloPro
 //
-//  苹果健身 1:1 风格“分段 >”圆角卡片 + 完整分段 Sheet：
-//  - 卡片外左对齐可点击标题“分段 >”（带 chevron.right）
-//  - 卡片内部默认仅收敛展示前 5 公里：灰字表头（时间 / 平均速度 / 心率）+ 自适应语义色等宽数字行
-//  - 点击“分段 >”标题或整张卡片弹出原生 Sheet AllRideSplitsSheetView，完整展示 1~N 公里（含功率与净海拔变化列）
+//  分段卡片（前 5 公里预览）与完整分段 Sheet。
 //
 
 import Foundation
@@ -278,7 +275,7 @@ struct AllRideSplitsSheetView: View {
                 Text(kmText)
                     .font(.system(size: 14, weight: .semibold))
                     .monospacedDigit()
-                    .foregroundStyle(split.isPartial ? Color.secondary : Color.secondary)
+                    .foregroundStyle(Color.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
 

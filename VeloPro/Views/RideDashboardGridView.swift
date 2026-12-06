@@ -2,10 +2,7 @@
 //  RideDashboardGridView.swift
 //  VeloPro
 //
-//  展开态：Strava 1:1 全屏大字极简码表
-//  - 纯净纯白/深色纯黑大留白，零彩色迷你小图标、零网格边框、零底部拥挤小字
-//  - 顶部居中 28pt 移动时间 + 右上角 ↙↗ 收起回地图与骑行中锁屏按钮 + 左上角仅暂停态低调橙字提示
-//  - 正中央 112pt 巨型粗体平均速度（轻点切换实时速度）+ 下方 2×2 54pt 粗体核心指标
+//  全屏大字码表（顶部移动时间与收起/锁屏按钮、中央主速度与下方指标网格）。
 //
 
 import Foundation
@@ -21,9 +18,9 @@ nonisolated enum RideSpeedDisplayMode: Equatable, Sendable {
     var label: String {
         switch self {
         case .average:
-            "平均速度 (公里/小时)"
+            "平均速度 km/h"
         case .current:
-            "实时速度 (公里/小时)"
+            "实时速度 km/h"
         }
     }
 
@@ -137,28 +134,28 @@ struct RideDashboardGridView: View {
                 Spacer(minLength: isCompactHeight ? 18 : (showCadence ? 30 : 48))
 
                 VStack(spacing: rowSpacing) {
-                    // 第一行：距离 (公里) ｜ 心率 (bpm)
+                    // 第一行：距离 km ｜ 心率 次/分
                     HStack(alignment: .top, spacing: 20) {
                         largeMetricColumn(
                             value: RideMetricsFormatter.distanceKm(liveState.totalDistance),
-                            label: "距离 (公里)",
+                            label: "距离 km",
                             fontSize: metricFontSize
                         )
 
                         heartRateMetricColumn(fontSize: metricFontSize)
                     }
 
-                    // 第二行：估算功率 (W) ｜ 海拔爬升 (米)
+                    // 第二行：估算功率 W ｜ 海拔爬升 m
                     HStack(alignment: .top, spacing: 20) {
                         largeMetricColumn(
                             value: RideMetricsFormatter.powerWatts(liveState.currentPower),
-                            label: "估算功率 (W)",
+                            label: "估算功率 W",
                             fontSize: metricFontSize
                         )
 
                         largeMetricColumn(
                             value: RideMetricsFormatter.elevationMeters(liveState.totalElevationGain),
-                            label: "海拔爬升 (米)",
+                            label: "海拔爬升 m",
                             fontSize: metricFontSize
                         )
                     }
@@ -238,7 +235,7 @@ struct RideDashboardGridView: View {
         .frame(minHeight: 44)
     }
 
-    // MARK: - 中央巨型粗体平均速度（默认展示移动均速，轻点切换实时速度，零图标）
+    // MARK: - 中央主速度（轻点切换均速与实时速度）
 
     private func heroSpeedBlock(fontSize: CGFloat) -> some View {
         Button {
@@ -273,7 +270,7 @@ struct RideDashboardGridView: View {
         .accessibilityLabel(speedDisplayMode.accessibilityLabel)
     }
 
-    // MARK: - 两列大号粗体数据（纯灰标签在数值下方，零彩色小图标）
+    // MARK: - 两列指标网格
 
     private func largeMetricColumn(
         value: String,
@@ -326,7 +323,7 @@ struct RideDashboardGridView: View {
                     .minimumScaleFactor(0.65)
             }
 
-            Text("心率 (bpm)")
+            Text("心率 次/分")
                 .font(.system(size: 13, weight: .regular))
                 .tracking(0.6)
                 .foregroundStyle(VeloPalette.secondaryText)
@@ -347,7 +344,7 @@ struct RideDashboardGridView: View {
         case .connecting where cadenceValue == nil:
             "踏频 · 连接中"
         default:
-            "踏频 (RPM)"
+            "踏频 RPM"
         }
         let labelColor: Color = isSpeedModeError
             ? VeloPalette.statusAmber
@@ -388,7 +385,7 @@ struct RideDashboardGridView: View {
                     : VeloPalette.primaryText
             )
 
-            Text("平均踏频 (RPM)")
+            Text("平均踏频 RPM")
                 .font(.system(size: 13, weight: .regular))
                 .tracking(0.6)
                 .foregroundStyle(VeloPalette.secondaryText)

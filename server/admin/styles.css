@@ -41,8 +41,6 @@
   --zone-anaerobic: light-dark(#C43B37, #DC544F);
 
   --radius-card: 18px;
-  --radius-md: 12px;
-  --radius-sm: 9px;
   --topbar-h: 62px;
   --page-max-w: 1320px;
 
@@ -1346,7 +1344,7 @@ body {
 .crop-panel {
   padding: 20px 24px 22px;
   border-top: 1px solid var(--border-card);
-  background: var(--bg-subtle);
+  background: transparent;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -1800,8 +1798,7 @@ body {
   color: var(--text-primary);
 }
 
-.ai-visual-section,
-.ai-intensity-wrap {
+.ai-visual-section {
   padding-top: 16px;
   border-top: 1px solid var(--border-card);
   display: flex;
@@ -1809,8 +1806,7 @@ body {
   gap: 10px;
 }
 
-.ai-visual-title,
-.ai-intensity-title {
+.ai-visual-title {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);

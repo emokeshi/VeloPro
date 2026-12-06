@@ -10,7 +10,6 @@ import Foundation
 nonisolated enum AltimeterServiceError: Error, Sendable, Equatable {
     case unavailable
     case authorizationDenied
-    case sensorFailure(String)
 }
 
 /// 基于 CoreMotion `CMAltimeter` 的气压计相对高度采集服务。

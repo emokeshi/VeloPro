@@ -129,11 +129,6 @@ final class ForegroundStandbyLocationTracker: NSObject, CLLocationManagerDelegat
         return created
     }
 
-    var isAuthorized: Bool {
-        let status = ensureManager().authorizationStatus
-        return status == .authorizedWhenInUse || status == .authorizedAlways
-    }
-
     /// 同步读取系统最近缓存的有效位置（已授权且时间戳在 5 分钟内），供地图首帧 0 延迟秒出真实位置。
     func cachedRecentLocation(now: Date = Date()) -> Snapshot? {
         let manager = ensureManager()

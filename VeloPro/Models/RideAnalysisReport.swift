@@ -900,14 +900,14 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         Self.canonicalSecondStamp(rideUpdatedAt) == Self.canonicalSecondStamp(targetDate)
     }
 
-    /// 将 `highlights` 解析为带可选小标题与正文的展示结构（兼容 v3 `小标题：正文` 与纯文本格式）。
+    /// 将 `highlights` 解析为带可选小标题与正文的展示结构。
     var parsedHighlights: [RideAnalysisHighlightItem] {
         highlights.enumerated().map { index, raw in
             RideAnalysisHighlightItem.parse(raw, index: index)
         }
     }
 
-    /// 完整校验本地缓存归属、Schema 版本（v3）、骑行更新时间新鲜度及可选生理上下文指纹。
+    /// 完整校验本地缓存归属、Schema 版本（v4）、骑行更新时间新鲜度及可选生理上下文指纹。
     func isValidCache(
         forUserID expectedUserID: String,
         rideUpdatedAt targetDate: Date,
@@ -943,7 +943,7 @@ nonisolated enum RideAnalysisError: Error, Sendable, Equatable {
     case invalidResponse
     case networkError(String)
 
-    /// 极简克制的单行用户提示文案（零营销腔、零 Emoji）。
+    /// 单行用户提示文案。
     var userFacingMessage: String {
         switch self {
         case .invalidServerURL:
@@ -973,10 +973,8 @@ nonisolated protocol RideAnalysisServiceProtocol: Sendable {
     func currentUserID() -> String
     func loadCachedReport(for rideID: UUID) async -> RideAnalysisReport?
     func deleteCachedReport(for rideID: UUID) async
-    func clearCachedReportsForCurrentUser() async
     func clearCachedReports(forUserID userID: String) async
     func cleanupLegacyFlatCache() async
-    func clearAllCachedReports() async
     func cancelAllPrefetches()
 
     @MainActor

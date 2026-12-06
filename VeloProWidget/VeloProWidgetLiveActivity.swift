@@ -7,7 +7,7 @@ import ActivityKit
 import SwiftUI
 import WidgetKit
 
-/// 1:1 对齐 Strava 灵动岛与锁屏实时活动的高对比纯色色板（零渐变、零阴影、零 Emoji）。
+/// 灵动岛与锁屏实时活动纯色色板。
 private enum LiveActivityPalette {
     static let cyclingOrange = Color(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0)
     static let stravaYellow = Color(red: 1.0, green: 208.0 / 255.0, blue: 0.0)
@@ -215,7 +215,7 @@ private struct RideLockScreenBannerView: View {
     }
 }
 
-// MARK: - 统一核心 3 列大字指标行（时间 ｜ 平均速度 (km/h) ｜ 距离 (公里)）
+// MARK: - 统一核心 3 列指标行（时间 ｜ 平均速度 km/h ｜ 距离 km）
 
 private struct StravaRideMetricsRow: View {
     let state: RideActivityAttributes.ContentState
@@ -248,8 +248,8 @@ private struct StravaRideMetricsRow: View {
 
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 metricLabelCell("时间", size: labelSize, tracking: labelTracking)
-                metricLabelCell("平均速度 (km/h)", size: labelSize, tracking: labelTracking)
-                metricLabelCell("距离 (公里)", size: labelSize, tracking: labelTracking)
+                metricLabelCell("平均速度 km/h", size: labelSize, tracking: labelTracking)
+                metricLabelCell("距离 km", size: labelSize, tracking: labelTracking)
             }
         }
         .frame(maxWidth: .infinity)
@@ -311,7 +311,7 @@ private struct StravaRideMetricsRow: View {
     }
 }
 
-// MARK: - 预览（无 Emoji，覆盖骑行中、自动暂停与手动暂停）
+// MARK: - 预览（覆盖骑行中、自动暂停与手动暂停）
 
 extension RideActivityAttributes {
     fileprivate static var preview: RideActivityAttributes {

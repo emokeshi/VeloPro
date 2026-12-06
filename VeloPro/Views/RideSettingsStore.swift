@@ -91,17 +91,6 @@ final class RideSettingsStore {
         return result.didChange
     }
 
-    /// 基于实测骑行轨迹执行自适应心率基线校准（连续 5 秒实测突破上调最大心率 + 最低活跃心率反证校验静息心率）。
-    /// 若心率基线变化，会自动推进 `profileUpdatedAt` 并静默触发防抖上云。
-    @discardableResult
-    func applyHeartRateCalibration(from trackPoints: [TrackPoint]) -> Bool {
-        let result = HeartRateBaselineCalibrator.calibrate(settings: settings, trackPoints: trackPoints)
-        if result.didChange {
-            settings = result.settings
-        }
-        return result.didChangeHeartRateBounds
-    }
-
     /// 首次升级或回溯时，基于本地已有历史有效骑行执行一次非阻塞自适应心率校准（严格尊重手动锁定，不覆盖用户锁定值）。
     @discardableResult
     func runHistoricalHeartRateCalibrationIfNeeded(

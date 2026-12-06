@@ -722,7 +722,7 @@ async function handleClearUserTombstones() {
   btn.disabled = true;
   try {
     const res = await api.clearIgnoredHealthKit(userId);
-    showToast(`已清空 ${res.clearedCount || 0} 条健康删除墓碑`, "success");
+    showToast(`已重置 ${res.clearedCount || 0} 条健康忽略记录`, "success");
     document.getElementById("danger-hk-desc").textContent =
       "当前共 0 条已忽略健康记录，清空后手机端可重新导入";
     const refreshed = await api.getUser(userId);
@@ -2101,7 +2101,7 @@ async function handleConfirmDeleteRide() {
     state.rideDetail = null;
     setActiveView("rides");
     showToast(
-      res.tombstoneRecorded ? "骑行已删除并记入健康墓碑" : "骑行已删除",
+      res.tombstoneRecorded ? "骑行已删除并加入健康忽略列表" : "骑行已删除",
       "success"
     );
     await Promise.all([loadUsers(false), loadUserRides()]);
@@ -2164,7 +2164,7 @@ function updateBatchRegenUi(statusData) {
       parts.push(`结束于 ${formatDateTimeCompact(statusData.finishedAt)}`);
     }
   } else {
-    parts.push("支持仅升级旧版 v3 / 缺失缓存，或全量强制重刷为 v4 报告（并发上限 2，不阻塞 App 前台请求）。");
+    parts.push("支持仅升级旧版或缺失报告，或全量重新生成 v4 报告。");
   }
   summaryEl.textContent = parts.join(" · ");
 
@@ -2219,7 +2219,7 @@ function buildBatchRegenCard(backupsList, initialStatus, llmConfigured) {
     "label",
     { className: "checkbox-label", for: "ops-batch-only-outdated" },
     modeCheckEl,
-    el("span", { text: "仅升级旧版 v3 或缺失报告（取消勾选则全量强制重刷）" })
+    el("span", { text: "仅升级旧版或缺失报告" })
   );
 
   const btnEl = el("button", {
@@ -2375,11 +2375,11 @@ async function loadSystemOpsContent() {
     const backups = Array.isArray(data.backups) ? data.backups : [];
     bodyEl.appendChild(buildBatchRegenCard(backups, batchStatus, Boolean(q.llmConfigured)));
 
-    // 近 7 天 SQLite 热备份
+    // 数据备份
     const backupCard = el(
       "section",
-      { className: "card ops-section-card", "aria-label": "SQLite 热备份" },
-      el("h2", { className: "card-title", text: "各用户近 7 天热备份" })
+      { className: "card ops-section-card", "aria-label": "数据备份" },
+      el("h2", { className: "card-title", text: "各用户近 7 天数据备份" })
     );
     if (backups.length === 0) {
       backupCard.appendChild(el("p", { className: "field-hint", text: "暂无用户备份文件" }));

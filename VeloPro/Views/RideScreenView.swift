@@ -784,7 +784,7 @@ private struct FloatingRideMetricsCardView: View {
                     .disabled(isScreenLocked)
                     .accessibilityHidden(true)
 
-                    floatingCardLabelText("距离 (公里)")
+                    floatingCardLabelText("距离 km")
                 }
             }
             .padding(.horizontal, 14)

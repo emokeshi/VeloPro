@@ -26,6 +26,6 @@ source ".venv/bin/activate"
 pip install --quiet --upgrade pip
 pip install --quiet -r requirements.txt
 
-mkdir -p data/tracks
+mkdir -p data/users data/tts_cache
 
 exec uvicorn main:app --host 0.0.0.0 --port 8765

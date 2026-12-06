@@ -2,15 +2,6 @@
  * VeloPro Web Admin — 安全 DOM 工具与格式化函数（强制防 XSS，严禁注入未转义 HTML）
  */
 
-export function escapeHtml(raw) {
-  return String(raw ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
 export function clear(node) {
   while (node.firstChild) {
     node.removeChild(node.firstChild);

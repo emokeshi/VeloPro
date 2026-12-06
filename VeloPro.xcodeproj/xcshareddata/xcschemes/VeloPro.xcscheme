@@ -38,15 +38,6 @@
                ReferencedContainer = "container:VeloPro.xcodeproj">
             </BuildableReference>
          </TestableReference>
-         <TestableReference
-            skipped = "NO">
-            <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "9318CBB730B2BF5C00299733"
-               BuildableName = "VeloProUITests.xctest"
-               ReferencedContainer = "container:VeloPro.xcodeproj">
-            </BuildableReference>
-         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

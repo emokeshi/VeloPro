@@ -210,25 +210,6 @@ nonisolated enum VeloProSchemaV2: VersionedSchema {
             set { syncStatusRaw = newValue.rawValue }
         }
 
-        /// 强类型 Z1~Z5 心率区间耗时分布访问器。
-        var zoneDurations: [HeartRateZone: TimeInterval] {
-            get {
-                let normalized = HeartRateZoneCodec.normalize(heartRateZoneSeconds)
-                var result = HeartRateZone.zeroDistribution
-                for zone in HeartRateZone.allCases {
-                    result[zone] = normalized[zone.rawValue] ?? 0
-                }
-                return result
-            }
-            set {
-                var encoded = HeartRateZone.zeroRawDistribution
-                for (zone, seconds) in newValue {
-                    encoded[zone.rawValue] = seconds.isFinite ? max(0, seconds) : 0
-                }
-                heartRateZoneSeconds = encoded
-            }
-        }
-
         init(
             id: UUID = UUID(),
             title: String,

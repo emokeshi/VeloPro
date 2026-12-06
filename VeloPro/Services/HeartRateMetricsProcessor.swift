@@ -194,12 +194,6 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
         )
     }
 
-    /// 动态更新最大心率阈值（不影响已累计的历史区间时长，对后续区间累计立即生效）。
-    mutating func updateMaxHeartRate(_ maxHeartRate: Int) {
-        configuration.maxHeartRate = max(100, maxHeartRate)
-        configuration.restingHeartRate = min(configuration.restingHeartRate, configuration.maxHeartRate - 1)
-    }
-
     /// 动态同步完整心率设置（同时更新最大心率与静息心率，不影响已累计的历史区间时长，对后续累计立即生效）。
     mutating func updateSettings(_ settings: RideSettings) {
         let clampedMax = max(100, settings.maxHeartRate)

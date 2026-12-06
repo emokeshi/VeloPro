@@ -2,10 +2,7 @@
 //  RideGearUsageCardView.swift
 //  VeloPro
 //
-//  1:1 Shimano E-TUBE 风格「档位与齿比」骑行详情卡片：
-//  - 严格遵循 VeloPro 石膏纸白 / 哑光碳黑 + 唯一品牌橙 #FC4C02 视觉规范（零嵌套灰盒、零 Emoji、全数字 monospacedDigit）；
-//  - 3 列无框核心速览（总换挡 ｜ 主力齿比 ｜ 平均齿比）+ 12 速飞轮使用率柱状图（34T 最轻大飞 -> 11T 最重小飞，双盘自动分大/小盘双组）；
-//  - 轻点任意飞轮柱带轻触觉反馈，图上方展示精准单行明细（齿比/档位/时长占比/均速/非零踏频）。
+//  档位与齿比详情卡片：3 列核心指标 + 飞轮使用率柱状图 + 点选单飞轮明细。
 //
 
 import Foundation
@@ -55,7 +52,9 @@ struct RideGearUsageCardView: View {
 
                     HairlineDivider(axis: .horizontal)
 
-                    selectedCogDetailStrip
+                    if let cog = selectedCog {
+                        selectedCogDetailStrip(cog)
+                    }
 
                     VStack(alignment: .leading, spacing: 18) {
                         ForEach(summary.groups) { group in
@@ -148,33 +147,25 @@ struct RideGearUsageCardView: View {
         }
     }
 
-    // MARK: - 选中飞轮柱单行联动明细（无嵌套灰盒，极简排版）
+    // MARK: - 选中飞轮柱单行联动明细
 
-    private var selectedCogDetailStrip: some View {
+    private func selectedCogDetailStrip(_ cog: RideGearCogStat) -> some View {
         HStack(spacing: 8) {
             RoundedRectangle(cornerRadius: 1, style: .continuous)
-                .fill(selectedCog != nil ? VeloPalette.cyclingOrange : VeloPalette.hairline)
+                .fill(VeloPalette.cyclingOrange)
                 .frame(width: 2.5, height: 14)
 
-            if let cog = selectedCog {
-                Text(RideGearDetailFormatter.selectedCogLine(for: cog))
-                    .font(.system(size: 12.5, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(VeloPalette.primaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.76)
-            } else {
-                Text("轻点飞轮查看明细")
-                    .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(VeloPalette.secondaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            }
+            Text(RideGearDetailFormatter.selectedCogLine(for: cog))
+                .font(.system(size: 12.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(VeloPalette.primaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.76)
 
             Spacer(minLength: 0)
         }
         .frame(minHeight: 18)
-        .animation(.easeOut(duration: 0.16), value: selectedCogID)
+        .transition(.opacity)
     }
 
     // MARK: - E-TUBE 12 速飞轮使用率柱状图
@@ -220,7 +211,7 @@ struct RideGearUsageCardView: View {
         let targetBarHeight: CGFloat = hasUsage
             ? max(6.0, CGFloat(normalizedRatio) * maxBarHeight)
             : 3.0
-        let animatedHeight: CGFloat = hasAppeared ? targetBarHeight : (hasUsage ? 3.0 : 3.0)
+        let animatedHeight: CGFloat = hasAppeared ? targetBarHeight : 3.0
 
         let barColor = resolveBarColor(
             isMostUsed: isMostUsed,

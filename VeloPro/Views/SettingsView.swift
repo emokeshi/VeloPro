@@ -2,10 +2,7 @@
 //  SettingsView.swift
 //  VeloPro
 //
-//  Strava 风格极简双列大图标设置弹窗：
-//  - 顶部居中“设置”标题 + 右上角带边框圆形“×”关闭按钮
-//  - 纯净大留白 2 列大图标网格（屏幕锁定 / 声音提示 / 自动暂停 / 心率传感器 / 身体与车辆 / 云端同步）
-//  - 零表单输入框、零服务器手动配置、零 Crr/CdA 暴露、零设备型号露出、零 Emoji
+//  双列大图标设置弹窗（屏幕锁定 / 声音提示 / 自动暂停 / 外接设备 / 身体与车辆 / 云端同步）。
 //
 
 import Foundation
@@ -151,7 +148,6 @@ struct SettingsView: View {
     private let voiceService: any VoiceAnnouncementServiceProtocol
 
     @State private var isHeartRateAuthorized = false
-    @State private var isCheckingHeartRateAuth = false
     @State private var isAudioCueSheetPresented = false
     @State private var isCloudSyncSheetPresented = false
     @State private var isSyncingNow = false
@@ -201,17 +197,13 @@ struct SettingsView: View {
                     .opacity(0.75)
 
                 ScrollView {
-                    VStack(spacing: 14) {
-                        LazyVGrid(columns: gridColumns, spacing: 14) {
-                            screenLockTile
-                            audioCueTile
-                            autoPauseTile
-                            heartRateSensorTile
-                            bodyAndBikeTile
-                            cloudSyncTile
-                        }
-
-                        externalDevicesEntryCard
+                    LazyVGrid(columns: gridColumns, spacing: 14) {
+                        screenLockTile
+                        audioCueTile
+                        autoPauseTile
+                        externalDevicesTile
+                        bodyAndBikeTile
+                        cloudSyncTile
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 22)
@@ -469,41 +461,9 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 4. 心率传感器
+    // MARK: - 4. 外接设备
 
-    private var heartRateSensorStatus: (text: String, highlighted: Bool, mutedIcon: Bool) {
-        if sessionManager.liveState.heartRateSignalStatus == .active {
-            return ("已连接", true, false)
-        }
-        if isHeartRateAuthorized {
-            return ("已就绪", true, false)
-        }
-        return ("尚未连接", false, true)
-    }
-
-    private var heartRateSensorTile: some View {
-        let status = heartRateSensorStatus
-        return SettingsGridTile(
-            title: "心率传感器",
-            statusText: status.text,
-            isStatusHighlighted: status.highlighted,
-            action: {
-                handleHeartRateSensorTap()
-            }
-        ) {
-            HeartPulseSymbol(
-                strokeColor: status.mutedIcon
-                    ? VeloPalette.secondaryText.opacity(0.65)
-                    : VeloPalette.primaryText
-            )
-            .frame(width: 40, height: 36)
-            .opacity(isCheckingHeartRateAuth ? 0.55 : 1.0)
-        }
-    }
-
-    // MARK: - 5. 外接设备（合并心率来源、踏频传感器与电子变速入口）
-
-    private var externalDevicesEntryCard: some View {
+    private var externalDevicesTile: some View {
         let pairedCadence = settingsStore.settings.pairedCadenceSensor
         let pairedDi2 = settingsStore.settings.pairedDi2Device
         let isRiding = sessionManager.liveState.state.isActiveSession
@@ -521,7 +481,7 @@ struct SettingsView: View {
         }
 
         let hasAnyPaired = pairedCadence != nil || pairedDi2 != nil
-        let subtitle = ExternalDevicesEntrySummary.subtitle(
+        let rawSubtitle = ExternalDevicesEntrySummary.subtitle(
             pairedCadence: pairedCadence,
             cadenceBattery: cadenceBattery,
             cadenceState: sessionManager.liveState.cadenceConnectionState,
@@ -530,49 +490,36 @@ struct SettingsView: View {
             di2State: sessionManager.liveState.di2ConnectionState,
             isRidingSessionActive: isRiding
         )
+        let statusText: String = if hasAnyPaired {
+            rawSubtitle
+        } else if sessionManager.liveState.heartRateSignalStatus == .active {
+            "心率已连接"
+        } else if isHeartRateAuthorized {
+            "心率已就绪"
+        } else {
+            rawSubtitle
+        }
+        let isHighlighted = hasAnyPaired
+            || sessionManager.liveState.heartRateSignalStatus == .active
+            || isHeartRateAuthorized
 
         return NavigationLink {
             ExternalDevicesSettingsView(healthKitService: healthKitService)
         } label: {
-            HStack(spacing: 14) {
+            SettingsGridTileContent(
+                title: "外接设备",
+                statusText: statusText,
+                isStatusHighlighted: isHighlighted
+            ) {
                 Image(systemName: "sensor.tag.radiowaves.forward")
-                    .font(.system(size: 24, weight: .light))
-                    .foregroundStyle(
-                        hasAnyPaired
-                            ? VeloPalette.primaryText
-                            : VeloPalette.secondaryText.opacity(0.65)
-                    )
-                    .frame(width: 34, height: 34)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("外接设备")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(VeloPalette.primaryText)
-                        .lineLimit(1)
-
-                    Text(subtitle)
-                        .font(.system(size: 13, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(VeloPalette.secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-
-                Spacer(minLength: 8)
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
+                    .font(.system(size: 32, weight: .light))
+                    .foregroundStyle(VeloPalette.primaryText)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
-            .veloCardChrome(cornerRadius: 20)
-            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
-        .buttonStyle(.veloTactilePress(scale: 0.98, opacity: 0.94))
+        .buttonStyle(.veloTactilePress(scale: 0.96, opacity: 0.94))
     }
 
-    // MARK: - 6. 身体与车辆
+    // MARK: - 5. 身体与车辆
 
     private var bodyAndBikeTile: some View {
         NavigationLink {
@@ -880,36 +827,6 @@ struct SettingsView: View {
         settingsStore.applyHealthKitBodyProfile(profile)
     }
 
-    private func handleHeartRateSensorTap() {
-        guard !isCheckingHeartRateAuth else { return }
-        triggerLightHaptic()
-        isCheckingHeartRateAuth = true
-        let service = healthKitService
-
-        Task { @MainActor in
-            defer { isCheckingHeartRateAuth = false }
-            if await service.isWorkoutAuthorized() {
-                isHeartRateAuthorized = true
-                let profile = await service.fetchBodyProfile()
-                settingsStore.applyHealthKitBodyProfile(profile)
-                await service.prewarmAndCleanupOrphanedSessions()
-            } else {
-                let granted = (try? await service.requestAuthorization()) ?? false
-                let authorized = if granted {
-                    true
-                } else {
-                    await service.isWorkoutAuthorized()
-                }
-                isHeartRateAuthorized = authorized
-                if authorized {
-                    let profile = await service.fetchBodyProfile()
-                    settingsStore.applyHealthKitBodyProfile(profile)
-                    await service.prewarmAndCleanupOrphanedSessions()
-                }
-            }
-        }
-    }
-
     private func performTwoWayCloudSync() {
         guard !isSyncingNow, !isReimportingHealthKit else { return }
         triggerLightHaptic()
@@ -1179,6 +1096,7 @@ private struct SettingsGridTileContent<Icon: View>: View {
                         : VeloPalette.secondaryText
                 )
                 .lineLimit(1)
+                .minimumScaleFactor(0.76)
                 .padding(.top, 4)
         }
         .frame(maxWidth: .infinity)
@@ -1186,91 +1104,6 @@ private struct SettingsGridTileContent<Icon: View>: View {
         .padding(.vertical, 22)
         .veloCardChrome(cornerRadius: 20)
         .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-}
-
-// MARK: - 心形脉冲图标（与卡片表面完美融合）
-
-private struct HeartPulseSymbol: View {
-    let strokeColor: Color
-
-    var body: some View {
-        ZStack {
-            HeartOutlineShape()
-                .stroke(
-                    strokeColor,
-                    style: StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round)
-                )
-
-            PulseWaveformShape()
-                .stroke(
-                    VeloPalette.detailCardBackground,
-                    style: StrokeStyle(lineWidth: 5.5, lineCap: .round, lineJoin: .round)
-                )
-
-            PulseWaveformShape()
-                .stroke(
-                    strokeColor,
-                    style: StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round)
-                )
-        }
-    }
-}
-
-private nonisolated struct HeartOutlineShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let w = rect.width
-        let h = rect.height
-        var path = Path()
-        path.move(to: CGPoint(x: w * 0.50, y: h * 0.90))
-        path.addCurve(
-            to: CGPoint(x: w * 0.08, y: h * 0.36),
-            control1: CGPoint(x: w * 0.24, y: h * 0.72),
-            control2: CGPoint(x: w * 0.08, y: h * 0.55)
-        )
-        path.addCurve(
-            to: CGPoint(x: w * 0.31, y: h * 0.10),
-            control1: CGPoint(x: w * 0.08, y: h * 0.18),
-            control2: CGPoint(x: w * 0.18, y: h * 0.10)
-        )
-        path.addCurve(
-            to: CGPoint(x: w * 0.50, y: h * 0.25),
-            control1: CGPoint(x: w * 0.41, y: h * 0.10),
-            control2: CGPoint(x: w * 0.47, y: h * 0.17)
-        )
-        path.addCurve(
-            to: CGPoint(x: w * 0.69, y: h * 0.10),
-            control1: CGPoint(x: w * 0.53, y: h * 0.17),
-            control2: CGPoint(x: w * 0.59, y: h * 0.10)
-        )
-        path.addCurve(
-            to: CGPoint(x: w * 0.92, y: h * 0.36),
-            control1: CGPoint(x: w * 0.82, y: h * 0.10),
-            control2: CGPoint(x: w * 0.92, y: h * 0.18)
-        )
-        path.addCurve(
-            to: CGPoint(x: w * 0.50, y: h * 0.90),
-            control1: CGPoint(x: w * 0.92, y: h * 0.55),
-            control2: CGPoint(x: w * 0.76, y: h * 0.72)
-        )
-        path.closeSubpath()
-        return path
-    }
-}
-
-private nonisolated struct PulseWaveformShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let w = rect.width
-        let h = rect.height
-        let midY = h * 0.48
-        var path = Path()
-        path.move(to: CGPoint(x: w * 0.04, y: midY))
-        path.addLine(to: CGPoint(x: w * 0.30, y: midY))
-        path.addLine(to: CGPoint(x: w * 0.40, y: h * 0.30))
-        path.addLine(to: CGPoint(x: w * 0.53, y: h * 0.66))
-        path.addLine(to: CGPoint(x: w * 0.63, y: midY))
-        path.addLine(to: CGPoint(x: w * 0.96, y: midY))
-        return path
     }
 }
 

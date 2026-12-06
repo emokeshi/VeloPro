@@ -15,7 +15,7 @@ nonisolated protocol RideLiveActivityServiceProtocol: Sendable {
         initialState: RideActivityAttributes.ContentState
     ) async
 
-    /// 骑行中推送实时状态更新（受 2 秒节流与状态切换即时穿透控制）。
+    /// 骑行中推送实时状态更新（受 6 秒节流与状态切换即时穿透控制）。
     func update(
         state: RideActivityAttributes.ContentState,
         timestamp: Date,

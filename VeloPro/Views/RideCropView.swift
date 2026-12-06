@@ -415,9 +415,9 @@ struct RideCropView: View {
                 }
             }
             .confirmationDialog(
-                "裁剪将更新本地与云端记录",
+                "保存裁剪",
                 isPresented: $showSaveConfirmation,
-                titleVisibility: .visible
+                titleVisibility: .hidden
             ) {
                 Button("保存裁剪", role: .destructive) {
                     Task {

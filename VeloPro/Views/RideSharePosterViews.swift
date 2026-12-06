@@ -2,11 +2,7 @@
 //  RideSharePosterViews.swift
 //  VeloPro
 //
-//  骑行海报工坊 6 套瑞士杂志级实底成品海报视图：
-//  - 严格基于固定逻辑基准画布尺寸渲染（4:5 为 400×500，9:16 为 360×640），
-//    外层可等比缩放预览，并直接输入 ImageRenderer(scale: 3.0) 输出 1200×1500 / 1080×1920 像素级一致超清图
-//  - 严格遵守 VeloPro 材质色板（纸白 #F4F3EE / 碳黑 #0B0B0D / 唯一品牌橙 #FC4C02）、
-//    凝缩等宽大数字（.fontWidth(.condensed) + .monospacedDigit()）、零 Emoji、零紫星霓虹、零嵌套小灰盒
+//  骑行海报工坊 6 套固定基准尺寸海报视图（4:5 400×500，9:16 360×640，ImageRenderer @3x 导出）。
 //
 
 import CoreGraphics

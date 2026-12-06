@@ -501,10 +501,6 @@ nonisolated struct Di2ButtonEvent: Sendable, Equatable, Identifiable {
         self.pressType = pressType
         self.timestamp = timestamp
     }
-
-    var displayText: String {
-        "\(channel.leftHoodTitle) · \(pressType.displayName)"
-    }
 }
 
 /// Shimano Di2 实时档位状态（解析自 `0x2AC1` 特征）。

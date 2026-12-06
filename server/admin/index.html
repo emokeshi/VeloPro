@@ -427,7 +427,7 @@
         </section>
       </div>
 
-      <!-- 视图 3：系统运维、热备份与审计日志（全宽表格防挤压） -->
+      <!-- 视图 3：系统运维、备份与审计日志 -->
       <div id="view-system" class="page-stack" hidden>
         <section class="card ops-header-card">
           <div class="card-head">
@@ -568,7 +568,7 @@
     </form>
   </dialog>
 
-  <!-- 模态框 2：账号高危运维（健康墓碑 / 永久清空） -->
+  <!-- 模态框 2：账号高危运维 -->
   <dialog id="dialog-user-ops" class="modal-dialog modal-sm" closedby="any" aria-labelledby="dlg-user-ops-title">
     <div class="modal-head">
       <div>
@@ -581,10 +581,10 @@
     <div class="modal-body">
       <div class="danger-row">
         <div class="danger-row-text">
-          <p class="danger-item-title">清空 Apple 健康删除墓碑</p>
+          <p class="danger-item-title">重置 Apple 健康导入忽略列表</p>
           <p id="danger-hk-desc" class="danger-item-desc">当前共 0 条已忽略记录，清空后手机端可重新导入</p>
         </div>
-        <button id="btn-clear-hk" type="button" class="btn btn-secondary btn-sm" autofocus>清空墓碑</button>
+        <button id="btn-clear-hk" type="button" class="btn btn-secondary btn-sm" autofocus>清空忽略列表</button>
       </div>
 
       <div class="hairline-sep" role="separator"></div>
@@ -592,7 +592,7 @@
       <div class="danger-row">
         <div class="danger-row-text">
           <p class="danger-item-title">清空该用户全部云端数据</p>
-          <p class="danger-item-desc">永久删除数据库、轨迹文件、AI 缓存与热备，不可撤销</p>
+          <p class="danger-item-desc">永久删除该用户的骑行记录、轨迹与分析报告，不可撤销</p>
         </div>
         <button id="btn-arm-delete-user" type="button" class="btn btn-danger-ghost btn-sm">准备清空</button>
       </div>
@@ -629,7 +629,7 @@
         <input id="copy-clear-hr" type="checkbox" checked>
         <span>清除原心率并按机械功重算活跃千卡</span>
       </label>
-      <p class="field-hint">源用户记录保持不变；副本不绑定 HealthKit UUID。</p>
+      <p class="field-hint">源用户记录保持不变；副本不会关联 Apple 健康记录。</p>
       <div class="modal-footer-inline">
         <button type="button" class="btn btn-secondary btn-sm" data-close-dialog>取消</button>
         <button id="btn-submit-copy" type="submit" class="btn btn-primary btn-sm">立即复制</button>
@@ -740,7 +740,7 @@
         </div>
       </div>
 
-      <p class="field-hint">仅修改标题或地点将保留现有 AI 分析缓存；修改运动指标将自动失效旧缓存。</p>
+      <p class="field-hint">仅修改标题或地点将保留现有 AI 报告；修改运动指标后需重新生成。</p>
       <div class="modal-footer-inline">
         <button type="button" class="btn btn-secondary btn-sm" data-close-dialog>取消</button>
         <button id="btn-submit-edit" type="submit" class="btn btn-primary btn-sm">保存修改</button>
@@ -758,7 +758,7 @@
       <p id="delete-ride-desc" class="confirm-text"></p>
       <label class="checkbox-label" for="delete-record-tombstone">
         <input id="delete-record-tombstone" type="checkbox" checked>
-        <span>若关联 Apple 健康，同步记入删除墓碑（防止手机重新导入）</span>
+        <span>若关联 Apple 健康，不再自动重新导入</span>
       </label>
       <div class="modal-footer-inline">
         <button type="button" class="btn btn-secondary btn-sm" data-close-dialog autofocus>取消</button>

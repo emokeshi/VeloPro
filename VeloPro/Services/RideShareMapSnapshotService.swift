@@ -122,16 +122,6 @@ private nonisolated final class PosterSnapshotMemoryCache: Sendable {
         }
     }
 
-    func removeEntries(for rideID: UUID) {
-        storage.withLock { state in
-            let matching = state.images.keys.filter { $0.rideID == rideID }
-            for key in matching {
-                state.images[key] = nil
-            }
-            state.accessOrder.removeAll { $0.rideID == rideID }
-        }
-    }
-
     func removeAll() {
         storage.withLock { state in
             state.images.removeAll(keepingCapacity: false)
@@ -181,16 +171,6 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
     /// 当前内存缓存条目数（便于监控与单元测试）。
     var memoryCacheCount: Int {
         memoryCache.count
-    }
-
-    /// 清空所有海报地图快照内存缓存。
-    func purgeMemoryCache() {
-        memoryCache.removeAll()
-    }
-
-    /// 清除指定骑行记录的海报地图缓存。
-    func removeCachedSnapshots(for rideID: UUID) {
-        memoryCache.removeEntries(for: rideID)
     }
 
     /// 同步命中已缓存快照（零异步切换）。

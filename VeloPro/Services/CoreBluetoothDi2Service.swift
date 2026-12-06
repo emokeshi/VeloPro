@@ -2,15 +2,11 @@
 //  CoreBluetoothDi2Service.swift
 //  VeloPro
 //
-//  Shimano 105 Di2（RD-R7150 / ST-R7170）原生 CoreBluetooth 硬件服务：
-//  - 严格惰性初始化 CBCentralManager：未绑定且未手动扫描时绝不实例化、不弹窗、不扫描；
-//  - 防串连铁律：骑行与定向验证严格按唯一 boundUUID 双重过滤（扫描与建连均校验 UUID）；
-//  - 双层退后台防漏电：监听 UIApplication.didEnterBackgroundNotification，非 .rideSession 态退后台
-//    无条件停扫、取消全部延迟/重连任务、物理断开外设并清零 connectionMode；.rideSession 保持活跃保活
-//    与指数退避重连（1s -> 2s -> 5s），重连时自动重置 ShimanoDi2ButtonParser 基线；
-//  - 极致省电特征白名单：无论是骑行态（.rideSession）还是设置页验证态，均严格只发现并订阅
-//    0x2AC1 实时档位状态与 0x2AC2 D-FLY 按键（绝不触碰 0x2AC0/0x2AC3/0x2AC4），
-//    0x2A19 主电池电量仅在建连 1.8s 后单次避峰直读（零定时轮询、零纽扣电池平滑器滞后）。
+//  Shimano 105 Di2（RD-R7150 / ST-R7170）CoreBluetooth 服务：
+//  - 惰性初始化 CBCentralManager，骑行与定向验证按 boundUUID 过滤；
+//  - 非 .rideSession 态退后台立即停扫、取消任务、断开外设并清零 connectionMode；
+//  - .rideSession 保持保活与指数退避重连（1s -> 2s -> 5s），重连时重置按键解析基线；
+//  - 仅订阅 0x2AC1 实时档位与 0x2AC2 按键特征，0x2A19 主电池在建连 1.8s 后单次避峰直读。
 //
 
 @preconcurrency import CoreBluetooth

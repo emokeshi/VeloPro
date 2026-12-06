@@ -2,11 +2,7 @@
 //  RideShareStudioView.swift
 //  VeloPro
 //
-//  骑行海报工坊（Ride Poster Studio）交互页：
-//  - 极简呼吸感垂直布局：顶栏（关闭 / 分享海报 / 4:5·9:16 / 水印）→ 主预览舞台 → 6 套所见即所得缩略模板 → 轻定制栏 → 底部「保存相册」/「分享」双按钮
-//  - 后台并发生成并缓存零文字卫星（.satelliteNoLabels）与低噪暗黑路网（.midnightMinimal）底图，未载轨时自动安全补拉
-//  - .photoStory 模板支持 PhotosPicker 后台 <=2400px 降采样加载 + 单指拖拽 / 双指缩放 / 双击复位，预览与 @3x 导出 1:1 像素对齐
-//  - 严格遵守 VeloPro 材质规范：石膏纸白 #F4F3EE / 哑光碳黑 #0B0B0D + 品牌骑行橙 #FC4C02，零 Emoji、零紫星霓虹、零透明棋盘格、零嵌套灰盒
+//  骑行海报工坊交互页（模板选择、底图快照缓存、照片 <=2400px 降采样构图与 @3x 导出）。
 //
 
 import PhotosUI

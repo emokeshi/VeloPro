@@ -8,7 +8,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// VeloPro 专属材质色板与视觉常量（温润石膏纸白 / 哑光碳黑精密硬件，零 Emoji、零霓虹渐变）。
+/// VeloPro 专属材质色板与视觉常量（温润石膏纸白 / 哑光碳黑）。
 enum VeloPalette {
     /// 标志性骑行橙 `#FC4C02`（全 App 唯一品牌核心点睛色）。
     static let cyclingOrange = Color(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0)
@@ -107,13 +107,6 @@ enum VeloPalette {
             : UIColor.black.withAlphaComponent(0.04)
     })
 
-    /// 地图悬浮“骑行”方格的极细边框。
-    static let floatingCardBorder = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor.white.withAlphaComponent(0.10)
-            : UIColor.black.withAlphaComponent(0.05)
-    })
-
     /// 地图右侧悬浮圆形按钮底色（浅色纯白 / 深色精密石墨灰 `#16161A`）。
     static let mapControlFill = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -135,13 +128,6 @@ enum VeloPalette {
             : UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 0.08)
     })
 
-    /// 8pt 通栏区块浅灰分隔带（浅色 `#EAE8E1` / 深色 `#16161A`）。
-    static let sectionDividerBand = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 22.0 / 255.0, green: 22.0 / 255.0, blue: 26.0 / 255.0, alpha: 1.0)
-            : UIColor(red: 234.0 / 255.0, green: 232.0 / 255.0, blue: 225.0 / 255.0, alpha: 1.0)
-    })
-
     /// 14 天骑行节奏微条无骑行日静谧圆点色。
     static let rhythmInactiveDot = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -156,15 +142,7 @@ enum VeloPalette {
     /// 结束/舍弃功能红。
     static let destructiveRed = Color(red: 0.84, green: 0.18, blue: 0.16)
 
-    /// 图表主曲线功能色（速度蓝 / 心率红 / 功率紫 / 坡度绿 / 海拔灰）。
-    static let chartSpeed = Color(red: 0.08, green: 0.46, blue: 0.88)
-    static let chartHeartRate = Color(red: 0.86, green: 0.16, blue: 0.15)
-    static let chartPower = Color(red: 0.55, green: 0.26, blue: 0.84)
-    static let chartGrade = Color(red: 0.14, green: 0.62, blue: 0.30)
-
-    /// 实心面积图饱和色规范（心率深红 / 速度经典蓝 / 功率经典紫 / 海拔暖灰 / 地形山影）。
-    static let stravaHeartRateFill = Color(red: 206.0 / 255.0, green: 60.0 / 255.0, blue: 60.0 / 255.0)
-    static let stravaSpeedFill = Color(red: 45.0 / 255.0, green: 115.0 / 255.0, blue: 199.0 / 255.0)
+    /// 实心面积图饱和色规范（功率经典紫 / 海拔暖灰 / 地形山影）。
     static let stravaPowerFill = Color(red: 122.0 / 255.0, green: 70.0 / 255.0, blue: 212.0 / 255.0)
     static let stravaElevationFill = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -181,17 +159,6 @@ enum VeloPalette {
             ? UIColor(white: 1.0, alpha: 0.11)
             : UIColor(red: 230.0 / 255.0, green: 228.0 / 255.0, blue: 222.0 / 255.0, alpha: 1.0)
     })
-    static let stravaMetricLabel = secondaryText
-    static let chartElevationFill = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(white: 0.45, alpha: 0.24)
-            : UIColor.systemGray3.withAlphaComponent(0.32)
-    })
-    static let chartElevationStroke = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(white: 0.65, alpha: 0.48)
-            : UIColor.systemGray2.withAlphaComponent(0.55)
-    })
 
     /// 详情页统一画布底色（深色哑光碳黑 `#0B0B0D` / 浅色温润石膏纸白 `#F4F3EE`）。
     static let detailCanvas = Color(uiColor: UIColor { traits in
@@ -205,13 +172,6 @@ enum VeloPalette {
         traits.userInterfaceStyle == .dark
             ? UIColor(red: 22.0 / 255.0, green: 22.0 / 255.0, blue: 26.0 / 255.0, alpha: 1.0)
             : .white
-    })
-
-    /// 详情页圆角卡片极细柔和描边静态色（浅色 `Color.black.opacity(0.05)` / 深色 `Color.white.opacity(0.08)`）。
-    static let detailCardBorder = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(white: 1.0, alpha: 0.08)
-            : UIColor.black.withAlphaComponent(0.05)
     })
 
     /// 卡片外缘 `0.5pt` 精工描边（深色：顶部 12% 淡出至底部 3% 阳极氧化金属微高光；浅色：极细 5% 柔和暖灰边）。
@@ -243,13 +203,7 @@ enum VeloPalette {
             : UIColor(red: 236.0 / 255.0, green: 234.0 / 255.0, blue: 228.0 / 255.0, alpha: 1.0)
     })
 
-    /// 深浅双色自适应语义调色板（深色鲜活如苹果健身，浅色压深保证白底高对比度）。
-    /// 时间语义色：深色 `#FFD60A` / 浅色 `#B57400`。
-    static let semanticTime = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 255.0 / 255.0, green: 214.0 / 255.0, blue: 10.0 / 255.0, alpha: 1.0)
-            : UIColor(red: 181.0 / 255.0, green: 116.0 / 255.0, blue: 0.0 / 255.0, alpha: 1.0)
-    })
+    /// 深浅双色自适应语义调色板（浅色压深保证白底高对比度）。
     /// 速度语义色：深色 `#38D4D8` / 浅色 `#00789E`。
     static let semanticSpeed = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -356,21 +310,6 @@ enum RideMetricsFormatter {
             return String(format: "%d:%02d:%02d", hours, minutes, secs)
         }
         return String(format: "%d:%02d", minutes, secs)
-    }
-
-    /// Strava 活动动态流紧凑移动时长：如 `28m 56s`、`1h 12m`、`45s`。
-    nonisolated static func stravaFeedDuration(_ seconds: TimeInterval) -> String {
-        let clamped = max(0, Int(seconds.isFinite ? seconds : 0))
-        let hours = clamped / 3600
-        let minutes = (clamped % 3600) / 60
-        let secs = clamped % 60
-        if hours > 0 {
-            return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h"
-        }
-        if minutes > 0 {
-            return "\(minutes)m \(secs)s"
-        }
-        return "\(secs)s"
     }
 
     /// 将活动动态流移动时长拆分为数值/单位段，供 `VeloMetricValueText` 按基线精排（如 `1h 29m`、`7m 50s`、`45s`）。
@@ -493,12 +432,6 @@ enum RideMetricsFormatter {
         return String(max(0, rpm))
     }
 
-    /// 可选功率（W），缺失时返回 `--`。
-    static func optionalPowerWatts(_ watts: Double?) -> String {
-        guard let watts, watts.isFinite else { return "--" }
-        return powerWatts(watts)
-    }
-
     /// 区间时长格式化为 `mm:ss`。
     static func minutesSeconds(_ seconds: TimeInterval) -> String {
         let clamped = max(0, Int(seconds.isFinite ? seconds.rounded() : 0))
@@ -527,42 +460,6 @@ enum RideMetricsFormatter {
     static func summaryDistanceKm(_ meters: Double) -> String {
         let km = max(0, meters.isFinite ? meters / 1000.0 : 0)
         return km.formatted(.number.precision(.fractionLength(1)).grouping(.automatic))
-    }
-
-    /// 活动页顶部累计爬升（米，整数，带千分位分隔）。
-    static func groupedElevationMeters(_ meters: Double) -> String {
-        let clamped = max(0, Int((meters.isFinite ? meters : 0).rounded()))
-        return clamped.formatted(.number.grouping(.automatic))
-    }
-
-    /// 活动流相对时间文案（如 `今天 16:40` / `昨天 08:15` / `11月20日 17:30`）。
-    static func relativeRideDate(
-        _ date: Date,
-        relativeTo now: Date = Date(),
-        calendar: Calendar = .current
-    ) -> String {
-        let dateComponents = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
-        let hour = dateComponents.hour ?? 0
-        let minute = dateComponents.minute ?? 0
-        let timeText = String(format: "%02d:%02d", hour, minute)
-
-        if calendar.isDate(date, inSameDayAs: now) {
-            return "今天 \(timeText)"
-        }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
-           calendar.isDate(date, inSameDayAs: yesterday) {
-            return "昨天 \(timeText)"
-        }
-
-        let nowComponents = calendar.dateComponents([.year], from: now)
-        let month = dateComponents.month ?? 1
-        let day = dateComponents.day ?? 1
-
-        if dateComponents.year == nowComponents.year {
-            return "\(month)月\(day)日 \(timeText)"
-        }
-        let year = dateComponents.year ?? 2026
-        return "\(year)年\(month)月\(day)日 \(timeText)"
     }
 }
 
@@ -933,116 +830,6 @@ struct CircularLongPressHoldButton: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
-        .accessibilityAddTraits(.isButton)
-    }
-
-    private func beginHold() {
-        isPressing = true
-        didTrigger = false
-        progress = 0
-
-        HapticFeedback.light()
-
-        let startDate = Date()
-        let holdDuration = max(0.2, duration)
-
-        holdTask?.cancel()
-        holdTask = Task { @MainActor in
-            while !Task.isCancelled {
-                let elapsed = Date().timeIntervalSince(startDate)
-                let nextProgress = min(1.0, elapsed / holdDuration)
-                progress = nextProgress
-
-                if nextProgress >= 1.0 {
-                    didTrigger = true
-                    isPressing = false
-                    HapticFeedback.success()
-                    action()
-                    progress = 0
-                    return
-                }
-
-                try? await Task.sleep(for: .milliseconds(16))
-            }
-        }
-    }
-
-    private func cancelHold() {
-        holdTask?.cancel()
-        holdTask = nil
-        isPressing = false
-        if progress != 0 {
-            withAnimation(.easeOut(duration: 0.14)) {
-                progress = 0
-            }
-        }
-    }
-}
-
-/// 工业防误触长按进度按钮（保留兼容供其他页面复用）。
-struct LongPressHoldButton: View {
-    let title: String
-    let systemImage: String
-    let duration: TimeInterval
-    let baseBackground: Color
-    let progressFill: Color
-    let foreground: Color
-    let borderColor: Color
-    let action: () -> Void
-
-    @State private var progress: Double = 0
-    @State private var isPressing = false
-    @State private var didTrigger = false
-    @State private var holdTask: Task<Void, Never>?
-
-    var body: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                baseBackground
-
-                progressFill
-                    .frame(width: max(0, proxy.size.width * progress))
-
-                HStack(spacing: 8) {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 15, weight: .semibold))
-                    Text(title)
-                        .font(.system(size: 16, weight: .semibold))
-                }
-                .foregroundStyle(progress > 0.45 ? Color.white : foreground)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(borderColor, lineWidth: 1)
-            )
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        let bounds = CGRect(origin: .zero, size: proxy.size).insetBy(dx: -24, dy: -24)
-                        if bounds.contains(value.location) {
-                            if !isPressing && !didTrigger {
-                                beginHold()
-                            }
-                        } else {
-                            cancelHold()
-                        }
-                    }
-                    .onEnded { _ in
-                        cancelHold()
-                        didTrigger = false
-                    }
-            )
-        }
-        .frame(height: 54)
-        .onDisappear {
-            cancelHold()
-            didTrigger = false
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
         .accessibilityAddTraits(.isButton)
     }
 

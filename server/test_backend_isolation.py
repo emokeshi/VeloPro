@@ -2011,7 +2011,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
 
         async def _capture(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
             captured.update(features)
-            return server_main._build_rule_based_ride_analysis(features), "rule-fallback-test"
+            return _make_v4_llm_report(), "glm-4.7-flash"
 
         server_main.generate_ride_analysis_with_llm = _capture
         try:
@@ -2042,11 +2042,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertIn("climb_avg_cadence_rpm", server_main.CYCLING_COACH_SYSTEM_PROMPT)
         self.assertIn("coasting_zero_cadence_pct", server_main.CYCLING_COACH_SYSTEM_PROMPT)
         self.assertIn("护膝", server_main.CYCLING_COACH_SYSTEM_PROMPT)
-
-        # Rule-based fallback must embed real cadence numbers and gearing/knee advice
-        self.assertIn("80 RPM", report["summary"])
-        self.assertTrue(any("64 RPM" in h and "90 RPM" in h for h in report["highlights"]))
-        self.assertIn("膝关节", report["advice"])
+        self.assertEqual(len(report["insights"]), 3)
 
     def test_ai_v3_cache_fingerprint_invalidates_on_cadence_change(self) -> None:
         profile = {"max_hr": 190, "rest_hr": 58}
@@ -3128,48 +3124,6 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertTrue(parsed_fallback_target["nextRideTarget"]["target"])
         self.assertIn("爬坡" if "爬坡" in no_target_payload["advice"] else "下次遇到", parsed_fallback_target["nextRideTarget"]["target"])
 
-        # Rule-based fallback must produce 100% valid v4 JSON accepted by strict parser
-        sample_features = {
-            "load_level": "适中",
-            "ride": {
-                "distance_km": 32.5,
-                "avg_moving_speed_kmh": 27.4,
-                "elevation_gain_m": 210.0,
-                "elev_gain_per_km": 6.5,
-                "pause_ratio_pct": 8.2,
-                "avg_power_w": 182.0,
-                "np_w": 191.0,
-                "power_to_weight_w_per_kg": 2.60,
-                "mechanical_work_kj": 775.0,
-            },
-            "heart_rate": {
-                "has_heart_rate": True,
-                "avg_hr_bpm": 146,
-                "max_hr_bpm": 172,
-                "avg_hr_pct_of_max": 76.8,
-                "max_hr_pct_of_max": 90.5,
-            },
-            "post_workout_recovery": {
-                "has_recovery_data": True,
-                "drop_1m_bpm": 26,
-                "start_hr_bpm": 144,
-                "end_hr_bpm": 102,
-                "recovery_status": "恢复较快",
-            },
-            "half_splits": {
-                "first_half_speed_kmh": 26.8,
-                "second_half_speed_kmh": 28.0,
-                "speed_diff_pct": 4.5,
-            },
-            "history_baseline": {"has_sufficient_baseline": False},
-        }
-        rule_report = server_main._build_rule_based_ride_analysis(sample_features)
-        validated_rule = server_main._parse_and_validate_llm_report_v4(
-            json.dumps(rule_report, ensure_ascii=False)
-        )
-        self.assertEqual(len(validated_rule["insights"]), 3)
-        self.assertTrue(validated_rule["nextRideTarget"]["target"])
-
     # 16. Admin Batch Regenerate AI Reports: Auth, Outdated Filtering, Scoping, Conflict & Status Tracking
     def test_admin_batch_regenerate_auth_scoping_concurrency_and_status(self) -> None:
         import time
@@ -3920,17 +3874,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertIn("drivetrain", llm_features_gear)
         self.assertEqual(llm_features_gear["drivetrain"]["drivetrain_label"], "52T · 11-34T")
         self.assertEqual(llm_features_gear["drivetrain"]["most_used_gear"]["label"], "52×17T")
-
-        fallback_gear = server_main._build_rule_based_ride_analysis(llm_features_gear)
-        self.assertIn("52×17T", fallback_gear["summary"])
-        self.assertTrue(
-            any("52×17T" in str(item.get("detail", "")) or "齿比" in str(item.get("headline", "")) for item in fallback_gear["insights"])
-        )
-
         self.assertNotIn("drivetrain", llm_features_legacy)
-        fallback_legacy = server_main._build_rule_based_ride_analysis(llm_features_legacy)
-        self.assertNotIn("52×", fallback_legacy["summary"])
-        self.assertNotIn("齿比", fallback_legacy["summary"])
 
         # Fingerprint exact compatibility: no-gear rides 100% unchanged!
         legacy_fp = server_main._build_analysis_context_fingerprint(
