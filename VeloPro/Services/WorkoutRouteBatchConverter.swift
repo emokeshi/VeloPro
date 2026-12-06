@@ -120,20 +120,6 @@ nonisolated enum WorkoutRouteBatchConverter: Sendable {
         return batches
     }
 
-    /// 一步完成 `[TrackPoint]` 过滤、转换、排序去重与分批切分。
-    static func makeLocationBatches(
-        from trackPoints: [TrackPoint],
-        configuration: WorkoutRouteBatchConfiguration = .default,
-        validDateInterval: DateInterval? = nil
-    ) -> [[CLLocation]] {
-        let locations = makeLocations(
-            from: trackPoints,
-            configuration: configuration,
-            validDateInterval: validDateInterval
-        )
-        return chunk(locations, batchSize: configuration.batchSize)
-    }
-
     /// 计算按时间排序后的路线总水平距离（米）。
     static func totalHorizontalDistance(of locations: [CLLocation]) -> Double {
         guard locations.count >= 2 else { return 0 }

@@ -96,15 +96,6 @@ nonisolated enum Di2BLEConnectionGuard: Sendable {
         }
     }
 
-    static func scopeAfterNonRideTerminalEvent(activeScope: SessionScope) -> SessionScope {
-        switch activeScope {
-        case .rideSession:
-            return activeScope
-        case .settingsVerification, .none:
-            return .none
-        }
-    }
-
     static func shouldHandlePeripheralEvent(
         peripheralUUID: UUID,
         activePeripheralUUID: UUID?

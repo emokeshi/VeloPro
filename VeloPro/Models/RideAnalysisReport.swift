@@ -978,9 +978,6 @@ nonisolated protocol RideAnalysisServiceProtocol: Sendable {
     func cancelAllPrefetches()
 
     @MainActor
-    func cachedReportIfAvailable(for ride: RideRecord) -> RideAnalysisReport?
-
-    @MainActor
     func memoryCachedReportIfAvailable(for ride: RideRecord) -> RideAnalysisReport?
 
     @MainActor

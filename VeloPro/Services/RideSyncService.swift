@@ -286,26 +286,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         )
     }
 
-    // MARK: - 健康检查与单次上传
-
-    func checkHealth(settings: RideSettings) async -> RideSyncHealthStatus {
-        guard let request = try? makeRequest(path: "api/health", method: "GET", settings: settings) else {
-            return .unreachable
-        }
-
-        do {
-            let (data, response) = try await performRequest(request)
-            guard (200..<300).contains(response.statusCode) else {
-                return .unreachable
-            }
-            let decoded = try makeDecoder().decode(HealthCheckResponse.self, from: data)
-            return decoded.status == "ok" ? .healthy : .unreachable
-        } catch RideSyncError.unauthorized {
-            return .unauthorized
-        } catch {
-            return .unreachable
-        }
-    }
+    // MARK: - 单次上传
 
     func uploadRide(_ payload: RideUploadPayload, settings: RideSettings) async throws -> RideSyncReceipt {
         let body = try makeEncoder().encode(payload)
@@ -1277,10 +1258,6 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
 private nonisolated struct RemoteRideListEnvelope: Decodable, Sendable {
     let rides: [RemoteRideSummary]
     let serverCursor: Date?
-}
-
-private nonisolated struct HealthCheckResponse: Decodable, Sendable {
-    let status: String
 }
 
 private nonisolated struct TitleUpdateRequestBody: Encodable, Sendable {

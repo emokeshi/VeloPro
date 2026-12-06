@@ -1,0 +1,667 @@
+//
+//  TelemetryPhysicsEngineTests.swift
+//  VeloProTests
+//
+//  核心遥测与物理引擎测试套件：
+//  - 定位过滤、1D 卡尔曼速度、起步破冰、红灯归零、3 秒峰值极速与重锚定
+//  - 气压计校准、1.8m 滞回爬升、30m 滑动坡度、暂停重置与海拔去毛刺
+//  - 自动启停滞回防抖、停车锚点位移守卫与踏频辅助唤醒
+//  - Martin (1998) 物理功率模型、Coggan 30s NP、3s 峰值功率与 0 RPM 滑行门控
+//
+
+import CoreLocation
+import CoreMotion
+import Foundation
+import Testing
+@testable import VeloPro
+
+@Suite("遥测滤波与物理功率引擎")
+struct TelemetryPhysicsEngineTests {
+    private let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+    private let baseLatitude = 31.2304
+    private let baseLongitude = 121.4737
+
+    private func makeNorthSample(
+        offsetSeconds: TimeInterval,
+        northMeters: Double,
+        horizontalAccuracy: Double = 5.0,
+        verticalAccuracy: Double = 6.0,
+        gpsAltitude: Double = 20.0,
+        dopplerSpeed: Double = 5.0,
+        speedAccuracy: Double = -1
+    ) -> LocationTelemetrySample {
+        TestSupport.makeNorthLocation(
+            at: baseDate.addingTimeInterval(offsetSeconds),
+            northMeters: northMeters,
+            baseLatitude: baseLatitude,
+            baseLongitude: baseLongitude,
+            gpsAltitude: gpsAltitude,
+            horizontalAccuracy: horizontalAccuracy,
+            verticalAccuracy: verticalAccuracy,
+            dopplerSpeed: dopplerSpeed,
+            speedAccuracy: speedAccuracy
+        )
+    }
+
+    private func makeAltimeter(
+        offsetSeconds: TimeInterval,
+        relativeAltitude: Double,
+        pressureKPa: Double = 101.3
+    ) -> AltimeterSample {
+        AltimeterSample(
+            timestamp: baseDate.addingTimeInterval(offsetSeconds),
+            relativeAltitude: relativeAltitude,
+            pressureKPa: pressureKPa
+        )
+    }
+
+    private func coord(northMeters: Double) -> GeoCoordinate {
+        GeoCoordinate(latitude: baseLatitude + northMeters / 110_874.0, longitude: baseLongitude)
+    }
+
+    // MARK: - 定位滤波、卡尔曼速度、起步破冰与红灯归零
+
+    @Test("定位前置过滤拦截过期点、低水平精度点与非单调时间戳")
+    func rejectsStalePoorAccuracyAndNonMonotonicLocations() {
+        var processor = LocationTelemetryProcessor()
+
+        let fresh = makeNorthSample(offsetSeconds: 0, northMeters: 0)
+        #expect(processor.process(fresh, receivedAt: fresh.timestamp.addingTimeInterval(1.5)).accepted)
+
+        let stale = makeNorthSample(offsetSeconds: 1, northMeters: 5)
+        let staleResult = processor.process(stale, receivedAt: stale.timestamp.addingTimeInterval(5.5))
+        #expect(!staleResult.accepted && staleResult.rejectionReason == .staleTimestamp)
+
+        let negAcc = processor.process(makeNorthSample(offsetSeconds: 2, northMeters: 5, horizontalAccuracy: -1))
+        #expect(!negAcc.accepted && negAcc.rejectionReason == .poorHorizontalAccuracy)
+
+        let poorAcc = processor.process(makeNorthSample(offsetSeconds: 3, northMeters: 10, horizontalAccuracy: 20.1))
+        #expect(!poorAcc.accepted && poorAcc.rejectionReason == .poorHorizontalAccuracy)
+        #expect(processor.process(makeNorthSample(offsetSeconds: 4, northMeters: 10, horizontalAccuracy: 20.0)).accepted)
+
+        let dup = processor.process(makeNorthSample(offsetSeconds: 4, northMeters: 18))
+        #expect(!dup.accepted && dup.rejectionReason == .nonMonotonicTimestamp)
+        let outOfOrder = processor.process(makeNorthSample(offsetSeconds: 3, northMeters: 18))
+        #expect(!outOfOrder.accepted && outOfOrder.rejectionReason == .nonMonotonicTimestamp)
+    }
+
+    @Test("过滤超速与坐标跳变漂移点并支持连续自洽新位置重锚定且不计瞬移里程")
+    func filtersSpeedSpikeDriftAndRecoversFromPermanentRelocation() {
+        var processor = LocationTelemetryProcessor()
+        let p0 = makeNorthSample(offsetSeconds: 0, northMeters: 0, dopplerSpeed: 8.0)
+        let p1 = makeNorthSample(offsetSeconds: 1, northMeters: 8, dopplerSpeed: 8.0)
+        let p2 = makeNorthSample(offsetSeconds: 2, northMeters: 16, dopplerSpeed: 8.0)
+        #expect(processor.process(p0).accepted)
+        #expect(processor.process(p1).accepted)
+        #expect(processor.process(p2).accepted)
+        let distanceBeforeDrift = processor.totalDistance
+
+        // 超速多普勒、瞬移漂移与位置/多普勒矛盾点均被拦截
+        for bad in [
+            makeNorthSample(offsetSeconds: 3, northMeters: 24, dopplerSpeed: 38.0),
+            makeNorthSample(offsetSeconds: 3, northMeters: 76, dopplerSpeed: 8.0),
+            makeNorthSample(offsetSeconds: 3, northMeters: 44, dopplerSpeed: 4.0)
+        ] {
+            let res = processor.process(bad)
+            #expect(!res.accepted && res.rejectionReason == .speedJumpExceeded)
+            #expect(processor.totalDistance == distanceBeforeDrift)
+        }
+
+        let p4 = makeNorthSample(offsetSeconds: 4, northMeters: 32, dopplerSpeed: 8.0)
+        let p4Res = processor.process(p4)
+        #expect(p4Res.accepted)
+        #expect(abs(p4Res.totalDistance - LocationTelemetryProcessor.horizontalDistance(from: p0, to: p4)) < 0.5)
+
+        // 出隧道 500m 外连续 3 个自洽点触发重锚定且不计瞬移里程
+        var tunnelProc = LocationTelemetryProcessor()
+        #expect(tunnelProc.process(makeNorthSample(offsetSeconds: 0, northMeters: 0, dopplerSpeed: 5.0)).accepted)
+        let r1 = makeNorthSample(offsetSeconds: 1, northMeters: 500, dopplerSpeed: 6.0)
+        let r2 = makeNorthSample(offsetSeconds: 2, northMeters: 506, dopplerSpeed: 6.0)
+        let r3 = makeNorthSample(offsetSeconds: 3, northMeters: 512, dopplerSpeed: 6.0)
+        let r4 = makeNorthSample(offsetSeconds: 4, northMeters: 518, dopplerSpeed: 6.0)
+        #expect(!tunnelProc.process(r1).accepted)
+        #expect(!tunnelProc.process(r2).accepted)
+        let res3 = tunnelProc.process(r3)
+        #expect(res3.accepted && res3.totalDistance == 0)
+        let res4 = tunnelProc.process(r4)
+        #expect(res4.accepted)
+        #expect(abs(res4.totalDistance - LocationTelemetryProcessor.horizontalDistance(from: r3, to: r4)) < 0.2)
+    }
+
+    @Test("自适应 1D 卡尔曼滤波与多普勒兜底平滑加减速，并由 3 秒峰值追踪器屏蔽单秒尖峰")
+    func kalmanSmoothingDerivedSpeedFallbackAndSustainedPeakSpeed() {
+        var processor = LocationTelemetryProcessor()
+        processor.restoreBreakoutState(hasBrokenOut: true)
+        #expect(processor.process(makeNorthSample(offsetSeconds: 0, northMeters: 0, dopplerSpeed: 0)).smoothedSpeed == 0)
+
+        var speeds: [Double] = []
+        for sec in 1...8 {
+            let res = processor.process(makeNorthSample(offsetSeconds: Double(sec), northMeters: Double(sec) * 10.0, dopplerSpeed: 10.0))
+            #expect(res.accepted)
+            speeds.append(res.smoothedSpeed)
+        }
+        #expect(speeds[0] > 2.5 && speeds[0] < 4.5)
+        #expect(speeds[0] < speeds[1] && speeds[1] < speeds[2])
+        #expect(speeds[7] > 9.0 && speeds[7] <= 10.0)
+
+        var stoppedSpeed = speeds[7]
+        for sec in 9...25 {
+            stoppedSpeed = processor.process(makeNorthSample(offsetSeconds: Double(sec), northMeters: 80.0, dopplerSpeed: 0.0)).smoothedSpeed
+        }
+        #expect(stoppedSpeed == 0)
+
+        // dopplerSpeed < 0 时使用位移差分推导速度
+        var fallback = LocationTelemetryProcessor()
+        fallback.restoreBreakoutState(hasBrokenOut: true)
+        #expect(fallback.process(makeNorthSample(offsetSeconds: 0, northMeters: 0, dopplerSpeed: -1)).accepted)
+        let r1 = fallback.process(makeNorthSample(offsetSeconds: 1, northMeters: 6, dopplerSpeed: -1))
+        let r2 = fallback.process(makeNorthSample(offsetSeconds: 2, northMeters: 12, dopplerSpeed: -1))
+        #expect(r1.smoothedSpeed > 1.5 && r1.smoothedSpeed < 3.0 && r2.smoothedSpeed > r1.smoothedSpeed)
+
+        // 自适应卡尔曼：高精度快速响应急刹，低精度强力抑抖
+        var highAcc = AdaptiveSpeedKalmanFilter()
+        highAcc.reset(initialSpeed: 10.0)
+        #expect(highAcc.update(measurement: 2.0, speedAccuracy: 0.2, dt: 1.0) < 2.5)
+        var lowAcc = AdaptiveSpeedKalmanFilter()
+        lowAcc.reset(initialSpeed: 10.0)
+        #expect(lowAcc.update(measurement: 18.0, speedAccuracy: 4.0, dt: 1.0) < 12.0)
+
+        // 3 秒持续峰值极速：屏蔽单秒 22 m/s 尖峰，捕获 4 秒 16 m/s 冲刺
+        var tracker = PeakSpeedTracker(windowDuration: 3.0)
+        #expect(tracker.record(speed: 8.0, at: baseDate.addingTimeInterval(0)) == 0)
+        #expect(tracker.record(speed: 8.0, at: baseDate.addingTimeInterval(1)) == 0)
+        #expect(tracker.record(speed: 8.0, at: baseDate.addingTimeInterval(2)) == 8.0)
+        #expect(tracker.record(speed: 22.0, at: baseDate.addingTimeInterval(3)) < 12.0)
+        for sec in 10...13 {
+            tracker.record(speed: 16.0, at: baseDate.addingTimeInterval(Double(sec)))
+        }
+        #expect(abs(tracker.peakSpeed - 16.0) < 1e-6)
+    }
+
+    @Test("起步防虚速拦截系统缓存旧定位与原地 ±5m 抖动，真实起步 2~3 秒破冰并支持踏频加速破冰与红灯死区归零")
+    func launchBreakoutStationaryLockCadenceAssistAndRedLightFreeze() {
+        var processor = LocationTelemetryProcessor()
+        processor.reset(minimumTimestamp: baseDate)
+
+        // 1. 拦截早于开骑时刻的系统缓存旧定位
+        let staleCached = makeNorthSample(offsetSeconds: -2.0, northMeters: 0, dopplerSpeed: 3.5)
+        #expect(!CoreLocationTrackingService.isFreshForSession(staleCached, sessionStartDate: baseDate))
+        let staleRes = processor.process(staleCached, receivedAt: baseDate)
+        #expect(!staleRes.accepted && staleRes.rejectionReason == .staleTimestamp && processor.startAnchorSample == nil)
+        #expect(CoreLocationTrackingService.isFreshForSession(makeNorthSample(offsetSeconds: -0.3, northMeters: 0, dopplerSpeed: 2.2), sessionStartDate: baseDate))
+        #expect(!CoreLocationTrackingService.isFreshForSession(makeNorthSample(offsetSeconds: -1.0, northMeters: 0, dopplerSpeed: 2.2), sessionStartDate: baseDate))
+
+        // 2. 首包带 2.2 m/s 噪声与后续原地 ±5m 抖动（含单点 8.5m 漂移回弹）全程锁定速度/里程/极速为 0
+        let first = makeNorthSample(offsetSeconds: 0, northMeters: 0, horizontalAccuracy: 6.5, dopplerSpeed: 2.2)
+        let firstRes = processor.process(first, receivedAt: baseDate)
+        #expect(firstRes.accepted && firstRes.smoothedSpeed == 0 && firstRes.totalDistance == 0 && !processor.hasBrokenOutFromStart)
+
+        let drifts: [(TimeInterval, Double, Double)] = [
+            (1, 3.8, 2.4), (2, -4.6, 2.1), (3, 4.9, 1.8), (4, -3.5, 2.8),
+            (5, 4.7, 1.6), (6, 8.5, 2.5), (7, 2.0, 1.9)
+        ]
+        for (sec, meters, doppler) in drifts {
+            let res = processor.process(
+                makeNorthSample(offsetSeconds: sec, northMeters: meters, horizontalAccuracy: 7.0, dopplerSpeed: doppler),
+                receivedAt: baseDate.addingTimeInterval(sec)
+            )
+            #expect(res.accepted && res.smoothedSpeed == 0 && res.totalDistance == 0 && !res.isMoving && processor.maxSpeed == 0)
+        }
+
+        // 3. 真实 5 m/s 起步 2 秒流畅破冰并无损补齐起步 10m 里程
+        var launchProc = LocationTelemetryProcessor()
+        launchProc.reset(minimumTimestamp: baseDate)
+        #expect(launchProc.process(makeNorthSample(offsetSeconds: 0, northMeters: 0, dopplerSpeed: 5.0), receivedAt: baseDate).smoothedSpeed == 0)
+        #expect(!launchProc.hasBrokenOutFromStart)
+        _ = launchProc.process(makeNorthSample(offsetSeconds: 1, northMeters: 5.0, dopplerSpeed: 5.0), receivedAt: baseDate.addingTimeInterval(1))
+        #expect(!launchProc.hasBrokenOutFromStart)
+        let r2 = launchProc.process(makeNorthSample(offsetSeconds: 2, northMeters: 10.0, dopplerSpeed: 5.0), receivedAt: baseDate.addingTimeInterval(2))
+        #expect(r2.accepted && launchProc.hasBrokenOutFromStart && r2.isMoving)
+        #expect(abs(r2.smoothedSpeed - 5.0) < 0.3 && abs(r2.totalDistance - 10.0) < 0.3)
+
+        // 4. 红灯停稳（< 0.5 m/s）冻结里程累加并干净归零，屏蔽低速漂移与单拍低精度噪声
+        let distanceBeforeStop = launchProc.totalDistance
+        var finalStopSpeed = r2.smoothedSpeed
+        for sec in 3...11 {
+            let stopRes = launchProc.process(
+                makeNorthSample(offsetSeconds: Double(sec), northMeters: 10.0 + Double(sec - 2) * 0.4, dopplerSpeed: sec % 2 == 0 ? 0.3 : 0.0),
+                receivedAt: baseDate.addingTimeInterval(Double(sec))
+            )
+            finalStopSpeed = stopRes.smoothedSpeed
+            if !stopRes.isMoving && stopRes.smoothedSpeed < launchProc.configuration.stationarySpeedThreshold {
+                #expect(stopRes.smoothedSpeed == 0)
+            }
+        }
+        #expect(finalStopSpeed == 0)
+        let noisyBlip = makeNorthSample(offsetSeconds: 12, northMeters: 18.0, horizontalAccuracy: 6.0, dopplerSpeed: 0.6, speedAccuracy: 4.0)
+        let blipRes = launchProc.process(noisyBlip, receivedAt: baseDate.addingTimeInterval(12))
+        #expect(blipRes.accepted && !blipRes.isMoving && blipRes.smoothedSpeed == 0 && blipRes.distanceDelta == 0)
+        #expect(blipRes.totalDistance <= distanceBeforeStop + 1.0)
+
+        // 5. 踏频加速破冰：原地空转不破冰，>= 25 RPM + 5.5m 位移立即破冰
+        var cadenceProc = LocationTelemetryProcessor()
+        cadenceProc.reset(minimumTimestamp: baseDate)
+        _ = cadenceProc.process(makeNorthSample(offsetSeconds: 0, northMeters: 0, dopplerSpeed: 1.5), cadenceRPM: 75)
+        let idleSpin = cadenceProc.process(makeNorthSample(offsetSeconds: 1, northMeters: 1.5, dopplerSpeed: 1.5), cadenceRPM: 75)
+        #expect(!cadenceProc.hasBrokenOutFromStart && idleSpin.smoothedSpeed == 0)
+        let pedalLaunch = cadenceProc.process(makeNorthSample(offsetSeconds: 2, northMeters: 5.5, dopplerSpeed: 4.0), cadenceRPM: 78)
+        #expect(cadenceProc.hasBrokenOutFromStart && pedalLaunch.isMoving && pedalLaunch.smoothedSpeed >= 3.5)
+        #expect(abs(pedalLaunch.totalDistance - 5.5) < 0.3)
+    }
+
+    @Test("暂停恢复 reanchor 保留既有里程且屏蔽暂停期步行位移，CoreLocationDriver 后台回调安全派发 MainActor")
+    @MainActor
+    func reanchorOnPauseResumeAndOffMainThreadCoreLocationDriver() async {
+        var processor = LocationTelemetryProcessor()
+        for sec in 0...4 {
+            _ = processor.process(makeNorthSample(offsetSeconds: Double(sec), northMeters: Double(sec) * 7.0, dopplerSpeed: 7.0))
+        }
+        let distanceBeforePause = processor.totalDistance
+        let peakBeforePause = processor.maxSpeed
+        #expect(distanceBeforePause > 26.0 && peakBeforePause > 6.5)
+
+        processor.reanchor(at: makeNorthSample(offsetSeconds: 180, northMeters: 108.0, dopplerSpeed: 6.0), initialSpeed: 6.0)
+        #expect(processor.totalDistance == distanceBeforePause && processor.maxSpeed == peakBeforePause)
+
+        let afterResume = processor.process(makeNorthSample(offsetSeconds: 181, northMeters: 114.0, dopplerSpeed: 6.0))
+        #expect(afterResume.accepted && abs(afterResume.distanceDelta - 6.0) < 0.3)
+        #expect(abs(afterResume.totalDistance - (distanceBeforePause + 6.0)) < 0.3)
+
+        let distanceBeforeManual = processor.totalDistance
+        processor.reanchor(at: nil, initialSpeed: 0)
+        let manualFirst = processor.process(makeNorthSample(offsetSeconds: 400, northMeters: 420.0, dopplerSpeed: 5.0))
+        #expect(manualFirst.accepted && manualFirst.distanceDelta == 0 && manualFirst.totalDistance == distanceBeforeManual)
+
+        // CoreLocationDriver 后台线程回调安全异步派发至 MainActor
+        let driver = CoreLocationDriver()
+        let dummyManager = CLLocationManager()
+        let sampleLocation = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: baseLatitude, longitude: baseLongitude),
+            altitude: 15.0,
+            horizontalAccuracy: 5.0,
+            verticalAccuracy: 6.0,
+            course: 0,
+            speed: 7.5,
+            timestamp: Date()
+        )
+        await Task.detached(priority: .userInitiated) {
+            driver.locationManagerDidChangeAuthorization(dummyManager)
+            driver.locationManager(dummyManager, didUpdateLocations: [sampleLocation])
+            driver.locationManager(dummyManager, didFailWithError: CLError(.locationUnknown))
+        }.value
+        await Task.yield()
+        driver.stopTracking()
+        #expect(CoreLocationTrackingService.isValidRawSample(
+            LocationTelemetrySample(
+                timestamp: sampleLocation.timestamp,
+                latitude: sampleLocation.coordinate.latitude,
+                longitude: sampleLocation.coordinate.longitude,
+                gpsAltitude: sampleLocation.altitude,
+                horizontalAccuracy: sampleLocation.horizontalAccuracy,
+                verticalAccuracy: sampleLocation.verticalAccuracy,
+                dopplerSpeed: sampleLocation.speed
+            )
+        ))
+    }
+
+    // MARK: - 气压计、1.8m 滞回爬升与 30m 滑动坡度
+
+    @Test("气压计首次高置信度 GPS 校准、乱序到达、长途防漂移与无气压计降级滤波")
+    func barometerCalibrationDriftCorrectionAndGPSFallback() async {
+        // 1. 仅首个高置信度 GPS 锁存基准，且支持气压先到 GPS 后到
+        var processor = AltitudeGradeProcessor(supportsBarometer: true)
+        processor.processLocationSample(makeNorthSample(offsetSeconds: 0, northMeters: 0, verticalAccuracy: -1, gpsAltitude: 200), totalDistance: 0)
+        processor.processLocationSample(makeNorthSample(offsetSeconds: 1, northMeters: 5, verticalAccuracy: 16, gpsAltitude: 180), totalDistance: 5)
+        #expect(!processor.hasCalibratedBaseAltitude)
+
+        processor.processLocationSample(makeNorthSample(offsetSeconds: 2, northMeters: 10, verticalAccuracy: 12, gpsAltitude: 52.5), totalDistance: 10)
+        #expect(processor.hasCalibratedBaseAltitude && processor.calibratedBaseAltitude == 52.5)
+        processor.processAltimeterSample(makeAltimeter(offsetSeconds: 3, relativeAltitude: 0.0))
+        processor.processLocationSample(makeNorthSample(offsetSeconds: 4, northMeters: 20, verticalAccuracy: 4, gpsAltitude: 99.0), totalDistance: 20)
+        processor.processAltimeterSample(makeAltimeter(offsetSeconds: 5, relativeAltitude: 4.5))
+        #expect(processor.calibratedBaseAltitude == 52.5 && abs(processor.currentAltitude - 57.0) < 1e-6)
+
+        var baroFirst = AltitudeGradeProcessor(supportsBarometer: true)
+        baroFirst.processAltimeterSample(makeAltimeter(offsetSeconds: 0, relativeAltitude: 0.0))
+        baroFirst.processAltimeterSample(makeAltimeter(offsetSeconds: 1, relativeAltitude: 2.5))
+        baroFirst.processLocationSample(makeNorthSample(offsetSeconds: 2, northMeters: 20, verticalAccuracy: 8, gpsAltitude: 102.5), totalDistance: 20)
+        baroFirst.processAltimeterSample(makeAltimeter(offsetSeconds: 3, relativeAltitude: 6.0))
+        #expect(abs(baroFirst.currentAltitude - 106.0) < 1e-6 && abs(baroFirst.totalElevationGain - 6.0) < 1e-6)
+
+        // 2. 长途慢速互补防漂移，绝不引入虚假爬升与坡度
+        var driftProc = AltitudeGradeProcessor(supportsBarometer: true)
+        driftProc.processAltimeterSample(makeAltimeter(offsetSeconds: 0, relativeAltitude: 0.0))
+        driftProc.processLocationSample(makeNorthSample(offsetSeconds: 0, northMeters: 0, verticalAccuracy: 6, gpsAltitude: 100.0, dopplerSpeed: 8.0), totalDistance: 0, smoothedSpeed: 8.0)
+        for sec in 1...120 {
+            driftProc.processAltimeterSample(makeAltimeter(offsetSeconds: Double(sec), relativeAltitude: 0.0))
+            driftProc.processLocationSample(makeNorthSample(offsetSeconds: Double(sec), northMeters: Double(sec) * 8.0, verticalAccuracy: 5, gpsAltitude: 115.0, dopplerSpeed: 8.0), totalDistance: Double(sec) * 8.0, smoothedSpeed: 8.0)
+        }
+        #expect((driftProc.calibratedBaseAltitude ?? 0) > 110.0 && driftProc.totalElevationGain == 0 && driftProc.currentGrade == 0)
+
+        // 3. 无气压计优雅降级 GPS 滤波
+        var gpsOnly = AltitudeGradeProcessor(supportsBarometer: false)
+        gpsOnly.processLocationSample(makeNorthSample(offsetSeconds: 0, northMeters: 0, verticalAccuracy: -1, gpsAltitude: 999), totalDistance: 0)
+        #expect(gpsOnly.currentAltitude == 0)
+        var filtered: [Double] = []
+        for (idx, alt) in [50.0, 56.0, 48.0, 52.0, 50.0].enumerated() {
+            filtered.append(gpsOnly.processLocationSample(makeNorthSample(offsetSeconds: Double(idx + 1), northMeters: Double(idx) * 5.0, verticalAccuracy: 10, gpsAltitude: alt), totalDistance: Double(idx) * 5.0).currentAltitude)
+        }
+        #expect(filtered[1] > 50.0 && filtered[1] < 53.0)
+
+        // 4. CoreMotionAltimeterService 不可用与权限拒绝返回明确错误
+        let unavailable = CoreMotionAltimeterService(availabilityCheck: { false }, authorizationStatusCheck: { .authorized })
+        #expect(!unavailable.isRelativeAltitudeAvailable)
+        await #expect(throws: AltimeterServiceError.unavailable) { _ = try await unavailable.startUpdates() }
+
+        let denied = CoreMotionAltimeterService(availabilityCheck: { true }, authorizationStatusCheck: { .denied })
+        await #expect(throws: AltimeterServiceError.authorizationDenied) { _ = try await denied.startUpdates() }
+    }
+
+    @Test("1.8m 抗风噪滞回爬升、30m 滑动窗口坡度、暂停重置与单点极端海拔毛刺过滤")
+    func hysteresisClimbSlidingWindowGradePauseResetAndDespike() {
+        // 1. 1.8m 滞回抗风噪
+        var hyst = AltitudeGradeProcessor(supportsBarometer: true, configuration: AltitudeGradeConfiguration(elevationHysteresisMeters: 1.8))
+        hyst.processLocationSample(makeNorthSample(offsetSeconds: 0, northMeters: 0, verticalAccuracy: 5, gpsAltitude: 10.0), totalDistance: 0)
+        for (idx, rel) in [0.0, 1.2, -0.9, 1.5, -1.4, 0.8, -0.7, 1.4, 0.0].enumerated() {
+            hyst.processAltimeterSample(makeAltimeter(offsetSeconds: Double(idx), relativeAltitude: rel))
+        }
+        #expect(hyst.totalElevationGain == 0 && hyst.totalElevationLoss == 0)
+        for (idx, rel) in [1.0, 2.5, 1.8, 4.0, 3.0, 6.5, 5.4, 8.2, 7.3, 10.0].enumerated() {
+            hyst.processAltimeterSample(makeAltimeter(offsetSeconds: Double(20 + idx), relativeAltitude: rel))
+        }
+        #expect(abs(hyst.totalElevationGain - 10.0) < 1e-6 && hyst.totalElevationLoss == 0)
+        for (idx, rel) in [9.2, 8.0, 6.8, 5.0, 6.2, 5.0].enumerated() {
+            hyst.processAltimeterSample(makeAltimeter(offsetSeconds: Double(40 + idx), relativeAltitude: rel))
+        }
+        #expect(abs(hyst.totalElevationGain - 10.0) < 1e-6 && abs(hyst.totalElevationLoss - 5.0) < 1e-6)
+
+        // 2. 30m 滑动坡度、低速/短距归零与 ±30% 限幅
+        var gradeProc = AltitudeGradeProcessor(supportsBarometer: true)
+        let profile: [(Double, Double)] = [(0, 0), (5, 0), (10, 0), (15, 0), (20, 0), (25, 0.5), (30, 1.0), (35, 1.5), (40, 2.0), (45, 2.5), (50, 3.0)]
+        var gradeAt35 = 0.0
+        var gradeAt50 = 0.0
+        for (idx, point) in profile.enumerated() {
+            gradeProc.processAltimeterSample(makeAltimeter(offsetSeconds: Double(idx), relativeAltitude: point.1))
+            let snap = gradeProc.processLocationSample(makeNorthSample(offsetSeconds: Double(idx), northMeters: point.0, verticalAccuracy: 5, gpsAltitude: 100 + point.1), totalDistance: point.0, smoothedSpeed: 5.0)
+            if point.0 == 35 { gradeAt35 = snap.currentGrade }
+            if point.0 == 50 { gradeAt50 = snap.currentGrade }
+        }
+        #expect(abs(gradeAt35 - 5.0) < 0.05 && abs(gradeAt50 - 10.0) < 0.05)
+        let lowSpeed = gradeProc.processLocationSample(makeNorthSample(offsetSeconds: 12, northMeters: 52, verticalAccuracy: 5, gpsAltitude: 103.5, dopplerSpeed: 0.5), totalDistance: 52, smoothedSpeed: 0.5)
+        #expect(lowSpeed.currentGrade == 0)
+
+        var steepUp = AltitudeGradeProcessor(supportsBarometer: true)
+        steepUp.processAltimeterSample(makeAltimeter(offsetSeconds: 0, relativeAltitude: 0))
+        steepUp.processLocationSample(makeNorthSample(offsetSeconds: 0, northMeters: 0, verticalAccuracy: 5, gpsAltitude: 100), totalDistance: 0, smoothedSpeed: 4.0)
+        steepUp.processAltimeterSample(makeAltimeter(offsetSeconds: 6, relativeAltitude: 13.5))
+        #expect(steepUp.processLocationSample(makeNorthSample(offsetSeconds: 6, northMeters: 30, verticalAccuracy: 5, gpsAltitude: 113.5), totalDistance: 30, smoothedSpeed: 4.0).currentGrade == 30.0)
+
+        // 3. 暂停恢复 resetGradeWindow 绝不产生虚假陡坡毛刺
+        var pauseGrade = AltitudeGradeProcessor(supportsBarometer: true)
+        pauseGrade.processLocationSample(makeNorthSample(offsetSeconds: 0, northMeters: 0, verticalAccuracy: 8, gpsAltitude: 6.4, dopplerSpeed: 4.0), totalDistance: 0, smoothedSpeed: 4.0)
+        pauseGrade.processAltimeterSample(makeAltimeter(offsetSeconds: 5, relativeAltitude: -2.0))
+        let afterFirst = pauseGrade.processLocationSample(makeNorthSample(offsetSeconds: 5, northMeters: 24, verticalAccuracy: 8, gpsAltitude: 4.6, dopplerSpeed: 4.0), totalDistance: 24, smoothedSpeed: 4.0)
+        #expect(afterFirst.currentGrade == 0)
+        pauseGrade.resetGradeWindow()
+        pauseGrade.processAltimeterSample(makeAltimeter(offsetSeconds: 165, relativeAltitude: -1.0))
+        #expect(pauseGrade.processLocationSample(makeNorthSample(offsetSeconds: 165, northMeters: 64, verticalAccuracy: 8, gpsAltitude: 5.6, dopplerSpeed: 3.5), totalDistance: 64, smoothedSpeed: 3.5).currentGrade == 0)
+
+        // 4. 单点极端海拔毛刺过滤（离线 + 实时气压 + 实时 GPS）同时保留真实山顶
+        let rawAlts = [15.0, 15.2, 80.0, 15.5, 16.0, -30.0, 16.5, 22.0, 26.0, 22.0, 18.0]
+        let cleaned = AltitudeGradeProcessor.despikeAltitudes(
+            rawAlts,
+            distances: rawAlts.indices.map { Double($0) * 35.0 },
+            timestamps: rawAlts.indices.map { baseDate.addingTimeInterval(Double($0 * 5)) }
+        )
+        #expect(cleaned[2] < 18.0 && cleaned[5] > 14.0 && cleaned[5] < 18.0 && abs(cleaned[8] - 26.0) < 1e-6)
+
+        var baroGlitch = AltitudeGradeProcessor(supportsBarometer: true)
+        baroGlitch.processLocationSample(makeNorthSample(offsetSeconds: 0, northMeters: 0, verticalAccuracy: 5, gpsAltitude: 20), totalDistance: 0)
+        baroGlitch.processAltimeterSample(makeAltimeter(offsetSeconds: 0, relativeAltitude: 0))
+        baroGlitch.processAltimeterSample(makeAltimeter(offsetSeconds: 1, relativeAltitude: 0.2))
+        let afterBaroGlitch = baroGlitch.processAltimeterSample(makeAltimeter(offsetSeconds: 2, relativeAltitude: 42.0))
+        #expect(afterBaroGlitch.currentAltitude < 22.0 && afterBaroGlitch.totalElevationGain == 0)
+    }
+
+    // MARK: - 自动启停滞回与踏频唤醒
+
+    @Test("自动启停 3 秒防抖、停车锚点 8m 恢复守卫、手动暂停最高优先级与关闭开关")
+    func autoPauseHysteresisAnchorGuardAndManualPriority() {
+        let settings = RideSettings(
+            autoPauseSpeedThresholdKmh: 3.0,
+            autoResumeSpeedThresholdKmh: 5.0,
+            autoPauseDelaySeconds: 3.0,
+            autoResumeDistanceMeters: 8.0
+        )
+        var controller = AutoPauseController(settings: settings)
+        let stopPoint = coord(northMeters: 100)
+
+        // 短暂减速 < 3s 不触发且提速后计时清零
+        #expect(controller.evaluate(currentState: .riding, smoothedSpeed: 0.5, coordinate: stopPoint, timestamp: baseDate.addingTimeInterval(1)) == .none)
+        #expect(controller.evaluate(currentState: .riding, smoothedSpeed: 0.4, coordinate: stopPoint, timestamp: baseDate.addingTimeInterval(2)) == .none)
+        #expect(controller.evaluate(currentState: .riding, smoothedSpeed: 2.0, coordinate: stopPoint, timestamp: baseDate.addingTimeInterval(3)) == .none)
+        #expect(controller.evaluate(currentState: .riding, smoothedSpeed: 0.3, coordinate: stopPoint, timestamp: baseDate.addingTimeInterval(4)) == .none)
+
+        // 持续低速满 3 秒触发自动暂停并记录锚点
+        #expect(controller.evaluate(currentState: .riding, smoothedSpeed: 0.4, coordinate: stopPoint, timestamp: baseDate.addingTimeInterval(5)) == .none)
+        #expect(controller.evaluate(currentState: .riding, smoothedSpeed: 0.2, coordinate: stopPoint, timestamp: baseDate.addingTimeInterval(6)) == .none)
+        #expect(controller.evaluate(currentState: .riding, smoothedSpeed: 0.2, coordinate: stopPoint, timestamp: baseDate.addingTimeInterval(7)) == .autoPause(anchor: stopPoint))
+
+        // 原地超速但位移 < 8m 不误恢复
+        let driftPoint = coord(northMeters: 105)
+        for sec in 8...11 {
+            #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 2.5, coordinate: driftPoint, timestamp: baseDate.addingTimeInterval(Double(sec))) == .none)
+        }
+
+        // 滞回区间重置计时后，离开锚点 >= 8m 且连续 2 秒超过恢复阈值 -> 自动恢复
+        let farPoint = coord(northMeters: 110)
+        #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 1.0, coordinate: farPoint, timestamp: baseDate.addingTimeInterval(12)) == .none)
+        #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 2.0, coordinate: farPoint, timestamp: baseDate.addingTimeInterval(13)) == .none)
+        #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 2.0, coordinate: farPoint, timestamp: baseDate.addingTimeInterval(14)) == .none)
+        #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 2.2, coordinate: farPoint, timestamp: baseDate.addingTimeInterval(15)) == .autoResume)
+        #expect(controller.pauseAnchor == nil)
+
+        // 手动暂停优先级最高 & 关闭自动暂停开关始终返回 .none
+        for sec in 0...6 {
+            #expect(controller.evaluate(currentState: .manualPaused, smoothedSpeed: 8.0, coordinate: coord(northMeters: Double(sec * 10)), timestamp: baseDate.addingTimeInterval(Double(sec))) == .none)
+        }
+        var disabled = AutoPauseController(settings: RideSettings(isAutoPauseEnabled: false))
+        for sec in 0...6 {
+            #expect(disabled.evaluate(currentState: .riding, smoothedSpeed: 0.0, coordinate: stopPoint, timestamp: baseDate.addingTimeInterval(Double(sec))) == .none)
+        }
+    }
+
+    @Test("踏频辅助自动启停：隧道丢星持续踩踏不被误锁，2 秒有效踩踏唤醒 autoPaused 且不越权唤醒 manualPaused")
+    func cadenceAssistsTunnelKeepAliveAndAutoResumeWithoutOverridingManualPause() {
+        var controller = AutoPauseController(settings: .default)
+
+        for sec in 0...6 {
+            #expect(controller.evaluate(currentState: .riding, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(Double(sec)), cadenceRPM: 85) == .none)
+        }
+
+        var paused = false
+        for sec in 7...11 {
+            if case .autoPause = controller.evaluate(currentState: .riding, smoothedSpeed: 0.0, coordinate: coord(northMeters: 100), timestamp: baseDate.addingTimeInterval(Double(sec)), cadenceRPM: 0) {
+                paused = true
+                break
+            }
+        }
+        #expect(paused)
+
+        #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(12), cadenceRPM: 25) == .none)
+        #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(13), cadenceRPM: 78) == .none)
+        #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(14), cadenceRPM: 82) == .none)
+        #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(15), cadenceRPM: 84) == .autoResume)
+
+        for sec in 16...22 {
+            #expect(controller.evaluate(currentState: .manualPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(Double(sec)), cadenceRPM: 90) == .none)
+        }
+    }
+
+    // MARK: - Martin (1998) 物理功率、Coggan NP 与 0 RPM 滑行门控
+
+    @Test("Martin 1998 物理功率方程覆盖平路、爬坡、下坡钳零、高海拔/逆风、加速动能与四类车型功耗递增")
+    func martin1998PhysicsModelAndBikeTypeHierarchy() {
+        let roadConfig = PowerCalorieConfiguration(settings: RideSettings(riderWeightKg: 70, bikeWeightKg: 9, bikeType: .road))
+        let flatPower = PowerCalorieEstimator.instantaneousPower(speedMetersPerSecond: 10.0, gradePercent: 0, altitudeMeters: 0, configuration: roadConfig)
+        let expectedFlat = (0.0060 * 79.0 * 9.80665 * 10.0 + 0.5 * 1.225 * 0.42 * 1000.0) / 0.95
+        #expect(abs(flatPower - expectedFlat) < 0.01)
+
+        // 8% 爬坡显著高于平路，-10% 下坡严格钳零
+        let climbConfig = PowerCalorieConfiguration(settings: RideSettings(riderWeightKg: 68, bikeWeightKg: 8, bikeType: .road))
+        let flatAt5 = PowerCalorieEstimator.instantaneousPower(speedMetersPerSecond: 5.0, gradePercent: 0, altitudeMeters: 100, configuration: climbConfig)
+        let climbAt5 = PowerCalorieEstimator.instantaneousPower(speedMetersPerSecond: 5.0, gradePercent: 8.0, altitudeMeters: 100, configuration: climbConfig)
+        #expect(climbAt5 > flatAt5 * 4.0)
+        #expect(PowerCalorieEstimator.instantaneousPower(speedMetersPerSecond: 10.0, gradePercent: -10.0, altitudeMeters: 500, configuration: roadConfig) == 0)
+
+        // 高海拔降风阻、逆风增功耗、加速动能项增功与急刹钳零
+        let highAltPower = PowerCalorieEstimator.instantaneousPower(speedMetersPerSecond: 10.0, gradePercent: 0, altitudeMeters: 3000, configuration: roadConfig)
+        let headwindPower = PowerCalorieEstimator.instantaneousPower(speedMetersPerSecond: 10.0, gradePercent: 0, altitudeMeters: 0, configuration: roadConfig, headwindMetersPerSecond: 3.0)
+        let accelPower = PowerCalorieEstimator.instantaneousPower(speedMetersPerSecond: 10.0, gradePercent: 0, altitudeMeters: 0, configuration: roadConfig, accelerationMetersPerSecondSquared: 1.5)
+        let brakePower = PowerCalorieEstimator.instantaneousPower(speedMetersPerSecond: 10.0, gradePercent: 0, altitudeMeters: 0, configuration: roadConfig, accelerationMetersPerSecondSquared: -3.0)
+        #expect(highAltPower < flatPower && headwindPower > flatPower)
+        #expect(accelPower > flatPower + 1200.0 && brakePower == 0)
+
+        // 日常路况 Strava 基准对照与四类车型严格递增
+        let stravaFlat = PowerCalorieEstimator.instantaneousPower(speedMetersPerSecond: 21.7 / 3.6, gradePercent: 0, altitudeMeters: 10, configuration: roadConfig)
+        #expect(stravaFlat > 85.0 && stravaFlat < 95.0)
+        let cruise = 25.0 / 3.6
+        let byBike = [BikeType.road, .gravel, .commuter, .mountain].map {
+            PowerCalorieEstimator.instantaneousPower(speedMetersPerSecond: cruise, gradePercent: 0, altitudeMeters: 0, configuration: PowerCalorieConfiguration(settings: RideSettings(bikeType: $0)))
+        }
+        #expect(byBike[0] < byBike[1] && byBike[1] < byBike[2] && byBike[2] < byBike[3])
+    }
+
+    @Test("功率平滑、防红灯稀释、起步/暂停防脉冲、HealthKit 千卡单调融合、Coggan NP 与 3 秒峰值不变量")
+    func powerSmoothingCalorieFusionCogganNPAndPeakInvariants() throws {
+        // 1. 3s EMA 平滑 + 机械功千卡 + HealthKit 优先与断流单调不倒退
+        var estimator = PowerCalorieEstimator(settings: .default)
+        for _ in 0..<10 {
+            _ = estimator.updateRiding(speedMetersPerSecond: 9.0, gradePercent: 0, altitudeMeters: 0, dt: 1.0)
+        }
+        #expect(abs(estimator.activeCalories - estimator.averagePower * 10.0 / 1000.0) < 1e-6)
+        #expect(estimator.updateHealthKitCalories(12.5).isUsingHealthKitCalories)
+        #expect(estimator.updateHealthKitCalories(10.0).activeCalories == 12.5)
+        var prevKcal = estimator.activeCalories
+        for _ in 0..<20 {
+            let snap = estimator.updateRiding(speedMetersPerSecond: 9.0, gradePercent: 0, altitudeMeters: 0, dt: 1.0)
+            #expect(snap.activeCalories >= prevKcal)
+            prevKcal = snap.activeCalories
+        }
+        #expect(!estimator.isUsingHealthKitCalories && estimator.activeCalories > 12.5)
+
+        // 2. 红灯静止不稀释平均功率，真实下坡 0W 滑行计入均值
+        var redLightEst = PowerCalorieEstimator(settings: .default)
+        for _ in 0..<10 {
+            _ = redLightEst.updateRiding(speedMetersPerSecond: 6.0, gradePercent: 0, altitudeMeters: 0, dt: 1.0)
+        }
+        let steadyAvg = redLightEst.averagePower
+        for step in 0..<10 {
+            let snap = redLightEst.updateRiding(speedMetersPerSecond: step % 2 == 0 ? 0.0 : 0.2, gradePercent: 0, altitudeMeters: 0, dt: 1.0)
+            #expect(snap.currentPower == 0 && snap.rawPower == 0)
+        }
+        #expect(abs(redLightEst.averagePower - steadyAvg) < 1e-6)
+        for _ in 0..<10 {
+            _ = redLightEst.updateRiding(speedMetersPerSecond: 8.0, gradePercent: -8.0, altitudeMeters: 0, dt: 1.0)
+        }
+        #expect(redLightEst.averagePower < steadyAvg * 0.65)
+
+        // 3. 红灯起步 GPS 速度追赶限幅与暂停/大间隔重置加速度惯性
+        var startEst = PowerCalorieEstimator(settings: .default)
+        let startOutputs = [0.0, 1.46, 3.92, 5.29, 4.96, 4.88, 4.86, 4.86, 4.86].map {
+            startEst.updateRiding(speedMetersPerSecond: $0, gradePercent: 0, altitudeMeters: 2, dt: 1.0).currentPower
+        }
+        #expect((startOutputs.max() ?? 0) < 260.0 && (startOutputs.last ?? 999) < 110.0)
+
+        let config = PowerCalorieConfiguration(settings: RideSettings(riderWeightKg: 70, bikeWeightKg: 9, bikeType: .road))
+        let expectedAt8 = PowerCalorieEstimator.instantaneousPower(speedMetersPerSecond: 8.0, gradePercent: 0, altitudeMeters: 10, configuration: config)
+        var gapEst = PowerCalorieEstimator(configuration: config)
+        _ = gapEst.updateRiding(speedMetersPerSecond: 1.0, gradePercent: 0, altitudeMeters: 10, dt: 1.0)
+        let afterGap = gapEst.updateRiding(speedMetersPerSecond: 8.0, gradePercent: 0, altitudeMeters: 10, dt: 30.0)
+        #expect(abs(afterGap.rawPower - expectedAt8) < 0.05)
+
+        // 4. Coggan NP 与 3 秒峰值中值去毛刺 + 数学不变量
+        #expect(abs((NormalizedPowerCalculator.calculate(from: Array(repeating: 200.0, count: 60)) ?? 0) - 200.0) < 1e-6)
+        let intervalSamples = Array(repeating: 100.0, count: 30) + Array(repeating: 300.0, count: 30) + Array(repeating: 100.0, count: 30) + Array(repeating: 300.0, count: 30)
+        #expect((NormalizedPowerCalculator.calculate(from: intervalSamples) ?? 0) > 215.0)
+        #expect(abs((NormalizedPowerCalculator.calculate(from: Array(repeating: 150.0, count: 10) + Array(repeating: 250.0, count: 10)) ?? 0) - 200.0) < 1e-6)
+
+        var powers = Array(repeating: 180.0, count: 40)
+        powers[10] = 600.0
+        for idx in 25...28 { powers[idx] = 320.0 }
+        let times = powers.indices.map { baseDate.addingTimeInterval(Double($0)) }
+        let despiked = PeakPowerTracker.despikePowerSeries(powers, timestamps: times)
+        #expect(despiked[10] == 180.0 && despiked[25] == 320.0)
+        #expect(abs(PeakPowerTracker.computeSustainedPeak(powers: despiked, timestamps: times) - 320.0) < 1e-6)
+
+        let clamped = PeakPowerTracker.enforceInvariants(averagePower: 185, normalizedPower: 240, maxPower: 210)
+        #expect(clamped.averagePower == 185 && clamped.normalizedPower == 210 && clamped.maxPower == 210)
+    }
+
+    @Test("高速滑行下 cadence == nil 保持 Martin 物理功率，cadence == 0 严格门控功率与兜底千卡且全场景保持 avg <= NP <= max")
+    func cadenceZeroPowerGatingAndExtremeCoastingInvariants() throws {
+        let config = PowerCalorieConfiguration(settings: RideSettings(riderWeightKg: 70, bikeWeightKg: 9, bikeType: .road))
+
+        // 1. cadence == nil 正常物理积分
+        var nilEst = PowerCalorieEstimator(configuration: config)
+        for _ in 0..<15 {
+            _ = nilEst.updateRiding(speedMetersPerSecond: 10.0, gradePercent: 0, altitudeMeters: 10, cadence: nil, dt: 1.0)
+        }
+        #expect(nilEst.snapshot().currentPower > 200.0 && nilEst.snapshot().activeCalories > 3.0)
+
+        // 2. 全程 cadence == 0 高速滑行严格归零
+        var zeroEst = PowerCalorieEstimator(configuration: config)
+        for _ in 0..<15 {
+            let snap = zeroEst.updateRiding(speedMetersPerSecond: 10.0, gradePercent: 0, altitudeMeters: 10, cadence: 0, dt: 1.0)
+            #expect(snap.rawPower == 0 && snap.currentPower == 0 && snap.activeCalories == 0)
+        }
+
+        // 3. 踩踏切入 0 RPM 滑行 & 极端 2s 踩踏 + 58s 滑行仍严格满足 avg <= NP <= max
+        var mixedEst = PowerCalorieEstimator(configuration: config)
+        var trackPoints: [TrackPoint] = []
+        for sec in 0..<60 {
+            let cadence = sec < 2 ? 90 : 0
+            let snap = mixedEst.updateRiding(speedMetersPerSecond: 10.0, gradePercent: 0, altitudeMeters: 10, cadence: cadence, dt: 1.0)
+            trackPoints.append(TestSupport.makeTrackPoint(
+                timestamp: baseDate.addingTimeInterval(Double(sec)),
+                speed: 10.0,
+                heartRate: nil,
+                estimatedPower: cadence == 0 ? 0 : snap.currentPower,
+                distanceFromStart: Double(sec) * 10.0,
+                cadence: cadence
+            ))
+        }
+        let finalSnap = mixedEst.snapshot()
+        let rawNP = try #require(NormalizedPowerCalculator.calculate(from: trackPoints))
+        let enforced = PeakPowerTracker.enforceInvariants(averagePower: finalSnap.averagePower, normalizedPower: rawNP, maxPower: finalSnap.maxPower)
+        let avgP = try #require(enforced.averagePower)
+        let np = try #require(enforced.normalizedPower)
+        let maxP = try #require(enforced.maxPower)
+        #expect(avgP > 0 && avgP <= np + 1e-6 && np <= maxP + 1e-6)
+    }
+
+    @Test("旧版 UserDefaults 物理参数平滑迁移至 v2 校准值并保留用户自定义值")
+    @MainActor
+    func migratesLegacyPhysicsParametersWhilePreservingCustomValues() throws {
+        for bikeType in BikeType.allCases {
+            let legacyJSON = """
+            {"riderWeightKg":74.0,"bikeWeightKg":9.0,"bikeType":"\(bikeType.rawValue)","rollingResistanceCoefficient":\(bikeType.legacyDefaultRollingResistance),"dragAreaCdA":\(bikeType.legacyDefaultDragArea)}
+            """.data(using: .utf8)!
+            let decoded = try JSONDecoder().decode(RideSettings.self, from: legacyJSON)
+            #expect(abs(decoded.rollingResistanceCoefficient - bikeType.defaultRollingResistance) < 1e-6)
+            #expect(abs(decoded.dragAreaCdA - bikeType.defaultDragArea) < 1e-6)
+            #expect(decoded.physicsCalibrationVersion == RideSettings.currentPhysicsCalibrationVersion)
+        }
+
+        let customJSON = #"{"bikeType":"road","rollingResistanceCoefficient":0.0052,"dragAreaCdA":0.29}"#.data(using: .utf8)!
+        let decodedCustom = try JSONDecoder().decode(RideSettings.self, from: customJSON)
+        #expect(abs(decodedCustom.rollingResistanceCoefficient - 0.0052) < 1e-6 && abs(decodedCustom.dragAreaCdA - 0.29) < 1e-6)
+
+        let (defaults, suiteName) = TestSupport.makeIsolatedUserDefaults(prefix: "PhysicsMigration")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(#"{"riderWeightKg":78.0,"bikeWeightKg":9.0,"bikeType":"road","rollingResistanceCoefficient":0.004,"dragAreaCdA":0.32}"#.data(using: .utf8)!, forKey: RideSettings.userDefaultsKey)
+        let store = RideSettingsStore(userDefaults: defaults)
+        #expect(abs(store.settings.rollingResistanceCoefficient - BikeType.road.defaultRollingResistance) < 1e-6)
+        #expect(abs(store.settings.dragAreaCdA - BikeType.road.defaultDragArea) < 1e-6)
+    }
+}

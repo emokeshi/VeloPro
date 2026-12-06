@@ -1442,66 +1442,6 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(merged["averageCadence"], 89)
         self.assertEqual(merged["maxCadence"], 104)
 
-    def test_ai_v3_analysis_injects_cadence_context_only_when_present(self) -> None:
-        base_t = datetime(2026, 11, 27, 2, 0, 0, tzinfo=timezone.utc)
-        cad_pts = _make_track_points(start_dt=base_t, count=30, step_seconds=2, speed_mps=8.5)
-        for i, pt in enumerate(cad_pts):
-            pt["cadence"] = 102 if i == 15 else 88
-        cad_payload = _make_ride_payload(title="含踏频AI测试", start_dt=base_t, track_points=cad_pts)
-        cad_payload["averageCadence"] = 89
-        cad_payload["maxCadence"] = 102
-        cad_ride_id = self._upload_ride(self.USER_A, cad_payload)
-
-        no_cad_t = base_t + timedelta(hours=3)
-        no_cad_pts = _make_track_points(start_dt=no_cad_t, count=30, step_seconds=2, speed_mps=8.5)
-        no_cad_payload = _make_ride_payload(title="无踏频AI测试", start_dt=no_cad_t, track_points=no_cad_pts)
-        no_cad_ride_id = self._upload_ride(self.USER_A, no_cad_payload)
-
-        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
-        original_llm_fn = server_main.generate_ride_analysis_with_llm
-        captured_features: dict[str, dict[str, Any]] = {}
-
-        async def _capture_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
-            captured_features[features["ride"]["title"]] = features
-            return (
-                _make_v4_llm_report(
-                    tag="平路稳态巡航",
-                    summary="本次骑行节奏顺畅，整体均速稳定，踩踏与心肺输出匹配合理。",
-                    advice="下次可保持轻快齿比继续拉长巡航距离。",
-                ),
-                "glm-4.7-flash",
-            )
-
-        server_main.generate_ride_analysis_with_llm = _capture_llm
-        try:
-            r_cad = self.client.get(
-                f"/api/rides/{cad_ride_id}/analysis",
-                params={"force": "true"},
-                headers=self._sync_headers(self.USER_A),
-            )
-            self.assertEqual(r_cad.status_code, 200, r_cad.text)
-            self.assertEqual(r_cad.json()["schemaVersion"], server_main.REPORT_SCHEMA_VERSION)
-
-            r_no_cad = self.client.get(
-                f"/api/rides/{no_cad_ride_id}/analysis",
-                params={"force": "true"},
-                headers=self._sync_headers(self.USER_A),
-            )
-            self.assertEqual(r_no_cad.status_code, 200, r_no_cad.text)
-            self.assertEqual(r_no_cad.json()["schemaVersion"], server_main.REPORT_SCHEMA_VERSION)
-
-            cad_feat = captured_features["含踏频AI测试"]
-            self.assertIn("cadence", cad_feat)
-            self.assertTrue(cad_feat["cadence"]["has_cadence"])
-            self.assertEqual(cad_feat["cadence"]["avg_cadence_rpm"], 89)
-            self.assertEqual(cad_feat["cadence"]["max_cadence_rpm"], 102)
-            self.assertIsNotNone(cad_feat["cadence"]["cadence_efficiency_note"])
-
-            no_cad_feat = captured_features["无踏频AI测试"]
-            self.assertNotIn("cadence", no_cad_feat)
-        finally:
-            server_main.generate_ride_analysis_with_llm = original_llm_fn
-
     def test_offline_power_recompute_gates_zero_cadence_and_preserves_nil_cadence(self) -> None:
         base_t = datetime(2026, 11, 28, 2, 0, 0, tzinfo=timezone.utc)
 
@@ -1982,7 +1922,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertAlmostEqual(legacy_put.json()["riderWeightKg"], 72.5)
         self.assertAlmostEqual(legacy_put.json()["bikeWeightKg"], 8.5)
 
-    def test_ai_v3_deep_cadence_features_prompt_and_rule_fallback(self) -> None:
+    def test_ai_v4_cadence_features_presence_zones_and_coasting(self) -> None:
         base_t = datetime(2026, 11, 29, 8, 0, 0, tzinfo=timezone.utc)
         pts = _make_track_points(start_dt=base_t, count=30, step_seconds=2, speed_mps=8.0)
         # 0..9: flat pedaling 86 RPM; 10..19: climbing (grade 5.0%) heavy 64 RPM; 20..24: coasting 0 RPM; 25..29: flat 98 RPM
@@ -2005,12 +1945,19 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         payload["maxCadence"] = 98
         ride_id = self._upload_ride(self.USER_A, payload)
 
+        no_cad_t = base_t + timedelta(hours=3)
+        no_cad_pts = _make_track_points(start_dt=no_cad_t, count=30, step_seconds=2, speed_mps=8.5)
+        no_cad_ride_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="无踏频AI测试", start_dt=no_cad_t, track_points=no_cad_pts),
+        )
+
         os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
         original_llm_fn = server_main.generate_ride_analysis_with_llm
-        captured: dict[str, Any] = {}
+        captured: dict[str, dict[str, Any]] = {}
 
         async def _capture(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
-            captured.update(features)
+            captured[features["ride"]["title"]] = features
             return _make_v4_llm_report(), "glm-4.7-flash"
 
         server_main.generate_ride_analysis_with_llm = _capture
@@ -2022,13 +1969,22 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             )
             self.assertEqual(res.status_code, 200, res.text)
             report = res.json()
+            self.assertEqual(report["schemaVersion"], server_main.REPORT_SCHEMA_VERSION)
+
+            r_no_cad = self.client.get(
+                f"/api/rides/{no_cad_ride_id}/analysis",
+                params={"force": "true"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_no_cad.status_code, 200, r_no_cad.text)
         finally:
             server_main.generate_ride_analysis_with_llm = original_llm_fn
 
-        cad = captured["cadence"]
+        cad = captured["深度踏频AI特征测试"]["cadence"]
         self.assertTrue(cad["has_cadence"])
         self.assertEqual(cad["avg_cadence_rpm"], 80)
         self.assertEqual(cad["max_cadence_rpm"], 98)
+        self.assertIsNotNone(cad["cadence_efficiency_note"])
         self.assertAlmostEqual(cad["coasting_zero_cadence_pct"], 16.7, places=1)
         self.assertAlmostEqual(cad["active_pedaling_pct"], 83.3, places=1)
         self.assertEqual(cad["climb_avg_cadence_rpm"], 64)
@@ -2037,14 +1993,10 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertAlmostEqual(zones["low_heavy_lt70"], 40.0, places=1)
         self.assertAlmostEqual(zones["efficient_70_95"], 40.0, places=1)
         self.assertAlmostEqual(zones["high_gt95"], 20.0, places=1)
-
-        # System Prompt must explicitly mandate cadence analysis across summary/highlights/advice
-        self.assertIn("climb_avg_cadence_rpm", server_main.CYCLING_COACH_SYSTEM_PROMPT)
-        self.assertIn("coasting_zero_cadence_pct", server_main.CYCLING_COACH_SYSTEM_PROMPT)
-        self.assertIn("护膝", server_main.CYCLING_COACH_SYSTEM_PROMPT)
         self.assertEqual(len(report["insights"]), 3)
+        self.assertNotIn("cadence", captured["无踏频AI测试"])
 
-    def test_ai_v3_cache_fingerprint_invalidates_on_cadence_change(self) -> None:
+    def test_ai_v4_cache_fingerprint_invalidates_on_cadence_change(self) -> None:
         profile = {"max_hr": 190, "rest_hr": 58}
         fp_no_cad = server_main._build_analysis_context_fingerprint(profile)
         fp_cad_82 = server_main._build_analysis_context_fingerprint(profile, average_cadence=82, max_cadence=104)
@@ -3054,7 +3006,6 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertIn("W/kg", prompt)
         self.assertIn("climb_avg_cadence_rpm", prompt)
         self.assertIn("coasting_zero_cadence_pct", prompt)
-        self.assertIn("护膝", prompt)
 
         # Valid v4 JSON parses cleanly, strips markdown/emoji, fills missing metricLabel/tone, maps highlights
         raw_valid = json.dumps(

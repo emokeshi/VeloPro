@@ -222,17 +222,6 @@ nonisolated enum CadenceBLEConnectionGuard: Sendable {
         }
     }
 
-    /// 解析非骑行态发生 `didFailToConnect` / `didDisconnectPeripheral` 后的作用域收敛结果：
-    /// 非 `.rideSession` 一律收敛回 `.none`，防止后续 `.poweredOn` 触发幽灵重连。
-    static func scopeAfterNonRideTerminalEvent(activeScope: SessionScope) -> SessionScope {
-        switch activeScope {
-        case .rideSession:
-            return activeScope
-        case .settingsVerification, .none:
-            return .none
-        }
-    }
-
     /// 严格校验 `didDisconnectPeripheral` / `didFailToConnect` 回调是否属于当前活跃外设，
     /// 绝不让已切换掉的旧外设延迟回调误杀新连接。
     static func shouldHandlePeripheralEvent(

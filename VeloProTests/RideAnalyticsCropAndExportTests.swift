@@ -1,0 +1,370 @@
+//
+//  RideAnalyticsCropAndExportTests.swift
+//  VeloProTests
+//
+//  骑行数据分析图表、分段、路线裁剪、GPX 1.1 导出与 14 天节奏测试套件：
+//  - ChartDownsampler 降采样保留首尾与局部极值、最近距离点匹配与坐标轴刻度
+//  - RideSplitCalculator 整公里/末段余量切分、剔除 >10s 暂停与 <0.7 m/s 红灯静止时长
+//  - 四大图表视觉峰值与下方统计行同源一致（自动洗白 521 W 污染、保留真实 3 秒冲刺、平滑阶梯心率与踏频序列）
+//  - RideCropProcessor 裁剪重算全指标、边界保护、0 RPM 门控与 RideMotionThresholds 离线阈值统一
+//  - GPX 1.1 导出（含 XML 转义、<gpxtpx:hr>/<gpxtpx:cad>/<power> 与 0 RPM 门控）及临时文件名清理
+//  - RideRhythmCalculator 14 天跨月/跨年分桶、同日累加与 <50m 误触过滤
+//
+
+import CoreGraphics
+import Foundation
+import Testing
+@testable import VeloPro
+
+@Suite("骑行分析图表、裁剪重算、GPX 导出与 14 天节奏")
+struct RideAnalyticsCropAndExportTests {
+    private let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+
+    private func makePoint(
+        second: TimeInterval,
+        distanceMeters: Double,
+        altitude: Double = 20.0,
+        speed: Double = 8.0,
+        heartRate: Int? = 148,
+        power: Double = 185.0,
+        cadence: Int? = nil
+    ) -> TrackPoint {
+        TestSupport.makeTrackPoint(
+            timestamp: baseDate.addingTimeInterval(second),
+            latitude: 31.2300 + distanceMeters / 111_320.0,
+            longitude: 121.4700,
+            altitude: altitude,
+            speed: speed,
+            heartRate: heartRate,
+            estimatedPower: power,
+            distanceFromStart: distanceMeters,
+            cadence: cadence
+        )
+    }
+
+    // MARK: - 1. 图表降采样、分段剔停顿与四大图表峰值同源
+
+    @Test("ChartDownsampler 控制上限并保留首尾与极值，ChartElevationScale 与 ChartAxisTicks 计算准确")
+    func downsamplerElevationScaleAndAxisTicks() {
+        #expect(ChartDownsampler.downsample([], maxPoints: 260).isEmpty)
+        let short = (0..<40).map { makePoint(second: Double($0), distanceMeters: Double($0) * 8) }
+        #expect(ChartDownsampler.downsample(short, maxPoints: 260) == short)
+        #expect(ChartDownsampler.downsample(short, maxPoints: 2) == [short.first!, short.last!])
+
+        let total = 12_000
+        let peakIdx = 3_456
+        let valleyIdx = 8_765
+        let large = (0..<total).map { i -> TrackPoint in
+            let spd = i == peakIdx ? 22.5 : (i == valleyIdx ? 0.5 : 8.0 + sin(Double(i) / 180.0) * 2.0)
+            return makePoint(second: Double(i), distanceMeters: Double(i) * 7.5, altitude: 100 + sin(Double(i) / 400.0) * 45, speed: spd)
+        }
+        let sampled = ChartDownsampler.downsample(large, metric: .speed, maxPoints: 260)
+        #expect(sampled.count <= 260 && sampled.first == large.first && sampled.last == large.last)
+        #expect(sampled.contains(large[peakIdx]) && sampled.contains(large[valleyIdx]))
+        for idx in 1..<sampled.count {
+            #expect(sampled[idx].timestamp > sampled[idx - 1].timestamp && sampled[idx].distanceFromStart >= sampled[idx - 1].distanceFromStart)
+        }
+
+        // 心率全缺失回退海拔极值
+        let noHR = (0..<1_500).map { makePoint(second: Double($0), distanceMeters: Double($0) * 6, altitude: $0 == 777 ? 320 : 20, heartRate: nil) }
+        #expect(ChartDownsampler.downsample(noHR, metric: .heartRate, maxPoints: 240).contains(noHR[777]))
+
+        // nearestPoint 精准匹配
+        let kmPts = (0...3).map { makePoint(second: Double($0 * 100), distanceMeters: Double($0 * 1_000)) }
+        #expect(ChartDownsampler.nearestPoint(in: kmPts, toDistanceKm: 0.4) == kmPts[0])
+        #expect(ChartDownsampler.nearestPoint(in: kmPts, toDistanceKm: 0.6) == kmPts[1])
+        #expect(ChartDownsampler.nearestPoint(in: kmPts, toDistanceKm: 9.9) == kmPts[3])
+
+        // 刻度与海拔下半区映射
+        let distTicks = ChartAxisTicks.distanceTicks(maxDistanceKm: 2.45)
+        #expect(distTicks.step == 0.5 && distTicks.labeledTicks == [0.5, 1.0, 1.5, 2.0])
+        #expect(ChartAxisTicks.yAxisTicks(domain: 99...199, desiredCount: 4) == [120, 140, 160, 180])
+        let scale = ChartElevationScale(points: [makePoint(second: 0, distanceMeters: 0, altitude: 50, speed: 5), makePoint(second: 100, distanceMeters: 1000, altitude: 250, speed: 10)], metric: .speed, elevationBandRatio: 0.5)
+        #expect(scale.mappedAltitude(250) > scale.mappedAltitude(50))
+    }
+
+    @Test("RideSplitCalculator 整公里/末段余量切分守恒，剔除 >10s 暂停与 <0.7 m/s 红灯静止时长")
+    func splitCalculatorConservationAndPauseExclusion() {
+        #expect(RideSplitCalculator.calculateSplits(from: []).isEmpty)
+
+        // 1. 跨边界线性插值与末段余量守恒
+        let interpPts = [
+            makePoint(second: 0, distanceMeters: 0, altitude: 50, speed: 10, heartRate: 150, power: 180),
+            makePoint(second: 150, distanceMeters: 1_500, altitude: 80, speed: 10, heartRate: 150, power: 180),
+            makePoint(second: 245, distanceMeters: 2_450, altitude: 70.5, speed: 10, heartRate: 160, power: 220)
+        ]
+        let interpSplits = RideSplitCalculator.calculateSplits(from: interpPts)
+        #expect(interpSplits.count == 3 && !interpSplits[0].isPartial && interpSplits[2].isPartial)
+        #expect(abs(interpSplits.reduce(0) { $0 + $1.distanceMeters } - 2_450) < 0.01)
+        #expect(abs(interpSplits.reduce(0) { $0 + $1.duration } - 245) < 0.01)
+        #expect(abs(interpSplits.reduce(0) { $0 + $1.elevationDelta } - 20.5) < 0.01)
+
+        // 2. 剔除红灯静止 (< 0.7 m/s) 与自动暂停间隙 (> 10s)，分段均速与整体移动均速自洽
+        let cruise = 16.6 / 3.6
+        var cityPts: [TrackPoint] = [makePoint(second: 0, distanceMeters: 0, speed: cruise, heartRate: 126, power: 60)]
+        var t = 0.0; var d = 0.0
+        func ride(_ m: Double, hr: Int) {
+            let steps = Int((m / cruise).rounded())
+            let stepD = m / Double(max(1, steps))
+            for _ in 0..<steps { t += 1; d += stepD; cityPts.append(makePoint(second: t, distanceMeters: d, speed: stepD, heartRate: hr, power: 60)) }
+        }
+        ride(500, hr: 126)
+        for _ in 0..<60 { t += 1; cityPts.append(makePoint(second: t, distanceMeters: d, speed: 0, heartRate: 98, power: 0)) }
+        for _ in 0..<20 { t += 1; d += 0.35; cityPts.append(makePoint(second: t, distanceMeters: d, speed: 0.35, heartRate: 102, power: 0)) }
+        ride(493, hr: 126)
+        ride(400, hr: 124)
+        t += 180; d += 3; cityPts.append(makePoint(second: t, distanceMeters: d, speed: cruise, heartRate: 110, power: 55))
+        ride(597, hr: 124)
+
+        let citySplits = RideSplitCalculator.calculateSplits(from: cityPts)
+        let movingSummary = HealthKitWorkoutImportConverter.analyzeTrackMovingAndStationaryDuration(trackPoints: cityPts)
+        #expect(citySplits.count == 2)
+        #expect(citySplits.allSatisfy { ($0.averageSpeed * 3.6) >= 16.0 && ($0.averageSpeed * 3.6) <= 17.2 })
+        #expect(abs(citySplits.reduce(0) { $0 + $1.duration } - movingSummary.movingTime) < 1.0)
+        #expect(citySplits[0].averageHeartRate == 126 && citySplits[1].averageHeartRate == 124)
+    }
+
+    @Test("详情页四大图表视觉峰值与下方统计行同源一致、阶梯心率平滑、Z1 坍缩自愈与踏频非零曲线")
+    func chartPeakCoherenceHeartRateSmoothingZoneRepairAndCadenceSeries() throws {
+        // 1. 单点毛刺 (24 m/s, 521 W, 195 bpm, 85 m) 全面洗白，真实 9s 冲刺忠实保留
+        var dirty: [TrackPoint] = []
+        var dist = 0.0
+        for sec in 0..<600 {
+            let baseSpd = (300...308).contains(sec) ? 9.5 : 5.8
+            let basePwr = (300...308).contains(sec) ? 200.0 : 145.0
+            let baseHR = (300...320).contains(sec) ? 158 : 132
+            let baseAlt = 12.0 + sin(Double(sec) / 120.0) * 4.0
+            if sec > 0 { dist += baseSpd }
+            dirty.append(makePoint(
+                second: Double(sec), distanceMeters: dist,
+                altitude: sec == 250 ? 85 : baseAlt,
+                speed: sec == 100 ? 24 : baseSpd,
+                heartRate: sec == 200 ? 195 : baseHR,
+                power: sec == 150 ? 521 : basePwr
+            ))
+        }
+        let snap = RideAnalyticsSnapshot.build(from: dirty)
+        let display = snap.resolvedDisplayMetrics(
+            persistedAverageSpeed: 5.8, persistedMaxSpeed: 24.0,
+            persistedAverageHeartRate: 135, persistedMaxHeartRate: 195,
+            persistedAveragePower: 148, persistedNormalizedPower: 155, persistedMaxPower: 521
+        )
+        let chartPeakP = try #require(snap.chartPeakPower)
+        let dispMaxP = try #require(display.maxPower)
+        #expect(abs(dispMaxP - chartPeakP) <= 10.0 && dispMaxP < 250.0)
+        #expect(display.maxHeartRate == 158 && snap.chartPeakHeartRate == 158)
+        #expect(abs(display.maxSpeed - (snap.chartPeakSpeed ?? 0)) <= 0.5)
+        #expect((display.maxAltitude ?? 999) < 20.0)
+
+        // 2. 阶梯心率平滑消除 60 bpm 直角跳变，同时保留真实统计值
+        let stairPts: [TrackPoint] = (0..<30).map { i in
+            let hr = i < 10 ? 120 : (i < 20 ? 180 : 140)
+            return makePoint(second: Double(i * 5), distanceMeters: Double(i * 35), speed: 7, heartRate: hr)
+        }
+        let stairSnap = RideAnalyticsSnapshot.build(from: stairPts)
+        let chartHRs = stairSnap.chartPoints(for: .heartRate).compactMap(\.heartRate)
+        #expect(stairSnap.maxHeartRate == 180 && stairSnap.averageHeartRate == 147)
+        #expect(zip(chartHRs, chartHRs.dropFirst()).map { abs($1 - $0) }.max() ?? 99 <= 12)
+
+        // 3. 历史 100% 坍缩 Z1 自动修复
+        let hrPts = (0..<120).map { s in makePoint(second: Double(s), distanceMeters: Double(s) * 4.5, speed: 4.5, heartRate: s < 80 ? 120 : (s < 110 ? 145 : 153)) }
+        let repairedZones = HeartRateZoneAnalyzer.resolveZoneSeconds(persisted: ["Z1": 120, "Z2": 0, "Z3": 0, "Z4": 0, "Z5": 0], trackPoints: hrPts, settings: RideSettings(maxHeartRate: 190, restingHeartRate: 60))
+        #expect((repairedZones["Z2"] ?? 0) >= 25 && (repairedZones["Z3"] ?? 0) >= 5)
+
+        // 4. 含踏频平滑曲线与非零统计（剔除 0 RPM 与 260 RPM 毛刺），全 nil / 全 0 返回 nil
+        var cadPts: [TrackPoint] = []
+        for sec in 0..<200 {
+            let cad = (50..<60).contains(sec) ? 0 : ((120...124).contains(sec) ? 112 : (sec == 140 ? 260 : 85))
+            cadPts.append(makePoint(second: Double(sec), distanceMeters: Double(sec) * 8, speed: 8, cadence: cad))
+        }
+        let cadSnap = RideAnalyticsSnapshot.build(from: cadPts)
+        #expect(cadSnap.hasCadenceData && cadSnap.maxCadence == 112 && (84...87).contains(cadSnap.averageCadence ?? 0))
+        #expect(!RideAnalyticsSnapshot.build(from: (0..<20).map { makePoint(second: Double($0), distanceMeters: Double($0) * 6, cadence: 0) }).hasCadenceData)
+    }
+
+    // MARK: - 2. 路线裁剪、0 RPM 门控与阈值统一
+
+    @Test("路线裁剪全指标重算、异常索引保护、毛刺过滤、0 RPM 功率门控与离线静止阈值 0.7 m/s 对齐")
+    func cropRecalculationGuardsZeroRpmGatingAndOfflineThresholds() throws {
+        // 1. 静态阈值单数据源统一校验
+        #expect(RideMotionThresholds.liveStationarySpeedMetersPerSecond == 0.5)
+        #expect(RideMotionThresholds.offlineMovingSpeedMetersPerSecond == 0.7)
+        #expect(RideSplitCalculator.movingSpeedThresholdMetersPerSecond == 0.7 && RideCropProcessor.movingSpeedThresholdMetersPerSecond == 0.7 && HealthKitWorkoutImportConverter.movingSpeedThresholdMetersPerSecond == 0.7)
+
+        // 2. 裁掉开头静止与结尾异常飙升，距离归零且全指标重算
+        var pts: [TrackPoint] = []
+        for s in 0..<5 { pts.append(makePoint(second: Double(s), distanceMeters: 0, altitude: 10, speed: 0, heartRate: 95, power: 0, cadence: 118)) }
+        var dist = 0.0
+        for s in 5..<40 {
+            if s > 5 { dist += 10 }
+            let sprint = (20...23).contains(s)
+            pts.append(makePoint(second: Double(s), distanceMeters: dist, altitude: 10 + Double(s - 5) * (12.0 / 34.0), speed: sprint ? 12 : 10, heartRate: 160, power: sprint ? 320 : 250, cadence: s == 25 ? 0 : 88))
+        }
+        for s in 40..<43 {
+            dist += 33
+            pts.append(makePoint(second: Double(s), distanceMeters: dist, altitude: 50, speed: 33, heartRate: 188, power: 950, cadence: 125))
+        }
+
+        let cropped = try RideCropProcessor.crop(trackPoints: pts, startIndex: 5, endIndex: 39, settings: RideSettings(maxHeartRate: 190, restingHeartRate: 60), originalActiveCalories: 20)
+        #expect(cropped.trackPoints.count == 35 && cropped.trackPoints.first?.distanceFromStart == 0)
+        #expect(abs(cropped.totalDistance - 340) < 0.01 && abs(cropped.maxSpeed - 12) < 0.01 && abs(cropped.totalElevationGain - 12) < 0.1)
+        #expect(cropped.maxHeartRate == 160 && cropped.maxPower == 320 && cropped.averageCadence == 88 && cropped.activeCalories < 20)
+
+        // 3. 异常边界保护
+        #expect(throws: RideCropError.insufficientPoints) { try RideCropProcessor.crop(trackPoints: [], startIndex: 0, endIndex: 0, settings: .default) }
+        #expect(throws: RideCropError.invalidIndexRange) { try RideCropProcessor.crop(trackPoints: pts, startIndex: 10, endIndex: 10, settings: .default) }
+        #expect(throws: RideCropError.invalidIndexRange) { try RideCropProcessor.crop(trackPoints: pts, startIndex: -1, endIndex: 5, settings: .default) }
+
+        // 4. 显式 cadence == 0 执行 0 W 门控，cadence == nil 老记录保留 240 W
+        let mixed = (0..<20).map { s in makePoint(second: Double(s), distanceMeters: Double(s) * 10, speed: 10, power: 240, cadence: s < 10 ? 88 : 0) }
+        let coastOnly = try RideCropProcessor.crop(trackPoints: mixed, startIndex: 10, endIndex: 19, settings: .default)
+        #expect(coastOnly.averagePower == nil && coastOnly.activeCalories == 0)
+        let fullMixed = try RideCropProcessor.crop(trackPoints: mixed, startIndex: 0, endIndex: 19, settings: .default)
+        #expect((fullMixed.averagePower ?? 999) < 150)
+
+        let legacyNil = (0..<20).map { s in makePoint(second: Double(s), distanceMeters: Double(s) * 10, speed: 10, power: 240, cadence: nil) }
+        let legacyCrop = try RideCropProcessor.crop(trackPoints: legacyNil, startIndex: 10, endIndex: 19, settings: .default)
+        #expect(abs((legacyCrop.averagePower ?? 0) - 240) < 1.0 && legacyCrop.activeCalories > 2.0)
+    }
+
+    // MARK: - 3. GPX 1.1 导出（含踏频扩展与路径清理）
+
+    @Test("GPX 1.1 导出命名空间、XML 特殊字符转义、<gpxtpx:hr>/<gpxtpx:cad>/<power> 门控与安全临时文件名")
+    func gpx11ExportExtensionsEscapingAndTempFileSanitization() async throws {
+        let exporter = GPXExporter()
+        let start = Date(timeIntervalSince1970: 1_763_800_255) // 2025-11-22T08:30:55Z
+
+        #expect(throws: GPXExportError.emptyTrackPoints) {
+            try exporter.generateGPXData(title: "空", startDate: start, trackPoints: [])
+        }
+
+        let pts = [
+            TestSupport.makeTrackPoint(timestamp: start, latitude: 30.2741512, longitude: 120.1551489, altitude: 128.4, heartRate: 152, estimatedPower: 210, cadence: 88),
+            TestSupport.makeTrackPoint(timestamp: start.addingTimeInterval(1), latitude: 30.27426, longitude: 120.15526, altitude: -3.2, heartRate: 140, estimatedPower: 142, cadence: 0),
+            TestSupport.makeTrackPoint(timestamp: start.addingTimeInterval(2), latitude: 30.27436, longitude: 120.15536, altitude: 10, heartRate: nil, estimatedPower: 180, cadence: nil),
+            TestSupport.makeTrackPoint(timestamp: start.addingTimeInterval(3), latitude: 30.27446, longitude: 120.15546, altitude: 10, heartRate: nil, estimatedPower: 180, cadence: 260)
+        ]
+        let trickyTitle = "晨骑 & 爬坡 <测试> \"A\" 'B'"
+        let data = try exporter.generateGPXData(title: trickyTitle, startDate: start, trackPoints: pts)
+        let xml = try #require(String(data: data, encoding: .utf8))
+        #expect(xml.contains("<gpx version=\"1.1\"") && xml.contains("xmlns:gpxtpx=\"http://www.garmin.com/xmlschemas/TrackPointExtension/v1\""))
+        #expect(xml.contains("&amp;") && xml.contains("&lt;测试&gt;") && xml.contains("<gpxtpx:cad>88</gpxtpx:cad>") && xml.contains("<gpxtpx:cad>0</gpxtpx:cad>") && !xml.contains("<gpxtpx:cad>260</gpxtpx:cad>"))
+
+        let parsed = try GPXTestXMLParser.parse(data: data)
+        #expect(parsed.metadataName == trickyTitle && parsed.metadataTime == "2025-11-22T08:30:55Z" && parsed.trackPoints.count == 4)
+        #expect(parsed.trackPoints[0].heartRate == "152" && parsed.trackPoints[0].cadence == "88" && parsed.trackPoints[0].power == "210")
+        #expect(parsed.trackPoints[1].cadence == "0" && parsed.trackPoints[1].power == "0")
+        #expect(!parsed.trackPoints[2].hasExtension && !parsed.trackPoints[3].hasExtension)
+
+        let tempDir = try TestSupport.makeTempDirectory(prefix: "GPXExport")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = try await GPXExporter(outputDirectoryURL: tempDir).exportGPXFile(
+            for: RideUploadPayload(
+                id: UUID(), title: "夜骑 / 西山: *?\"<>|", startDate: start, endDate: start.addingTimeInterval(60),
+                totalDistance: 500, movingTime: 60, elapsedTime: 60, totalElevationGain: 10, totalElevationLoss: 5,
+                averageMovingSpeed: 8.3, maxSpeed: 10, averageHeartRate: 150, maxHeartRate: 160,
+                averagePower: 200, maxPower: 250, activeCalories: 30, heartRateZoneSeconds: HeartRateZone.zeroRawDistribution,
+                updatedAt: start, trackPoints: pts
+            )
+        )
+        let name = fileURL.lastPathComponent
+        #expect(name.hasPrefix("VeloPro_") && name.hasSuffix(".gpx") && !name.contains("/") && !name.contains(":") && !name.contains("*"))
+    }
+
+    // MARK: - 4. 近 14 天骑行节奏计算器
+
+    @Test("近 14 天骑行节奏：跨月/跨年分桶、同日累加比例缩放与 <50m 误触/异常值过滤")
+    func rhythmCalculatorCrossMonthCrossYearScalingAndFiltering() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .gmt
+        func d(_ y: Int, _ m: Int, _ day: Int, _ h: Int = 8) -> Date {
+            cal.date(from: DateComponents(calendar: cal, timeZone: cal.timeZone, year: y, month: m, day: day, hour: h))!
+        }
+
+        // 1. 空记录 -> 14 个零值分桶
+        let empty = RideRhythmCalculator.summarize(samples: [], referenceDate: d(2026, 3, 5, 19), calendar: cal)
+        #expect(empty.days.count == 14 && empty.days[13].isToday && !empty.hasRideToday)
+
+        // 2. 跨月边界 (2/20 ~ 3/5) + 窗口外计入历史累计 + 同日多趟累加按峰值缩放
+        let samples = [
+            RideRhythmSample(startDate: d(2026, 2, 19, 23), distanceMeters: 42_000),
+            RideRhythmSample(startDate: d(2026, 2, 20, 6), distanceMeters: 15_000),
+            RideRhythmSample(startDate: d(2026, 2, 28, 9), distanceMeters: 30_000),
+            RideRhythmSample(startDate: d(2026, 3, 5, 7), distanceMeters: 10_000),
+            RideRhythmSample(startDate: d(2026, 3, 5, 17), distanceMeters: 20_000)
+        ]
+        let sum = RideRhythmCalculator.summarize(samples: samples, referenceDate: d(2026, 3, 5, 18), calendar: cal)
+        #expect(sum.recent14DayActiveDays == 3 && sum.recent14DayRideCount == 4 && abs(sum.recent14DayDistanceKm - 75) < 1e-6)
+        #expect(abs(sum.allTimeDistanceKm - 117) < 1e-6 && sum.days[13].isTodayHighlighted)
+        #expect(abs(sum.days[0].normalizedHeightRatio - 0.5) < 1e-6 && abs(sum.days[13].normalizedHeightRatio - 1.0) < 1e-6)
+
+        // 3. 跨年 + 负值/NaN + <50m 误触过滤
+        let dirty = [
+            RideRhythmSample(startDate: d(2026, 12, 22, 9), distanceMeters: 12_500),
+            RideRhythmSample(startDate: d(2027, 1, 4, 8), distanceMeters: -500),
+            RideRhythmSample(startDate: d(2027, 1, 4, 9), distanceMeters: .nan),
+            RideRhythmSample(startDate: d(2027, 1, 4, 10), distanceMeters: 49.9)
+        ]
+        let sanitized = RideRhythmCalculator.summarize(samples: dirty, referenceDate: d(2027, 1, 4, 11), calendar: cal)
+        #expect(sanitized.recent14DayActiveDays == 1 && !sanitized.hasRideToday && sanitized.days[13].barHeight() == 0)
+    }
+}
+
+// MARK: - 轻量 GPX XML 校验器
+
+private struct ParsedGPXPoint {
+    var heartRate: String?
+    var cadence: String?
+    var power: String?
+    var hasExtension = false
+}
+
+private struct ParsedGPXDoc {
+    var metadataName: String?
+    var metadataTime: String?
+    var trackPoints: [ParsedGPXPoint] = []
+}
+
+private nonisolated final class GPXTestXMLParser: NSObject, XMLParserDelegate {
+    private var doc = ParsedGPXDoc()
+    private var stack: [String] = []
+    private var text = ""
+    private var current: ParsedGPXPoint?
+    private var parseError: Error?
+
+    static func parse(data: Data) throws -> ParsedGPXDoc {
+        let delegate = GPXTestXMLParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        guard parser.parse(), delegate.parseError == nil, parser.parserError == nil else {
+            throw delegate.parseError ?? parser.parserError ?? GPXExportError.emptyTrackPoints
+        }
+        return delegate.doc
+    }
+
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String] = [:]) {
+        stack.append(name); text = ""
+        if name == "trkpt" { current = ParsedGPXPoint() }
+        else if name == "gpxtpx:TrackPointExtension" { current?.hasExtension = true }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) { text.append(string) }
+
+    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName qName: String?) {
+        let val = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if stack == ["gpx", "metadata", "name"] { doc.metadataName = val }
+        else if stack == ["gpx", "metadata", "time"] { doc.metadataTime = val }
+        else if stack.contains("trkpt") {
+            switch name {
+            case "gpxtpx:hr": current?.heartRate = val
+            case "gpxtpx:cad": current?.cadence = val
+            case "power": current?.power = val
+            case "trkpt": if let pt = current { doc.trackPoints.append(pt); current = nil }
+            default: break
+            }
+        }
+        _ = stack.popLast(); text = ""
+    }
+
+    func parser(_ parser: XMLParser, parseErrorOccurred parseError: Error) { self.parseError = parseError }
+}

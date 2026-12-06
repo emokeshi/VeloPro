@@ -804,21 +804,6 @@ nonisolated struct RideSyncReceipt: Codable, Sendable, Equatable {
     let syncedAt: Date
 }
 
-/// 个人服务器连通性与鉴权测试结果。
-nonisolated enum RideSyncHealthStatus: Sendable, Equatable {
-    case healthy
-    case unauthorized
-    case unreachable
-
-    var displayMessage: String {
-        switch self {
-        case .healthy: "连接正常"
-        case .unauthorized: "密钥无效"
-        case .unreachable: "无法连接"
-        }
-    }
-}
-
 /// 云端同步错误类型。
 nonisolated enum RideSyncError: Error, Sendable, Equatable {
     case invalidServerURL
@@ -1029,7 +1014,6 @@ nonisolated struct RemoteUserProfile: Codable, Sendable, Equatable {
 
 /// 离线优先个人服务器云端同步服务协议。
 nonisolated protocol RideSyncServiceProtocol: Sendable {
-    func checkHealth(settings: RideSettings) async -> RideSyncHealthStatus
     func uploadRide(_ payload: RideUploadPayload, settings: RideSettings) async throws -> RideSyncReceipt
 
     @MainActor

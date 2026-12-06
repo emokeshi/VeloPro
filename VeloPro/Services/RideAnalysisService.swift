@@ -288,13 +288,6 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         return nil
     }
 
-    /// 供 SwiftUI 首帧无闪烁同步命中：严格仅读取 `Mutex` 内存缓存，绝不在 `@MainActor` 执行同步磁盘 I/O。
-    /// 磁盘缓存水合统一通过异步 `loadCachedReport(for:)` 在后台 `RideAnalysisCacheStore` `actor` 上完成。
-    @MainActor
-    func cachedReportIfAvailable(for ride: RideRecord) -> RideAnalysisReport? {
-        memoryCachedReportIfAvailable(for: ride)
-    }
-
     @MainActor
     func loadCachedReport(
         for ride: RideRecord,

@@ -732,25 +732,6 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
         )
     }
 
-    @MainActor
-    static func convertToRecord(
-        snapshot: HealthKitExternalWorkoutSnapshot,
-        locations: [CLLocation],
-        heartRateSamples: [(Date, Double)],
-        trackFileRelativePath: String,
-        settings: RideSettings = .default,
-        recordID: UUID = UUID()
-    ) -> (record: RideRecord, trackPoints: [TrackPoint]) {
-        let payload = convert(
-            snapshot: snapshot,
-            locations: locations,
-            heartRateSamples: heartRateSamples,
-            settings: settings,
-            recordID: recordID
-        )
-        return (payload.makeRideRecord(trackFileRelativePath: trackFileRelativePath), payload.trackPoints)
-    }
-
     // MARK: - 精确移动时间与静止/停顿段分析
 
     /// 逐段遍历速度重建后的 `[TrackPoint]`，结合 `workout.workoutEvents` 暂停区间，精确计算移动时长、移动距离、静止/停顿总时长及移动时间段：

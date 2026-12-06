@@ -117,51 +117,14 @@ nonisolated struct RideActivityAttributes: ActivityAttributes, Sendable {
             return formattedCompactMovingTime != previous.formattedCompactMovingTime
         }
 
-        /// 格式化速度（一位小数，如 `28.4`）。
-        var formattedSpeed: String {
-            String(format: "%.1f", max(0, currentSpeedKmh))
-        }
-
-        /// 极简态速度整数（如 `28`）。
-        var formattedMinimalSpeed: String {
-            String(Int(max(0, currentSpeedKmh).rounded()))
-        }
-
         /// 格式化平均速度（一位小数，如 `24.6`）。
         var formattedAverageSpeed: String {
             String(format: "%.1f", max(0, averageSpeedKmh))
         }
 
-        /// 极简态平均速度整数（如 `25`）。
-        var formattedMinimalAverageSpeed: String {
-            String(Int(max(0, averageSpeedKmh).rounded()))
-        }
-
-        /// 格式化心率（如 `154`，无效/断流时返回 `--`）。
-        var formattedHeartRate: String {
-            guard isHeartRateValid, let heartRateBpm else {
-                return "--"
-            }
-            return String(heartRateBpm)
-        }
-
         /// 格式化距离（两位小数，如 `12.45`）。
         var formattedDistance: String {
             String(format: "%.2f", max(0, distanceKm))
-        }
-
-        /// 灵动岛紧凑态无心率时的精简距离文案（如 `12.4k`）。
-        var formattedCompactDistance: String {
-            String(format: "%.1fk", max(0, distanceKm))
-        }
-
-        /// 格式化移动时间（`HH:MM:SS`）。
-        var formattedMovingTime: String {
-            let clamped = max(0, movingTimeSeconds)
-            let hours = clamped / 3600
-            let minutes = (clamped % 3600) / 60
-            let seconds = clamped % 60
-            return String(format: "%02d:%02d:%02d", hours, minutes, seconds)
         }
 
         /// 灵动岛与锁屏横幅紧凑移动时间：不足 1 小时显示 `MM:SS`（如 `00:10`），满 1 小时显示 `H:MM:SS`（如 `1:29:05`）。
@@ -174,11 +137,6 @@ nonisolated struct RideActivityAttributes: ActivityAttributes, Sendable {
                 return String(format: "%d:%02d:%02d", hours, minutes, seconds)
             }
             return String(format: "%02d:%02d", minutes, seconds)
-        }
-
-        /// 格式化估算功率（整数 W）。
-        var formattedPower: String {
-            String(max(0, estimatedPowerWatts))
         }
     }
 
