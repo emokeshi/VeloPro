@@ -703,9 +703,9 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
     var maxHeartRate: Int
     /// 静息心率（bpm，自动从 Apple 健康读取最近样本并受骑行稳态最低心率交叉校验，无数据时静默回退 60 bpm）。
     var restingHeartRate: Int
-    /// 骑行移动中观测到的真实稳态最低有效心率（连续 >= 5 秒，>= 40 bpm），用于反证校验静息心率上限。
+    /// 骑行移动中观测到的真实稳态最低有效心率（连续 >= 5 秒，落入 `PhysiologyBounds.validHeartRateSampleRange`），用于反证校验静息心率上限。
     var observedLowestActiveHeartRate: Int?
-    /// 骑行中观测到的真实稳态峰值心率（连续 >= 5 秒，<= 215 bpm），避免 Tanaka 公式将实测高最大心率回调。
+    /// 骑行中观测到的真实稳态峰值心率（连续 >= 5 秒，上限 `PhysiologyBounds.validMaxHeartRateRange.upperBound`），避免 Tanaka 公式将实测高最大心率回调。
     var observedPeakHeartRate: Int?
     /// 用户是否手动锁定最大心率（为 false 时允许实测突破与健康档案自动更新）。
     var isMaxHeartRateLockedManually: Bool
@@ -761,8 +761,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         bikeType: BikeType = .road,
         rollingResistanceCoefficient: Double? = nil,
         dragAreaCdA: Double? = nil,
-        maxHeartRate: Int = 190,
-        restingHeartRate: Int = 60,
+        maxHeartRate: Int = PhysiologyBounds.defaultMaxHeartRate,
+        restingHeartRate: Int = PhysiologyBounds.defaultRestingHeartRate,
         observedLowestActiveHeartRate: Int? = nil,
         observedPeakHeartRate: Int? = nil,
         isMaxHeartRateLockedManually: Bool = false,
@@ -901,14 +901,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         self.isRestingHeartRateLockedManually = decodedIsRestLocked
 
         let rawRestingHR = try container.decodeIfPresent(Int.self, forKey: .restingHeartRate) ?? defaults.restingHeartRate
-        // 解码迁移护栏：旧缓存若被白天异常读数污染（如 103 bpm > 85）或低于生理下限（< 38），自动无感清洗回 65 bpm
-        let sanitizedRestingHR: Int
-        if rawRestingHR > HeartRateBaselineCalibrator.maxValidRestingHeartRate
-            || rawRestingHR < HeartRateBaselineCalibrator.minValidRestingHeartRate {
-            sanitizedRestingHR = HeartRateBaselineCalibrator.fallbackRestingHeartRate
-        } else {
-            sanitizedRestingHR = rawRestingHR
-        }
+        // 解码迁移护栏：旧缓存若被白天异常读数污染（越出 `PhysiologyBounds.validRestingHeartRateRange`），自动无感清洗回安全基线
+        let sanitizedRestingHR = PhysiologyBounds.sanitizeRestingHeartRate(rawRestingHR)
         if !decodedIsRestLocked, let lowestActive = decodedObservedLowestActiveHR {
             let ceiling = HeartRateBaselineCalibrator.restingHeartRateCeiling(
                 observedLowestActiveHeartRate: lowestActive
@@ -1056,6 +1050,7 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         observedPeakHeartRate = nil
         isMaxHeartRateLockedManually = false
         isRestingHeartRateLockedManually = false
+        di2DrivetrainConfig = defaults.di2DrivetrainConfig
         profileUpdatedAt = nil
         hasCompletedHistoricalHeartRateCalibration = false
     }
@@ -1069,13 +1064,18 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
               restingHeartRate == other.restingHeartRate,
               isMaxHeartRateLockedManually == other.isMaxHeartRateLockedManually,
               isRestingHeartRateLockedManually == other.isRestingHeartRateLockedManually,
+              di2DrivetrainConfig == other.di2DrivetrainConfig,
               pairedCadenceSensor?.name == other.pairedCadenceSensor?.name,
-              pairedCadenceSensor?.lastBatteryLevel == other.pairedCadenceSensor?.lastBatteryLevel else {
+              pairedCadenceSensor?.lastBatteryLevel == other.pairedCadenceSensor?.lastBatteryLevel,
+              pairedDi2Device?.name == other.pairedDi2Device?.name,
+              pairedDi2Device?.lastBatteryLevel == other.pairedDi2Device?.lastBatteryLevel else {
             return false
         }
-        let lhsBatteryStamp = pairedCadenceSensor?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
-        let rhsBatteryStamp = other.pairedCadenceSensor?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
-        return lhsBatteryStamp == rhsBatteryStamp
+        let lhsCadenceStamp = pairedCadenceSensor?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
+        let rhsCadenceStamp = other.pairedCadenceSensor?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
+        let lhsDi2Stamp = pairedDi2Device?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
+        let rhsDi2Stamp = other.pairedDi2Device?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
+        return lhsCadenceStamp == rhsCadenceStamp && lhsDi2Stamp == rhsDi2Stamp
     }
 
     /// 是否已配置有效的云端同步服务器地址。
@@ -1127,8 +1127,8 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
 
     /// 计算基于 Karvonen 储备心率法（60%/70%/80%/90% HRR）的 Z2~Z5 起始整点心率边界（bpm）。
     func heartRateZoneBoundaries() -> (z2Lower: Int, z3Lower: Int, z4Lower: Int, z5Lower: Int) {
-        let maxHR = max(100, maxHeartRate)
-        let restHR = min(max(30, restingHeartRate), maxHR - 1)
+        let maxHR = max(PhysiologyBounds.validMaxHeartRateRange.lowerBound, maxHeartRate)
+        let restHR = min(max(PhysiologyBounds.validHeartRateSampleRange.lowerBound, restingHeartRate), maxHR - 1)
         let hrr = Double(max(1, maxHR - restHR))
         let rest = Double(restHR)
 

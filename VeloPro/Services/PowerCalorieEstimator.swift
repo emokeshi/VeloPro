@@ -118,7 +118,7 @@ nonisolated struct PeakPowerTracker: Sendable, Equatable {
         let power: Double
     }
 
-    static let maxReasonablePowerWatts: Double = 1500.0
+    static let maxReasonablePowerWatts: Double = PhysiologyBounds.maxValidPowerWatts
 
     let windowDuration: TimeInterval
     private(set) var peakPower: Double = 0
@@ -187,7 +187,7 @@ nonisolated struct PeakPowerTracker: Sendable, Equatable {
     static func despikePowerSeries(
         _ powers: [Double],
         timestamps: [Date],
-        gapThresholdSeconds: TimeInterval = 15.0
+        gapThresholdSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds
     ) -> [Double] {
         guard !powers.isEmpty else { return [] }
         let safeGap = max(1.0, gapThresholdSeconds)
@@ -244,7 +244,7 @@ nonisolated struct PeakPowerTracker: Sendable, Equatable {
     static func computeSustainedPeak(
         powers: [Double],
         timestamps: [Date],
-        gapThresholdSeconds: TimeInterval = 15.0,
+        gapThresholdSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds,
         windowDuration: TimeInterval = 3.0
     ) -> Double {
         guard !powers.isEmpty, powers.count == timestamps.count else { return 0 }
@@ -391,9 +391,9 @@ nonisolated struct PowerCalorieEstimator: Sendable {
     /// 静止/极低速红灯等待阈值（m/s，约 1.8 km/h）：低于此速度视为尚未移动或红灯停车防抖期，不计入平均功率分母。
     static let stationarySpeedThresholdMetersPerSecond: Double = RideMotionThresholds.liveStationarySpeedMetersPerSecond
     /// 判定为暂停/后台断档的最大连续加速度差分步长（秒）：超过此间隔不跨档差分加速度，防止恢复首拍产生虚假动能脉冲。
-    static let maxContinuousAccelerationGapSeconds: TimeInterval = 10.0
+    static let maxContinuousAccelerationGapSeconds: TimeInterval = RideMotionThresholds.offlinePauseGapSeconds
     /// 真机实时估算功率物理合理上限（W）。
-    private static let maxLiveEstimatedPowerWatts: Double = 1500.0
+    private static let maxLiveEstimatedPowerWatts: Double = PhysiologyBounds.maxValidPowerWatts
     private static let wheelEquivalentMassKg: Double = 0.15
 
     private(set) var configuration: PowerCalorieConfiguration

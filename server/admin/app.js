@@ -467,6 +467,54 @@ function renderRiderProfile(user) {
     })
   );
 
+  // 6. 电变主电池只读摘要
+  const di2Name = profile.di2DeviceName && profile.di2DeviceName.trim()
+    ? profile.di2DeviceName.trim()
+    : null;
+  const di2Bat =
+    profile.di2Battery !== null && profile.di2Battery !== undefined
+      ? Number(profile.di2Battery)
+      : null;
+  const di2Bound = Boolean(di2Name || di2Bat !== null);
+
+  if (di2Bat !== null && Number.isFinite(di2Bat)) {
+    const di2SubParts = [];
+    if (di2Name) di2SubParts.push(di2Name);
+    if (profile.di2BatteryUpdatedAt) {
+      di2SubParts.push(`更新 ${formatDateTimeCompact(profile.di2BatteryUpdatedAt)}`);
+    }
+    grid.appendChild(
+      buildLedgerItem({
+        label: "电变主电池",
+        value: String(di2Bat),
+        unit: "%",
+        statusText: di2Bat <= 20 ? "电量偏低" : "",
+        statusLocked: di2Bat <= 20,
+        sub: di2SubParts.length > 0 ? di2SubParts.join(" · ") : "已同步",
+      })
+    );
+  } else {
+    grid.appendChild(
+      buildLedgerItem({
+        label: "电变主电池",
+        value: di2Bound ? di2Name : "未绑定",
+        isTextValue: true,
+        sub: di2Bound ? "已绑定（待读取电量）" : "手机端配对后自动同步",
+      })
+    );
+  }
+
+  // 7. 传动齿比（双向同步）
+  const drivetrainDisplay = formatDrivetrainProfile(profile.di2Drivetrain);
+  grid.appendChild(
+    buildLedgerItem({
+      label: "传动齿比",
+      value: drivetrainDisplay.value,
+      isTextValue: true,
+      sub: drivetrainDisplay.sub,
+    })
+  );
+
   // 累计统计行
   const kpiGrid = document.getElementById("user-kpis-grid");
   clear(kpiGrid);
@@ -538,6 +586,42 @@ async function selectUser(userId) {
 
 // MARK: - Edit Rider Profile Dialog (Full Bidirectional Sync)
 
+function formatDrivetrainProfile(drivetrain) {
+  const cassetteLabels = {
+    shimano12s11to34: "11-34T",
+    shimano12s11to30: "11-30T",
+    shimano12s11to36: "11-36T",
+  };
+  if (!drivetrain || typeof drivetrain !== "object" || !drivetrain.chainring) {
+    return {
+      value: "52T · 11-34T",
+      sub: "默认规格（单盘 1x · 12 速飞轮）",
+    };
+  }
+  const cr = drivetrain.chainring;
+  const cassetteText = cassetteLabels[drivetrain.cassettePreset] || "11-34T";
+  if (cr.kind === "double2x") {
+    const small = Number(cr.smallTeeth) || 36;
+    const large = Number(cr.largeTeeth) || 52;
+    return {
+      value: `${large}-${small}T · ${cassetteText}`,
+      sub: "双盘 2x · 12 速飞轮",
+    };
+  }
+  const teeth = Number(cr.teeth) || 52;
+  return {
+    value: `${teeth}T · ${cassetteText}`,
+    sub: "单盘 1x · 12 速飞轮",
+  };
+}
+
+function updateDrivetrainDialogFields() {
+  const kind = document.getElementById("profile-chainring-kind").value;
+  const isDouble = kind === "double2x";
+  document.getElementById("profile-single-teeth-group").hidden = isDouble;
+  document.getElementById("profile-double-preset-group").hidden = !isDouble;
+}
+
 function updateTotalWeightPreview() {
   const previewEl = document.getElementById("profile-total-weight-preview");
   const riderRaw = document.getElementById("profile-rider-weight").value.trim();
@@ -573,6 +657,21 @@ function openEditProfileDialog() {
   document.getElementById("profile-maxhr-locked").checked = Boolean(profile.maxHrLocked);
   document.getElementById("profile-resthr-input").value = profile.restHr ?? 60;
   document.getElementById("profile-resthr-locked").checked = Boolean(profile.restHrLocked);
+
+  const drivetrain = profile.di2Drivetrain || {
+    chainring: { kind: "single1x", teeth: 52 },
+    cassettePreset: "shimano12s11to34",
+  };
+  const cr = drivetrain.chainring || { kind: "single1x", teeth: 52 };
+  const isDouble = cr.kind === "double2x";
+  document.getElementById("profile-chainring-kind").value = isDouble ? "double2x" : "single1x";
+  document.getElementById("profile-single-teeth").value = isDouble ? 52 : (Number(cr.teeth) || 52);
+  const doubleKey = `${Number(cr.smallTeeth) || 36}-${Number(cr.largeTeeth) || 52}`;
+  const doubleSelect = document.getElementById("profile-double-preset");
+  doubleSelect.value = ["34-50", "36-52", "40-54"].includes(doubleKey) ? doubleKey : "36-52";
+  document.getElementById("profile-cassette-preset").value =
+    drivetrain.cassettePreset || "shimano12s11to34";
+  updateDrivetrainDialogFields();
 
   document.getElementById("user-alias-input").value = user.alias || "";
   const colorVal = user.tagColor || "#FC4C02";
@@ -631,8 +730,8 @@ async function handleSaveUserProfile(e) {
     showFormErr("静息心率须为 38 至 85 之间的整数");
     return;
   }
-  if (restHr >= maxHr - 10) {
-    showFormErr("静息心率须至少低于最大心率 10 bpm");
+  if (restHr > maxHr - 15) {
+    showFormErr("静息心率须至少低于最大心率 15 bpm");
     return;
   }
 
@@ -659,6 +758,34 @@ async function handleSaveUserProfile(e) {
     bikeWeightKg = Math.round(bikeWeightKg * 10) / 10;
   }
 
+  const chainringKind = document.getElementById("profile-chainring-kind").value;
+  let di2Drivetrain = null;
+  const cassettePreset = document.getElementById("profile-cassette-preset").value || "shimano12s11to34";
+  if (chainringKind === "double2x") {
+    const [smallStr, largeStr] = (document.getElementById("profile-double-preset").value || "36-52").split("-");
+    di2Drivetrain = {
+      chainring: {
+        kind: "double2x",
+        smallTeeth: Number.parseInt(smallStr, 10) || 36,
+        largeTeeth: Number.parseInt(largeStr, 10) || 52,
+      },
+      cassettePreset,
+    };
+  } else {
+    const singleTeeth = Number.parseInt(document.getElementById("profile-single-teeth").value.trim(), 10);
+    if (!Number.isInteger(singleTeeth) || singleTeeth < 36 || singleTeeth > 58) {
+      showFormErr("单盘前盘齿数须为 36 至 58 之间的整数");
+      return;
+    }
+    di2Drivetrain = {
+      chainring: {
+        kind: "single1x",
+        teeth: singleTeeth,
+      },
+      cassettePreset,
+    };
+  }
+
   const payload = {
     bikeType: document.getElementById("profile-bike-select").value || null,
     riderWeightKg,
@@ -667,6 +794,7 @@ async function handleSaveUserProfile(e) {
     maxHrLocked: document.getElementById("profile-maxhr-locked").checked,
     restHr,
     restHrLocked: document.getElementById("profile-resthr-locked").checked,
+    di2Drivetrain,
     alias: document.getElementById("user-alias-input").value.trim(),
     tagColor: document.getElementById("user-color-input").value.trim(),
   };
@@ -2545,6 +2673,7 @@ function bindEvents() {
   document.getElementById("btn-user-ops").addEventListener("click", openUserOpsDialog);
   document.getElementById("profile-rider-weight").addEventListener("input", updateTotalWeightPreview);
   document.getElementById("profile-bike-weight").addEventListener("input", updateTotalWeightPreview);
+  document.getElementById("profile-chainring-kind").addEventListener("change", updateDrivetrainDialogFields);
   document.getElementById("user-color-input").addEventListener("input", (e) => {
     renderColorSwatches(e.target.value);
   });

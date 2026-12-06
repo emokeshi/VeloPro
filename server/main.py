@@ -65,11 +65,27 @@ DEFAULT_LLM_MAX_TOKENS = 2048
 LLM_RETRY_BACKOFF_SECONDS = 1.5
 RULE_FALLBACK_MODEL_NAME = "rule-fallback"
 REPORT_SCHEMA_VERSION = 4
+# MARK: - Dual-End Physiology & Telemetry SSOT Bounds (Aligned 100% with iOS PhysiologyBounds / RideMotionThresholds)
+MIN_VALID_HR_BPM = 30
+MAX_VALID_HR_BPM = 240
+MIN_VALID_MAX_HR_BPM = 100
+MAX_VALID_MAX_HR_BPM = 230
 DEFAULT_MAX_HR = 190
-DEFAULT_REST_HR = 60
 MIN_VALID_REST_HR = 38
 MAX_VALID_REST_HR = 85
+DEFAULT_REST_HR = 60
 FALLBACK_REST_HR = 65
+MIN_HR_RESERVE_SPREAD_BPM = 15
+MAX_VALID_RECOVERY_DROP_BPM = 180
+MAX_VALID_SPEED_MPS = 35.0
+MAX_VALID_POWER_WATTS = 2000.0
+MAX_VALID_CADENCE_RPM = 220
+LIVE_STATIONARY_SPEED_MPS = 0.5
+OFFLINE_MOVING_SPEED_MPS = 0.7
+OFFLINE_PAUSE_GAP_SECONDS = 10.0
+OFFLINE_SERIES_DESPIKE_GAP_SECONDS = 15.0
+OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS = 60.0
+OFFLINE_HR_MAX_ACCUMULATION_GAP_SECONDS = 120.0
 VALID_BIKE_TYPES = {"road", "gravel", "mountain", "commuter"}
 BIKE_TYPE_CN_MAP = {
     "road": "公路车",
@@ -80,9 +96,6 @@ BIKE_TYPE_CN_MAP = {
 MAX_BG_PREGEN_QUEUE_PER_USER = 5
 DEFAULT_LLM_MAX_CONCURRENCY = 2
 POST_WORKOUT_RECOVERY_GRACE_SECONDS = 210.0
-MAX_VALID_CADENCE_RPM = 220
-OFFLINE_MOVING_SPEED_MPS = 0.7
-OFFLINE_PAUSE_GAP_SECONDS = 10.0
 DEFAULT_RIDER_WEIGHT_KG = 70.0
 DEFAULT_BIKE_WEIGHT_KG = 9.0
 DEFAULT_RIDER_TOTAL_MASS_KG = 79.0
@@ -324,6 +337,17 @@ def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS deleted_rides (
+                ride_id TEXT PRIMARY KEY,
+                deleted_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_deleted_rides_deleted_at ON deleted_rides (deleted_at);"
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS ride_ai_reports (
                 ride_id TEXT PRIMARY KEY,
                 ride_updated_at TEXT NOT NULL,
@@ -361,6 +385,10 @@ def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
                 cadence_sensor_name TEXT,
                 cadence_sensor_battery INTEGER,
                 cadence_sensor_battery_updated_at TEXT,
+                di2_device_name TEXT,
+                di2_battery INTEGER,
+                di2_battery_updated_at TEXT,
+                di2_drivetrain_json TEXT,
                 updated_at TEXT NOT NULL
             );
             """
@@ -384,6 +412,14 @@ def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
             conn.execute("ALTER TABLE user_profile ADD COLUMN cadence_sensor_battery INTEGER;")
         if "cadence_sensor_battery_updated_at" not in profile_columns:
             conn.execute("ALTER TABLE user_profile ADD COLUMN cadence_sensor_battery_updated_at TEXT;")
+        if "di2_device_name" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN di2_device_name TEXT;")
+        if "di2_battery" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN di2_battery INTEGER;")
+        if "di2_battery_updated_at" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN di2_battery_updated_at TEXT;")
+        if "di2_drivetrain_json" not in profile_columns:
+            conn.execute("ALTER TABLE user_profile ADD COLUMN di2_drivetrain_json TEXT;")
         if "updated_at" not in profile_columns:
             conn.execute("ALTER TABLE user_profile ADD COLUMN updated_at TEXT;")
             conn.execute(
@@ -1221,30 +1257,33 @@ def _cleanup_stale_tts_cache_locked(
     *,
     active_provider: str | None = None,
     active_audio_format: str | None = None,
-) -> None:
-    """清扫不属于当前活跃 TTS provider 与音频格式命名空间的历史旧缓存目录/文件（如旧 edge_female / 256kbps 缓存）。"""
+) -> int:
+    """无条件清扫不属于当前活跃 TTS provider 与音频格式命名空间的历史旧缓存目录/文件（含所有旧 edge_* 目录与过期格式文件）。"""
     cache_root = get_tts_cache_dir()
     if not cache_root.exists():
-        return
+        return 0
     resolved_provider = active_provider if active_provider is not None else _get_tts_provider_name()
     resolved_format = active_audio_format if active_audio_format is not None else _get_cosyvoice_audio_format_name()
     safe_provider = _sanitize_tts_cache_token(resolved_provider, "tts")
     safe_format = _sanitize_tts_cache_token(resolved_format, "mp3")
     active_dirs = {f"{safe_provider}_female", f"{safe_provider}_male"}
     expected_prefix = f"{safe_format}_"
+    removed_count = 0
 
     try:
         top_entries = list(cache_root.iterdir())
     except OSError:
-        return
+        return 0
 
     for entry in top_entries:
-        if not entry.is_dir() or entry.name not in active_dirs:
+        is_legacy_edge_dir = entry.is_dir() and entry.name.lower().startswith("edge_")
+        if is_legacy_edge_dir or not entry.is_dir() or entry.name not in active_dirs:
             try:
                 if entry.is_dir():
                     shutil.rmtree(entry, ignore_errors=True)
                 else:
                     entry.unlink(missing_ok=True)
+                removed_count += 1
             except OSError:
                 pass
             continue
@@ -1262,8 +1301,18 @@ def _cleanup_stale_tts_cache_locked(
                         shutil.rmtree(child, ignore_errors=True)
                     else:
                         child.unlink(missing_ok=True)
+                    removed_count += 1
                 except OSError:
                     pass
+
+    if removed_count > 0:
+        logger.info(
+            "Cleaned up %d stale TTS cache entry(s) outside active %s/%s namespace",
+            removed_count,
+            safe_provider,
+            safe_format,
+        )
+    return removed_count
 
 
 def _read_tts_cache_sync(path: Path) -> bytes | None:
@@ -1687,6 +1736,7 @@ def upsert_ride(
                 synced_at,
             ),
         )
+        conn.execute("DELETE FROM deleted_rides WHERE ride_id = ?;", (ride_id,))
         if did_track_or_time_change:
             conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (ride_id,))
         conn.commit()
@@ -1718,6 +1768,23 @@ def upsert_ride(
     return RideUploadResponse(serverId=ride_id, syncedAt=synced_at)
 
 
+def _record_deleted_ride_tombstone(
+    conn: sqlite3.Connection,
+    ride_id: str,
+    deleted_at: str | None = None,
+) -> str:
+    stamp = deleted_at or utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO deleted_rides (ride_id, deleted_at)
+        VALUES (?, ?)
+        ON CONFLICT(ride_id) DO UPDATE SET deleted_at = excluded.deleted_at;
+        """,
+        (ride_id, stamp),
+    )
+    return stamp
+
+
 @app.get(
     "/api/rides",
     response_model=list[RideSummaryResponse],
@@ -1746,14 +1813,41 @@ def list_rides(
                 "SELECT * FROM rides WHERE synced_at >= ? ORDER BY start_date DESC;",
                 (since_iso,),
             ).fetchall()
+            deleted_rows = conn.execute(
+                """
+                SELECT d.ride_id, d.deleted_at
+                FROM deleted_rides d
+                LEFT JOIN rides r ON r.id = d.ride_id
+                WHERE r.id IS NULL AND d.deleted_at >= ?
+                ORDER BY d.deleted_at ASC, d.ride_id ASC;
+                """,
+                (since_iso,),
+            ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT * FROM rides ORDER BY start_date DESC;"
+            ).fetchall()
+            deleted_rows = conn.execute(
+                """
+                SELECT d.ride_id, d.deleted_at
+                FROM deleted_rides d
+                LEFT JOIN rides r ON r.id = d.ride_id
+                WHERE r.id IS NULL
+                ORDER BY d.deleted_at DESC, d.ride_id ASC
+                LIMIT 200;
+                """
             ).fetchall()
     if rows:
         max_row_synced = max(str(r["synced_at"]) for r in rows if r["synced_at"])
         if max_row_synced > server_cursor:
             server_cursor = max_row_synced
+    if deleted_rows:
+        max_deleted_at = max(str(r["deleted_at"]) for r in deleted_rows if r["deleted_at"])
+        if max_deleted_at > server_cursor:
+            server_cursor = max_deleted_at
+        deleted_ids = [str(r["ride_id"]).upper() for r in deleted_rows if r["ride_id"]]
+        if deleted_ids:
+            response.headers["X-Deleted-Ride-Ids"] = ",".join(deleted_ids)
     response.headers["X-Server-Cursor"] = server_cursor
     return [row_to_summary(row, server_cursor=server_cursor) for row in rows]
 
@@ -1872,6 +1966,7 @@ def delete_ride(
     target = track_file_path(paths, normalized_id)
     _analysis_scheduler.cancel_ride_threadsafe(user_id, normalized_id)
 
+    deleted_at_iso = utc_now_iso()
     with get_user_db(paths) as conn:
         existing_row = conn.execute(
             "SELECT healthkit_workout_uuid FROM rides WHERE id = ?;",
@@ -1880,11 +1975,13 @@ def delete_ride(
         cursor = conn.execute("DELETE FROM rides WHERE id = ?;", (normalized_id,))
         deleted_db = cursor.rowcount > 0
         conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (normalized_id,))
+        if deleted_db or target.exists():
+            _record_deleted_ride_tombstone(conn, normalized_id, deleted_at_iso)
         if existing_row and existing_row["healthkit_workout_uuid"]:
             hk_uuid = normalize_ride_id(existing_row["healthkit_workout_uuid"])
             conn.execute(
                 "INSERT OR IGNORE INTO ignored_healthkit_uuids (uuid, created_at) VALUES (?, ?);",
-                (hk_uuid, utc_now_iso()),
+                (hk_uuid, deleted_at_iso),
             )
         conn.commit()
 
@@ -1977,6 +2074,10 @@ class UserProfileSyncRequest(BaseModel):
     cadenceSensorName: str | None = None
     cadenceSensorBattery: int | None = None
     cadenceSensorBatteryUpdatedAt: datetime | None = None
+    di2DeviceName: str | None = None
+    di2Battery: int | None = None
+    di2BatteryUpdatedAt: datetime | None = None
+    di2Drivetrain: dict[str, Any] | None = None
     updatedAt: datetime | None = None
 
 
@@ -1992,6 +2093,10 @@ def _profile_api_dict(profile: dict[str, Any], *, include_status: bool = False) 
         "cadenceSensorName": profile.get("cadence_sensor_name"),
         "cadenceSensorBattery": profile.get("cadence_sensor_battery"),
         "cadenceSensorBatteryUpdatedAt": profile.get("cadence_sensor_battery_updated_at"),
+        "di2DeviceName": profile.get("di2_device_name"),
+        "di2Battery": profile.get("di2_battery"),
+        "di2BatteryUpdatedAt": profile.get("di2_battery_updated_at"),
+        "di2Drivetrain": profile.get("di2_drivetrain"),
         "hasCustomHr": profile["has_custom_hr"],
         "updatedAt": profile.get("updated_at"),
     }
@@ -2035,6 +2140,11 @@ def sync_user_profile(
         if body.cadenceSensorBatteryUpdatedAt is not None
         else None
     )
+    di2_bat_updated_iso = (
+        format_iso8601_utc(body.di2BatteryUpdatedAt)
+        if body.di2BatteryUpdatedAt is not None
+        else None
+    )
     with get_user_db(paths) as conn:
         profile = _upsert_user_profile(
             conn,
@@ -2048,6 +2158,10 @@ def sync_user_profile(
             cadence_sensor_name=body.cadenceSensorName,
             cadence_sensor_battery=body.cadenceSensorBattery,
             cadence_sensor_battery_updated_at=sensor_bat_updated_iso,
+            di2_device_name=body.di2DeviceName,
+            di2_battery=body.di2Battery,
+            di2_battery_updated_at=di2_bat_updated_iso,
+            di2_drivetrain=body.di2Drivetrain,
             updated_at=updated_at_iso,
             fields_set=fields,
         )
@@ -2328,14 +2442,14 @@ def _sanitize_track_points(raw_points: list[dict[str, Any]]) -> list[dict[str, A
             alt = last_altitude
 
         speed = _safe_float(pt.get("speed"))
-        safe_speed = max(0.0, min(35.0, speed)) if speed is not None else 0.0
+        safe_speed = max(0.0, min(MAX_VALID_SPEED_MPS, speed)) if speed is not None else 0.0
 
         power = _safe_float(pt.get("estimatedPower"))
-        safe_power = max(0.0, power) if power is not None else 0.0
+        safe_power = max(0.0, min(MAX_VALID_POWER_WATTS, power)) if power is not None else 0.0
 
         raw_hr = _safe_float(pt.get("heartRate"))
         safe_hr: int | None = None
-        if raw_hr is not None and 30.0 <= raw_hr <= 240.0:
+        if raw_hr is not None and float(MIN_VALID_HR_BPM) <= raw_hr <= float(MAX_VALID_HR_BPM):
             safe_hr = int(round(raw_hr))
 
         dist = _safe_float(pt.get("distanceFromStart"))
@@ -2406,7 +2520,7 @@ def _sanitize_track_points(raw_points: list[dict[str, Any]]) -> list[dict[str, A
             dt = (cleaned[i]["ts"] - cleaned[i - 1]["ts"]).total_seconds()
             ds = max(0.0, cleaned[i]["distance"] - cleaned[i - 1]["distance"])
             if dt > 0:
-                cleaned[i]["speed"] = min(35.0, max(0.0, ds / dt))
+                cleaned[i]["speed"] = min(MAX_VALID_SPEED_MPS, max(0.0, ds / dt))
         if cleaned[0]["speed"] <= 0.05 and cleaned[1]["speed"] > 0.05:
             cleaned[0]["speed"] = cleaned[1]["speed"]
 
@@ -2439,43 +2553,42 @@ def _compute_normalized_power(power_samples: list[float]) -> float | None:
     return np_val if math.isfinite(np_val) and np_val > 0 else None
 
 
+def _compute_despiked_3s_peak_speed_mps(
+    points: list[dict[str, Any]],
+    *,
+    gap_threshold_seconds: float = OFFLINE_PAUSE_GAP_SECONDS,
+    segment_breaks: set[int] | None = None,
+) -> float:
+    """Single canonical despiked 3-second sustained peak speed engine (m/s) shared by AI analysis and offline recompute."""
+    if not points:
+        return 0.0
+    timestamps = [pt["ts"] for pt in points]
+    despiked_speeds = _despike_series(
+        [pt["speed"] for pt in points],
+        timestamps,
+        max_reasonable=MAX_VALID_SPEED_MPS,
+        gap_threshold_seconds=gap_threshold_seconds,
+        segment_breaks=segment_breaks,
+    )
+    peak_mps = _compute_3s_sustained_peak(
+        despiked_speeds,
+        timestamps,
+        gap_threshold_seconds=gap_threshold_seconds,
+        window_duration=3.0,
+        segment_breaks=segment_breaks,
+    )
+    return max(0.0, min(MAX_VALID_SPEED_MPS, peak_mps))
+
+
 def _compute_3s_peak_speed_kmh(
     points: list[dict[str, Any]],
     fallback_max_speed_mps: float,
 ) -> float | None:
-    best_mps = 0.0
-    n = len(points)
-    if n >= 2:
-        left = 0
-        for right in range(1, n):
-            dt_step = (points[right]["ts"] - points[right - 1]["ts"]).total_seconds()
-            if dt_step <= 0 or dt_step > 5.0:
-                left = right
-                continue
-
-            while left < right and (points[right]["ts"] - points[left]["ts"]).total_seconds() > 3.5:
-                left += 1
-
-            span = (points[right]["ts"] - points[left]["ts"]).total_seconds()
-            if span >= 2.0:
-                weighted_speed = 0.0
-                weighted_time = 0.0
-                for k in range(left + 1, right + 1):
-                    seg_dt = (points[k]["ts"] - points[k - 1]["ts"]).total_seconds()
-                    if seg_dt <= 0:
-                        continue
-                    mid_speed = (points[k - 1]["speed"] + points[k]["speed"]) * 0.5
-                    weighted_speed += mid_speed * seg_dt
-                    weighted_time += seg_dt
-                if weighted_time >= 2.0:
-                    avg_mps = weighted_speed / weighted_time
-                    if avg_mps <= 35.0 and avg_mps > best_mps:
-                        best_mps = avg_mps
-
+    best_mps = _compute_despiked_3s_peak_speed_mps(points)
     if best_mps > 0.0:
         return round(best_mps * 3.6, 2)
     if fallback_max_speed_mps > 0.0:
-        return round(min(35.0, fallback_max_speed_mps) * 3.6, 2)
+        return round(min(MAX_VALID_SPEED_MPS, fallback_max_speed_mps) * 3.6, 2)
     return None
 
 
@@ -2985,13 +3098,19 @@ def _sanitize_weight_value(raw: Any, *, lower: float, upper: float) -> float | N
     return round(num, 1)
 
 
+def _clamp_resting_hr_to_reserve_spread(max_hr: int, rest_hr: int) -> int:
+    if rest_hr > max_hr - MIN_HR_RESERVE_SPREAD_BPM:
+        return max(MIN_VALID_REST_HR, min(FALLBACK_REST_HR, max_hr - MIN_HR_RESERVE_SPREAD_BPM))
+    return rest_hr
+
+
 def _sanitize_profile_inputs(
     max_hr: int | None = None,
     rest_hr: int | None = None,
     bike_type: str | None = None,
 ) -> tuple[int | None, int | None, str | None]:
     clean_max_hr: int | None = None
-    if max_hr is not None and 100 <= max_hr <= 230:
+    if max_hr is not None and MIN_VALID_MAX_HR_BPM <= max_hr <= MAX_VALID_MAX_HR_BPM:
         clean_max_hr = int(max_hr)
 
     clean_rest_hr: int | None = None
@@ -3002,8 +3121,8 @@ def _sanitize_profile_inputs(
             # 生理静息心率护栏：越界脏数据（如 103 bpm）自动修正为安全基准 65 bpm
             clean_rest_hr = FALLBACK_REST_HR
 
-    if clean_max_hr is not None and clean_rest_hr is not None and clean_rest_hr >= clean_max_hr - 10:
-        clean_rest_hr = min(FALLBACK_REST_HR, clean_max_hr - 20)
+    if clean_max_hr is not None and clean_rest_hr is not None:
+        clean_rest_hr = _clamp_resting_hr_to_reserve_spread(clean_max_hr, clean_rest_hr)
 
     clean_bike_type: str | None = None
     if isinstance(bike_type, str):
@@ -3044,6 +3163,72 @@ def _sanitize_iso_timestamp(raw: Any) -> str | None:
         return None
 
 
+def _sanitize_di2_drivetrain(raw: Any) -> dict[str, Any] | None:
+    """Validate & normalize Di2DrivetrainConfig JSON matching iOS Codable wire format."""
+    if raw is None:
+        return None
+    obj: Any = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            obj = json.loads(stripped)
+        except Exception:
+            return None
+    if not isinstance(obj, dict):
+        return None
+
+    chainring_raw = obj.get("chainring")
+    if not isinstance(chainring_raw, dict):
+        return None
+    kind = str(chainring_raw.get("kind") or "").strip()
+    if kind == "single1x":
+        raw_teeth = chainring_raw.get("teeth")
+        if raw_teeth is None or isinstance(raw_teeth, bool):
+            return None
+        try:
+            teeth_val = int(round(float(raw_teeth)))
+        except (TypeError, ValueError):
+            return None
+        teeth_val = max(36, min(58, teeth_val))
+        clean_chainring: dict[str, Any] = {"kind": "single1x", "teeth": teeth_val}
+    elif kind == "double2x":
+        raw_small = chainring_raw.get("smallTeeth")
+        raw_large = chainring_raw.get("largeTeeth")
+        if raw_small is None or raw_large is None or isinstance(raw_small, bool) or isinstance(raw_large, bool):
+            return None
+        try:
+            small_val = int(round(float(raw_small)))
+            large_val = int(round(float(raw_large)))
+        except (TypeError, ValueError):
+            return None
+        resolved_small = max(20, min(60, min(small_val, large_val)))
+        resolved_large = max(resolved_small, min(65, max(small_val, large_val)))
+        clean_chainring = {
+            "kind": "double2x",
+            "smallTeeth": resolved_small,
+            "largeTeeth": resolved_large,
+        }
+    else:
+        return None
+
+    cassette_preset = str(obj.get("cassettePreset") or "").strip()
+    if cassette_preset not in DI2_CASSETTE_PRESETS_BY_ID:
+        return None
+
+    return {
+        "chainring": clean_chainring,
+        "cassettePreset": cassette_preset,
+    }
+
+
+def _serialize_di2_drivetrain(config: dict[str, Any] | None) -> str | None:
+    if config is None:
+        return None
+    return json.dumps(config, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
 def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
     row = conn.execute(
         "SELECT * FROM user_profile WHERE id = 1;"
@@ -3079,6 +3264,26 @@ def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
         if row is not None and "cadence_sensor_battery_updated_at" in row_keys
         else None
     )
+    stored_di2_name = (
+        _sanitize_cadence_sensor_name(row["di2_device_name"])
+        if row is not None and "di2_device_name" in row_keys
+        else None
+    )
+    stored_di2_bat = (
+        _sanitize_cadence_sensor_battery(row["di2_battery"])
+        if row is not None and "di2_battery" in row_keys
+        else None
+    )
+    stored_di2_bat_at = (
+        _sanitize_iso_timestamp(row["di2_battery_updated_at"])
+        if row is not None and "di2_battery_updated_at" in row_keys
+        else None
+    )
+    stored_di2_drivetrain = (
+        _sanitize_di2_drivetrain(row["di2_drivetrain_json"])
+        if row is not None and "di2_drivetrain_json" in row_keys
+        else None
+    )
     stored_updated_at = (
         _sanitize_iso_timestamp(row["updated_at"])
         if row is not None and "updated_at" in row_keys
@@ -3088,8 +3293,7 @@ def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
     clean_max, clean_rest, clean_bike = _sanitize_profile_inputs(stored_max, stored_rest, stored_bike)
     effective_max = clean_max if clean_max is not None else DEFAULT_MAX_HR
     effective_rest = clean_rest if clean_rest is not None else DEFAULT_REST_HR
-    if effective_rest >= effective_max - 10:
-        effective_rest = min(FALLBACK_REST_HR, effective_max - 20)
+    effective_rest = _clamp_resting_hr_to_reserve_spread(effective_max, effective_rest)
 
     eff_rider_wt = stored_rider_wt if stored_rider_wt is not None else DEFAULT_RIDER_WEIGHT_KG
     eff_bike_wt = stored_bike_wt if stored_bike_wt is not None else DEFAULT_BIKE_WEIGHT_KG
@@ -3106,6 +3310,10 @@ def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
         "cadence_sensor_name": stored_sensor_name,
         "cadence_sensor_battery": stored_sensor_bat,
         "cadence_sensor_battery_updated_at": stored_sensor_bat_at,
+        "di2_device_name": stored_di2_name,
+        "di2_battery": stored_di2_bat,
+        "di2_battery_updated_at": stored_di2_bat_at,
+        "di2_drivetrain": stored_di2_drivetrain,
         "has_custom_hr": (clean_max is not None or clean_rest is not None),
         "updated_at": stored_updated_at,
     }
@@ -3123,6 +3331,10 @@ def _upsert_user_profile(
     cadence_sensor_name: str | None = None,
     cadence_sensor_battery: int | None = None,
     cadence_sensor_battery_updated_at: str | None = None,
+    di2_device_name: str | None = None,
+    di2_battery: int | None = None,
+    di2_battery_updated_at: str | None = None,
+    di2_drivetrain: dict[str, Any] | None = None,
     updated_at: str | None = None,
     fields_set: set[str] | None = None,
 ) -> dict[str, Any]:
@@ -3132,6 +3344,10 @@ def _upsert_user_profile(
     clean_sensor_name = _sanitize_cadence_sensor_name(cadence_sensor_name)
     clean_sensor_bat = _sanitize_cadence_sensor_battery(cadence_sensor_battery)
     clean_sensor_bat_at = _sanitize_iso_timestamp(cadence_sensor_battery_updated_at)
+    clean_di2_name = _sanitize_cadence_sensor_name(di2_device_name)
+    clean_di2_bat = _sanitize_cadence_sensor_battery(di2_battery)
+    clean_di2_bat_at = _sanitize_iso_timestamp(di2_battery_updated_at)
+    clean_di2_drivetrain = _sanitize_di2_drivetrain(di2_drivetrain)
     clean_updated_at = _sanitize_iso_timestamp(updated_at)
 
     existing = conn.execute(
@@ -3170,6 +3386,26 @@ def _upsert_user_profile(
         if existing is not None and "cadence_sensor_battery_updated_at" in existing_keys
         else None
     )
+    existing_di2_name = (
+        _sanitize_cadence_sensor_name(existing["di2_device_name"])
+        if existing is not None and "di2_device_name" in existing_keys
+        else None
+    )
+    existing_di2_bat = (
+        _sanitize_cadence_sensor_battery(existing["di2_battery"])
+        if existing is not None and "di2_battery" in existing_keys
+        else None
+    )
+    existing_di2_bat_at = (
+        _sanitize_iso_timestamp(existing["di2_battery_updated_at"])
+        if existing is not None and "di2_battery_updated_at" in existing_keys
+        else None
+    )
+    existing_di2_drivetrain = (
+        _sanitize_di2_drivetrain(existing["di2_drivetrain_json"])
+        if existing is not None and "di2_drivetrain_json" in existing_keys
+        else None
+    )
     existing_updated_at = (
         _sanitize_iso_timestamp(existing["updated_at"])
         if existing is not None and "updated_at" in existing_keys
@@ -3203,8 +3439,39 @@ def _upsert_user_profile(
         merged_sensor_bat = None
         merged_sensor_bat_at = None
 
-    if merged_max is not None and merged_rest is not None and merged_rest >= merged_max - 10:
-        merged_rest = min(FALLBACK_REST_HR, merged_max - 20)
+    if fields_set is not None and "di2DeviceName" in fields_set:
+        merged_di2_name = clean_di2_name
+    else:
+        merged_di2_name = clean_di2_name if clean_di2_name is not None else existing_di2_name
+
+    if fields_set is not None and "di2Battery" in fields_set:
+        merged_di2_bat = clean_di2_bat
+    else:
+        merged_di2_bat = clean_di2_bat if clean_di2_bat is not None else existing_di2_bat
+
+    if fields_set is not None and "di2BatteryUpdatedAt" in fields_set:
+        merged_di2_bat_at = clean_di2_bat_at
+    else:
+        merged_di2_bat_at = clean_di2_bat_at if clean_di2_bat_at is not None else existing_di2_bat_at
+
+    if merged_di2_name is None and fields_set is not None and "di2DeviceName" in fields_set:
+        merged_di2_bat = None
+        merged_di2_bat_at = None
+
+    if fields_set is not None and "di2Drivetrain" in fields_set:
+        if di2_drivetrain is None:
+            merged_di2_drivetrain = None
+        elif clean_di2_drivetrain is not None:
+            merged_di2_drivetrain = clean_di2_drivetrain
+        else:
+            merged_di2_drivetrain = existing_di2_drivetrain
+    else:
+        merged_di2_drivetrain = (
+            clean_di2_drivetrain if clean_di2_drivetrain is not None else existing_di2_drivetrain
+        )
+
+    if merged_max is not None and merged_rest is not None:
+        merged_rest = _clamp_resting_hr_to_reserve_spread(merged_max, merged_rest)
 
     has_incoming_input = any(
         val is not None
@@ -3219,11 +3486,23 @@ def _upsert_user_profile(
             clean_sensor_name,
             clean_sensor_bat,
             clean_sensor_bat_at,
+            clean_di2_name,
+            clean_di2_bat,
+            clean_di2_bat_at,
+            clean_di2_drivetrain,
         )
     ) or bool(
         fields_set
         and fields_set.intersection(
-            {"cadenceSensorName", "cadenceSensorBattery", "cadenceSensorBatteryUpdatedAt"}
+            {
+                "cadenceSensorName",
+                "cadenceSensorBattery",
+                "cadenceSensorBatteryUpdatedAt",
+                "di2DeviceName",
+                "di2Battery",
+                "di2BatteryUpdatedAt",
+                "di2Drivetrain",
+            }
         )
     )
 
@@ -3239,6 +3518,10 @@ def _upsert_user_profile(
         or merged_sensor_name != existing_sensor_name
         or merged_sensor_bat != existing_sensor_bat
         or merged_sensor_bat_at != existing_sensor_bat_at
+        or merged_di2_name != existing_di2_name
+        or merged_di2_bat != existing_di2_bat
+        or merged_di2_bat_at != existing_di2_bat_at
+        or merged_di2_drivetrain != existing_di2_drivetrain
     )
     has_newer_explicit_stamp = (
         clean_updated_at is not None
@@ -3257,9 +3540,10 @@ def _upsert_user_profile(
                 id, max_hr, rest_hr, max_hr_locked, rest_hr_locked,
                 bike_type, rider_weight_kg, bike_weight_kg,
                 cadence_sensor_name, cadence_sensor_battery, cadence_sensor_battery_updated_at,
+                di2_device_name, di2_battery, di2_battery_updated_at, di2_drivetrain_json,
                 updated_at
             )
-            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 max_hr = excluded.max_hr,
                 rest_hr = excluded.rest_hr,
@@ -3271,6 +3555,10 @@ def _upsert_user_profile(
                 cadence_sensor_name = excluded.cadence_sensor_name,
                 cadence_sensor_battery = excluded.cadence_sensor_battery,
                 cadence_sensor_battery_updated_at = excluded.cadence_sensor_battery_updated_at,
+                di2_device_name = excluded.di2_device_name,
+                di2_battery = excluded.di2_battery,
+                di2_battery_updated_at = excluded.di2_battery_updated_at,
+                di2_drivetrain_json = excluded.di2_drivetrain_json,
                 updated_at = excluded.updated_at;
             """,
             (
@@ -3284,6 +3572,10 @@ def _upsert_user_profile(
                 merged_sensor_name,
                 merged_sensor_bat,
                 merged_sensor_bat_at,
+                merged_di2_name,
+                merged_di2_bat,
+                merged_di2_bat_at,
+                _serialize_di2_drivetrain(merged_di2_drivetrain),
                 final_updated_at,
             ),
         )
@@ -3293,8 +3585,8 @@ def _upsert_user_profile(
 
 
 def _karvonen_zone(hr_bpm: float, max_hr: int, rest_hr: int) -> str:
-    safe_max = max(100, max_hr)
-    safe_rest = min(max(30, rest_hr), safe_max - 1)
+    safe_max = max(MIN_VALID_MAX_HR_BPM, max_hr)
+    safe_rest = min(max(MIN_VALID_HR_BPM, rest_hr), safe_max - 1)
     hrr = float(max(1, safe_max - safe_rest))
     if hr_bpm < safe_rest + 0.60 * hrr:
         return "Z1"
@@ -3326,7 +3618,7 @@ def _recompute_hr_zones_from_track(
         prev_ts, prev_hr = hr_samples[idx - 1]
         curr_ts, _ = hr_samples[idx]
         dt = (curr_ts - prev_ts).total_seconds()
-        if dt <= 0.0 or dt > 120.0:
+        if dt <= 0.0 or dt > OFFLINE_HR_MAX_ACCUMULATION_GAP_SECONDS:
             continue
         zone = _karvonen_zone(float(prev_hr), max_hr, rest_hr)
         zones[zone] += dt
@@ -3648,15 +3940,15 @@ def _sanitize_post_workout_recovery(
     recovery_end_hr: int | None = None,
 ) -> dict[str, Any] | None:
     clean_drop: int | None = None
-    if recovery_drop_1m is not None and 0 <= recovery_drop_1m <= 180:
+    if recovery_drop_1m is not None and 0 <= recovery_drop_1m <= MAX_VALID_RECOVERY_DROP_BPM:
         clean_drop = int(recovery_drop_1m)
 
     clean_start: int | None = None
-    if recovery_start_hr is not None and 30 <= recovery_start_hr <= 240:
+    if recovery_start_hr is not None and MIN_VALID_HR_BPM <= recovery_start_hr <= MAX_VALID_HR_BPM:
         clean_start = int(recovery_start_hr)
 
     clean_end: int | None = None
-    if recovery_end_hr is not None and 30 <= recovery_end_hr <= 240:
+    if recovery_end_hr is not None and MIN_VALID_HR_BPM <= recovery_end_hr <= MAX_VALID_HR_BPM:
         clean_end = int(recovery_end_hr)
 
     if clean_drop is None and clean_start is None and clean_end is None:
@@ -3680,18 +3972,23 @@ def _sanitize_post_workout_recovery(
     }
 
 
-SHIMANO_12S_CASSETTE_PRESETS: tuple[tuple[int, ...], ...] = (
-    (34, 30, 27, 24, 21, 19, 17, 15, 14, 13, 12, 11),  # 11-34T (default)
-    (30, 27, 24, 21, 19, 17, 16, 15, 14, 13, 12, 11),  # 11-30T
-    (36, 32, 28, 24, 21, 19, 17, 15, 14, 13, 12, 11),  # 11-36T
-)
+DI2_CASSETTE_PRESETS_BY_ID: dict[str, tuple[int, ...]] = {
+    "shimano12s11to34": (34, 30, 27, 24, 21, 19, 17, 15, 14, 13, 12, 11),
+    "shimano12s11to30": (30, 27, 24, 21, 19, 17, 16, 15, 14, 13, 12, 11),
+    "shimano12s11to36": (36, 32, 28, 24, 21, 19, 17, 15, 14, 13, 12, 11),
+}
+SHIMANO_12S_CASSETTE_PRESETS: tuple[tuple[int, ...], ...] = tuple(DI2_CASSETTE_PRESETS_BY_ID.values())
 DEFAULT_1X_FRONT_TEETH = 52
 DEFAULT_2X_SMALL_TEETH = 36
 DEFAULT_2X_LARGE_TEETH = 52
 
 
-def _infer_cassette_preset(points: list[dict[str, Any]]) -> tuple[int, ...]:
-    default_preset = SHIMANO_12S_CASSETTE_PRESETS[0]
+def _infer_cassette_preset(
+    points: list[dict[str, Any]],
+    *,
+    preferred_preset: tuple[int, ...] | None = None,
+) -> tuple[int, ...]:
+    default_preset = preferred_preset or SHIMANO_12S_CASSETTE_PRESETS[0]
     observed_pairs: list[tuple[int, int]] = []
     for pt in points:
         r_idx = pt.get("rearGearIndex")
@@ -3709,6 +4006,30 @@ def _infer_cassette_preset(points: list[dict[str, Any]]) -> tuple[int, ...]:
     return best_preset
 
 
+def _resolve_drivetrain_fallback_front_teeth(
+    front_idx: int | None,
+    drivetrain_config: dict[str, Any] | None,
+) -> int:
+    if isinstance(drivetrain_config, dict):
+        chainring = drivetrain_config.get("chainring")
+        if isinstance(chainring, dict):
+            kind = chainring.get("kind")
+            if kind == "single1x":
+                teeth = chainring.get("teeth")
+                if isinstance(teeth, int) and teeth > 0:
+                    return teeth
+            elif kind == "double2x":
+                small = chainring.get("smallTeeth")
+                large = chainring.get("largeTeeth")
+                if front_idx == 1 and isinstance(small, int) and small > 0:
+                    return small
+                if isinstance(large, int) and large > 0:
+                    return large
+    if front_idx == 1:
+        return DEFAULT_2X_SMALL_TEETH
+    return DEFAULT_1X_FRONT_TEETH
+
+
 def _dominant_weighted_int(weighted_pairs: list[tuple[int, float]]) -> int | None:
     if not weighted_pairs:
         return None
@@ -3718,10 +4039,19 @@ def _dominant_weighted_int(weighted_pairs: list[tuple[int, float]]) -> int | Non
     return max(totals.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
 
-def _compute_drivetrain_usage(track_points: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """与 iOS RideGearAnalyticsProcessor 同口径的档位与齿比分析引擎（剔除静止点 + 单拍防抖换挡计数）。"""
+def _compute_drivetrain_usage(
+    track_points: list[dict[str, Any]],
+    *,
+    drivetrain_config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """与 iOS RideGearAnalyticsProcessor 同口径的档位与齿比分析引擎（剔除静止点 + 单拍防抖换挡计数；优先采用用户同步的 di2_drivetrain 齿比配置）。"""
     if not track_points:
         return None
+
+    clean_drivetrain = _sanitize_di2_drivetrain(drivetrain_config)
+    preferred_cassette: tuple[int, ...] | None = None
+    if clean_drivetrain is not None:
+        preferred_cassette = DI2_CASSETTE_PRESETS_BY_ID.get(clean_drivetrain["cassettePreset"])
 
     # 规范化时间、速度、坡度、踏频与 4 个档位字段（同时兼容原始 JSON dict 与内部 sanitized dict）
     normalized: list[dict[str, Any]] = []
@@ -3756,7 +4086,7 @@ def _compute_drivetrain_usage(track_points: list[dict[str, Any]]) -> dict[str, A
         for i in range(1, len(normalized))
     )
     ordered = normalized if is_ordered else sorted(normalized, key=lambda item: (item["ts"], item["orig_idx"]))
-    inferred_cassette = _infer_cassette_preset(ordered)
+    inferred_cassette = _infer_cassette_preset(ordered, preferred_preset=preferred_cassette)
 
     moving_samples: list[dict[str, Any]] = []
     n_ordered = len(ordered)
@@ -3785,10 +4115,8 @@ def _compute_drivetrain_usage(track_points: list[dict[str, Any]]) -> dict[str, A
         raw_front_teeth = pt["frontGearTeeth"]
         if raw_front_teeth is not None and raw_front_teeth > 0:
             front_teeth = raw_front_teeth
-        elif front_idx == 1:
-            front_teeth = DEFAULT_2X_SMALL_TEETH
         else:
-            front_teeth = DEFAULT_1X_FRONT_TEETH
+            front_teeth = _resolve_drivetrain_fallback_front_teeth(front_idx, clean_drivetrain)
 
         if front_teeth <= 0 or rear_teeth <= 0:
             continue
@@ -4131,8 +4459,12 @@ def _build_llm_drivetrain_payload(drivetrain: dict[str, Any] | None) -> dict[str
     return payload
 
 
-def _build_admin_gear_usage(track_points: list[dict[str, Any]]) -> dict[str, Any] | None:
-    drivetrain = _compute_drivetrain_usage(track_points)
+def _build_admin_gear_usage(
+    track_points: list[dict[str, Any]],
+    *,
+    drivetrain_config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    drivetrain = _compute_drivetrain_usage(track_points, drivetrain_config=drivetrain_config)
     if drivetrain is None:
         return None
     return {
@@ -4586,7 +4918,10 @@ def compute_ride_analysis_features(
     if cadence_payload is not None:
         llm_features["cadence"] = cadence_payload
 
-    drivetrain_usage = _compute_drivetrain_usage(sanitized_points)
+    drivetrain_usage = _compute_drivetrain_usage(
+        sanitized_points,
+        drivetrain_config=profile.get("di2_drivetrain"),
+    )
     llm_drivetrain = _build_llm_drivetrain_payload(drivetrain_usage)
     if llm_drivetrain is not None:
         llm_features["drivetrain"] = llm_drivetrain
@@ -4809,44 +5144,120 @@ def _parse_cached_v4_report_json(raw_json: str) -> dict[str, Any]:
     }
 
 
-def _is_zhipu_endpoint(api_base: str) -> bool:
-    try:
-        hostname = (urllib.parse.urlparse(api_base).hostname or "").lower()
-    except Exception:
-        hostname = ""
-    return hostname == "bigmodel.cn" or hostname.endswith(".bigmodel.cn")
+@dataclass(frozen=True)
+class LLMProviderCapabilities:
+    """Declarative capability & compatibility profile for OpenAI-compatible LLM providers."""
 
-
-def _is_deepseek_endpoint(api_base: str) -> bool:
-    try:
-        hostname = (urllib.parse.urlparse(api_base).hostname or "").lower()
-    except Exception:
-        hostname = ""
-    return hostname == "deepseek.com" or hostname.endswith(".deepseek.com")
-
-
-def _model_supports_thinking_toggle(model_name: str) -> bool:
-    lowered = model_name.lower()
-    return lowered.startswith("glm-") and any(
-        token in lowered for token in ("4.5", "4.6", "4.7", "glm-5", "z1")
+    provider_id: str
+    host_suffixes: tuple[str, ...] = ()
+    supports_response_format: bool = True
+    supports_explicit_thinking_mode: bool = False
+    default_thinking_mode_for_matching_models: str | None = None
+    thinking_model_prefixes: tuple[str, ...] = ()
+    thinking_model_tokens: tuple[str, ...] = ()
+    retryable_error_codes: tuple[str, ...] = ()
+    strip_on_400_rules: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("thinking", ("thinking",)),
+        ("response_format", ("response_format", "json_object")),
     )
 
+    def matches_host(self, hostname: str) -> bool:
+        if not hostname or not self.host_suffixes:
+            return False
+        lowered = hostname.lower()
+        return any(
+            lowered == suffix or lowered.endswith(f".{suffix}")
+            for suffix in self.host_suffixes
+        )
 
-def _resolve_thinking_payload(api_base: str, model_name: str) -> dict[str, str] | None:
-    """按端点与模型能力决定是否注入 thinking 字段：智谱思考模型默认关闭，DeepSeek 端点在显式配置 LLM_THINKING_MODE 时透传。"""
-    mode = get_llm_thinking_mode()
-    if mode == "omit":
+    def model_supports_thinking(self, model_name: str) -> bool:
+        lowered = model_name.lower()
+        if not self.thinking_model_prefixes:
+            return False
+        if not any(lowered.startswith(prefix) for prefix in self.thinking_model_prefixes):
+            return False
+        if not self.thinking_model_tokens:
+            return True
+        return any(token in lowered for token in self.thinking_model_tokens)
+
+    def resolve_thinking_payload(self, model_name: str, requested_mode: str) -> dict[str, str] | None:
+        if requested_mode == "omit":
+            return None
+        model_matches = self.model_supports_thinking(model_name)
+        if requested_mode in {"disabled", "enabled"}:
+            if self.supports_explicit_thinking_mode or model_matches:
+                return {"type": requested_mode}
+            return None
+        if model_matches and self.default_thinking_mode_for_matching_models:
+            return {"type": self.default_thinking_mode_for_matching_models}
         return None
-    is_zhipu = _is_zhipu_endpoint(api_base)
-    is_deepseek = _is_deepseek_endpoint(api_base)
-    supports_toggle = _model_supports_thinking_toggle(model_name)
-    if mode in {"disabled", "enabled"}:
-        if is_zhipu or is_deepseek or supports_toggle:
-            return {"type": mode}
-        return None
-    if supports_toggle:
-        return {"type": "disabled"}
-    return None
+
+    def is_retryable_error(self, exc: Exception) -> bool:
+        if isinstance(exc, (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)):
+            return True
+        err_text = str(exc)
+        if "HTTP 429" in err_text or re.search(r"HTTP 5\d\d", err_text) is not None:
+            return True
+        return any(code in err_text for code in self.retryable_error_codes)
+
+    def strip_unsupported_params_on_400(self, body: dict[str, Any], error_text: str) -> list[str]:
+        err_lower = (error_text or "").lower()
+        stripped: list[str] = []
+        for param_key, match_tokens in self.strip_on_400_rules:
+            if param_key in body and any(tok in err_lower for tok in match_tokens):
+                body.pop(param_key, None)
+                stripped.append(param_key)
+        return stripped
+
+
+DEFAULT_LLM_PROVIDER_CAPABILITIES = LLMProviderCapabilities(
+    provider_id="openai-compatible",
+    supports_response_format=True,
+    supports_explicit_thinking_mode=False,
+)
+
+LLM_PROVIDER_CAPABILITIES_REGISTRY: tuple[LLMProviderCapabilities, ...] = (
+    LLMProviderCapabilities(
+        provider_id="zhipu",
+        host_suffixes=("bigmodel.cn",),
+        supports_response_format=True,
+        supports_explicit_thinking_mode=True,
+        default_thinking_mode_for_matching_models="disabled",
+        thinking_model_prefixes=("glm-",),
+        thinking_model_tokens=("4.5", "4.6", "4.7", "glm-5", "z1"),
+        retryable_error_codes=("1305",),
+    ),
+    LLMProviderCapabilities(
+        provider_id="deepseek",
+        host_suffixes=("deepseek.com",),
+        supports_response_format=True,
+        supports_explicit_thinking_mode=True,
+    ),
+    LLMProviderCapabilities(
+        provider_id="dashscope",
+        host_suffixes=("dashscope.aliyuncs.com",),
+        supports_response_format=True,
+        supports_explicit_thinking_mode=False,
+    ),
+)
+
+
+def resolve_llm_provider_capabilities(
+    api_base: str,
+    model_name: str = "",
+) -> LLMProviderCapabilities:
+    try:
+        hostname = (urllib.parse.urlparse(api_base).hostname or "").lower()
+    except Exception:
+        hostname = ""
+    for capability in LLM_PROVIDER_CAPABILITIES_REGISTRY:
+        if capability.matches_host(hostname):
+            return capability
+    if model_name:
+        for capability in LLM_PROVIDER_CAPABILITIES_REGISTRY:
+            if capability.model_supports_thinking(model_name):
+                return capability
+    return DEFAULT_LLM_PROVIDER_CAPABILITIES
 
 
 def _sanitize_llm_error_text(raw_text: str, max_len: int = 300) -> str:
@@ -4856,25 +5267,18 @@ def _sanitize_llm_error_text(raw_text: str, max_len: int = 300) -> str:
     return cleaned[:max_len]
 
 
-def _is_retryable_llm_error(exc: Exception) -> bool:
-    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)):
-        return True
-    err_text = str(exc)
-    if "HTTP 429" in err_text or "1305" in err_text:
-        return True
-    return re.search(r"HTTP 5\d\d", err_text) is not None
-
-
 async def _invoke_llm_once(
     client: httpx.AsyncClient,
     api_base: str,
     api_key: str,
     model_name: str,
     features_json_str: str,
+    capabilities: LLMProviderCapabilities | None = None,
     thinking_payload: dict[str, str] | None = None,
     max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """完全无状态单轮请求（仅 [system, user]，严禁跨用户或跨骑行复用对话历史）。"""
+    resolved_caps = capabilities or resolve_llm_provider_capabilities(api_base, model_name)
     endpoint = f"{api_base}/chat/completions"
     user_prompt = (
         "请根据下面这次骑行遥测 JSON，严格按 v4 结构化格式返回中文分析（含 tag、summary、3 条 insights、nextRideTarget、advice；仅输出 JSON）：\n"
@@ -4889,8 +5293,9 @@ async def _invoke_llm_once(
         ],
         "temperature": 0.35,
         "max_tokens": max_tokens if max_tokens is not None else get_llm_max_tokens(),
-        "response_format": {"type": "json_object"},
     }
+    if resolved_caps.supports_response_format:
+        body["response_format"] = {"type": "json_object"}
     if thinking_payload is not None:
         body["thinking"] = thinking_payload
 
@@ -4900,24 +5305,18 @@ async def _invoke_llm_once(
     }
 
     response = await client.post(endpoint, headers=headers, json=body)
-    for _ in range(2):
+    max_strip_retries = max(1, len(resolved_caps.strip_on_400_rules))
+    for _ in range(max_strip_retries):
         if response.status_code != 400:
             break
-        err_lower = response.text.lower()
-        stripped = False
-        if "thinking" in body and "thinking" in err_lower:
-            body.pop("thinking", None)
-            stripped = True
-        if "response_format" in body and ("response_format" in err_lower or "json_object" in err_lower):
-            body.pop("response_format", None)
-            stripped = True
-        if not stripped:
+        stripped_keys = resolved_caps.strip_unsupported_params_on_400(body, response.text)
+        if not stripped_keys:
             break
         logger.info(
-            "Upstream LLM HTTP 400 on %s; stripping unsupported parameter(s) and retrying (thinking=%s, response_format=%s)",
+            "Upstream LLM HTTP 400 on %s (%s); stripped unsupported parameter(s) %s and retrying",
             model_name,
-            "thinking" in body,
-            "response_format" in body,
+            resolved_caps.provider_id,
+            ",".join(stripped_keys),
         )
         response = await client.post(endpoint, headers=headers, json=body)
 
@@ -4971,9 +5370,11 @@ async def generate_ride_analysis_with_llm(
     primary_timeout = get_llm_request_timeout_seconds()
     fallback_timeout = min(primary_timeout, DEFAULT_LLM_FALLBACK_TIMEOUT_SECONDS)
     max_tokens = get_llm_max_tokens()
+    requested_thinking_mode = get_llm_thinking_mode()
 
     for idx, model_name in enumerate(candidate_models):
-        thinking_payload = _resolve_thinking_payload(api_base, model_name)
+        capabilities = resolve_llm_provider_capabilities(api_base, model_name)
+        thinking_payload = capabilities.resolve_thinking_payload(model_name, requested_thinking_mode)
         model_timeout = primary_timeout if idx == 0 else fallback_timeout
         max_attempts = 2 if idx == 0 else 1
         async with httpx.AsyncClient(timeout=model_timeout) as client:
@@ -4985,6 +5386,7 @@ async def generate_ride_analysis_with_llm(
                         api_key=api_key,
                         model_name=model_name,
                         features_json_str=features_json_str,
+                        capabilities=capabilities,
                         thinking_payload=thinking_payload,
                         max_tokens=max_tokens,
                     )
@@ -4992,10 +5394,11 @@ async def generate_ride_analysis_with_llm(
                 except Exception as exc:
                     last_error = exc
                     err_text = _sanitize_llm_error_text(f"{type(exc).__name__}: {exc}")
-                    retryable = _is_retryable_llm_error(exc)
+                    retryable = capabilities.is_retryable_error(exc)
                     logger.warning(
-                        "LLM analysis generation failed on model %s (attempt %d/%d, timeout=%.1fs, retryable=%s): %s",
+                        "LLM analysis generation failed on model %s (%s, attempt %d/%d, timeout=%.1fs, retryable=%s): %s",
                         model_name,
+                        capabilities.provider_id,
                         attempt + 1,
                         max_attempts,
                         model_timeout,
@@ -5138,8 +5541,7 @@ def _build_analysis_context_fingerprint(
     )
     max_hr = clean_max if clean_max is not None else DEFAULT_MAX_HR
     rest_hr = clean_rest if clean_rest is not None else DEFAULT_REST_HR
-    if rest_hr >= max_hr - 10:
-        rest_hr = min(FALLBACK_REST_HR, max_hr - 20)
+    rest_hr = _clamp_resting_hr_to_reserve_spread(max_hr, rest_hr)
     bike_type = clean_bike or "road"
 
     sanitized_recovery = (
@@ -5620,7 +6022,9 @@ class RideAnalysisScheduler:
             profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
             row_keys = ride_row.keys()
             raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
-            gear_token = _drivetrain_fingerprint_token(_compute_drivetrain_usage(raw_track_points))
+            gear_token = _drivetrain_fingerprint_token(
+                _compute_drivetrain_usage(raw_track_points, drivetrain_config=profile.get("di2_drivetrain"))
+            )
             expected_fingerprint = _build_analysis_context_fingerprint(
                 profile,
                 post_workout_recovery,
@@ -5679,7 +6083,9 @@ class RideAnalysisScheduler:
             profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
             row_keys = ride_row.keys()
             raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
-            gear_token = _drivetrain_fingerprint_token(_compute_drivetrain_usage(raw_track_points))
+            gear_token = _drivetrain_fingerprint_token(
+                _compute_drivetrain_usage(raw_track_points, drivetrain_config=profile.get("di2_drivetrain"))
+            )
             expected_fingerprint = _build_analysis_context_fingerprint(
                 profile,
                 post_workout_recovery,
@@ -6702,7 +7108,7 @@ def _martin_instantaneous_power(
     kin_speed = kinetic_ref_speed if (kinetic_ref_speed is not None and kinetic_ref_speed >= 0.0) else speed_mps
     kinetic_p = (mass_kg + 0.15) * clamped_acc * kin_speed
     pedal_p = (gravity_p + rolling_p + aero_p + kinetic_p) / eta
-    return max(0.0, min(1500.0, pedal_p)) if math.isfinite(pedal_p) else 0.0
+    return max(0.0, min(MAX_VALID_POWER_WATTS, pedal_p)) if math.isfinite(pedal_p) else 0.0
 
 
 def _estimate_track_powers_martin1998(
@@ -6737,7 +7143,7 @@ def _estimate_track_powers_martin1998(
                 prev_speed = None
                 dt = 0.0
 
-        if speed < 0.5:
+        if speed < LIVE_STATIONARY_SPEED_MPS:
             smoothed_power = None
             smoothed_accel = 0.0
             prev_speed = speed
@@ -6748,7 +7154,7 @@ def _estimate_track_powers_martin1998(
             raw_acc = (speed - prev_speed) / dt
             if abs(raw_acc) < 0.04:
                 raw_acc = 0.0
-            elif prev_speed < 0.5 and (speed - prev_speed) > 1.0:
+            elif prev_speed < LIVE_STATIONARY_SPEED_MPS and (speed - prev_speed) > 1.0:
                 raw_acc *= 0.6
             clamped_acc = max(-2.0, min(1.5, raw_acc))
             alpha_a = 1.0 - math.exp(-dt / 1.0)
@@ -6793,7 +7199,7 @@ def _compute_mechanical_work(
     powers: list[float],
     *,
     segment_breaks: set[int] | None = None,
-    max_gap_seconds: float = 60.0,
+    max_gap_seconds: float = OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS,
 ) -> tuple[float, float]:
     if len(points) != len(powers) or len(points) < 2:
         return 0.0, 0.0
@@ -6819,7 +7225,7 @@ def _expand_moving_powers_per_second(
     powers: list[float],
     *,
     segment_breaks: set[int] | None = None,
-    max_gap_seconds: float = 60.0,
+    max_gap_seconds: float = OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS,
 ) -> list[float]:
     if len(points) != len(powers) or len(points) < 2:
         return []
@@ -6889,12 +7295,12 @@ def _normalize_raw_track_for_recompute(raw_points: list[dict[str, Any]]) -> list
         acc = _safe_float(pt.get("horizontalAccuracy"))
         safe_acc = max(0.0, acc) if acc is not None else 5.0
         spd = _safe_float(pt.get("speed"))
-        safe_spd = max(0.0, min(35.0, spd)) if spd is not None else 0.0
+        safe_spd = max(0.0, min(MAX_VALID_SPEED_MPS, spd)) if spd is not None else 0.0
         raw_hr = _safe_float(pt.get("heartRate"))
-        safe_hr = int(round(raw_hr)) if (raw_hr is not None and 30.0 <= raw_hr <= 240.0) else None
+        safe_hr = int(round(raw_hr)) if (raw_hr is not None and float(MIN_VALID_HR_BPM) <= raw_hr <= float(MAX_VALID_HR_BPM)) else None
         safe_cadence = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
         pwr = _safe_float(pt.get("estimatedPower"))
-        safe_pwr = 0.0 if safe_cadence == 0 else (max(0.0, min(2000.0, pwr)) if pwr is not None else 0.0)
+        safe_pwr = 0.0 if safe_cadence == 0 else (max(0.0, min(MAX_VALID_POWER_WATTS, pwr)) if pwr is not None else 0.0)
         grade = _safe_float(pt.get("grade"))
         safe_grade = max(-30.0, min(30.0, grade)) if grade is not None else 0.0
         dist = _safe_float(pt.get("distanceFromStart"))
@@ -7007,19 +7413,10 @@ def _recompute_ride_metrics(
 
     average_moving_speed = (total_distance / moving_time) if moving_time > 0.0 else 0.0
 
-    # 2. 3s sustained peak speed (despiked)
-    despiked_speeds = _despike_series(
-        [pt["speed"] for pt in points],
-        timestamps,
-        max_reasonable=35.0,
+    # 2. 3s sustained peak speed (despiked; single canonical engine shared with AI analysis)
+    peak_3s_speed = _compute_despiked_3s_peak_speed_mps(
+        points,
         gap_threshold_seconds=pause_gap_threshold,
-        segment_breaks=breaks,
-    )
-    peak_3s_speed = _compute_3s_sustained_peak(
-        despiked_speeds,
-        timestamps,
-        gap_threshold_seconds=pause_gap_threshold,
-        window_duration=3.0,
         segment_breaks=breaks,
     )
     max_speed = max(peak_3s_speed, average_moving_speed)
@@ -7063,7 +7460,7 @@ def _recompute_ride_metrics(
             prev_ts, prev_hr = seg_hr_samples[j - 1]
             curr_ts, _ = seg_hr_samples[j]
             dt = (curr_ts - prev_ts).total_seconds()
-            if dt <= 0.0 or dt > 120.0:
+            if dt <= 0.0 or dt > OFFLINE_HR_MAX_ACCUMULATION_GAP_SECONDS:
                 continue
             hr_weighted_sum += float(prev_hr) * dt
             hr_weighted_time += dt
@@ -7089,8 +7486,8 @@ def _recompute_ride_metrics(
     despiked_powers = _despike_series(
         raw_powers,
         timestamps,
-        max_reasonable=1500.0,
-        gap_threshold_seconds=60.0,
+        max_reasonable=MAX_VALID_POWER_WATTS,
+        gap_threshold_seconds=OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS,
         segment_breaks=breaks,
     )
     for idx, pt in enumerate(points):
@@ -7129,7 +7526,7 @@ def _recompute_ride_metrics(
         sustained_peak_power = _compute_3s_sustained_peak(
             effective_powers,
             timestamps,
-            gap_threshold_seconds=60.0,
+            gap_threshold_seconds=OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS,
             window_duration=3.0,
             segment_breaks=breaks,
         )
@@ -7163,8 +7560,8 @@ def _recompute_ride_metrics(
         orig_despiked = _despike_series(
             orig_raw_powers,
             orig_ts,
-            max_reasonable=1500.0,
-            gap_threshold_seconds=60.0,
+            max_reasonable=MAX_VALID_POWER_WATTS,
+            gap_threshold_seconds=OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS,
         )
         for idx, pt in enumerate(original_points_for_crop):
             if _sanitize_cadence_value(pt.get("cadence"), allow_zero=True) == 0:
@@ -7342,7 +7739,7 @@ def _build_gpx_1_1_xml(
         ele_str = f"{alt if alt is not None else 0.0:.1f}"
         time_str = format_iso8601_utc_millis(pt["_ts"])
         raw_hr = _safe_float(pt.get("heartRate"))
-        hr_int = int(round(raw_hr)) if (raw_hr is not None and 30.0 <= raw_hr <= 240.0) else None
+        hr_int = int(round(raw_hr)) if (raw_hr is not None and float(MIN_VALID_HR_BPM) <= raw_hr <= float(MAX_VALID_HR_BPM)) else None
         cad_int = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
         raw_pwr = _safe_float(pt.get("estimatedPower"))
         power_watts = 0 if cad_int == 0 else (int(round(max(0.0, raw_pwr))) if raw_pwr is not None else 0)
@@ -7453,7 +7850,7 @@ def _parse_gpx_xml_to_points(
                     ext_tag = _xml_local_name(ext.tag)
                     if ext_tag in {"hr", "heartrate"} and ext.text:
                         num = _safe_float(ext.text.strip())
-                        if num is not None and 30.0 <= num <= 240.0:
+                        if num is not None and float(MIN_VALID_HR_BPM) <= num <= float(MAX_VALID_HR_BPM):
                             hr_val = int(round(num))
                     elif ext_tag in {"cad", "cadence"} and ext.text:
                         cad_parsed = _sanitize_cadence_value(ext.text.strip(), allow_zero=True)
@@ -7461,7 +7858,7 @@ def _parse_gpx_xml_to_points(
                             cad_val = cad_parsed
                     elif ext_tag in {"power", "watts", "powerinwatts"} and ext.text:
                         num = _safe_float(ext.text.strip())
-                        if num is not None and 0.0 <= num <= 2500.0:
+                        if num is not None and 0.0 <= num <= MAX_VALID_POWER_WATTS:
                             pwr_val = num
 
         if ts_val is None:
@@ -7544,7 +7941,7 @@ def _parse_gpx_xml_to_points(
                         cum_dist += step
                 if dt > 0.0:
                     raw_spd = step / dt if math.isfinite(step) else 0.0
-                    pt["speed"] = min(35.0, max(0.0, raw_spd))
+                    pt["speed"] = min(MAX_VALID_SPEED_MPS, max(0.0, raw_spd))
                 else:
                     pt["speed"] = prev_pt["speed"]
             pt["distance"] = cum_dist
@@ -7621,6 +8018,10 @@ class AdminUserProfileModel(BaseModel):
     cadenceSensorName: str | None = None
     cadenceSensorBattery: int | None = None
     cadenceSensorBatteryUpdatedAt: str | None = None
+    di2DeviceName: str | None = None
+    di2Battery: int | None = None
+    di2BatteryUpdatedAt: str | None = None
+    di2Drivetrain: dict[str, Any] | None = None
     hasCustomHr: bool = False
     updatedAt: str | None = None
 
@@ -7655,6 +8056,7 @@ class AdminUserPatchRequest(BaseModel):
     bikeType: str | None = None
     riderWeightKg: float | None = None
     bikeWeightKg: float | None = None
+    di2Drivetrain: dict[str, Any] | None = None
 
 
 class AdminRideSummaryItem(RideSummaryResponse):
@@ -7792,6 +8194,10 @@ def _build_admin_user_detail(user_id: str, meta_map: dict[str, dict[str, str]] |
         "cadence_sensor_name": None,
         "cadence_sensor_battery": None,
         "cadence_sensor_battery_updated_at": None,
+        "di2_device_name": None,
+        "di2_battery": None,
+        "di2_battery_updated_at": None,
+        "di2_drivetrain": None,
         "has_custom_hr": False,
         "updated_at": None,
     }
@@ -7856,6 +8262,10 @@ def _build_admin_user_detail(user_id: str, meta_map: dict[str, dict[str, str]] |
             cadenceSensorName=profile_dict.get("cadence_sensor_name"),
             cadenceSensorBattery=profile_dict.get("cadence_sensor_battery"),
             cadenceSensorBatteryUpdatedAt=profile_dict.get("cadence_sensor_battery_updated_at"),
+            di2DeviceName=profile_dict.get("di2_device_name"),
+            di2Battery=profile_dict.get("di2_battery"),
+            di2BatteryUpdatedAt=profile_dict.get("di2_battery_updated_at"),
+            di2Drivetrain=profile_dict.get("di2_drivetrain"),
             hasCustomHr=bool(profile_dict["has_custom_hr"]),
             updatedAt=profile_dict.get("updated_at"),
         ),
@@ -7988,10 +8398,14 @@ def admin_patch_user(
         "bikeType",
         "riderWeightKg",
         "bikeWeightKg",
+        "di2Drivetrain",
     )
     if any(k in fields for k in profile_patch_fields):
-        if "maxHr" in fields and body.maxHr is not None and not (100 <= body.maxHr <= 230):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="maxHr must be between 100 and 230")
+        if "maxHr" in fields and body.maxHr is not None and not (MIN_VALID_MAX_HR_BPM <= body.maxHr <= MAX_VALID_MAX_HR_BPM):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"maxHr must be between {MIN_VALID_MAX_HR_BPM} and {MAX_VALID_MAX_HR_BPM}",
+            )
         if "restHr" in fields and body.restHr is not None and not (MIN_VALID_REST_HR <= body.restHr <= MAX_VALID_REST_HR):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -8018,6 +8432,15 @@ def admin_patch_user(
                     detail="bikeType must be one of road/gravel/mountain/commuter",
                 )
             cleaned_bike = candidate
+
+        cleaned_drivetrain: dict[str, Any] | None = None
+        if "di2Drivetrain" in fields and body.di2Drivetrain is not None:
+            cleaned_drivetrain = _sanitize_di2_drivetrain(body.di2Drivetrain)
+            if cleaned_drivetrain is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid di2Drivetrain configuration",
+                )
 
         with get_user_db(paths) as conn:
             existing = conn.execute(
@@ -8054,6 +8477,26 @@ def admin_patch_user(
                 if existing and "cadence_sensor_battery_updated_at" in existing_keys
                 else None
             )
+            cur_di2_name = (
+                _sanitize_cadence_sensor_name(existing["di2_device_name"])
+                if existing and "di2_device_name" in existing_keys
+                else None
+            )
+            cur_di2_bat = (
+                _sanitize_cadence_sensor_battery(existing["di2_battery"])
+                if existing and "di2_battery" in existing_keys
+                else None
+            )
+            cur_di2_bat_at = (
+                _sanitize_iso_timestamp(existing["di2_battery_updated_at"])
+                if existing and "di2_battery_updated_at" in existing_keys
+                else None
+            )
+            cur_di2_drivetrain = (
+                _sanitize_di2_drivetrain(existing["di2_drivetrain_json"])
+                if existing and "di2_drivetrain_json" in existing_keys
+                else None
+            )
             cur_updated_at = (
                 _sanitize_iso_timestamp(existing["updated_at"])
                 if existing and "updated_at" in existing_keys
@@ -8087,13 +8530,18 @@ def admin_patch_user(
                 if "bikeWeightKg" in fields and body.bikeWeightKg is not None
                 else (None if "bikeWeightKg" in fields else cur_bike_wt)
             )
+            new_di2_drivetrain = (
+                cleaned_drivetrain
+                if "di2Drivetrain" in fields and body.di2Drivetrain is not None
+                else (None if "di2Drivetrain" in fields else cur_di2_drivetrain)
+            )
 
             eff_max = new_max if new_max is not None else DEFAULT_MAX_HR
             eff_rest = new_rest if new_rest is not None else DEFAULT_REST_HR
-            if eff_rest >= eff_max - 10:
+            if eff_rest > eff_max - MIN_HR_RESERVE_SPREAD_BPM:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="restHr must be at least 10 bpm lower than maxHr",
+                    detail=f"restHr must be at least {MIN_HR_RESERVE_SPREAD_BPM} bpm lower than maxHr",
                 )
 
             bumped_updated_at = (
@@ -8105,9 +8553,10 @@ def admin_patch_user(
                     id, max_hr, rest_hr, max_hr_locked, rest_hr_locked,
                     bike_type, rider_weight_kg, bike_weight_kg,
                     cadence_sensor_name, cadence_sensor_battery, cadence_sensor_battery_updated_at,
+                    di2_device_name, di2_battery, di2_battery_updated_at, di2_drivetrain_json,
                     updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     max_hr = excluded.max_hr,
                     rest_hr = excluded.rest_hr,
@@ -8119,6 +8568,10 @@ def admin_patch_user(
                     cadence_sensor_name = excluded.cadence_sensor_name,
                     cadence_sensor_battery = excluded.cadence_sensor_battery,
                     cadence_sensor_battery_updated_at = excluded.cadence_sensor_battery_updated_at,
+                    di2_device_name = excluded.di2_device_name,
+                    di2_battery = excluded.di2_battery,
+                    di2_battery_updated_at = excluded.di2_battery_updated_at,
+                    di2_drivetrain_json = excluded.di2_drivetrain_json,
                     updated_at = excluded.updated_at;
                 """,
                 (
@@ -8132,6 +8585,10 @@ def admin_patch_user(
                     cur_sensor_name,
                     cur_sensor_bat,
                     cur_sensor_bat_at,
+                    cur_di2_name,
+                    cur_di2_bat,
+                    cur_di2_bat_at,
+                    _serialize_di2_drivetrain(new_di2_drivetrain),
                     bumped_updated_at,
                 ),
             )
@@ -8310,11 +8767,15 @@ def admin_get_ride_detail(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
         summary = row_to_summary(row)
         ai_report = _read_cached_v2_analysis(conn, paths.user_id, normalized_id, str(row["updated_at"]))
+        profile_dict = _load_user_profile(conn)
 
     raw_points = _load_ride_track_points_for_analysis(paths, normalized_id)
     norm_points = _normalize_raw_track_for_recompute(raw_points)
     preview = _downsample_normalized_track_points_for_preview(norm_points, max_points=max_points)
-    gear_usage = _build_admin_gear_usage(norm_points)
+    gear_usage = _build_admin_gear_usage(
+        norm_points,
+        drivetrain_config=profile_dict.get("di2_drivetrain"),
+    )
 
     return AdminRideDetailResponse(
         ride=summary,
@@ -8411,10 +8872,10 @@ def admin_patch_ride(
         for hr_field, col_name in (("averageHeartRate", "average_heart_rate"), ("maxHeartRate", "max_heart_rate")):
             if hr_field in fields:
                 val = getattr(body, hr_field)
-                if val is not None and not (30 <= val <= 240):
+                if val is not None and not (MIN_VALID_HR_BPM <= val <= MAX_VALID_HR_BPM):
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"{hr_field} must be null or between 30 and 240",
+                        detail=f"{hr_field} must be null or between {MIN_VALID_HR_BPM} and {MAX_VALID_HR_BPM}",
                     )
                 updates[col_name] = int(val) if val is not None else None
 
@@ -8482,6 +8943,7 @@ def admin_delete_ride(
     _analysis_scheduler.cancel_ride_threadsafe(paths.user_id, normalized_id)
 
     tombstone_recorded = False
+    deleted_at_iso = utc_now_iso()
     with get_user_db(paths) as conn:
         existing_row = conn.execute(
             "SELECT healthkit_workout_uuid FROM rides WHERE id = ?;",
@@ -8490,11 +8952,13 @@ def admin_delete_ride(
         cursor = conn.execute("DELETE FROM rides WHERE id = ?;", (normalized_id,))
         deleted_db = cursor.rowcount > 0
         conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (normalized_id,))
+        if deleted_db or target.exists():
+            _record_deleted_ride_tombstone(conn, normalized_id, deleted_at_iso)
         if record_tombstone and existing_row and existing_row["healthkit_workout_uuid"]:
             hk_uuid = normalize_ride_id(existing_row["healthkit_workout_uuid"])
             conn.execute(
                 "INSERT OR IGNORE INTO ignored_healthkit_uuids (uuid, created_at) VALUES (?, ?);",
-                (hk_uuid, utc_now_iso()),
+                (hk_uuid, deleted_at_iso),
             )
             tombstone_recorded = True
         conn.commit()
@@ -8601,8 +9065,8 @@ def admin_copy_ride(body: AdminRideCopyRequest) -> AdminRideCopyResponse:
             despiked_p = _despike_series(
                 raw_copied_powers,
                 ts_list,
-                max_reasonable=1500.0,
-                gap_threshold_seconds=60.0,
+                max_reasonable=MAX_VALID_POWER_WATTS,
+                gap_threshold_seconds=OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS,
             )
             for idx, pt in enumerate(copied_points):
                 if _sanitize_cadence_value(pt.get("cadence"), allow_zero=True) == 0:
@@ -9078,6 +9542,7 @@ def admin_merge_rides(
                 _analysis_scheduler.cancel_ride_threadsafe(paths.user_id, old_id)
                 conn.execute("DELETE FROM rides WHERE id = ?;", (old_id,))
                 conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (old_id,))
+                _record_deleted_ride_tombstone(conn, old_id, now_iso)
                 old_hk = item["row"].get("healthkit_workout_uuid")
                 if old_hk:
                     conn.execute(

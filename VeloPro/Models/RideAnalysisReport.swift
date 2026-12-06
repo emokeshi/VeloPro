@@ -541,14 +541,14 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         return parts.joined(separator: "|")
     }
 
-    static let defaultMaxHeartRate: Int = 190
-    static let defaultRestingHeartRate: Int = 60
-    static let fallbackRestingHeartRate: Int = 65
-    static let validMaxHeartRateRange: ClosedRange<Int> = 100...230
-    static let validRestingHeartRateRange: ClosedRange<Int> = 38...85
-    static let validRecoveryDropRange: ClosedRange<Int> = 0...180
-    static let validRecoveryHeartRateRange: ClosedRange<Int> = 30...240
-    static let validCadenceRange: ClosedRange<Int> = 1...250
+    static let defaultMaxHeartRate: Int = PhysiologyBounds.defaultMaxHeartRate
+    static let defaultRestingHeartRate: Int = PhysiologyBounds.defaultRestingHeartRate
+    static let fallbackRestingHeartRate: Int = PhysiologyBounds.fallbackRestingHeartRate
+    static let validMaxHeartRateRange: ClosedRange<Int> = PhysiologyBounds.validMaxHeartRateRange
+    static let validRestingHeartRateRange: ClosedRange<Int> = PhysiologyBounds.validRestingHeartRateRange
+    static let validRecoveryDropRange: ClosedRange<Int> = PhysiologyBounds.validRecoveryDropRange
+    static let validRecoveryHeartRateRange: ClosedRange<Int> = PhysiologyBounds.validHeartRateSampleRange
+    static let validCadenceRange: ClosedRange<Int> = 1...PhysiologyBounds.maxValidCadenceRPM
 
     static func canonicalCadenceToken(
         averageCadence: Int?,
@@ -595,12 +595,10 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         maxHeartRate rawMax: Int,
         restingHeartRate rawRest: Int
     ) -> (maxHeartRate: Int, restingHeartRate: Int) {
-        let cleanMax = validMaxHeartRateRange.contains(rawMax) ? rawMax : defaultMaxHeartRate
-        var cleanRest = validRestingHeartRateRange.contains(rawRest) ? rawRest : fallbackRestingHeartRate
-        if cleanRest >= cleanMax - 10 {
-            cleanRest = min(fallbackRestingHeartRate, cleanMax - 20)
-        }
-        return (cleanMax, cleanRest)
+        PhysiologyBounds.canonicalHeartRateBounds(
+            maxHeartRate: rawMax,
+            restingHeartRate: rawRest
+        )
     }
 
     /// 与后端 `_sanitize_post_workout_recovery` 完全一致的恢复心率有效值裁剪口径。

@@ -35,13 +35,16 @@ nonisolated struct HeartRateMetricsConfiguration: Sendable, Equatable {
     init(
         maxHeartRate: Int = RideSettings.default.maxHeartRate,
         restingHeartRate: Int = RideSettings.default.restingHeartRate,
-        signalTimeoutSeconds: TimeInterval = 15.0,
-        minValidHeartRate: Int = 25,
-        maxValidHeartRate: Int = 250,
+        signalTimeoutSeconds: TimeInterval = PhysiologyBounds.liveHeartRateSignalTimeoutSeconds,
+        minValidHeartRate: Int = PhysiologyBounds.validHeartRateSampleRange.lowerBound,
+        maxValidHeartRate: Int = PhysiologyBounds.validHeartRateSampleRange.upperBound,
         maxAccumulationIntervalSeconds: TimeInterval? = nil
     ) {
-        self.maxHeartRate = max(100, maxHeartRate)
-        self.restingHeartRate = min(max(30, restingHeartRate), self.maxHeartRate - 1)
+        self.maxHeartRate = max(PhysiologyBounds.validMaxHeartRateRange.lowerBound, maxHeartRate)
+        self.restingHeartRate = min(
+            max(PhysiologyBounds.validHeartRateSampleRange.lowerBound, restingHeartRate),
+            self.maxHeartRate - 1
+        )
         self.signalTimeoutSeconds = max(1.0, signalTimeoutSeconds)
         self.minValidHeartRate = max(1, minValidHeartRate)
         self.maxValidHeartRate = max(self.minValidHeartRate, maxValidHeartRate)
@@ -50,9 +53,9 @@ nonisolated struct HeartRateMetricsConfiguration: Sendable, Equatable {
 
     init(
         settings: RideSettings,
-        signalTimeoutSeconds: TimeInterval = 15.0,
-        minValidHeartRate: Int = 25,
-        maxValidHeartRate: Int = 250,
+        signalTimeoutSeconds: TimeInterval = PhysiologyBounds.liveHeartRateSignalTimeoutSeconds,
+        minValidHeartRate: Int = PhysiologyBounds.validHeartRateSampleRange.lowerBound,
+        maxValidHeartRate: Int = PhysiologyBounds.validHeartRateSampleRange.upperBound,
         maxAccumulationIntervalSeconds: TimeInterval? = nil
     ) {
         self.init(
@@ -184,7 +187,7 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
 
     init(
         settings: RideSettings,
-        signalTimeoutSeconds: TimeInterval = 15.0,
+        signalTimeoutSeconds: TimeInterval = PhysiologyBounds.liveHeartRateSignalTimeoutSeconds,
         maxAccumulationIntervalSeconds: TimeInterval? = nil
     ) {
         self.configuration = HeartRateMetricsConfiguration(
@@ -196,8 +199,11 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
 
     /// 动态同步完整心率设置（同时更新最大心率与静息心率，不影响已累计的历史区间时长，对后续累计立即生效）。
     mutating func updateSettings(_ settings: RideSettings) {
-        let clampedMax = max(100, settings.maxHeartRate)
-        let clampedRest = min(max(30, settings.restingHeartRate), clampedMax - 1)
+        let clampedMax = max(PhysiologyBounds.validMaxHeartRateRange.lowerBound, settings.maxHeartRate)
+        let clampedRest = min(
+            max(PhysiologyBounds.validHeartRateSampleRange.lowerBound, settings.restingHeartRate),
+            clampedMax - 1
+        )
         configuration.maxHeartRate = clampedMax
         configuration.restingHeartRate = clampedRest
     }
@@ -481,7 +487,7 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
         workoutStart: Date,
         workoutEnd: Date,
         settings: RideSettings,
-        maxBridgeGapSeconds: TimeInterval = 360.0
+        maxBridgeGapSeconds: TimeInterval = PhysiologyBounds.importedHeartRateMaxBridgeGapSeconds
     ) -> HeartRateMetricsSnapshot {
         let safeEnd = max(workoutStart, workoutEnd)
         let windowStart = workoutStart.addingTimeInterval(-30.0)
@@ -489,9 +495,7 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
 
         let rawValid: [(timestamp: Date, bpm: Double)] = samples
             .filter { sample in
-                sample.bpm.isFinite
-                    && sample.bpm >= 25.0
-                    && sample.bpm <= 250.0
+                PhysiologyBounds.isValidHeartRateSample(sample.bpm)
                     && sample.timestamp >= windowStart
                     && sample.timestamp <= windowEnd
             }
@@ -836,17 +840,17 @@ nonisolated struct HeartRateBaselineCalibrationResult: Sendable, Equatable {
 /// - 提取移动/活跃时段持续 >= 5 秒的稳态最低有效心率（>= 40 bpm）写入 `observedLowestActiveHeartRate`，
 ///   强制校验 `restingHeartRate <= min(85, observedLowestActiveHR - 15)` 并清洗越界脏数据（如 103 bpm -> 65 bpm）。
 nonisolated enum HeartRateBaselineCalibrator: Sendable {
-    static let minValidRestingHeartRate: Int = 38
-    static let maxValidRestingHeartRate: Int = 85
-    static let fallbackRestingHeartRate: Int = 65
-    static let minValidActiveHeartRate: Int = 40
-    static let minPhysiologicalMaxHeartRate: Int = 140
-    static let maxPhysiologicalMaxHeartRate: Int = 215
+    static let minValidRestingHeartRate: Int = PhysiologyBounds.validRestingHeartRateRange.lowerBound
+    static let maxValidRestingHeartRate: Int = PhysiologyBounds.validRestingHeartRateRange.upperBound
+    static let fallbackRestingHeartRate: Int = PhysiologyBounds.fallbackRestingHeartRate
+    static let minValidActiveHeartRate: Int = PhysiologyBounds.validHeartRateSampleRange.lowerBound
+    static let minPhysiologicalMaxHeartRate: Int = PhysiologyBounds.validMaxHeartRateRange.lowerBound
+    static let maxPhysiologicalMaxHeartRate: Int = PhysiologyBounds.validMaxHeartRateRange.upperBound
     static let sustainedWindowSeconds: TimeInterval = 5.0
     /// 兼容常规 1–5s 实时心率与外部导入/手表 15–45s 稀疏心率采样，防止有效高心率冲刺因采样间隔略超 15s 被整段丢弃。
-    static let maxAdjacentGapSeconds: TimeInterval = 45.0
-    static let minActiveToRestingMargin: Int = 15
-    static let activeMovingSpeedThresholdMetersPerSecond: Double = 0.5
+    static let maxAdjacentGapSeconds: TimeInterval = PhysiologyBounds.baselineCalibrationMaxGapSeconds
+    static let minActiveToRestingMargin: Int = PhysiologyBounds.minHeartRateReserveSpread
+    static let activeMovingSpeedThresholdMetersPerSecond: Double = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
 
     /// 计算受骑行稳态最低心率反证约束的静息心率安全上限：`min(85, max(38, lowestActive - 15))`。
     static func restingHeartRateCeiling(observedLowestActiveHeartRate: Int?) -> Int {
@@ -1047,7 +1051,10 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
                 updated.restingHeartRate,
                 observedLowestActiveHeartRate: updated.observedLowestActiveHeartRate
             )
-            updated.restingHeartRate = min(safeRest, max(minValidRestingHeartRate, updated.maxHeartRate - 15))
+            updated.restingHeartRate = min(
+                safeRest,
+                max(minValidRestingHeartRate, updated.maxHeartRate - minActiveToRestingMargin)
+            )
         }
 
         let didChangeBounds = updated.maxHeartRate != settings.maxHeartRate
@@ -1093,7 +1100,10 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
                 candidateRest,
                 observedLowestActiveHeartRate: updated.observedLowestActiveHeartRate
             )
-            updated.restingHeartRate = min(safeRest, max(minValidRestingHeartRate, updated.maxHeartRate - 15))
+            updated.restingHeartRate = min(
+                safeRest,
+                max(minValidRestingHeartRate, updated.maxHeartRate - minActiveToRestingMargin)
+            )
         }
 
         let didChangeBounds = updated.maxHeartRate != settings.maxHeartRate
@@ -1144,7 +1154,7 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
         from rawSamples: [(timestamp: Date, bpm: Int)]
     ) -> [(timestamp: Date, bpm: Int)] {
         let filtered = rawSamples
-            .filter { (minValidActiveHeartRate...maxPhysiologicalMaxHeartRate).contains($0.bpm) }
+            .filter { PhysiologyBounds.isValidHeartRateSample($0.bpm) }
             .sorted { $0.timestamp < $1.timestamp }
         guard !filtered.isEmpty else { return [] }
 
@@ -1170,7 +1180,7 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
         let despiked = HeartRateMetricsProcessor.despikeSamples(merged)
         return despiked.compactMap { sample in
             let rounded = Int(sample.bpm.rounded())
-            guard (minValidActiveHeartRate...maxPhysiologicalMaxHeartRate).contains(rounded) else {
+            guard PhysiologyBounds.isValidHeartRateSample(rounded) else {
                 return nil
             }
             return (timestamp: sample.timestamp, bpm: rounded)

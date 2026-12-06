@@ -177,7 +177,7 @@ nonisolated struct HealthKitExternalWorkoutSnapshot: Sendable, Equatable {
     }
 
     private static func validRoundedHeartRate(_ bpm: Double) -> Int? {
-        guard bpm.isFinite, bpm >= 25.0, bpm <= 250.0 else { return nil }
+        guard PhysiologyBounds.isValidHeartRateSample(bpm) else { return nil }
         return Int(bpm.rounded())
     }
 }
@@ -269,11 +269,11 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
     private static let maxImportHorizontalAccuracyMeters: Double = 100.0
     private static let minPointIntervalSeconds: TimeInterval = 0.5
     private static let minValidDopplerSpeedMetersPerSecond: Double = 0.3
-    private static let maxReasonableCyclingSpeedMetersPerSecond: Double = 25.0
-    private static let maxReasonablePowerWatts: Double = 1500.0
+    private static let maxReasonableCyclingSpeedMetersPerSecond: Double = PhysiologyBounds.maxValidSpeedMetersPerSecond
+    private static let maxReasonablePowerWatts: Double = PhysiologyBounds.maxValidPowerWatts
     private static let speedSmoothingHalfWindowSeconds: TimeInterval = 1.5
     private static let heartRateEdgeMatchWindowSeconds: TimeInterval = 20.0
-    private static let heartRateMaxBridgeGapSeconds: TimeInterval = 360.0
+    private static let heartRateMaxBridgeGapSeconds: TimeInterval = PhysiologyBounds.importedHeartRateMaxBridgeGapSeconds
     /// 相邻轨迹点间隔大于 10 秒判定为暂停/停顿间隙，不计入移动时间与连续平滑（统一源自 `RideMotionThresholds.offlinePauseGapSeconds`）。
     static let pauseGapThresholdSeconds: TimeInterval = RideMotionThresholds.offlinePauseGapSeconds
     /// 区间速度低于 0.7 m/s（约 2.5 km/h）判定为红灯/停车静止段，不计入移动时间（统一源自 `RideMotionThresholds.offlineMovingSpeedMetersPerSecond`）。
@@ -1381,7 +1381,7 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
     private static func sanitizeAndSortHeartRates(_ samples: [(Date, Double)]) -> [HeartRateSamplePoint] {
         samples
             .compactMap { date, bpm -> HeartRateSamplePoint? in
-                guard bpm.isFinite, bpm >= 25.0, bpm <= 250.0 else { return nil }
+                guard PhysiologyBounds.isValidHeartRateSample(bpm) else { return nil }
                 return HeartRateSamplePoint(timestamp: date, bpm: bpm)
             }
             .sorted { $0.timestamp < $1.timestamp }

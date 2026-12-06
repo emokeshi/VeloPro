@@ -4176,6 +4176,340 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             else:
                 os.environ["DASHSCOPE_API_KEY"] = old_key_env
 
+    def test_51_ssot_bounds_unified_3s_peak_and_llm_provider_capabilities(self) -> None:
+        # 1. Dual-end SSOT bounds contract matches iOS PhysiologyBounds / RideMotionThresholds 100%
+        self.assertEqual((server_main.MIN_VALID_HR_BPM, server_main.MAX_VALID_HR_BPM), (30, 240))
+        self.assertEqual((server_main.MIN_VALID_MAX_HR_BPM, server_main.MAX_VALID_MAX_HR_BPM), (100, 230))
+        self.assertEqual((server_main.MIN_VALID_REST_HR, server_main.MAX_VALID_REST_HR), (38, 85))
+        self.assertEqual(server_main.DEFAULT_REST_HR, 60)
+        self.assertEqual(server_main.FALLBACK_REST_HR, 65)
+        self.assertEqual(server_main.MIN_HR_RESERVE_SPREAD_BPM, 15)
+        self.assertEqual(server_main.MAX_VALID_SPEED_MPS, 35.0)
+        self.assertEqual(server_main.OFFLINE_MOVING_SPEED_MPS, 0.7)
+        self.assertEqual(server_main.MAX_VALID_POWER_WATTS, 2000.0)
+
+        # 2. Unified 3s sustained peak speed: AI feature engine and offline recompute match 100% (both despike isolated 32 m/s spike)
+        base_dt = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
+        speeds = [8.0, 8.0, 8.0, 32.0, 8.0, 12.0, 12.0, 12.0, 12.0, 8.0]
+        raw_points = []
+        cum_dist = 0.0
+        for idx, spd in enumerate(speeds):
+            if idx > 0:
+                cum_dist += 8.0 if spd > 20.0 else spd
+            raw_points.append(
+                {
+                    "timestamp": server_main.format_iso8601_utc(base_dt + timedelta(seconds=idx)),
+                    "latitude": 31.2304 + (cum_dist / 111_320.0),
+                    "longitude": 121.4737,
+                    "altitude": 15.0,
+                    "horizontalAccuracy": 5.0,
+                    "speed": spd,
+                    "heartRate": 145,
+                    "estimatedPower": 210.0,
+                    "grade": 0.0,
+                    "distanceFromStart": cum_dist,
+                }
+            )
+        sanitized = server_main._sanitize_track_points(raw_points)
+        normalized = server_main._normalize_raw_track_for_recompute(raw_points)
+        ai_peak_kmh = server_main._compute_3s_peak_speed_kmh(sanitized, fallback_max_speed_mps=0.0)
+        recomputed = server_main._recompute_ride_metrics(normalized)
+        self.assertIsNotNone(ai_peak_kmh)
+        self.assertAlmostEqual(ai_peak_kmh, round(recomputed["max_speed"] * 3.6, 2), places=2)
+        self.assertAlmostEqual(ai_peak_kmh, 43.2, places=1)  # 12.0 m/s = 43.2 km/h; 32 m/s spike despiked
+
+        # 3. Declarative LLMProviderCapabilities strategy behavior (zero vendor if/else sprawl)
+        zhipu_cap = server_main.resolve_llm_provider_capabilities("https://open.bigmodel.cn/api/paas/v4", "glm-4.7-flash")
+        self.assertEqual(zhipu_cap.provider_id, "zhipu")
+        self.assertEqual(zhipu_cap.resolve_thinking_payload("glm-4.7-flash", "auto"), {"type": "disabled"})
+        self.assertIsNone(zhipu_cap.resolve_thinking_payload("glm-4-flash-250414", "auto"))
+        self.assertTrue(zhipu_cap.is_retryable_error(RuntimeError("Upstream LLM HTTP 400: code 1305")))
+
+        ds_cap = server_main.resolve_llm_provider_capabilities("https://api.deepseek.com/v1", "deepseek-chat")
+        self.assertEqual(ds_cap.provider_id, "deepseek")
+        self.assertIsNone(ds_cap.resolve_thinking_payload("deepseek-chat", "auto"))
+        self.assertEqual(ds_cap.resolve_thinking_payload("deepseek-chat", "enabled"), {"type": "enabled"})
+        self.assertFalse(ds_cap.is_retryable_error(RuntimeError("Upstream LLM HTTP 400: code 1305")))
+
+        qwen_cap = server_main.resolve_llm_provider_capabilities("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-max")
+        self.assertEqual(qwen_cap.provider_id, "dashscope")
+        self.assertIsNone(qwen_cap.resolve_thinking_payload("qwen-max", "disabled"))
+
+        generic_cap = server_main.resolve_llm_provider_capabilities("https://api.example-llm.test/v1", "custom-model")
+        self.assertEqual(generic_cap.provider_id, "openai-compatible")
+        self.assertTrue(generic_cap.supports_response_format)
+        body = {"model": "custom-model", "thinking": {"type": "disabled"}, "response_format": {"type": "json_object"}}
+        stripped = generic_cap.strip_unsupported_params_on_400(body, "unknown parameter: thinking")
+        self.assertEqual(stripped, ["thinking"])
+        self.assertNotIn("thinking", body)
+        self.assertIn("response_format", body)
+
+        # 4. Admin PATCH enforces unified 15 bpm reserve spread
+        self._login_admin()
+        self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={"maxHr": 190, "restHr": 60, "bikeType": "road"},
+        )
+        res_bad_spread = self.client.patch(
+            f"/api/admin/users/{self.USER_A}",
+            json={"maxHr": 100, "restHr": 86},
+        )
+        self.assertEqual(res_bad_spread.status_code, 400)
+        res_ok_spread = self.client.patch(
+            f"/api/admin/users/{self.USER_A}",
+            json={"maxHr": 100, "restHr": 85},
+        )
+        self.assertEqual(res_ok_spread.status_code, 200, res_ok_spread.text)
+
+    def test_52_di2_profile_drivetrain_bidirectional_sync_and_index_only_resolution(self) -> None:
+        self._login_admin()
+        di2_drivetrain_1x = {
+            "chainring": {"kind": "single1x", "teeth": 48},
+            "cassettePreset": "shimano12s11to30",
+        }
+        bat_at = "2026-12-06T12:00:00Z"
+
+        # 1. Client PUT /api/user/profile persists Di2 summary + drivetrain
+        res_put = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "maxHr": 192,
+                "restHr": 54,
+                "bikeType": "road",
+                "riderWeightKg": 68.5,
+                "bikeWeightKg": 7.8,
+                "di2DeviceName": "SHIMANO 105 Di2",
+                "di2Battery": 80,
+                "di2BatteryUpdatedAt": bat_at,
+                "di2Drivetrain": di2_drivetrain_1x,
+                "updatedAt": "2026-12-06T12:01:00Z",
+            },
+        )
+        self.assertEqual(res_put.status_code, 200, res_put.text)
+        body = res_put.json()
+        self.assertEqual(body["di2DeviceName"], "SHIMANO 105 Di2")
+        self.assertEqual(body["di2Battery"], 80)
+        self.assertEqual(body["di2BatteryUpdatedAt"], bat_at)
+        self.assertEqual(body["di2Drivetrain"], di2_drivetrain_1x)
+
+        # 2. Legacy client omitting Di2 fields does NOT wipe stored Di2 fields
+        res_legacy = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={"maxHr": 193, "restHr": 54, "bikeType": "road"},
+        )
+        self.assertEqual(res_legacy.status_code, 200)
+        legacy_body = res_legacy.json()
+        self.assertEqual(legacy_body["di2DeviceName"], "SHIMANO 105 Di2")
+        self.assertEqual(legacy_body["di2Battery"], 80)
+        self.assertEqual(legacy_body["di2Drivetrain"], di2_drivetrain_1x)
+
+        # 3. Upload index-only Di2 ride (rearGearIndex=1 without frontGearTeeth/rearGearTeeth):
+        #    backend must resolve teeth from synced di2Drivetrain (48T x 30T, NOT default 52T x 34T)!
+        ride_id = str(uuid.uuid4()).upper()
+        base_dt = datetime(2026, 12, 6, 9, 0, 0, tzinfo=timezone.utc)
+        index_only_pts = [
+            {
+                "timestamp": server_main.format_iso8601_utc(base_dt + timedelta(seconds=i * 5)),
+                "latitude": 31.2304 + (i * 40.0) / 111_320.0,
+                "longitude": 121.4737,
+                "altitude": 20.0,
+                "horizontalAccuracy": 5.0,
+                "speed": 8.0,
+                "heartRate": 148,
+                "estimatedPower": 195.0,
+                "grade": 0.0,
+                "distanceFromStart": float(i * 40),
+                "cadence": 86,
+                "rearGearIndex": 1,
+            }
+            for i in range(12)
+        ]
+        res_up = self.client.post(
+            "/api/rides",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "id": ride_id,
+                "title": "Di2 齿比档案解析测试",
+                "startDate": server_main.format_iso8601_utc(base_dt),
+                "endDate": server_main.format_iso8601_utc(base_dt + timedelta(seconds=55)),
+                "totalDistance": 440.0,
+                "movingTime": 55.0,
+                "elapsedTime": 55.0,
+                "totalElevationGain": 0.0,
+                "totalElevationLoss": 0.0,
+                "averageMovingSpeed": 8.0,
+                "maxSpeed": 8.2,
+                "averageHeartRate": 148,
+                "maxHeartRate": 152,
+                "averagePower": 195.0,
+                "maxPower": 210.0,
+                "activeCalories": 25.0,
+                "heartRateZoneSeconds": {"Z2": 55.0},
+                "updatedAt": server_main.format_iso8601_utc(base_dt + timedelta(seconds=60)),
+                "trackPoints": index_only_pts,
+            },
+        )
+        self.assertEqual(res_up.status_code, 200, res_up.text)
+
+        admin_detail = self.client.get(f"/api/admin/users/{self.USER_A}/rides/{ride_id}")
+        self.assertEqual(admin_detail.status_code, 200, admin_detail.text)
+        gear_usage = admin_detail.json()["gearUsage"]
+        self.assertEqual(gear_usage["mostUsedGear"]["frontTeeth"], 48)
+        self.assertEqual(gear_usage["mostUsedGear"]["rearTeeth"], 30)
+        self.assertEqual(gear_usage["drivetrainLabel"], "48T · 11-30T")
+
+        # Without drivetrain_config, fallback remains 52T x 34T
+        fallback_usage = server_main._compute_drivetrain_usage(index_only_pts, drivetrain_config=None)
+        self.assertIsNotNone(fallback_usage)
+        self.assertEqual(fallback_usage["most_used_cog_detail"]["frontTeeth"], 52)
+        self.assertEqual(fallback_usage["most_used_cog_detail"]["rearTeeth"], 34)
+
+        # 4. Admin PATCH updates di2Drivetrain to double2x while preserving read-only Di2 battery summary
+        di2_drivetrain_2x = {
+            "chainring": {"kind": "double2x", "smallTeeth": 34, "largeTeeth": 50},
+            "cassettePreset": "shimano12s11to36",
+        }
+        res_admin_bad = self.client.patch(
+            f"/api/admin/users/{self.USER_A}",
+            json={"di2Drivetrain": {"chainring": {"kind": "triple3x"}, "cassettePreset": "invalid"}},
+        )
+        self.assertEqual(res_admin_bad.status_code, 400)
+
+        res_admin_patch = self.client.patch(
+            f"/api/admin/users/{self.USER_A}",
+            json={"di2Drivetrain": di2_drivetrain_2x},
+        )
+        self.assertEqual(res_admin_patch.status_code, 200, res_admin_patch.text)
+        patched_prof = res_admin_patch.json()["userProfile"]
+        self.assertEqual(patched_prof["di2Drivetrain"], di2_drivetrain_2x)
+        self.assertEqual(patched_prof["di2DeviceName"], "SHIMANO 105 Di2")
+        self.assertEqual(patched_prof["di2Battery"], 80)
+
+        # 5. Client unbind sends di2DeviceName=null -> clears Di2 device summary while preserving di2Drivetrain
+        res_unbind = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={"di2DeviceName": None, "di2Battery": None, "di2BatteryUpdatedAt": None},
+        )
+        self.assertEqual(res_unbind.status_code, 200)
+        unbound = res_unbind.json()
+        self.assertIsNone(unbound["di2DeviceName"])
+        self.assertIsNone(unbound["di2Battery"])
+        self.assertIsNone(unbound["di2BatteryUpdatedAt"])
+        self.assertEqual(unbound["di2Drivetrain"], di2_drivetrain_2x)
+
+    def test_53_admin_delete_and_merge_tombstones_plus_unconditional_edge_tts_cleanup(self) -> None:
+        self._login_admin()
+        r1 = str(uuid.uuid4()).upper()
+        r2 = str(uuid.uuid4()).upper()
+        r3 = str(uuid.uuid4()).upper()
+        base = datetime(2026, 12, 5, 7, 0, 0, tzinfo=timezone.utc)
+
+        for idx, rid in enumerate((r1, r2, r3)):
+            start = base + timedelta(hours=idx)
+            pts = [
+                {
+                    "timestamp": server_main.format_iso8601_utc(start + timedelta(seconds=step * 5)),
+                    "latitude": 31.2304 + (step * 35.0) / 111_320.0,
+                    "longitude": 121.4737,
+                    "altitude": 15.0,
+                    "horizontalAccuracy": 5.0,
+                    "speed": 7.0,
+                    "heartRate": 140,
+                    "estimatedPower": 170.0,
+                    "grade": 0.0,
+                    "distanceFromStart": float(step * 35),
+                }
+                for step in range(6)
+            ]
+            res_up = self.client.post(
+                "/api/rides",
+                headers=self._sync_headers(self.USER_A),
+                json={
+                    "id": rid,
+                    "title": f"骑行-{idx + 1}",
+                    "startDate": server_main.format_iso8601_utc(start),
+                    "endDate": server_main.format_iso8601_utc(start + timedelta(seconds=25)),
+                    "totalDistance": 175.0,
+                    "movingTime": 25.0,
+                    "elapsedTime": 25.0,
+                    "totalElevationGain": 0.0,
+                    "totalElevationLoss": 0.0,
+                    "averageMovingSpeed": 7.0,
+                    "maxSpeed": 7.2,
+                    "activeCalories": 15.0,
+                    "heartRateZoneSeconds": {"Z2": 25.0},
+                    "updatedAt": server_main.format_iso8601_utc(start + timedelta(seconds=30)),
+                    "trackPoints": pts,
+                },
+            )
+            self.assertEqual(res_up.status_code, 200, res_up.text)
+
+        # Capture initial sync cursor before /admin deletion & merge
+        res_initial = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(res_initial.status_code, 200)
+        since_cursor = res_initial.headers["X-Server-Cursor"]
+        self.assertNotIn("X-Deleted-Ride-Ids", res_initial.headers)
+
+        # 1. Admin deletes R1 -> incremental GET /api/rides?since= surfaces R1 in X-Deleted-Ride-Ids
+        res_del = self.client.delete(f"/api/admin/users/{self.USER_A}/rides/{r1}")
+        self.assertEqual(res_del.status_code, 200)
+
+        res_inc_1 = self.client.get(
+            "/api/rides",
+            params={"since": since_cursor},
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(res_inc_1.status_code, 200)
+        self.assertIsInstance(res_inc_1.json(), list)
+        deleted_hdr_1 = set(res_inc_1.headers.get("X-Deleted-Ride-Ids", "").split(","))
+        self.assertIn(r1, deleted_hdr_1)
+
+        # 2. Admin merges R2 + R3 with deleteOriginals=True -> incremental sync returns merged ride + R2/R3 tombstones
+        res_merge = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/merge",
+            json={"rideIds": [r2, r3], "newTitle": "合并后骑行", "deleteOriginals": True},
+        )
+        self.assertEqual(res_merge.status_code, 200, res_merge.text)
+        merged_id = res_merge.json()["ride"]["id"]
+
+        res_inc_2 = self.client.get(
+            "/api/rides",
+            params={"since": since_cursor},
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(res_inc_2.status_code, 200)
+        returned_ids = {item["id"] for item in res_inc_2.json()}
+        self.assertIn(merged_id, returned_ids)
+        deleted_hdr_2 = set(res_inc_2.headers.get("X-Deleted-Ride-Ids", "").split(","))
+        self.assertTrue({r1, r2, r3}.issubset(deleted_hdr_2))
+
+        # 3. Unconditional stale TTS cache cleanup sweeps all edge_* dirs even when total entries == 1 (<< 300)
+        cache_root = server_main.get_tts_cache_dir()
+        active_dir = cache_root / "dashscope_female"
+        active_dir.mkdir(parents=True, exist_ok=True)
+        active_file = active_dir / "mp3_16000hz_mono_128kbps_valid.mp3"
+        active_file.write_bytes(b"valid-audio")
+        stale_format_file = active_dir / "mp3_22050hz_mono_256kbps_old.mp3"
+        stale_format_file.write_bytes(b"old-format")
+        edge_female = cache_root / "edge_female"
+        edge_male = cache_root / "edge_male"
+        edge_female.mkdir(parents=True, exist_ok=True)
+        edge_male.mkdir(parents=True, exist_ok=True)
+        (edge_female / "legacy.mp3").write_bytes(b"edge-audio")
+        (edge_male / "legacy.mp3").write_bytes(b"edge-audio")
+
+        with server_main._tts_cache_lock:
+            server_main._evict_tts_cache_lru_locked(max_entries=300)
+
+        self.assertFalse(edge_female.exists())
+        self.assertFalse(edge_male.exists())
+        self.assertFalse(stale_format_file.exists())
+        self.assertTrue(active_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

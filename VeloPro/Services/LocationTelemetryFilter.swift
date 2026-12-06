@@ -46,7 +46,7 @@ nonisolated struct LocationFilterConfiguration: Sendable, Equatable {
     init(
         maxSampleAge: TimeInterval = 5.0,
         maxHorizontalAccuracy: Double = 20.0,
-        maxValidSpeed: Double = 35.0,
+        maxValidSpeed: Double = PhysiologyBounds.maxValidSpeedMetersPerSecond,
         dopplerSpikeDerivedSpeedLimit: Double = 22.0,
         speedSmoothingTimeConstant: TimeInterval = 2.5,
         stationarySpeedThreshold: Double = RideMotionThresholds.liveStationarySpeedMetersPerSecond,
@@ -203,7 +203,7 @@ nonisolated struct PeakSpeedTracker: Sendable, Equatable {
     static func despikeSpeedSeries(
         _ speeds: [Double],
         timestamps: [Date],
-        gapThresholdSeconds: TimeInterval = 15.0
+        gapThresholdSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds
     ) -> [Double] {
         guard !speeds.isEmpty else { return [] }
         let safeGap = max(1.0, gapThresholdSeconds)
@@ -255,7 +255,7 @@ nonisolated struct PeakSpeedTracker: Sendable, Equatable {
     /// - 兼容 1 Hz 密集轨迹与 2~10 秒稀疏轨迹（连续段按 1 秒线性插值喂入窗口）。
     static func computeSustainedPeak(
         from points: [TrackPoint],
-        gapThresholdSeconds: TimeInterval = 15.0,
+        gapThresholdSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds,
         despike: Bool = true
     ) -> Double {
         guard !points.isEmpty else { return 0 }

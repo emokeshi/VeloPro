@@ -407,11 +407,10 @@ final class HealthKitRideImportService {
         }
 
         let avgSpeedKmh = averageMovingSpeed * 3.6
-        let maxSpeedKmh = maxSpeed * 3.6
         if avgSpeedKmh < 0.5 || maxSpeed < 0.1 {
             return true
         }
-        if avgSpeedKmh > 60.0 || maxSpeedKmh >= 120.0 {
+        if avgSpeedKmh > 60.0 || maxSpeed >= PhysiologyBounds.maxValidSpeedMetersPerSecond {
             return true
         }
         if let averagePower, averagePower.isFinite, averagePower > 1200.0 {
@@ -424,9 +423,9 @@ final class HealthKitRideImportService {
             }
             if trackPoints.contains(where: {
                 !$0.speed.isFinite
-                    || ($0.speed * 3.6) >= 120.0
+                    || $0.speed >= PhysiologyBounds.maxValidSpeedMetersPerSecond
                     || !$0.estimatedPower.isFinite
-                    || $0.estimatedPower > 1500.0
+                    || $0.estimatedPower > PhysiologyBounds.maxValidPowerWatts
                     || !$0.distanceFromStart.isFinite
                     || $0.distanceFromStart < 0
             }) {

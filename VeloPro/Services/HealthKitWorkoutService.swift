@@ -242,8 +242,8 @@ nonisolated struct HeartRateDualChannelDeduplicator: Sendable {
         case anchoredObjectQuery
     }
 
-    static let minValidBPM: Double = 25.0
-    static let maxValidBPM: Double = 250.0
+    static let minValidBPM: Double = PhysiologyBounds.validHeartRateSampleDoubleRange.lowerBound
+    static let maxValidBPM: Double = PhysiologyBounds.validHeartRateSampleDoubleRange.upperBound
     static let defaultMaxTrackedUUIDs: Int = 2048
     static let defaultCrossChannelCoalesceWindow: TimeInterval = 0.5
 

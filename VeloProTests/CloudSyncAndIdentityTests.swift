@@ -476,4 +476,139 @@ struct CloudSyncAndIdentityTests {
         #expect(ptsA.count == 2 && ptsB.count == 2 && fetchCount.withLock { $0 } == 1)
         #expect(ptsA[0].rearGearIndex == 7 && ptsA[0].rearGearTeeth == 17 && ptsA[1].frontGearIndex == 2 && ptsA[1].rearGearTeeth == 24)
     }
+
+    @Test("Di2 设备摘要与传动齿比双向云同步（解绑传 null、保留本地 UUID）及 /admin 删骑行增量墓碑自动清理")
+    @MainActor
+    func di2DrivetrainProfileBidirectionalSyncAndAdminDeletedRideIncrementalCleanup() async throws {
+        let (defaults, suite) = TestSupport.makeIsolatedUserDefaults(prefix: "Di2SyncAndDelTombstone")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tempDir = try TestSupport.makeTempDirectory(prefix: "Di2SyncAndDelTombstone")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let identity = StubUserIdentityStore(userID: "u_di2sync001")
+        let trackStore = StubTrackFileStore()
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempDir)
+        let mock = MockURLProtocol.makeSession()
+        defer { mock.invalidate() }
+        let service = RideSyncService(
+            session: mock.session,
+            trackStore: trackStore,
+            tombstoneStore: RideSyncTombstoneStore(userDefaults: defaults, identityStore: identity),
+            identityStore: identity,
+            analysisCacheStore: cacheStore,
+            userDefaults: defaults
+        )
+
+        // 1. hasSameSyncedProfile / resetUserProfileForAccountSwitch & PUT /api/user/profile 完整携带 Di2 字段（解绑显式 null）
+        let tBat = Date(timeIntervalSince1970: 1_765_400_000)
+        let customDrivetrain = Di2DrivetrainConfig(
+            chainring: .double2x(smallTeeth: 34, largeTeeth: 50),
+            cassettePreset: .shimano12s11to30
+        )
+        var s1 = baseSettings
+        s1.pairedDi2Device = Di2DeviceBinding(peripheralUUID: "DI2-LOCAL-UUID", name: "SHIMANO 105 Di2", lastBatteryLevel: 75, lastBatteryUpdatedAt: tBat)
+        s1.di2DrivetrainConfig = customDrivetrain
+        #expect(!baseSettings.hasSameSyncedProfile(as: s1))
+
+        var switched = s1
+        switched.resetUserProfileForAccountSwitch()
+        #expect(switched.di2DrivetrainConfig == .default1x52 && switched.pairedDi2Device?.peripheralUUID == "DI2-LOCAL-UUID")
+
+        let capturedProfileBodies = Mutex<[Data]>([])
+        mock.setHandler { req, body in
+            if req.httpMethod == "PUT", req.url?.path == "/api/user/profile",
+               let body {
+                capturedProfileBodies.withLock { $0.append(body) }
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"status":"ok"}"#.utf8))
+            }
+            return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data("{}".utf8))
+        }
+
+        let putOk = await service.syncUserProfile(settings: s1)
+        #expect(putOk)
+        let firstData = try #require(capturedProfileBodies.withLock { $0.first })
+        let firstBody = try #require(try JSONSerialization.jsonObject(with: firstData) as? [String: Any])
+        #expect((firstBody["di2DeviceName"] as? String) == "SHIMANO 105 Di2")
+        #expect((firstBody["di2Battery"] as? Int) == 75)
+        let sentDrivetrain = try #require(firstBody["di2Drivetrain"] as? [String: Any])
+        #expect((sentDrivetrain["cassettePreset"] as? String) == "shimano12s11to30")
+
+        var unbound = s1
+        unbound.pairedDi2Device = nil
+        _ = await service.syncUserProfile(settings: unbound)
+        let secondData = try #require(capturedProfileBodies.withLock { $0.last })
+        let secondBody = try #require(try JSONSerialization.jsonObject(with: secondData) as? [String: Any])
+        #expect(secondBody["di2DeviceName"] is NSNull && secondBody["di2Battery"] is NSNull)
+
+        // 2. RideUserProfileMerger 双向拉回远端 di2Drivetrain，但绝不覆盖手机本地 Di2 UUID
+        let remoteDrivetrain = Di2DrivetrainConfig(chainring: .single1x(teeth: 48), cassettePreset: .shimano12s11to36)
+        let merged = RideUserProfileMerger.applyRemoteProfile(
+            RemoteUserProfile(
+                maxHr: 190,
+                restHr: 58,
+                di2DeviceName: "OTHER-DEVICE",
+                di2Battery: 20,
+                di2Drivetrain: remoteDrivetrain,
+                updatedAt: tBat.addingTimeInterval(300)
+            ),
+            to: s1
+        )
+        #expect(merged.didChange && merged.settings.di2DrivetrainConfig == remoteDrivetrain)
+        #expect(merged.settings.pairedDi2Device?.peripheralUUID == "DI2-LOCAL-UUID" && merged.settings.pairedDi2Device?.lastBatteryLevel == 75)
+
+        // 3. /admin 删除骑行后，客户端增量同步收到 X-Deleted-Ride-Ids 自动清理本地 .synced 记录+轨迹+AI 缓存，同时保护 .pendingUpload / .localOnly
+        let context = try TestSupport.makeInMemoryModelContext()
+        let start = Date(timeIntervalSince1970: 1_765_500_000)
+        let end = start.addingTimeInterval(1200)
+        let syncedDeletedID = UUID()
+        let pendingProtectedID = UUID()
+        let localOnlyProtectedID = UUID()
+
+        _ = try await trackStore.saveTrackPoints([TestSupport.makeTrackPoint(timestamp: start, speed: 7.0)], for: syncedDeletedID)
+        _ = try await trackStore.saveTrackPoints([TestSupport.makeTrackPoint(timestamp: start, speed: 7.0)], for: pendingProtectedID)
+        try await cacheStore.save(
+            RideAnalysisReport(rideID: syncedDeletedID, userID: identity.currentUserID(), schemaVersion: RideAnalysisReport.currentSchemaVersion, tag: "巡航", summary: "ok", highlights: ["a"], advice: "b", visual: RideAnalysisVisual(), rideUpdatedAt: end, generatedAt: end, model: "glm-4.7-flash"),
+            for: identity.currentUserID()
+        )
+
+        context.insert(TestSupport.makeRideRecord(id: syncedDeletedID, title: "已被后台删除", startDate: start, duration: 1200, totalDistance: 8000, trackPointCount: 1, syncStatus: .synced, serverId: syncedDeletedID.uuidString, updatedAt: end, syncedAt: end))
+        context.insert(TestSupport.makeRideRecord(id: pendingProtectedID, title: "本地新建待传", startDate: start.addingTimeInterval(2000), duration: 1200, totalDistance: 8000, trackPointCount: 1, syncStatus: .pendingUpload, serverId: nil, updatedAt: end))
+        context.insert(TestSupport.makeRideRecord(id: localOnlyProtectedID, title: "短测试", startDate: start.addingTimeInterval(4000), duration: 10, totalDistance: 20, trackPointCount: 1, syncStatus: .localOnly, serverId: nil, updatedAt: end))
+        try context.save()
+
+        let deletedHeader = [syncedDeletedID, pendingProtectedID, localOnlyProtectedID].map(\.uuidString).joined(separator: ",")
+        mock.setHandler { req, _ in
+            if req.httpMethod == "POST", req.url?.path == "/api/rides" {
+                // 模拟新建待上传记录本轮上传失败，保持 .failed 且 serverId == nil（验证新建态/未入云保护）
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 503, body: Data(#"{"detail":"busy"}"#.utf8))
+            }
+            if req.httpMethod == "GET", req.url?.path == "/api/rides" {
+                return MockURLProtocol.jsonResponse(
+                    url: req.url!,
+                    statusCode: 200,
+                    body: Data("[]".utf8),
+                    headers: [
+                        "X-Server-Cursor": "2026-12-06T12:10:00Z",
+                        "X-Deleted-Ride-Ids": deletedHeader,
+                    ]
+                )
+            }
+            if req.url?.path == "/api/ignored-healthkit" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"uuids":[]}"#.utf8))
+            }
+            if req.url?.path == "/api/user/profile" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"maxHr":190,"restHr":60,"hasCustomHr":false}"#.utf8))
+            }
+            return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data("{}".utf8))
+        }
+
+        _ = try await service.syncAll(modelContext: context, settings: baseSettings)
+        let remaining = try context.fetch(FetchDescriptor<RideRecord>())
+        let remainingIDs = Set(remaining.map(\.id))
+        #expect(!remainingIDs.contains(syncedDeletedID))
+        #expect(remainingIDs.contains(pendingProtectedID))
+        #expect(remainingIDs.contains(localOnlyProtectedID))
+        #expect((await trackStore.savedTracks[syncedDeletedID]) == nil)
+        #expect((await cacheStore.load(for: syncedDeletedID, userID: identity.currentUserID())) == nil)
+    }
 }

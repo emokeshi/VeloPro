@@ -145,7 +145,7 @@
               </div>
             </div>
 
-            <!-- 同步档案网格：车型 / 体重车重总重 / 最大心率 / 静息心率 / 踏频传感器 -->
+            <!-- 同步档案网格：车型 / 体重车重总重 / 最大心率 / 静息心率 / 踏频传感器 / 电变主电池 / 传动齿比 -->
             <div id="profile-fields-grid" class="ledger-grid" aria-label="同步档案参数"></div>
 
             <div class="hairline-sep" role="separator"></div>
@@ -538,6 +538,50 @@
           </div>
         </div>
         <p class="field-hint">保存后将推进云端档案时间戳，手机端下次同步自动拉回最新设置。</p>
+      </div>
+
+      <div class="hairline-sep" role="separator"></div>
+
+      <div class="form-section">
+        <h2 class="form-section-title">传动齿比</h2>
+        <div class="form-grid-3">
+          <div class="field-group">
+            <label class="field-label" for="profile-chainring-kind">牙盘规格</label>
+            <select id="profile-chainring-kind" class="input-control">
+              <option value="single1x">单盘 1x</option>
+              <option value="double2x">双盘 2x</option>
+            </select>
+          </div>
+          <div id="profile-single-teeth-group" class="field-group">
+            <label class="field-label" for="profile-single-teeth">前盘齿数 (36–58T)</label>
+            <input
+              id="profile-single-teeth"
+              type="number"
+              step="1"
+              min="36"
+              max="58"
+              class="input-control tabular"
+              value="52"
+            >
+          </div>
+          <div id="profile-double-preset-group" class="field-group" hidden>
+            <label class="field-label" for="profile-double-preset">双盘齿数</label>
+            <select id="profile-double-preset" class="input-control">
+              <option value="34-50">50-34T</option>
+              <option value="36-52">52-36T</option>
+              <option value="40-54">54-40T</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="profile-cassette-preset">12 速飞轮</label>
+            <select id="profile-cassette-preset" class="input-control">
+              <option value="shimano12s11to34">11-34T</option>
+              <option value="shimano12s11to30">11-30T</option>
+              <option value="shimano12s11to36">11-36T</option>
+            </select>
+          </div>
+        </div>
+        <p class="field-hint">档位分析与骑行分析优先采用此处与手机端双向同步的牙盘及飞轮齿比。</p>
       </div>
 
       <div class="hairline-sep" role="separator"></div>

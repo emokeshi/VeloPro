@@ -29,14 +29,14 @@ nonisolated enum RideUserProfileMerger: Sendable {
         var didChange = false
 
         if let maxHr = remoteProfile.maxHr,
-           (100...230).contains(maxHr),
+           PhysiologyBounds.validMaxHeartRateRange.contains(maxHr),
            updated.maxHeartRate != maxHr {
             updated.maxHeartRate = maxHr
             didChange = true
         }
         if let restHr = remoteProfile.restHr,
-           (HeartRateBaselineCalibrator.minValidRestingHeartRate...HeartRateBaselineCalibrator.maxValidRestingHeartRate).contains(restHr),
-           restHr < updated.maxHeartRate - 10,
+           PhysiologyBounds.validRestingHeartRateRange.contains(restHr),
+           restHr <= updated.maxHeartRate - PhysiologyBounds.minHeartRateReserveSpread,
            updated.restingHeartRate != restHr {
             updated.restingHeartRate = restHr
             didChange = true
@@ -74,6 +74,11 @@ nonisolated enum RideUserProfileMerger: Sendable {
            (3.0...50.0).contains(bikeWeight),
            abs(updated.bikeWeightKg - bikeWeight) >= 0.05 {
             updated.bikeWeightKg = bikeWeight
+            didChange = true
+        }
+        if let remoteDrivetrain = remoteProfile.di2Drivetrain,
+           updated.di2DrivetrainConfig != remoteDrivetrain {
+            updated.di2DrivetrainConfig = remoteDrivetrain
             didChange = true
         }
         if let remoteUpdatedAt = remoteProfile.updatedAt {
@@ -268,7 +273,13 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         let sensorBatteryAt = settings.pairedCadenceSensor?.lastBatteryUpdatedAt.map {
             String(Int64($0.timeIntervalSince1970.rounded()))
         } ?? ""
-        return "\(settings.maxHeartRate)|\(settings.restingHeartRate)|\(maxLocked)|\(restLocked)|\(settings.bikeType.rawValue)|\(rider)|\(bike)|\(sensorName)|\(sensorBattery)|\(sensorBatteryAt)"
+        let di2Name = settings.pairedDi2Device?.name ?? ""
+        let di2Battery = settings.pairedDi2Device?.lastBatteryLevel.map(String.init) ?? ""
+        let di2BatteryAt = settings.pairedDi2Device?.lastBatteryUpdatedAt.map {
+            String(Int64($0.timeIntervalSince1970.rounded()))
+        } ?? ""
+        let drivetrain = "\(settings.di2DrivetrainConfig.chainring.isSingle1x ? "1x" : "2x"):\(settings.di2DrivetrainConfig.specSummaryLabel)"
+        return "\(settings.maxHeartRate)|\(settings.restingHeartRate)|\(maxLocked)|\(restLocked)|\(settings.bikeType.rawValue)|\(rider)|\(bike)|\(sensorName)|\(sensorBattery)|\(sensorBatteryAt)|\(di2Name)|\(di2Battery)|\(di2BatteryAt)|\(drivetrain)"
     }
 
     func needsUserProfileSync(settings: RideSettings) -> Bool {
@@ -519,17 +530,26 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         let decoder = makeDecoder()
         let remoteRides: [RemoteRideSummary]
         let envelopeServerCursor: Date?
+        let envelopeDeletedRideIDs: [UUID]
         if let decodedArray = try? decoder.decode([RemoteRideSummary].self, from: listData) {
             remoteRides = decodedArray
             envelopeServerCursor = nil
+            envelopeDeletedRideIDs = []
         } else {
             let envelope = try decoder.decode(RemoteRideListEnvelope.self, from: listData)
             remoteRides = envelope.rides
             envelopeServerCursor = envelope.serverCursor
+            envelopeDeletedRideIDs = envelope.deletedRideIds ?? []
         }
         let headerServerCursor = listResponse
             .value(forHTTPHeaderField: "X-Server-Cursor")
             .flatMap(Self.parseISO8601Date)
+        let headerDeletedRideIDs: [UUID] = (listResponse.value(forHTTPHeaderField: "X-Deleted-Ride-Ids") ?? "")
+            .split(separator: ",")
+            .compactMap { UUID(uuidString: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let liveRemoteRideIDs = Set(remoteRides.map(\.id))
+        let remoteDeletedRideIDs = Set(headerDeletedRideIDs + envelopeDeletedRideIDs)
+            .subtracting(liveRemoteRideIDs)
 
         var localByID = Dictionary(uniqueKeysWithValues: localRides.map { ($0.id, $0) })
         var downloadedCount = 0
@@ -537,6 +557,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         var metadataOnlyRebinds: [(rideID: UUID, updatedAt: Date)] = []
         var snapshotUpdatedAtRebinds: [(rideID: UUID, previousUpdatedAt: Date, updatedAt: Date)] = []
         var staleTrackInvalidations: [(rideID: UUID, previousPath: String, canonicalPath: String)] = []
+        var remotelyDeletedCleanups: [(rideID: UUID, previousPath: String, canonicalPath: String)] = []
 
         for remote in remoteRides {
             if tombstoneStore.pendingDeleteRideIDs.contains(remote.id) {
@@ -654,7 +675,44 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             }
         }
 
+        // 同步清理服务端已删除（含 /admin 删除或合并吞并旧段）的本地残留骑行，
+        // 严格保护本地新建/编辑待上传（.pendingUpload）及本地隔离短记录（.localOnly）不被误删。
+        for deletedID in remoteDeletedRideIDs {
+            guard let existing = localByID[deletedID],
+                  !existing.isDeleted,
+                  existing.modelContext != nil,
+                  existing.syncStatus != .pendingUpload,
+                  existing.syncStatus != .localOnly,
+                  existing.syncStatus == .synced || existing.serverId != nil else {
+                continue
+            }
+            remotelyDeletedCleanups.append(
+                (
+                    rideID: existing.id,
+                    previousPath: existing.trackFileRelativePath,
+                    canonicalPath: trackStore.relativePath(for: existing.id)
+                )
+            )
+            modelContext.delete(existing)
+            localByID.removeValue(forKey: deletedID)
+        }
+
         try modelContext.save()
+
+        for item in remotelyDeletedCleanups {
+            cancelInFlightTrackFetch(for: item.rideID)
+            if !item.previousPath.isEmpty {
+                try? await trackStore.deleteTrackFile(relativePath: item.previousPath)
+            }
+            if item.canonicalPath != item.previousPath, !item.canonicalPath.isEmpty {
+                try? await trackStore.deleteTrackFile(relativePath: item.canonicalPath)
+            }
+            await RideRouteSnapshotStore.shared.removeSnapshots(for: item.rideID)
+            await analysisCacheStore.delete(for: item.rideID, userID: activeUserID)
+            if analysisCacheStore === RideAnalysisCacheStore.shared {
+                await RideAnalysisService.shared.deleteCachedReport(for: item.rideID)
+            }
+        }
 
         for item in staleTrackInvalidations {
             if !item.previousPath.isEmpty {
@@ -951,6 +1009,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         let activeUserID = normalizedUserID()
         do {
             let sensor = settings.pairedCadenceSensor
+            let di2 = settings.pairedDi2Device
             let body = try makeEncoder().encode(
                 UserProfileSyncRequestBody(
                     maxHr: settings.maxHeartRate,
@@ -963,6 +1022,10 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                     cadenceSensorName: sensor?.name,
                     cadenceSensorBattery: sensor?.lastBatteryLevel,
                     cadenceSensorBatteryUpdatedAt: sensor?.lastBatteryUpdatedAt,
+                    di2DeviceName: di2?.name,
+                    di2Battery: di2?.lastBatteryLevel,
+                    di2BatteryUpdatedAt: di2?.lastBatteryUpdatedAt,
+                    di2Drivetrain: settings.di2DrivetrainConfig,
                     updatedAt: settings.profileUpdatedAt ?? Date()
                 )
             )
@@ -1258,6 +1321,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
 private nonisolated struct RemoteRideListEnvelope: Decodable, Sendable {
     let rides: [RemoteRideSummary]
     let serverCursor: Date?
+    let deletedRideIds: [UUID]?
 }
 
 private nonisolated struct TitleUpdateRequestBody: Encodable, Sendable {
@@ -1289,12 +1353,17 @@ private nonisolated struct UserProfileSyncRequestBody: Encodable, Sendable {
     let cadenceSensorName: String?
     let cadenceSensorBattery: Int?
     let cadenceSensorBatteryUpdatedAt: Date?
+    let di2DeviceName: String?
+    let di2Battery: Int?
+    let di2BatteryUpdatedAt: Date?
+    let di2Drivetrain: Di2DrivetrainConfig
     let updatedAt: Date
 
     private enum CodingKeys: String, CodingKey {
         case maxHr, restHr, maxHrLocked, restHrLocked
         case bikeType, riderWeightKg, bikeWeightKg
         case cadenceSensorName, cadenceSensorBattery, cadenceSensorBatteryUpdatedAt
+        case di2DeviceName, di2Battery, di2BatteryUpdatedAt, di2Drivetrain
         case updatedAt
     }
 
@@ -1307,10 +1376,14 @@ private nonisolated struct UserProfileSyncRequestBody: Encodable, Sendable {
         try container.encode(bikeType, forKey: .bikeType)
         try container.encode(riderWeightKg, forKey: .riderWeightKg)
         try container.encode(bikeWeightKg, forKey: .bikeWeightKg)
-        // 显式编码 null，确保解绑踏频传感器时服务端能够清空旧只读摘要，而非保留脏设备名
+        // 显式编码 null，确保解绑踏频传感器或 Di2 设备时服务端能够清空旧只读摘要，而非保留脏设备名
         try container.encode(cadenceSensorName, forKey: .cadenceSensorName)
         try container.encode(cadenceSensorBattery, forKey: .cadenceSensorBattery)
         try container.encode(cadenceSensorBatteryUpdatedAt, forKey: .cadenceSensorBatteryUpdatedAt)
+        try container.encode(di2DeviceName, forKey: .di2DeviceName)
+        try container.encode(di2Battery, forKey: .di2Battery)
+        try container.encode(di2BatteryUpdatedAt, forKey: .di2BatteryUpdatedAt)
+        try container.encode(di2Drivetrain, forKey: .di2Drivetrain)
         try container.encode(updatedAt, forKey: .updatedAt)
     }
 }

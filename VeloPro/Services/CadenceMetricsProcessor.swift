@@ -80,7 +80,7 @@ nonisolated struct CadenceMetricsProcessor: Sendable {
     /// Bluetooth SIG CSC 事件时间分辨率：1/1024 秒。
     static let timeTicksPerSecond: Double = 1024.0
     /// 人类生理踏频过滤上限（高于 220 RPM 判定为传感器毛刺并丢弃）。
-    static let maxValidRPM: Double = 220.0
+    static let maxValidRPM: Double = Double(PhysiologyBounds.maxValidCadenceRPM)
     /// 停脚滑行自动归零超时阈值（秒）。
     static let coastingZeroTimeoutSeconds: TimeInterval = 3.0
     /// 避免 16-bit 64 秒事件时间窗在长时间静音后发生回绕误判的安全墙钟间隔上限（秒）。

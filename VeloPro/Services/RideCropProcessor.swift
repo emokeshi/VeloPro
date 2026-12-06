@@ -49,7 +49,7 @@ nonisolated struct RideCropResult: Sendable, Equatable {
 nonisolated enum RideCropProcessor: Sendable {
     static let movingSpeedThresholdMetersPerSecond: Double = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
     static let pauseGapThresholdSeconds: TimeInterval = RideMotionThresholds.offlinePauseGapSeconds
-    private static let maxPowerIntegrationGapSeconds: TimeInterval = 60.0
+    private static let maxPowerIntegrationGapSeconds: TimeInterval = PhysiologyBounds.offlinePowerIntegrationMaxGapSeconds
 
     /// 按闭区间 `startIndex...endIndex` 裁剪轨迹并重算全部汇总指标。
     /// - Parameters:
@@ -226,7 +226,7 @@ nonisolated enum RideCropProcessor: Sendable {
         settings: RideSettings
     ) -> (averageHeartRate: Int?, maxHeartRate: Int?, zoneSeconds: [String: TimeInterval]) {
         let rawValidSamples: [(timestamp: Date, bpm: Double)] = points.compactMap { point in
-            guard let hr = point.heartRate, (25...250).contains(hr) else { return nil }
+            guard let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) else { return nil }
             return (point.timestamp, Double(hr))
         }
 
@@ -239,7 +239,7 @@ nonisolated enum RideCropProcessor: Sendable {
         var processor = HeartRateMetricsProcessor(
             settings: settings,
             signalTimeoutSeconds: 45.0,
-            maxAccumulationIntervalSeconds: 120.0
+            maxAccumulationIntervalSeconds: PhysiologyBounds.offlineHeartRateMaxAccumulationGapSeconds
         )
         for sample in despikedSamples {
             processor.process(heartRate: Int(sample.bpm.rounded()), at: sample.timestamp)

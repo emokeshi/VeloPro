@@ -826,7 +826,7 @@ nonisolated enum HeartRateZoneAnalyzer: Sendable {
     ) -> [String: TimeInterval] {
         let rawHRPoints = trackPoints
             .compactMap { point -> (timestamp: Date, bpm: Double)? in
-                guard let hr = point.heartRate, (25...250).contains(hr) else { return nil }
+                guard let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) else { return nil }
                 return (point.timestamp, Double(hr))
             }
             .sorted { $0.timestamp < $1.timestamp }
@@ -840,7 +840,7 @@ nonisolated enum HeartRateZoneAnalyzer: Sendable {
         var processor = HeartRateMetricsProcessor(
             settings: settings,
             signalTimeoutSeconds: 45.0,
-            maxAccumulationIntervalSeconds: 120.0
+            maxAccumulationIntervalSeconds: PhysiologyBounds.offlineHeartRateMaxAccumulationGapSeconds
         )
         for item in despikedHRPoints {
             processor.process(heartRate: Int(item.bpm.rounded()), at: item.timestamp)
@@ -871,7 +871,7 @@ nonisolated enum HeartRateZoneAnalyzer: Sendable {
         let normalizedPersisted = HeartRateZoneCodec.normalize(persisted)
         let persistedTotal = totalDuration(of: normalizedPersisted)
         let rawHRPoints = trackPoints.compactMap { point -> (timestamp: Date, bpm: Double)? in
-            guard let hr = point.heartRate, (25...250).contains(hr) else { return nil }
+            guard let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) else { return nil }
             return (point.timestamp, Double(hr))
         }
         let hasTrackHeartRate = !rawHRPoints.isEmpty
@@ -928,7 +928,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
     static let defaultSpeedPowerBins: Int = 200
     private static let duplicateDistanceEpsilonMeters: Double = 0.5
     private static let pauseGapSeconds: TimeInterval = 5.0
-    private static let stationarySpeedThresholdMps: Double = 0.5
+    private static let stationarySpeedThresholdMps: Double = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
 
     /// 按指标类型构建严格单调 X 轴、无重复距离粘连、滤除单点假毛刺且忠实保留真实持续峰值的图表轨迹序列。
     static func prepareSeries(
@@ -980,7 +980,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
     static func despikeHeartRatePoints(_ points: [TrackPoint]) -> [TrackPoint] {
         let validIndices = points.indices.filter {
             guard let hr = points[$0].heartRate else { return false }
-            return (25...250).contains(hr)
+            return PhysiologyBounds.isValidHeartRateSample(hr)
         }
         guard validIndices.count >= 3 else { return points }
 
@@ -1235,10 +1235,18 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         guard points.count >= 3 else { return points }
         let timestamps = points.map(\.timestamp)
         let despikedSpeeds: [Double]? = metric == .speed
-            ? PeakSpeedTracker.despikeSpeedSeries(points.map(\.speed), timestamps: timestamps, gapThresholdSeconds: 15.0)
+            ? PeakSpeedTracker.despikeSpeedSeries(
+                points.map(\.speed),
+                timestamps: timestamps,
+                gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
+            )
             : nil
         let despikedPowers: [Double]? = metric == .power
-            ? PeakPowerTracker.despikePowerSeries(points.map(\.estimatedPower), timestamps: timestamps, gapThresholdSeconds: 15.0)
+            ? PeakPowerTracker.despikePowerSeries(
+                points.map(\.estimatedPower),
+                timestamps: timestamps,
+                gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
+            )
             : nil
 
         var result = points
@@ -2305,7 +2313,7 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         // 速度稳健 3 秒持续峰值
         let sustainedSpeedVal = PeakSpeedTracker.computeSustainedPeak(
             from: sanitizedPoints,
-            gapThresholdSeconds: 15.0,
+            gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds,
             despike: true
         )
         let sustainedMaxSpeed: Double? = sustainedSpeedVal > 0 ? sustainedSpeedVal : nil
@@ -2315,7 +2323,7 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         var despikedPowers = PeakPowerTracker.despikePowerSeries(
             sanitizedPoints.map(\.estimatedPower),
             timestamps: timestamps,
-            gapThresholdSeconds: 15.0
+            gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
         )
         for idx in sanitizedPoints.indices where sanitizedPoints[idx].cadence == 0 {
             despikedPowers[idx] = 0
@@ -2332,9 +2340,9 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
 
             for idx in 1..<sanitizedPoints.count {
                 let dt = timestamps[idx].timeIntervalSince(timestamps[idx - 1])
-                guard dt.isFinite, dt > 0, dt <= 60.0 else { continue }
+                guard dt.isFinite, dt > 0, dt <= PhysiologyBounds.offlinePowerIntegrationMaxGapSeconds else { continue }
                 let p = despikedPowers[idx]
-                let isMoving = p > 0 || sanitizedPoints[idx].speed >= 0.5
+                let isMoving = p > 0 || sanitizedPoints[idx].speed >= RideMotionThresholds.offlineMovingSpeedMetersPerSecond
                 guard isMoving else { continue }
                 weightedWork += p * dt
                 activeDuration += dt
@@ -2350,7 +2358,7 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             let rawPeak = PeakPowerTracker.computeSustainedPeak(
                 powers: despikedPowers,
                 timestamps: timestamps,
-                gapThresholdSeconds: 15.0
+                gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
             )
             let rawNP = (!expandedPowers.isEmpty
                 ? NormalizedPowerCalculator.calculate(from: expandedPowers)
@@ -2373,7 +2381,7 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         // 心率去毛刺后统一计算均值与峰值
         let despikedHRPoints = RideChartSeriesBuilder.despikeHeartRatePoints(sanitizedPoints)
         let validHRValues = despikedHRPoints.compactMap { point -> Int? in
-            guard let hr = point.heartRate, (25...250).contains(hr) else { return nil }
+            guard let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) else { return nil }
             return hr
         }
         let robustAverageHeartRate: Int?
@@ -2538,7 +2546,9 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
                     let ds = max(0, cleaned[idx].distanceFromStart - cleaned[idx - 1].distanceFromStart)
                     if dt > 0 {
                         let rawSpeed = ds / dt
-                        derivedSpeeds[idx] = rawSpeed.isFinite ? min(35.0, max(0, rawSpeed)) : 0
+                        derivedSpeeds[idx] = rawSpeed.isFinite
+                            ? min(PhysiologyBounds.maxValidSpeedMetersPerSecond, max(0, rawSpeed))
+                            : 0
                     }
                 }
                 if derivedSpeeds[0] <= 0.05 && derivedSpeeds[1] > 0.05 {

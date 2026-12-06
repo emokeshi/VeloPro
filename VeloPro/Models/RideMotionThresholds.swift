@@ -44,3 +44,88 @@ nonisolated enum RideMotionThresholds: Sendable {
     /// 离线单步有效位移下限（0.2 米），用于裁剪重算时过滤原地重复点微抖。
     static let offlineMinimumMovementDistanceMeters: Double = 0.2
 }
+
+/// 双端（iOS 与 FastAPI 后端）100% 对齐的生理、速度、功率与断档间隙唯一数值边界中心（SSOT）。
+/// 严禁在业务模块各自散落硬编码心率区间、速度上限、功率上限或断档阈值。
+nonisolated enum PhysiologyBounds: Sendable {
+    // MARK: - 心率采样与基线护栏
+
+    /// 有效心率采样闭区间（`30...240 bpm`），双端统一替代散落的 `25...250` / `40...215`。
+    static let validHeartRateSampleRange: ClosedRange<Int> = 30...240
+    static let validHeartRateSampleDoubleRange: ClosedRange<Double> = 30.0...240.0
+
+    /// 最大心率允许设置区间（`100...230 bpm`）。
+    static let validMaxHeartRateRange: ClosedRange<Int> = 100...230
+    static let defaultMaxHeartRate: Int = 190
+
+    /// 静息心率生理护栏区间（`38...85 bpm`），默认 `60 bpm`，越界统一回退 `65 bpm`。
+    static let validRestingHeartRateRange: ClosedRange<Int> = 38...85
+    static let defaultRestingHeartRate: Int = 60
+    static let fallbackRestingHeartRate: Int = 65
+
+    /// 最小心率储备间距（`maxHeartRate - restingHeartRate >= 15 bpm`）。
+    static let minHeartRateReserveSpread: Int = 15
+
+    /// 1 分钟恢复心率回落有效范围（`0...180 bpm`）。
+    static let validRecoveryDropRange: ClosedRange<Int> = 0...180
+
+    // MARK: - 速度、功率与踏频物理边界
+
+    /// 有效骑行速度物理上限（`35.0 m/s = 126.0 km/h`）。
+    static let maxValidSpeedMetersPerSecond: Double = 35.0
+    static let maxValidSpeedKmh: Double = maxValidSpeedMetersPerSecond * 3.6
+
+    /// 合法机械/估算功率上限（`2000.0 W`）。
+    static let maxValidPowerWatts: Double = 2000.0
+
+    /// 合法踏频上限（`220 RPM`，允许 `0` 表示滑行）。
+    static let maxValidCadenceRPM: Int = 220
+
+    // MARK: - 明确命名的断档间隙常量
+
+    /// 心率实时断流判定超时（`15.0 秒`）。
+    static let liveHeartRateSignalTimeoutSeconds: TimeInterval = 15.0
+    /// 离线心率区间累计最大连续跨度（`120.0 秒`）。
+    static let offlineHeartRateMaxAccumulationGapSeconds: TimeInterval = 120.0
+    /// 离线速度/功率去毛刺默认断档间隙（`15.0 秒`）。
+    static let offlineSeriesDespikeGapSeconds: TimeInterval = 15.0
+    /// 离线机械功与功率积分最大断档间隙（`60.0 秒`）。
+    static let offlinePowerIntegrationMaxGapSeconds: TimeInterval = 60.0
+    /// 外部稀疏心率导入最大桥接插值跨度（`360.0 秒`）。
+    static let importedHeartRateMaxBridgeGapSeconds: TimeInterval = 360.0
+    /// 离线心率基线校准相邻样本最大连续跨度（`45.0 秒`）。
+    static let baselineCalibrationMaxGapSeconds: TimeInterval = 45.0
+
+    // MARK: - 双端同口径校验与夹逼辅助
+
+    static func isValidHeartRateSample(_ bpm: Int) -> Bool {
+        validHeartRateSampleRange.contains(bpm)
+    }
+
+    static func isValidHeartRateSample(_ bpm: Double) -> Bool {
+        bpm.isFinite && validHeartRateSampleDoubleRange.contains(bpm)
+    }
+
+    /// 清洗静息心率：落入 `38...85 bpm` 原样保留，越界统一回退 `65 bpm`。
+    static func sanitizeRestingHeartRate(_ rawRestingHeartRate: Int) -> Int {
+        validRestingHeartRateRange.contains(rawRestingHeartRate)
+            ? rawRestingHeartRate
+            : fallbackRestingHeartRate
+    }
+
+    /// 双端同口径的最大/静息心率合法化（保证 `max ∈ 100...230`、`rest ∈ 38...85` 且 `max - rest >= 15`）。
+    static func canonicalHeartRateBounds(
+        maxHeartRate rawMax: Int,
+        restingHeartRate rawRest: Int
+    ) -> (maxHeartRate: Int, restingHeartRate: Int) {
+        let cleanMax = validMaxHeartRateRange.contains(rawMax) ? rawMax : defaultMaxHeartRate
+        var cleanRest = sanitizeRestingHeartRate(rawRest)
+        if cleanRest > cleanMax - minHeartRateReserveSpread {
+            cleanRest = max(
+                validRestingHeartRateRange.lowerBound,
+                min(fallbackRestingHeartRate, cleanMax - minHeartRateReserveSpread)
+            )
+        }
+        return (cleanMax, cleanRest)
+    }
+}

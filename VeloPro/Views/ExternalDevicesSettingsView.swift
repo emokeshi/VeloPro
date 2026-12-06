@@ -126,8 +126,8 @@ struct HeartRateBaselineSectionCard: View {
     @State private var isResettingHeartRateCalibration = false
 
     private enum HeartRateLimits {
-        static let maxRange: ClosedRange<Int> = HeartRateBaselineCalibrator.minPhysiologicalMaxHeartRate...HeartRateBaselineCalibrator.maxPhysiologicalMaxHeartRate
-        static let restingRange: ClosedRange<Int> = HeartRateBaselineCalibrator.minValidRestingHeartRate...HeartRateBaselineCalibrator.maxValidRestingHeartRate
+        static let maxRange: ClosedRange<Int> = PhysiologyBounds.validMaxHeartRateRange
+        static let restingRange: ClosedRange<Int> = PhysiologyBounds.validRestingHeartRateRange
     }
 
     private var hasManualHeartRateLock: Bool {
@@ -220,8 +220,11 @@ struct HeartRateBaselineSectionCard: View {
                 var updated = settingsStore.settings
                 updated.maxHeartRate = clamped
                 updated.isMaxHeartRateLockedManually = true
-                if updated.restingHeartRate >= clamped - 10 {
-                    updated.restingHeartRate = max(HeartRateLimits.restingRange.lowerBound, clamped - 15)
+                if updated.restingHeartRate > clamped - PhysiologyBounds.minHeartRateReserveSpread {
+                    updated.restingHeartRate = max(
+                        HeartRateLimits.restingRange.lowerBound,
+                        clamped - PhysiologyBounds.minHeartRateReserveSpread
+                    )
                 }
                 settingsStore.settings = updated
             }
@@ -234,7 +237,10 @@ struct HeartRateBaselineSectionCard: View {
             set: { newValue in
                 let clamped = min(max(newValue, HeartRateLimits.restingRange.lowerBound), HeartRateLimits.restingRange.upperBound)
                 var updated = settingsStore.settings
-                updated.restingHeartRate = min(clamped, max(HeartRateLimits.restingRange.lowerBound, updated.maxHeartRate - 15))
+                updated.restingHeartRate = min(
+                    clamped,
+                    max(HeartRateLimits.restingRange.lowerBound, updated.maxHeartRate - PhysiologyBounds.minHeartRateReserveSpread)
+                )
                 updated.isRestingHeartRateLockedManually = true
                 settingsStore.settings = updated
             }

@@ -84,7 +84,7 @@ nonisolated struct PostWorkoutHeartRateRecovery: Sendable, Equatable {
     ) -> PostWorkoutHeartRateRecovery? {
         let filtered: [(offset: TimeInterval, timestamp: Date, bpm: Double)] = rawSamples
             .compactMap { item in
-                guard item.bpm.isFinite, (25.0...250.0).contains(item.bpm) else { return nil }
+                guard PhysiologyBounds.isValidHeartRateSample(item.bpm) else { return nil }
                 let offset = item.timestamp.timeIntervalSince(endDate)
                 guard offset.isFinite, offset >= 0.0, offset <= windowDurationSeconds else { return nil }
                 return (offset, item.timestamp, item.bpm)
@@ -134,8 +134,8 @@ nonisolated struct PostWorkoutHeartRateRecovery: Sendable, Equatable {
 
         if let official = officialOneMinuteDropBpm,
            official.isFinite,
-           official >= 0.0,
-           official <= 180.0 {
+           official >= Double(PhysiologyBounds.validRecoveryDropRange.lowerBound),
+           official <= Double(PhysiologyBounds.validRecoveryDropRange.upperBound) {
             resolvedDrop = max(0, Int(official.rounded()))
             isOfficial = true
         } else {

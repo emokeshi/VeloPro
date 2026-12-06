@@ -664,4 +664,55 @@ struct TelemetryPhysicsEngineTests {
         #expect(abs(store.settings.rollingResistanceCoefficient - BikeType.road.defaultRollingResistance) < 1e-6)
         #expect(abs(store.settings.dragAreaCdA - BikeType.road.defaultDragArea) < 1e-6)
     }
+
+    @Test("双端 SSOT 生理与遥测数值边界全链路统一对齐")
+    func dualEndPhysiologyBoundsSSOTAlignment() {
+        // 1. 权威常量契约与后端 server/main.py 100% 对齐
+        #expect(PhysiologyBounds.validHeartRateSampleRange == 30...240)
+        #expect(PhysiologyBounds.validMaxHeartRateRange == 100...230)
+        #expect(PhysiologyBounds.validRestingHeartRateRange == 38...85)
+        #expect(PhysiologyBounds.defaultRestingHeartRate == 60)
+        #expect(PhysiologyBounds.fallbackRestingHeartRate == 65)
+        #expect(PhysiologyBounds.minHeartRateReserveSpread == 15)
+        #expect(PhysiologyBounds.maxValidSpeedMetersPerSecond == 35.0)
+        #expect(RideMotionThresholds.offlineMovingSpeedMetersPerSecond == 0.7)
+        #expect(PhysiologyBounds.maxValidPowerWatts == 2000.0)
+        #expect(PhysiologyBounds.maxValidCadenceRPM == 220)
+
+        // 2. 心率采样边界 30...240 在实时统计与恢复心率引擎一致生效（拦截 29 与 241，接受 30 与 240）
+        var hrProc = HeartRateMetricsProcessor(settings: .default)
+        #expect(hrProc.process(heartRate: 29, at: baseDate).signalStatus == .noSignal)
+        #expect(hrProc.process(heartRate: 241, at: baseDate.addingTimeInterval(1)).signalStatus == .noSignal)
+        #expect(hrProc.process(heartRate: 30, at: baseDate.addingTimeInterval(2)).currentHeartRate == 30)
+        #expect(hrProc.process(heartRate: 240, at: baseDate.addingTimeInterval(3)).signalStatus == .active)
+
+        let recovery = PostWorkoutHeartRateRecovery.build(
+            endDate: baseDate,
+            rawSamples: [
+                (baseDate.addingTimeInterval(2), 29.0),
+                (baseDate.addingTimeInterval(5), 140.0),
+                (baseDate.addingTimeInterval(60), 115.0),
+                (baseDate.addingTimeInterval(90), 241.0),
+            ]
+        )
+        #expect(recovery?.samples.map(\.bpm) == [140, 115])
+
+        // 3. 15 bpm 最小储备间距在 canonicalHeartRateBounds 与 RideUserProfileMerger 中一致生效
+        let canonical = PhysiologyBounds.canonicalHeartRateBounds(maxHeartRate: 100, restingHeartRate: 85)
+        #expect(canonical.maxHeartRate == 100 && canonical.restingHeartRate == 85)
+        let tooTight = PhysiologyBounds.canonicalHeartRateBounds(maxHeartRate: 105, restingHeartRate: 95)
+        #expect(tooTight.maxHeartRate == 105 && tooTight.restingHeartRate == 65)
+        let merged = RideUserProfileMerger.applyRemoteProfile(
+            RemoteUserProfile(maxHr: 100, restHr: 86),
+            to: RideSettings(maxHeartRate: 190, restingHeartRate: 60)
+        )
+        #expect(merged.settings.maxHeartRate == 100 && merged.settings.restingHeartRate == 60)
+
+        // 4. 速度与功率上限（35.0 m/s / 2000 W）贯穿滤波、峰值功率与离线修复判定
+        #expect(LocationFilterConfiguration.default.maxValidSpeed == PhysiologyBounds.maxValidSpeedMetersPerSecond)
+        #expect(PeakPowerTracker.maxReasonablePowerWatts == PhysiologyBounds.maxValidPowerWatts)
+        #expect(HeartRateBaselineCalibrator.activeMovingSpeedThresholdMetersPerSecond == RideMotionThresholds.offlineMovingSpeedMetersPerSecond)
+        #expect(HealthKitRideImportService.needsRepair(totalDistance: 5000, averageMovingSpeed: 8.0, maxSpeed: 35.0, importAlgorithmVersion: HealthKitImportAlgorithm.currentVersion, trackPoints: nil))
+        #expect(!HealthKitRideImportService.needsRepair(totalDistance: 5000, averageMovingSpeed: 8.0, maxSpeed: 34.0, importAlgorithmVersion: HealthKitImportAlgorithm.currentVersion, trackPoints: nil))
+    }
 }

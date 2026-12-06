@@ -964,6 +964,10 @@ nonisolated struct RemoteUserProfile: Codable, Sendable, Equatable {
     let cadenceSensorName: String?
     let cadenceSensorBattery: Int?
     let cadenceSensorBatteryUpdatedAt: Date?
+    let di2DeviceName: String?
+    let di2Battery: Int?
+    let di2BatteryUpdatedAt: Date?
+    let di2Drivetrain: Di2DrivetrainConfig?
     let hasCustomHr: Bool?
     let updatedAt: Date?
 
@@ -978,6 +982,10 @@ nonisolated struct RemoteUserProfile: Codable, Sendable, Equatable {
         cadenceSensorName: String? = nil,
         cadenceSensorBattery: Int? = nil,
         cadenceSensorBatteryUpdatedAt: Date? = nil,
+        di2DeviceName: String? = nil,
+        di2Battery: Int? = nil,
+        di2BatteryUpdatedAt: Date? = nil,
+        di2Drivetrain: Di2DrivetrainConfig? = nil,
         hasCustomHr: Bool? = nil,
         updatedAt: Date? = nil
     ) {
@@ -991,6 +999,10 @@ nonisolated struct RemoteUserProfile: Codable, Sendable, Equatable {
         self.cadenceSensorName = cadenceSensorName
         self.cadenceSensorBattery = cadenceSensorBattery
         self.cadenceSensorBatteryUpdatedAt = cadenceSensorBatteryUpdatedAt
+        self.di2DeviceName = di2DeviceName
+        self.di2Battery = di2Battery
+        self.di2BatteryUpdatedAt = di2BatteryUpdatedAt
+        self.di2Drivetrain = di2Drivetrain
         self.hasCustomHr = hasCustomHr
         self.updatedAt = updatedAt
     }
@@ -1004,6 +1016,7 @@ nonisolated struct RemoteUserProfile: Codable, Sendable, Equatable {
             || bikeWeightKg != nil
             || maxHrLocked == true
             || restHrLocked == true
+            || di2Drivetrain != nil
     }
 
     /// 远端是否缺少核心车辆或体重字段（旧版服务端/旧用户首推补齐用）。
