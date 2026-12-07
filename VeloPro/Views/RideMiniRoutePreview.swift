@@ -17,7 +17,7 @@ import Synchronization
 import UIKit
 
 /// 包装 `MKMapSnapshotter` 以支持 Swift 6.4 严格并发下的跨任务取消（Apple 文档明确允许跨线程调用 `cancel()`）。
-private nonisolated final class SendableMapSnapshotterBox: @unchecked Sendable {
+nonisolated final class SendableMapSnapshotterBox: @unchecked Sendable {
     let snapshotter: MKMapSnapshotter
 
     init(options: MKMapSnapshotter.Options) {
@@ -34,7 +34,7 @@ private nonisolated final class SendableMapSnapshotterBox: @unchecked Sendable {
 }
 
 /// 自动反注册 `NotificationCenter` 观察者的线程安全令牌（Swift 6.4 严格并发安全）。
-private nonisolated final class SnapshotNotificationObserverToken: @unchecked Sendable {
+nonisolated final class SnapshotNotificationObserverToken: @unchecked Sendable {
     private let center: NotificationCenter
     private nonisolated(unsafe) let token: any NSObjectProtocol
 

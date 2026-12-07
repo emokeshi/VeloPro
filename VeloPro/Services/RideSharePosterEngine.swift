@@ -213,6 +213,8 @@ nonisolated enum RideShareMetricKind: String, CaseIterable, Identifiable, Sendab
     case calories
     case averageCadence
     case averageHeartRate
+    case dominantGear
+    case totalShifts
 
     var id: String { rawValue }
 
@@ -226,6 +228,8 @@ nonisolated enum RideShareMetricKind: String, CaseIterable, Identifiable, Sendab
         case .calories: "活动消耗"
         case .averageCadence: "平均踏频"
         case .averageHeartRate: "平均心率"
+        case .dominantGear: "主力齿比"
+        case .totalShifts: "总换挡"
         }
     }
 
@@ -239,6 +243,8 @@ nonisolated enum RideShareMetricKind: String, CaseIterable, Identifiable, Sendab
         case .calories: "消耗"
         case .averageCadence: "均踏频"
         case .averageHeartRate: "均心率"
+        case .dominantGear: "主齿比"
+        case .totalShifts: "换挡"
         }
     }
 
@@ -252,13 +258,15 @@ nonisolated enum RideShareMetricKind: String, CaseIterable, Identifiable, Sendab
         case .calories: "kcal"
         case .averageCadence: "RPM"
         case .averageHeartRate: "bpm"
+        case .dominantGear: nil
+        case .totalShifts: "次"
         }
     }
 
-    /// 踏频与心率属于硬件/条件指标，仅在本次骑行有有效读数时开放。
+    /// 踏频、心率与 Di2 传动指标属于硬件/条件指标，仅在本次骑行有有效读数时开放。
     var isConditionalSensorMetric: Bool {
         switch self {
-        case .averageCadence, .averageHeartRate:
+        case .averageCadence, .averageHeartRate, .dominantGear, .totalShifts:
             true
         case .distance, .averageSpeed, .movingTime, .elevationGain, .averagePower, .calories:
             false
@@ -909,6 +917,7 @@ nonisolated struct RideSharePosterPayload: Sendable, Equatable {
     static func build(
         from snapshot: RideShareRideSnapshot,
         trackPoints: [TrackPoint],
+        fallbackDrivetrain: Di2DrivetrainConfig = .default1x52,
         calendar: Calendar = .current
     ) -> RideSharePosterPayload {
         let trimmedTitle = snapshot.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -929,14 +938,24 @@ nonisolated struct RideSharePosterPayload: Sendable, Equatable {
             guard let power = snapshot.averagePower, power.isFinite, power > 0 else { return false }
             return true
         }()
-        let hasValidCadence: Bool = {
-            guard let cadence = snapshot.averageCadence, cadence > 0 else { return false }
-            return true
+        // 当持久化字段缺失时从轨迹点兜底重算非零均踏频（与详情页口径严格一致）
+        let resolvedAverageCadence: Int? = {
+            if let cadence = snapshot.averageCadence,
+               cadence > 0,
+               Double(cadence) <= CadenceMetricsProcessor.maxValidRPM {
+                return cadence
+            }
+            return CadenceMetricsProcessor.summarize(trackPoints: trackPoints).averageCadence
         }()
+        let hasValidCadence = resolvedAverageCadence != nil
         let hasValidHeartRate: Bool = {
             guard let hr = snapshot.averageHeartRate, hr > 0 else { return false }
             return true
         }()
+        let gearSummary = RideGearAnalyticsProcessor.analyze(
+            trackPoints: trackPoints,
+            fallbackDrivetrain: fallbackDrivetrain
+        )
 
         // 可用指标列表（按清晰顺序排列，条件传感器指标仅在有效时开放）
         var available: [RideShareMetricKind] = [
@@ -954,6 +973,10 @@ nonisolated struct RideSharePosterPayload: Sendable, Equatable {
         }
         if hasValidHeartRate {
             available.append(.averageHeartRate)
+        }
+        if gearSummary != nil {
+            available.append(.dominantGear)
+            available.append(.totalShifts)
         }
 
         // 智能默认优选 3–6 项：前 3 项锁定核心骑行数据，随后优先纳入有效心率/踏频/爬升/功率/消耗
@@ -979,7 +1002,7 @@ nonisolated struct RideSharePosterPayload: Sendable, Equatable {
             defaults = Array(defaults.prefix(6))
         }
 
-        let metricsByKind: [RideShareMetricKind: RideShareMetricItem] = [
+        var metricsByKind: [RideShareMetricKind: RideShareMetricItem] = [
             .distance: RideShareMetricItem(
                 kind: .distance,
                 label: RideShareMetricKind.distance.displayName,
@@ -1026,7 +1049,7 @@ nonisolated struct RideSharePosterPayload: Sendable, Equatable {
                 kind: .averageCadence,
                 label: RideShareMetricKind.averageCadence.displayName,
                 compactLabel: RideShareMetricKind.averageCadence.compactLabel,
-                value: hasValidCadence ? String(snapshot.averageCadence ?? 0) : "--",
+                value: resolvedAverageCadence.map(String.init) ?? "--",
                 unit: RideShareMetricKind.averageCadence.unit
             ),
             .averageHeartRate: RideShareMetricItem(
@@ -1037,6 +1060,22 @@ nonisolated struct RideSharePosterPayload: Sendable, Equatable {
                 unit: RideShareMetricKind.averageHeartRate.unit
             ),
         ]
+        if let gearSummary {
+            metricsByKind[.dominantGear] = RideShareMetricItem(
+                kind: .dominantGear,
+                label: RideShareMetricKind.dominantGear.displayName,
+                compactLabel: RideShareMetricKind.dominantGear.compactLabel,
+                value: gearSummary.mostUsedCog.combinationText,
+                unit: RideShareMetricKind.dominantGear.unit
+            )
+            metricsByKind[.totalShifts] = RideShareMetricItem(
+                kind: .totalShifts,
+                label: RideShareMetricKind.totalShifts.displayName,
+                compactLabel: RideShareMetricKind.totalShifts.compactLabel,
+                value: String(gearSummary.totalShifts),
+                unit: RideShareMetricKind.totalShifts.unit
+            )
+        }
 
         let shortID = String(snapshot.id.uuidString.replacingOccurrences(of: "-", with: "").prefix(6)).uppercased()
 
@@ -1064,11 +1103,13 @@ nonisolated struct RideSharePosterPayload: Sendable, Equatable {
     static func build(
         from ride: RideRecord,
         trackPoints: [TrackPoint],
+        fallbackDrivetrain: Di2DrivetrainConfig = .default1x52,
         calendar: Calendar = .current
     ) -> RideSharePosterPayload {
         build(
             from: RideShareRideSnapshot(ride: ride),
             trackPoints: trackPoints,
+            fallbackDrivetrain: fallbackDrivetrain,
             calendar: calendar
         )
     }

@@ -691,5 +691,13 @@ struct MapRouteAndDetailUITests {
         let renamedAt = updatedAt.addingTimeInterval(60)
         await backfillStore.rebindSnapshotsUpdatedAt(for: targetID, from: updatedAt, to: renamedAt)
         #expect(backfillStore.cachedSnapshotIfAvailable(for: targetID, updatedAt: renamedAt, isDarkMode: false) != nil)
+
+        // 5. 详情图表寻点浮标档位文本对齐（含齿数 / 仅索引 / 无档位）
+        let gearPoint = TestSupport.makeTrackPoint(timestamp: updatedAt, speed: 9.0, rearGearIndex: 7, frontGearTeeth: 52, rearGearTeeth: 17)
+        let indexOnlyGearPoint = TestSupport.makeTrackPoint(timestamp: updatedAt, speed: 9.0, rearGearIndex: 13)
+        let plainPoint = TestSupport.makeTrackPoint(timestamp: updatedAt, speed: 9.0)
+        #expect(ChartScrubCalloutLayout.calloutText(distanceText: "12.30 km", valueText: "32.4 km/h", point: gearPoint) == "12.30 km · 32.4 km/h · 52×17T")
+        #expect(ChartScrubCalloutLayout.calloutText(distanceText: "12.30 km", valueText: "32.4 km/h", point: indexOnlyGearPoint) == "12.30 km · 32.4 km/h · 13档")
+        #expect(ChartScrubCalloutLayout.calloutText(distanceText: "12.30 km", valueText: "32.4 km/h", point: plainPoint) == "12.30 km · 32.4 km/h")
     }
 }

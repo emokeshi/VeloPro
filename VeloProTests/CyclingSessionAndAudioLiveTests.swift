@@ -368,6 +368,8 @@ struct CyclingSessionAndAudioLiveTests {
         #expect(RideSettings.default.audioCueMode == .soundEffect)
         #expect(AudioCueMode.soundEffect.next == .voice && AudioCueMode.voice.next == .off && AudioCueMode.off.next == .soundEffect)
         #expect(SoundEffectCueSpec.spec(for: .autoPaused).systemSoundID != SoundEffectCueSpec.spec(for: .autoResumed).systemSoundID)
+        #expect(SoundEffectCueSpec.spec(for: .buttonConfirmation).systemSoundID != SoundEffectCueSpec.spec(for: .autoResumed).systemSoundID)
+        #expect(LocalSpeechUtteranceFormatter.format("12.5 公里，均速 28.4，心率 148，Velo Pro") == "12.5公里，均速28.4，心率148，Velo Pro")
         #expect(VoiceCueService.defaultOnlineTimeoutSeconds == 4.5 && VoiceCueService.defaultPrewarmTimeoutSeconds == 6.0)
         #expect(SpeechVoiceSelector.selectBestIdentifier(from: [
             SpeechVoiceCandidate(identifier: "en-p", language: "en-US", qualityRank: 3),

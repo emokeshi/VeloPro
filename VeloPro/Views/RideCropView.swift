@@ -268,8 +268,7 @@ struct RideCropView: View {
     @State private var refitTrigger: Int = 0
     @State private var displayCoordinates: [CLLocationCoordinate2D] = []
     @State private var displayIndexScale: Double = 1.0
-    @State private var prefixDistances: [Double] = []
-    @State private var prefixMovingTimes: [TimeInterval] = []
+    @State private var previewPrefix: RideCropPreviewPrefix = .empty
     @State private var didInitializeState = false
 
     #if !canImport(MAMapKit)
@@ -302,26 +301,20 @@ struct RideCropView: View {
         startIndex > 0 || endIndex < maxPointIndex
     }
 
+    private var previewMetrics: RideCropPreviewMetrics {
+        previewPrefix.metrics(startIndex: startIndex, endIndex: endIndex)
+    }
+
     private var previewDistance: Double {
-        guard startIndex >= 0,
-              endIndex < prefixDistances.count,
-              startIndex < endIndex else {
-            return 0
-        }
-        return max(0, prefixDistances[endIndex] - prefixDistances[startIndex])
+        previewMetrics.distance
     }
 
     private var previewMovingTime: TimeInterval {
-        guard startIndex >= 0,
-              endIndex < prefixMovingTimes.count,
-              startIndex < endIndex else {
-            return 0
-        }
-        return max(0, prefixMovingTimes[endIndex] - prefixMovingTimes[startIndex])
+        previewMetrics.movingTime
     }
 
     private var previewAverageSpeed: Double {
-        previewMovingTime > 0 ? (previewDistance / previewMovingTime) : 0
+        previewMetrics.averageMovingSpeed
     }
 
     private var displayStartIndex: Int {
@@ -599,7 +592,7 @@ struct RideCropView: View {
                 title: "起点",
                 accentColor: VeloPalette.statusGreen,
                 timestamp: trackPoints.indices.contains(startIndex) ? trackPoints[startIndex].timestamp : ride.startDate,
-                distanceMeters: trackPoints.indices.contains(startIndex) ? prefixDistances[startIndex] : 0,
+                distanceMeters: trackPoints.indices.contains(startIndex) ? previewPrefix.distance(at: startIndex) : 0,
                 value: Binding(
                     get: { Double(startIndex) },
                     set: { newValue in
@@ -616,7 +609,7 @@ struct RideCropView: View {
                 title: "终点",
                 accentColor: VeloPalette.destructiveRed,
                 timestamp: trackPoints.indices.contains(endIndex) ? trackPoints[endIndex].timestamp : ride.endDate,
-                distanceMeters: trackPoints.indices.contains(endIndex) ? prefixDistances[endIndex] : ride.totalDistance,
+                distanceMeters: trackPoints.indices.contains(endIndex) ? previewPrefix.distance(at: endIndex) : ride.totalDistance,
                 value: Binding(
                     get: { Double(endIndex) },
                     set: { newValue in
@@ -708,60 +701,9 @@ struct RideCropView: View {
         startIndex = 0
         endIndex = trackPoints.count - 1
 
-        buildPrefixMetrics()
+        previewPrefix = RideCropProcessor.buildPreviewPrefix(from: trackPoints)
         buildDisplayCoordinates()
         resetCamera()
-    }
-
-    private func buildPrefixMetrics() {
-        let count = trackPoints.count
-        var distances = Array(repeating: 0.0, count: count)
-        var movingTimes = Array(repeating: 0.0, count: count)
-
-        let hasRecordedDistance = trackPoints.contains { $0.distanceFromStart.isFinite && $0.distanceFromStart > 0 }
-        let baseDist = trackPoints[0].distanceFromStart.isFinite ? max(0, trackPoints[0].distanceFromStart) : 0
-        let offlineMovingThreshold = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
-        let offlinePauseGap = RideMotionThresholds.offlinePauseGapSeconds
-        let minStepDist = RideMotionThresholds.offlineMinimumMovementDistanceMeters
-
-        for index in 1..<count {
-            let prev = trackPoints[index - 1]
-            let curr = trackPoints[index]
-
-            if hasRecordedDistance {
-                let raw = curr.distanceFromStart.isFinite ? max(0, curr.distanceFromStart) : baseDist
-                distances[index] = max(distances[index - 1], max(0, raw - baseDist))
-            } else {
-                let locA = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
-                let locB = CLLocation(latitude: curr.latitude, longitude: curr.longitude)
-                let step = locB.distance(from: locA)
-                distances[index] = distances[index - 1] + (step.isFinite ? max(0, step) : 0)
-            }
-
-            let dt = curr.timestamp.timeIntervalSince(prev.timestamp)
-            var movingDelta = 0.0
-            if dt.isFinite, dt > 0 {
-                let stepDist = max(0, distances[index] - distances[index - 1])
-                let segmentSpeed = stepDist / dt
-                if !(dt > offlinePauseGap && segmentSpeed < offlineMovingThreshold) {
-                    let prevSpeed = prev.speed.isFinite ? max(0, prev.speed) : 0
-                    let currSpeed = curr.speed.isFinite ? max(0, curr.speed) : 0
-                    let hasMovementSpeed = currSpeed >= offlineMovingThreshold
-                        || prevSpeed >= offlineMovingThreshold
-                        || segmentSpeed >= offlineMovingThreshold
-                    let hasMeaningfulMovement = stepDist > minStepDist
-                        || currSpeed >= offlineMovingThreshold
-                        || prevSpeed >= offlineMovingThreshold
-                    if hasMovementSpeed && hasMeaningfulMovement {
-                        movingDelta = dt
-                    }
-                }
-            }
-            movingTimes[index] = movingTimes[index - 1] + movingDelta
-        }
-
-        prefixDistances = distances
-        prefixMovingTimes = movingTimes
     }
 
     private func buildDisplayCoordinates() {

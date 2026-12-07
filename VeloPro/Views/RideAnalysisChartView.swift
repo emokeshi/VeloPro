@@ -634,6 +634,33 @@ nonisolated enum ChartScrubCalloutLayout {
         let safeAnchor = anchorX.isFinite ? anchorX : containerWidth * 0.5
         return min(max(safeAnchor, minCenterX), maxCenterX)
     }
+
+    /// 提取当前寻点轨迹的紧凑档位文本（有有效前后齿数时返回 `52×17T`，无齿数但有档位索引时返回 `7档` / `2-7档`，无档位返回 `nil`）。
+    static func gearBadgeText(for point: TrackPoint) -> String? {
+        if let front = point.frontGearTeeth, front > 0,
+           let rear = point.rearGearTeeth, rear > 0 {
+            return "\(front)×\(rear)T"
+        }
+        if let rearIdx = point.rearGearIndex, (1...13).contains(rearIdx) {
+            if let frontIdx = point.frontGearIndex, (1...3).contains(frontIdx) {
+                return "\(frontIdx)-\(rearIdx)档"
+            }
+            return "\(rearIdx)档"
+        }
+        return nil
+    }
+
+    /// 构造详情图表横向拖拽寻点浮标文本（当当前点具备有效档位数据时自动紧凑追加档位读数）。
+    static func calloutText(
+        distanceText: String,
+        valueText: String,
+        point: TrackPoint
+    ) -> String {
+        if let gearText = gearBadgeText(for: point) {
+            return "\(distanceText) · \(valueText) · \(gearText)"
+        }
+        return "\(distanceText) · \(valueText)"
+    }
 }
 
 private struct StravaSolidAreaChart: View {
@@ -860,8 +887,13 @@ private struct StravaSolidAreaChart: View {
     private func scrubCalloutPill(for point: TrackPoint) -> some View {
         let distText = "\(RideMetricsFormatter.distanceKm(point.distanceFromStart)) km"
         let valueText = formatScrubValue(for: point)
+        let labelText = ChartScrubCalloutLayout.calloutText(
+            distanceText: distText,
+            valueText: valueText,
+            point: point
+        )
 
-        return Text("\(distText) · \(valueText)")
+        return Text(labelText)
             .font(.system(size: 12, weight: .semibold))
             .fontWidth(.condensed)
             .monospacedDigit()

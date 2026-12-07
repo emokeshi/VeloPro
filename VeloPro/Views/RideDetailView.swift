@@ -734,6 +734,7 @@ struct RideDetailView: View {
                 RideShareStudioView(
                     ride: ride,
                     trackPoints: analytics.trackPoints,
+                    fallbackDrivetrain: settingsStore.settings.di2DrivetrainConfig,
                     trackStore: trackStore,
                     syncService: syncService
                 )
@@ -744,7 +745,7 @@ struct RideDetailView: View {
                     GPXExporter.cleanupTemporaryExportedFile(at: urlToClean)
                 }
             }) { item in
-                GPXActivityShareSheet(fileURL: item.url)
+                ActivityShareSheet(fileURL: item.url)
             }
             .alert(
                 "导出 GPX",
@@ -2128,14 +2129,4 @@ private struct RideDetailTitleRowView: View {
 private struct ExportedGPXShareItem: Identifiable {
     let id = UUID()
     let url: URL
-}
-
-private struct GPXActivityShareSheet: UIViewControllerRepresentable {
-    let fileURL: URL
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

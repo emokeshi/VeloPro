@@ -19,38 +19,6 @@ import MapKit
 import Synchronization
 import UIKit
 
-/// 包装 `MKMapSnapshotter` 以支持 Swift 6.4 严格并发下的跨任务取消。
-private nonisolated final class SendablePosterSnapshotterBox: @unchecked Sendable {
-    let snapshotter: MKMapSnapshotter
-
-    init(options: MKMapSnapshotter.Options) {
-        self.snapshotter = MKMapSnapshotter(options: options)
-    }
-
-    func start() async throws -> MKMapSnapshotter.Snapshot {
-        try await snapshotter.start()
-    }
-
-    func cancel() {
-        snapshotter.cancel()
-    }
-}
-
-/// 线程安全反注册 `NotificationCenter` 令牌。
-private nonisolated final class PosterSnapshotNotificationToken: @unchecked Sendable {
-    private let center: NotificationCenter
-    private nonisolated(unsafe) let token: any NSObjectProtocol
-
-    init(center: NotificationCenter, token: any NSObjectProtocol) {
-        self.center = center
-        self.token = token
-    }
-
-    deinit {
-        center.removeObserver(token)
-    }
-}
-
 /// 海报地图快照内存缓存键。
 nonisolated struct RideShareMapSnapshotCacheKey: Sendable, Hashable {
     let rideID: UUID
@@ -143,7 +111,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
     static let shared = RideShareMapSnapshotService()
 
     private let memoryCache: PosterSnapshotMemoryCache
-    private let memoryWarningObserver: PosterSnapshotNotificationToken
+    private let memoryWarningObserver: SnapshotNotificationObserverToken
     private let renderer: SnapshotRenderer
 
     init(
@@ -162,7 +130,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
         ) { [weak cache] _ in
             cache?.removeAll()
         }
-        self.memoryWarningObserver = PosterSnapshotNotificationToken(
+        self.memoryWarningObserver = SnapshotNotificationObserverToken(
             center: notificationCenter,
             token: token
         )
@@ -360,7 +328,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
         var resolvedSnapshot: MKMapSnapshotter.Snapshot?
         for attempt in 0..<2 {
             guard !Task.isCancelled else { return nil }
-            let snapshotterBox = SendablePosterSnapshotterBox(options: options)
+            let snapshotterBox = SendableMapSnapshotterBox(options: options)
             if let snapshot = try? await withTaskCancellationHandler(
                 operation: {
                     try await snapshotterBox.start()

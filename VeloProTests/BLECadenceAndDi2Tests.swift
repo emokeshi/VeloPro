@@ -157,17 +157,20 @@ struct BLECadenceAndDi2Tests {
 
     @Test("踏频发现过滤、0x2A19 电量解析、滑窗平滑、BLE 竞态退避守卫与非骑行退后台防漏电")
     func cadenceFilterBatterySmootherGuardsAndBackgroundProtection() async throws {
-        // 1. UUID 防串连、RSSI 排序、电量字节边界解析与徽章状态机
+        // 1. UUID 防串连、RSSI 排序去重、电量字节边界解析与徽章状态机
         let myUUID = UUID()
-        #expect(CadenceDiscoveryFilter.matchesTargetPeripheral(discoveredUUID: myUUID, boundUUID: myUUID))
-        #expect(!CadenceDiscoveryFilter.matchesTargetPeripheral(discoveredUUID: UUID(), boundUUID: myUUID))
-        let sorted = CadenceDiscoveryFilter.sortDiscoveredSensors([
+        #expect(BLEDeviceConnectionGuard.matchesTargetPeripheral(discoveredUUID: myUUID, boundUUID: myUUID))
+        #expect(!BLEDeviceConnectionGuard.matchesTargetPeripheral(discoveredUUID: UUID(), boundUUID: myUUID))
+        let sorted = BLEDeviceConnectionGuard.sortDiscovered([
             DiscoveredCadenceSensor(peripheralUUID: "C", name: "Far", rssi: -88),
             DiscoveredCadenceSensor(peripheralUUID: "A", name: "Unknown", rssi: 127),
+            DiscoveredCadenceSensor(peripheralUUID: "B", name: "NearWeak", rssi: -70),
             DiscoveredCadenceSensor(peripheralUUID: "B", name: "Near", rssi: -52)
         ])
         #expect(sorted.map(\.name) == ["Near", "Far", "Unknown"])
-        #expect(CadenceDiscoveryFilter.parseBatteryLevel(Data([85])) == 85 && CadenceDiscoveryFilter.parseBatteryLevel(Data([101])) == nil && CadenceDiscoveryFilter.parseBatteryLevel(Data()) == nil)
+        #expect(BLEDeviceConnectionGuard.resolvedDiscoveredRSSI(rawRSSI: 127, existingRSSI: -61) == -61)
+        #expect(BLEDeviceConnectionGuard.resolvedDiscoveredRSSI(rawRSSI: 127, existingRSSI: nil) == -127)
+        #expect(BLEDeviceConnectionGuard.parseBatteryLevel(Data([85])) == 85 && BLEDeviceConnectionGuard.parseBatteryLevel(Data([101])) == nil && BLEDeviceConnectionGuard.parseBatteryLevel(Data()) == nil)
 
         #expect(CadenceSettingsBadgeState.resolve(connectionState: .connecting, isAwaitingWakeup: false, isRidingSessionActive: false) == .connecting)
         #expect(CadenceSettingsBadgeState.resolve(connectionState: .connecting, isAwaitingWakeup: true, isRidingSessionActive: false) == .awaitingWakeup)
@@ -190,17 +193,23 @@ struct BLECadenceAndDi2Tests {
         let replaced = cold.ingest(99, at: baseDate.addingTimeInterval(20))
         #expect(replaced?.smoothedLevel == 99 && replaced?.didDetectBatteryReplacement == true && cold.window == [99])
 
-        // 3. BLE 竞态与退避守卫
+        // 3. 共享 BLE 竞态与退避守卫
         let oldID = UUID(); let newID = UUID(); let tokA = UUID(); let tokB = UUID()
-        #expect(!CadenceBLEConnectionGuard.shouldHandlePeripheralEvent(peripheralUUID: oldID, activePeripheralUUID: newID))
-        #expect(CadenceBLEConnectionGuard.shouldHandlePeripheralEvent(peripheralUUID: newID, activePeripheralUUID: newID))
-        #expect(CadenceBLEConnectionGuard.shouldDisconnectSettingsVerification(activeScope: .settingsVerification(token: tokA), requestedToken: tokA))
-        #expect(!CadenceBLEConnectionGuard.shouldDisconnectSettingsVerification(activeScope: .settingsVerification(token: tokB), requestedToken: tokA))
-        #expect(!CadenceBLEConnectionGuard.shouldDisconnectSettingsVerification(activeScope: .rideSession(token: tokA), requestedToken: tokA))
-        #expect(CadenceBLEConnectionGuard.reconnectBackoffDelay(forFailureCount: 1) == 1.0)
-        #expect(CadenceBLEConnectionGuard.reconnectBackoffDelay(forFailureCount: 2) == 2.0)
-        #expect(CadenceBLEConnectionGuard.reconnectBackoffDelay(forFailureCount: 5) == 5.0)
-        let resetting = CadenceBLEConnectionGuard.actionForCentralState(.resetting, hasTargetConnection: true, isUserScanning: false)
+        #expect(!BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(peripheralUUID: oldID, activePeripheralUUID: newID))
+        #expect(BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(peripheralUUID: newID, activePeripheralUUID: newID))
+        #expect(BLEDeviceConnectionGuard.shouldDisconnectSettingsVerification(activeScope: .settingsVerification(token: tokA), requestedToken: tokA))
+        #expect(!BLEDeviceConnectionGuard.shouldDisconnectSettingsVerification(activeScope: .settingsVerification(token: tokB), requestedToken: tokA))
+        #expect(!BLEDeviceConnectionGuard.shouldDisconnectSettingsVerification(activeScope: .rideSession(token: tokA), requestedToken: tokA))
+        #expect(BLEDeviceConnectionGuard.reconnectBackoffDelay(forFailureCount: 1) == 1.0)
+        #expect(BLEDeviceConnectionGuard.reconnectBackoffDelay(forFailureCount: 2) == 2.0)
+        #expect(BLEDeviceConnectionGuard.reconnectBackoffDelay(forFailureCount: 5) == 5.0)
+        let resetting = BLEDeviceConnectionGuard.actionForCentralState(
+            .resetting,
+            hasTargetConnection: true,
+            isUserScanning: false,
+            unavailableState: CadenceSensorConnectionState.bluetoothUnavailable,
+            connectingState: CadenceSensorConnectionState.connecting
+        )
         #expect(resetting.nextConnectionState == .connecting && resetting.shouldEmitTelemetry)
 
         // 4. 真实 CoreBluetoothCadenceService：惰性初始化 + 非骑行退后台/终态强断连 + 骑行态保活
@@ -387,8 +396,8 @@ struct BLECadenceAndDi2Tests {
         }
 
         // 4. 省电白名单与快捷状态色阶
-        #expect(Di2BLEConnectionGuard.targetShimanoCharacteristicUUIDs == [ShimanoDi2UUIDs.gearStateCharacteristic, ShimanoDi2UUIDs.dFlyButtonCharacteristic])
-        #expect(Di2BLEConnectionGuard.targetScanServiceUUIDs == [ShimanoDi2UUIDs.shimanoService])
+        #expect(ShimanoDi2UUIDs.targetShimanoCharacteristicUUIDs == [ShimanoDi2UUIDs.gearStateCharacteristic, ShimanoDi2UUIDs.dFlyButtonCharacteristic])
+        #expect(ShimanoDi2UUIDs.targetScanServiceUUIDs == [ShimanoDi2UUIDs.shimanoService])
         let quickOK = Di2QuickStatusFormatter.format(connectionState: .connected, currentGear: parsed4, drivetrainConfig: dt, liveBatteryLevel: 82, cachedBatteryLevel: 80)
         #expect(quickOK.tone == .connected && quickOK.detailText.contains("52×24T") && quickOK.detailText.contains("82%"))
         let quickLow = Di2QuickStatusFormatter.format(connectionState: .connected, currentGear: parsed4, drivetrainConfig: dt, liveBatteryLevel: 18, cachedBatteryLevel: 50)
@@ -472,6 +481,39 @@ struct BLECadenceAndDi2Tests {
         #expect(summary.rearShifts == 1 && summary.frontShifts == 0)
         #expect(summary.mostUsedCog.rearGearIndex == 7 && abs(summary.mostUsedCog.usagePercentage - 50.0) < 1e-6 && summary.mostUsedCog.averageCadenceRpm == 85)
         #expect(summary.groups[0].cogs.first(where: { $0.rearGearIndex == 1 })?.durationSeconds == 0)
+
+        // 1B. 越界档位索引与未配双盘严禁臆造虚假齿数或齿比，仅如实展示档位索引
+        let outOfRangePts = (0..<4).map { idx in
+            TestSupport.makeTrackPoint(
+                timestamp: baseDate.addingTimeInterval(Double(idx)),
+                speed: 9.0,
+                distanceFromStart: Double(idx * 9),
+                rearGearIndex: 13
+            )
+        }
+        let outOfRangeSummary = try #require(RideGearAnalyticsProcessor.analyze(trackPoints: outOfRangePts, fallbackDrivetrain: .default1x52))
+        #expect(outOfRangeSummary.mostUsedCog.rearGearIndex == 13)
+        #expect(outOfRangeSummary.mostUsedCog.rearTeeth == nil && outOfRangeSummary.mostUsedCog.gearRatio == nil)
+        #expect(outOfRangeSummary.mostUsedCog.combinationText == "13档" && outOfRangeSummary.mostUsedCog.cogAxisLabel == "13档")
+        #expect(outOfRangeSummary.weightedAverageRatio == nil)
+
+        let unconfigured2xPts = [
+            TestSupport.makeTrackPoint(timestamp: baseDate, speed: 8.5, distanceFromStart: 0, frontGearIndex: 1, rearGearIndex: 7),
+            TestSupport.makeTrackPoint(timestamp: baseDate.addingTimeInterval(1), speed: 8.5, distanceFromStart: 8.5, frontGearIndex: 1, rearGearIndex: 7),
+            TestSupport.makeTrackPoint(timestamp: baseDate.addingTimeInterval(2), speed: 9.5, distanceFromStart: 18, frontGearIndex: 2, rearGearIndex: 7),
+            TestSupport.makeTrackPoint(timestamp: baseDate.addingTimeInterval(3), speed: 9.5, distanceFromStart: 27.5, frontGearIndex: 2, rearGearIndex: 7),
+        ]
+        let unconfigured2xSummary = try #require(RideGearAnalyticsProcessor.analyze(trackPoints: unconfigured2xPts, fallbackDrivetrain: .default1x52))
+        #expect(!unconfigured2xSummary.isSingleChainring)
+        #expect(unconfigured2xSummary.groups.allSatisfy { $0.frontTeeth == nil })
+        #expect(unconfigured2xSummary.mostUsedCog.gearRatio == nil && unconfigured2xSummary.weightedAverageRatio == nil)
+
+        // 1C. 结算页附加指标对称成对构建（踏频峰值 + Di2 主力齿比/总换挡；无数据隐藏）
+        let finishRows = RideFinishExtraMetricsBuilder.buildRows(averageCadence: 88, maxCadence: 105, trackPoints: gearPts, fallbackDrivetrain: .default1x52)
+        #expect(finishRows.count == 2)
+        #expect(finishRows[0].leading.value == "88" && finishRows[0].trailing?.value == "105")
+        #expect(finishRows[1].leading.value == "52×17" && finishRows[1].trailing?.value == "1")
+        #expect(RideFinishExtraMetricsBuilder.buildRows(averageCadence: nil, maxCadence: nil, trackPoints: []).isEmpty)
 
         // 裁剪/心率补捞/图表快照 100% 透传档位
         let cropped = try RideCropProcessor.crop(trackPoints: gearPts, startIndex: 0, endIndex: 5, settings: .default)

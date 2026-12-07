@@ -1,0 +1,212 @@
+//
+//  BLEDeviceConnectionGuard.swift
+//  VeloPro
+//
+//  CoreBluetooth 共享连接守卫与扫描去重排序工具（踏频 CSC 与 Shimano Di2 共用唯一数据源）：
+//  - 严格外设事件校验（`shouldHandlePeripheralEvent`）与防串连 UUID 过滤（`matchesTargetPeripheral`）；
+//  - 扫描候选设备 RSSI 规范化、去重更新与信号降序稳定排序（`upsertDiscovered` / `sortDiscovered`）；
+//  - 指数退避重连延迟计算（`1s -> 2s -> 5s`）、设置页验证作用域令牌守卫、退后台策略与 `CBManagerState` 切换指令；
+//  - Bluetooth SIG 标准电量特征 `0x2A19` 字节解析（`0...100`）。
+//
+
+@preconcurrency import CoreBluetooth
+import Foundation
+
+/// 可纳入共享 BLE 扫描列表去重与 RSSI 排序的候选设备协议。
+nonisolated protocol BLEDiscoveredDeviceRepresentable: Sendable {
+    var peripheralUUID: String { get }
+    var name: String { get }
+    var rssi: Int { get }
+}
+
+extension DiscoveredCadenceSensor: BLEDiscoveredDeviceRepresentable {}
+extension DiscoveredDi2Device: BLEDiscoveredDeviceRepresentable {}
+
+/// 踏频与 Di2 共用的 CoreBluetooth 连接守卫、指数退避与扫描排序纯逻辑。
+nonisolated enum BLEDeviceConnectionGuard: Sendable {
+    /// CoreBluetooth 表示 RSSI 不可读的哨兵值（+127）。
+    static let unavailableRSSISentinel: Int = 127
+    /// 不可读 RSSI 排序时降级使用的保守信号值。
+    static let fallbackSortRSSI: Int = -127
+    /// 连续连接失败的指数退避阶梯（秒）：1s -> 2s -> 5s。
+    static let reconnectBackoffScheduleSeconds: [TimeInterval] = [1.0, 2.0, 5.0]
+
+    /// 连接作用域分类（区分设置页验证会话与活跃骑行会话，防止跨作用域误断连）。
+    enum SessionScope: Sendable, Equatable {
+        case none
+        case settingsVerification(token: UUID)
+        case rideSession(token: UUID)
+    }
+
+    /// 蓝牙核心状态变更对应的通用纯逻辑处置指令。
+    struct CentralStateAction<State: Sendable & Equatable>: Sendable, Equatable {
+        let nextConnectionState: State?
+        let shouldEmitTelemetry: Bool
+        let shouldFinishUserScan: Bool
+        let shouldCancelPendingReconnect: Bool
+    }
+
+    /// App 退至后台时的纯逻辑处置指令：
+    /// - 活跃骑行会话（`.rideSession`）严格保持连接与后台自动重连不受影响；
+    /// - 非骑行态（`.settingsVerification` / `.none`）无条件物理断连、停扫并归零连接意图。
+    struct BackgroundTransitionAction: Sendable, Equatable {
+        let shouldDisconnectNonRidingSession: Bool
+        let shouldStopUserScan: Bool
+    }
+
+    // MARK: - 扫描过滤、去重与 RSSI 排序
+
+    /// 严格校验发现的外设 UUID 是否与当前绑定目标一致（防串连核心守卫）。
+    static func matchesTargetPeripheral(discoveredUUID: UUID, boundUUID: UUID) -> Bool {
+        discoveredUUID == boundUUID
+    }
+
+    /// 规范化外设 RSSI（过滤 +127 哨兵值）。
+    static func normalizedRSSI(_ rawRSSI: Int) -> Int {
+        rawRSSI == unavailableRSSISentinel ? fallbackSortRSSI : rawRSSI
+    }
+
+    /// 解析新扫描帧的有效 RSSI：若当前帧为 +127 不可读哨兵且字典中已有旧有效读数，则沿用旧值避免信号条跳变。
+    static func resolvedDiscoveredRSSI(rawRSSI: Int, existingRSSI: Int?) -> Int {
+        if rawRSSI == unavailableRSSISentinel, let existingRSSI {
+            return existingRSSI
+        }
+        return normalizedRSSI(rawRSSI)
+    }
+
+    /// 按信号强度由近到远（RSSI 降序）稳定排序候选 BLE 外设；自动按 `peripheralUUID` 去重（保留信号更强的条目）。
+    static func sortDiscovered<Device: BLEDiscoveredDeviceRepresentable>(_ devices: [Device]) -> [Device] {
+        var dedupedByUUID: [String: Device] = [:]
+        dedupedByUUID.reserveCapacity(devices.count)
+        for device in devices {
+            if let existing = dedupedByUUID[device.peripheralUUID] {
+                if normalizedRSSI(device.rssi) >= normalizedRSSI(existing.rssi) {
+                    dedupedByUUID[device.peripheralUUID] = device
+                }
+            } else {
+                dedupedByUUID[device.peripheralUUID] = device
+            }
+        }
+        return dedupedByUUID.values.sorted { lhs, rhs in
+            let leftSignal = normalizedRSSI(lhs.rssi)
+            let rightSignal = normalizedRSSI(rhs.rssi)
+            if leftSignal != rightSignal {
+                return leftSignal > rightSignal
+            }
+            if lhs.name != rhs.name {
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+            return lhs.peripheralUUID < rhs.peripheralUUID
+        }
+    }
+
+    /// 将新发现的外设更新至去重字典并返回按 RSSI 降序排列的稳定列表。
+    static func upsertAndSortDiscovered<Device: BLEDiscoveredDeviceRepresentable>(
+        _ device: Device,
+        in storage: inout [String: Device]
+    ) -> [Device] {
+        storage[device.peripheralUUID] = device
+        return sortDiscovered(Array(storage.values))
+    }
+
+    /// 严格按 Bluetooth SIG Battery Level（0x2A19）规范解析首个无符号字节（0...100，过滤 > 100 保留/异常值）。
+    static func parseBatteryLevel(_ data: Data) -> Int? {
+        guard let rawByte = data.first, rawByte <= 100 else { return nil }
+        return Int(rawByte)
+    }
+
+    // MARK: - 连接事件、作用域与退避守卫
+
+    /// 严格校验 `didDisconnectPeripheral` / `didFailToConnect` / `CBPeripheralDelegate` 回调是否属于当前活跃外设，
+    /// 绝不让已切换掉的旧外设延迟回调误杀新连接。
+    static func shouldHandlePeripheralEvent(
+        peripheralUUID: UUID,
+        activePeripheralUUID: UUID?
+    ) -> Bool {
+        guard let activePeripheralUUID else { return false }
+        return peripheralUUID == activePeripheralUUID
+    }
+
+    /// 判断设置页清理/任务取消是否应当断开当前连接：
+    /// 仅当当前处于 `.settingsVerification` 且令牌匹配（或未指定令牌）时允许断开；
+    /// 若已切入 `.rideSession` 或 `.none`（例如已开始骑行或已切换扫描），绝不误杀。
+    static func shouldDisconnectSettingsVerification(
+        activeScope: SessionScope,
+        requestedToken: UUID?
+    ) -> Bool {
+        guard case .settingsVerification(let activeToken) = activeScope else {
+            return false
+        }
+        if let requestedToken {
+            return activeToken == requestedToken
+        }
+        return true
+    }
+
+    /// 计算 `didFailToConnect` 连续失败第 `failureCount` 次后的重连退避时长（秒）：`1s -> 2s -> 5s`。
+    static func reconnectBackoffDelay(forFailureCount failureCount: Int) -> TimeInterval {
+        guard failureCount > 0 else { return reconnectBackoffScheduleSeconds[0] }
+        let index = min(failureCount - 1, reconnectBackoffScheduleSeconds.count - 1)
+        return reconnectBackoffScheduleSeconds[index]
+    }
+
+    /// 解析 App 进入后台时的 BLE 生命周期处置策略。
+    static func actionForDidEnterBackground(
+        activeScope: SessionScope,
+        isUserScanning: Bool
+    ) -> BackgroundTransitionAction {
+        switch activeScope {
+        case .rideSession:
+            return BackgroundTransitionAction(
+                shouldDisconnectNonRidingSession: false,
+                shouldStopUserScan: isUserScanning
+            )
+        case .settingsVerification, .none:
+            return BackgroundTransitionAction(
+                shouldDisconnectNonRidingSession: true,
+                shouldStopUserScan: isUserScanning
+            )
+        }
+    }
+
+    /// 解析 `CBManagerState` 切换时应广播的遥测状态、是否立刻终止扫描流及是否取消待重连任务。
+    static func actionForCentralState<State: Sendable & Equatable>(
+        _ state: CBManagerState,
+        hasTargetConnection: Bool,
+        isUserScanning: Bool,
+        unavailableState: State,
+        connectingState: State
+    ) -> CentralStateAction<State> {
+        switch state {
+        case .poweredOff, .unauthorized, .unsupported:
+            return CentralStateAction(
+                nextConnectionState: unavailableState,
+                shouldEmitTelemetry: hasTargetConnection,
+                shouldFinishUserScan: isUserScanning,
+                shouldCancelPendingReconnect: true
+            )
+        case .resetting:
+            // 系统蓝牙服务重置瞬间必须立即向骑行态广播 `.connecting`，防止误判连接仍在线
+            return CentralStateAction(
+                nextConnectionState: hasTargetConnection ? connectingState : nil,
+                shouldEmitTelemetry: hasTargetConnection,
+                shouldFinishUserScan: false,
+                shouldCancelPendingReconnect: true
+            )
+        case .poweredOn, .unknown:
+            return CentralStateAction(
+                nextConnectionState: nil,
+                shouldEmitTelemetry: false,
+                shouldFinishUserScan: false,
+                shouldCancelPendingReconnect: false
+            )
+        @unknown default:
+            return CentralStateAction(
+                nextConnectionState: nil,
+                shouldEmitTelemetry: false,
+                shouldFinishUserScan: false,
+                shouldCancelPendingReconnect: false
+            )
+        }
+    }
+}

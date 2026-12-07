@@ -72,6 +72,7 @@ struct RideShareStudioView: View {
     init(
         ride: RideRecord,
         trackPoints: [TrackPoint] = [],
+        fallbackDrivetrain: Di2DrivetrainConfig = .default1x52,
         trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
         syncService: any RideSyncServiceProtocol = RideSyncService.shared,
         mapSnapshotService: RideShareMapSnapshotService = .shared
@@ -82,7 +83,11 @@ struct RideShareStudioView: View {
         self.syncService = syncService
         self.mapSnapshotService = mapSnapshotService
 
-        let initialPayload = RideSharePosterPayload.build(from: ride, trackPoints: trackPoints)
+        let initialPayload = RideSharePosterPayload.build(
+            from: ride,
+            trackPoints: trackPoints,
+            fallbackDrivetrain: fallbackDrivetrain
+        )
         let initialConfig = RideSharePosterConfiguration.defaultConfiguration(
             for: initialPayload,
             template: .satelliteEditorial,
@@ -204,7 +209,7 @@ struct RideShareStudioView: View {
                 cleanupPendingShareFile()
             }
         ) { item in
-            PosterActivityShareSheet(fileURL: item.fileURL)
+            ActivityShareSheet(fileURL: item.fileURL)
         }
         .alert("需要相册写入权限", isPresented: $isShowingPhotoPermissionAlert) {
             Button("前往设置") {
@@ -751,7 +756,11 @@ struct RideShareStudioView: View {
 
         guard !Task.isCancelled, let loaded, !loaded.isEmpty else { return }
         trackPoints = loaded
-        payload = RideSharePosterPayload.build(from: ride, trackPoints: loaded)
+        payload = RideSharePosterPayload.build(
+            from: ride,
+            trackPoints: loaded,
+            fallbackDrivetrain: settingsStore.settings.di2DrivetrainConfig
+        )
         configuration.sanitizeSelectedMetrics(
             availableMetrics: payload.availableMetrics,
             fallbackDefaults: payload.defaultSelectedMetrics
@@ -1240,16 +1249,4 @@ private struct RideSharePhotoPickerLabelView: View {
                 .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
         }
     }
-}
-
-// MARK: - 系统分享面板包装（分享 PNG 文件）
-
-private struct PosterActivityShareSheet: UIViewControllerRepresentable {
-    let fileURL: URL
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

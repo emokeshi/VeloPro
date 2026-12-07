@@ -28,7 +28,8 @@ struct RideSharePosterTests {
         latitude: Double,
         longitude: Double,
         altitude: Double = 25.0,
-        distanceFromStart: Double = 0.0
+        distanceFromStart: Double = 0.0,
+        cadence: Int? = 86
     ) -> TrackPoint {
         TrackPoint(
             timestamp: Date(timeIntervalSince1970: 1_796_081_520 + offsetSeconds),
@@ -41,11 +42,11 @@ struct RideSharePosterTests {
             estimatedPower: 185.0,
             grade: 0.4,
             distanceFromStart: distanceFromStart,
-            cadence: 86
+            cadence: cadence
         )
     }
 
-    private static func makeLoopTrack(count: Int = 120) -> [TrackPoint] {
+    private static func makeLoopTrack(count: Int = 120, cadence: Int? = 86) -> [TrackPoint] {
         let baseLat = 31.5400
         let baseLon = 120.2650
         return (0..<count).map { index in
@@ -59,7 +60,8 @@ struct RideSharePosterTests {
                 latitude: lat,
                 longitude: lon,
                 altitude: altitude,
-                distanceFromStart: progress * 18_600.0
+                distanceFromStart: progress * 18_600.0,
+                cadence: cadence
             )
         }
     }
@@ -228,15 +230,40 @@ struct RideSharePosterTests {
             averageCadence: nil,
             averageHeartRate: nil
         )
-        let basicPayload = RideSharePosterPayload.build(from: basicSnapshot, trackPoints: track, calendar: calendar)
+        let basicPayload = RideSharePosterPayload.build(
+            from: basicSnapshot,
+            trackPoints: Self.makeLoopTrack(count: 40, cadence: nil),
+            calendar: calendar
+        )
 
         #expect(!basicPayload.availableMetrics.contains(.averageCadence))
         #expect(!basicPayload.availableMetrics.contains(.averageHeartRate))
         #expect(!basicPayload.availableMetrics.contains(.averagePower))
+        #expect(!basicPayload.availableMetrics.contains(.dominantGear))
+        #expect(!basicPayload.availableMetrics.contains(.totalShifts))
         #expect(basicPayload.defaultSelectedMetrics.count >= 3 && basicPayload.defaultSelectedMetrics.count <= 6)
         #expect(!basicPayload.defaultSelectedMetrics.contains(.averageCadence))
         #expect(!basicPayload.defaultSelectedMetrics.contains(.averageHeartRate))
         #expect(basicPayload.defaultSelectedMetrics.contains(.calories))
+
+        // 场景 C：持久化 averageCadence 缺失时从轨迹兜底重算非零均踏频，并开放 Di2 主力齿比/换挡指标
+        let di2AndCadenceTrack: [TrackPoint] = [
+            TrackPoint(timestamp: startDate, latitude: 31.5400, longitude: 120.2600, altitude: 12, horizontalAccuracy: 5, speed: 8.5, distanceFromStart: 0, cadence: 84, rearGearIndex: 7, frontGearTeeth: 52, rearGearTeeth: 17),
+            TrackPoint(timestamp: startDate.addingTimeInterval(1), latitude: 31.5401, longitude: 120.2601, altitude: 12, horizontalAccuracy: 5, speed: 8.5, distanceFromStart: 8.5, cadence: 0, rearGearIndex: 7, frontGearTeeth: 52, rearGearTeeth: 17),
+            TrackPoint(timestamp: startDate.addingTimeInterval(2), latitude: 31.5402, longitude: 120.2602, altitude: 12, horizontalAccuracy: 5, speed: 9.0, distanceFromStart: 17.5, cadence: 92, rearGearIndex: 7, frontGearTeeth: 52, rearGearTeeth: 17),
+            TrackPoint(timestamp: startDate.addingTimeInterval(3), latitude: 31.5403, longitude: 120.2603, altitude: 12, horizontalAccuracy: 5, speed: 9.5, distanceFromStart: 27.0, cadence: 94, rearGearIndex: 8, frontGearTeeth: 52, rearGearTeeth: 15),
+        ]
+        let fallbackPayload = RideSharePosterPayload.build(
+            from: basicSnapshot,
+            trackPoints: di2AndCadenceTrack,
+            calendar: calendar
+        )
+        #expect(fallbackPayload.availableMetrics.contains(.averageCadence))
+        #expect(fallbackPayload.metricItem(for: .averageCadence)?.value == "90")
+        #expect(fallbackPayload.availableMetrics.contains(.dominantGear))
+        #expect(fallbackPayload.availableMetrics.contains(.totalShifts))
+        #expect(fallbackPayload.metricItem(for: .dominantGear)?.formattedInline == "52×17T")
+        #expect(fallbackPayload.metricItem(for: .totalShifts)?.formattedInline == "1 次")
     }
 
     @Test("日期星期与区县隐私格式化彻底剔除国家后缀、街道门牌与小区名")
@@ -593,7 +620,7 @@ struct RideSharePosterTests {
                 averageCadence: nil,
                 averageHeartRate: nil
             ),
-            trackPoints: Self.makeLoopTrack(count: 20),
+            trackPoints: Self.makeLoopTrack(count: 20, cadence: nil),
             calendar: calendar
         )
 

@@ -228,6 +228,132 @@ nonisolated enum RideFinishRoutePreviewBuilder: Sendable {
     }
 }
 
+/// 骑行结束结算页可扩展传感器附加指标项（踏频峰值与 Di2 档位/换挡汇总）。
+nonisolated struct RideFinishExtraMetricItem: Equatable, Sendable, Identifiable {
+    let id: String
+    let label: String
+    let value: String
+    let unit: String?
+}
+
+/// 骑行结束结算页可扩展传感器指标成对构建器（消除底部单列 `Color.clear` 空洞，无数据时完全隐藏）。
+nonisolated enum RideFinishExtraMetricsBuilder: Sendable {
+    struct Row: Equatable, Sendable, Identifiable {
+        let id: String
+        let leading: RideFinishExtraMetricItem
+        let trailing: RideFinishExtraMetricItem?
+    }
+
+    static func buildRows(
+        averageCadence: Int?,
+        maxCadence: Int?,
+        trackPoints: [TrackPoint],
+        fallbackDrivetrain: Di2DrivetrainConfig = .default1x52
+    ) -> [Row] {
+        let trackCadence = (averageCadence == nil || maxCadence == nil)
+            ? CadenceMetricsProcessor.summarize(trackPoints: trackPoints)
+            : nil
+
+        let validAvgCadence: Int? = {
+            if let avg = averageCadence, avg > 0, Double(avg) <= CadenceMetricsProcessor.maxValidRPM {
+                return avg
+            }
+            if let fallback = trackCadence?.averageCadence, fallback > 0 {
+                return fallback
+            }
+            return nil
+        }()
+
+        let validMaxCadence: Int? = {
+            let candidate: Int?
+            if let peak = maxCadence, peak > 0, Double(peak) <= CadenceMetricsProcessor.maxValidRPM {
+                candidate = peak
+            } else if let fallback = trackCadence?.maxCadence, fallback > 0 {
+                candidate = fallback
+            } else {
+                candidate = nil
+            }
+            if let avg = validAvgCadence, let peak = candidate {
+                return max(avg, peak)
+            }
+            return candidate
+        }()
+
+        let gearSummary = RideGearAnalyticsProcessor.analyze(
+            trackPoints: trackPoints,
+            fallbackDrivetrain: fallbackDrivetrain
+        )
+
+        var items: [RideFinishExtraMetricItem] = []
+        if let validAvgCadence {
+            items.append(
+                RideFinishExtraMetricItem(
+                    id: "avgCadence",
+                    label: "平均踏频",
+                    value: "\(validAvgCadence)",
+                    unit: "RPM"
+                )
+            )
+        }
+        if let validMaxCadence {
+            items.append(
+                RideFinishExtraMetricItem(
+                    id: "maxCadence",
+                    label: "峰值踏频",
+                    value: "\(validMaxCadence)",
+                    unit: "RPM"
+                )
+            )
+        }
+        if let gearSummary {
+            let cog = gearSummary.mostUsedCog
+            if let frontTeeth = cog.frontTeeth, let rearTeeth = cog.rearTeeth, cog.hasResolvedTeeth {
+                items.append(
+                    RideFinishExtraMetricItem(
+                        id: "dominantGear",
+                        label: "主力齿比",
+                        value: "\(frontTeeth)×\(rearTeeth)",
+                        unit: "T"
+                    )
+                )
+            } else {
+                items.append(
+                    RideFinishExtraMetricItem(
+                        id: "dominantGear",
+                        label: "主力档位",
+                        value: cog.combinationText,
+                        unit: nil
+                    )
+                )
+            }
+            items.append(
+                RideFinishExtraMetricItem(
+                    id: "totalShifts",
+                    label: "总换挡",
+                    value: "\(gearSummary.totalShifts)",
+                    unit: "次"
+                )
+            )
+        }
+
+        var rows: [Row] = []
+        var index = 0
+        while index < items.count {
+            let leading = items[index]
+            let trailing = (index + 1 < items.count) ? items[index + 1] : nil
+            rows.append(
+                Row(
+                    id: "\(leading.id)-\(trailing?.id ?? "none")",
+                    leading: leading,
+                    trailing: trailing
+                )
+            )
+            index += 2
+        }
+        return rows
+    }
+}
+
 /// Strava 风格骑行结束保存结算页：
 /// 顶部高德可视化轨迹预览图 + 标题输入 + 大留白无网格核心成果展示 + 底部通栏骑行橙“保存活动”按钮。
 struct RideFinishSheetView: View {
@@ -242,6 +368,8 @@ struct RideFinishSheetView: View {
     @State private var saveErrorMessage: String?
     @State private var cachedRouteCoordinates: [CLLocationCoordinate2D]
     @State private var hasPreparedRouteCoordinates: Bool
+    @State private var cachedExtraMetricRows: [RideFinishExtraMetricsBuilder.Row] = []
+    @State private var hasPreparedExtraMetricRows = false
     @FocusState private var isTitleFocused: Bool
 
     #if !canImport(MAMapKit)
@@ -301,15 +429,6 @@ struct RideFinishSheetView: View {
             return "--"
         }
         return RideMetricsFormatter.powerWatts(liveState.averagePower)
-    }
-
-    private var validAverageCadence: Int? {
-        guard let avg = liveState.averageCadence,
-              avg > 0,
-              Double(avg) <= CadenceMetricsProcessor.maxValidRPM else {
-            return nil
-        }
-        return avg
     }
 
     var body: some View {
@@ -377,6 +496,15 @@ struct RideFinishSheetView: View {
                         cameraPosition = .region(region)
                     }
                     #endif
+                }
+                if !hasPreparedExtraMetricRows {
+                    cachedExtraMetricRows = RideFinishExtraMetricsBuilder.buildRows(
+                        averageCadence: liveState.averageCadence,
+                        maxCadence: liveState.maxCadence,
+                        trackPoints: liveState.trackPoints,
+                        fallbackDrivetrain: sessionManager.currentSettings.di2DrivetrainConfig
+                    )
+                    hasPreparedExtraMetricRows = true
                 }
                 if rideTitle.isEmpty {
                     rideTitle = defaultRideTitle
@@ -577,16 +705,21 @@ struct RideFinishSheetView: View {
                 )
             }
 
-            if let avgCadence = validAverageCadence {
+            ForEach(cachedExtraMetricRows) { row in
                 HStack(alignment: .top, spacing: 20) {
                     secondaryMetricBlock(
-                        label: "平均踏频",
-                        value: "\(avgCadence)",
-                        unit: "RPM"
+                        label: row.leading.label,
+                        value: row.leading.value,
+                        unit: row.leading.unit
                     )
 
-                    Color.clear
-                        .frame(maxWidth: .infinity, maxHeight: 1)
+                    if let trailing = row.trailing {
+                        secondaryMetricBlock(
+                            label: trailing.label,
+                            value: trailing.value,
+                            unit: trailing.unit
+                        )
+                    }
                 }
             }
         }

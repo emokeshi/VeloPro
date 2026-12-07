@@ -657,6 +657,8 @@ nonisolated enum VoiceCue: Sendable, Equatable {
     case autoResumed
     case manualPaused
     case rideFinished
+    /// 外接按键测试/轻触确认反馈提示音（不纳入骑行语音播报预缓存）。
+    case buttonConfirmation
 
     var spokenText: String {
         switch self {
@@ -664,6 +666,7 @@ nonisolated enum VoiceCue: Sendable, Equatable {
         case .autoPaused, .manualPaused: "已暂停"
         case .autoResumed: "继续骑行"
         case .rideFinished: "骑行结束"
+        case .buttonConfirmation: "已确认"
         }
     }
 }

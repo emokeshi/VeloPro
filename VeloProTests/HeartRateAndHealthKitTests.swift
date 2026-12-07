@@ -247,10 +247,30 @@ struct HeartRateAndHealthKitTests {
         let fState = failRecorder.withLock { $0 }
         #expect(fState.inserted == [500, 500] && fState.finished == 0 && fState.discarded == 1)
 
-        // 3. HealthKit 权限集合校验 & 设备不支持/拒绝授权优雅降级
-        #expect(HealthKitAuthorizationTypes.readTypes(includeBodyMass: true).count == 9)
-        #expect(HealthKitAuthorizationTypes.readTypes(includeBodyMass: false).count == 7)
-        #expect(HealthKitAuthorizationTypes.shareTypes.count == 4)
+        // 3. HealthKit 权限集合校验（含 cyclingCadence 读写）& 设备不支持/拒绝授权优雅降级
+        let readWithMass = HealthKitAuthorizationTypes.readTypes(includeBodyMass: true)
+        let readWithoutMass = HealthKitAuthorizationTypes.readTypes(includeBodyMass: false)
+        let shareSet = HealthKitAuthorizationTypes.shareTypes
+        #expect(readWithMass.count == 10 && readWithMass.contains(HKQuantityType(.cyclingCadence)))
+        #expect(readWithoutMass.count == 8 && readWithoutMass.contains(HKQuantityType(.cyclingCadence)))
+        #expect(shareSet.count == 5 && shareSet.contains(HKQuantityType(.cyclingCadence)))
+
+        // 3B. HealthKit 踏频样本转换：过滤越界/nil、时间戳去重、窗口夹逼与 500 点分批
+        let cadenceTrack = [
+            TestSupport.makeTrackPoint(timestamp: date(at: -5), cadence: 80),
+            TestSupport.makeTrackPoint(timestamp: date(at: 1), cadence: 86),
+            TestSupport.makeTrackPoint(timestamp: date(at: 1), cadence: 90),
+            TestSupport.makeTrackPoint(timestamp: date(at: 2), cadence: 0),
+            TestSupport.makeTrackPoint(timestamp: date(at: 3), cadence: nil),
+            TestSupport.makeTrackPoint(timestamp: date(at: 4), cadence: 260),
+            TestSupport.makeTrackPoint(timestamp: date(at: 5), cadence: 94),
+            TestSupport.makeTrackPoint(timestamp: date(at: 500), cadence: 88)
+        ]
+        let hkCadenceSamples = WorkoutCadenceSampleConverter.makeSamples(from: cadenceTrack, startDate: baseDate, endDate: date(at: 300))
+        #expect(hkCadenceSamples.count == 3)
+        let rpmUnit = HKUnit.count().unitDivided(by: .minute())
+        #expect(hkCadenceSamples.map { Int($0.quantity.doubleValue(for: rpmUnit).rounded()) } == [90, 0, 94])
+        #expect(WorkoutCadenceSampleConverter.chunk(hkCadenceSamples, batchSize: 2).map(\.count) == [2, 1])
 
         let unavailable = HealthKitWorkoutService(availabilityCheck: { false })
         #expect(try await unavailable.requestAuthorization() == false)
@@ -590,5 +610,40 @@ struct HeartRateAndHealthKitTests {
         let stored = try context.fetch(FetchDescriptor<RideRecord>())
         #expect(stored.count == 123 && tombstoned.allSatisfy { id in !stored.contains { $0.healthKitWorkoutUUID == id } })
         #expect(await service.importNewRidesIfAuthorized(modelContext: context, settings: settings, ignoreCooldown: false, triggerBackgroundSync: false) == 0)
+
+        // 2. 外部健康导入踏频样本对齐还原至 TrackPoint.cadence 并汇总 averageCadence / maxCadence（含 0 RPM 门控与室内兜底）
+        let baseLat = 31.2304; let baseLon = 121.4737
+        let metersPerLon = 111_320.0 * cos(baseLat * .pi / 180.0)
+        let cadLocs = (0..<10).map { step in
+            CLLocation(
+                coordinate: CLLocationCoordinate2D(latitude: baseLat, longitude: baseLon + Double(step) * 8.0 / metersPerLon),
+                altitude: 15, horizontalAccuracy: 5, verticalAccuracy: 5, course: 90, speed: 8.0,
+                timestamp: baseStart.addingTimeInterval(Double(step))
+            )
+        }
+        let cadSnapshot = HealthKitExternalWorkoutSnapshot(
+            workoutUUID: UUID(), sourceBundleIdentifier: "com.apple.Fitness",
+            startDate: baseStart, endDate: baseStart.addingTimeInterval(9), duration: 9,
+            totalDistanceMeters: 72, activeCaloriesKcal: 20
+        )
+        let cadSamples: [(Date, Double)] = [
+            (baseStart.addingTimeInterval(0), 80),
+            (baseStart.addingTimeInterval(4), 100),
+            (baseStart.addingTimeInterval(7), 0),
+            (baseStart.addingTimeInterval(9), 0),
+        ]
+        let cadPayload = HealthKitWorkoutImportConverter.convert(
+            snapshot: cadSnapshot, locations: cadLocs, heartRateSamples: [], cadenceSamples: cadSamples
+        )
+        #expect(cadPayload.trackPoints.first?.cadence == 80)
+        #expect(cadPayload.trackPoints[4].cadence == 100)
+        #expect(cadPayload.trackPoints.last?.cadence == 0 && cadPayload.trackPoints.last?.estimatedPower == 0)
+        #expect(cadPayload.averageCadence != nil && (cadPayload.averageCadence ?? 0) > 0 && cadPayload.maxCadence == 100)
+
+        let indoorCadPayload = HealthKitWorkoutImportConverter.convert(
+            snapshot: cadSnapshot, locations: [], heartRateSamples: [],
+            cadenceSamples: [(baseStart, 82), (baseStart.addingTimeInterval(3), 90), (baseStart.addingTimeInterval(6), 0)]
+        )
+        #expect(indoorCadPayload.averageCadence == 86 && indoorCadPayload.maxCadence == 90)
     }
 }

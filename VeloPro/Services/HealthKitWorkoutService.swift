@@ -11,7 +11,7 @@ import Synchronization
 
 /// HealthKit 读写授权类型清单。
 nonisolated enum HealthKitAuthorizationTypes: Sendable {
-    /// 需要请求的读取权限：体能训练、体能训练路线、心率、静息心率、体能训练后 1 分钟心率恢复、活跃千卡、骑行距离，以及可选的体重与出生日期。
+    /// 需要请求的读取权限：体能训练、体能训练路线、心率、静息心率、体能训练后 1 分钟心率恢复、活跃千卡、骑行距离、骑行踏频，以及可选的体重与出生日期。
     static func readTypes(includeBodyMass: Bool = true) -> Set<HKObjectType> {
         var types: Set<HKObjectType> = [
             HKWorkoutType.workoutType(),
@@ -21,6 +21,7 @@ nonisolated enum HealthKitAuthorizationTypes: Sendable {
             HKQuantityType(.heartRateRecoveryOneMinute),
             HKQuantityType(.activeEnergyBurned),
             HKQuantityType(.distanceCycling),
+            HKQuantityType(.cyclingCadence),
         ]
         if includeBodyMass {
             types.insert(HKQuantityType(.bodyMass))
@@ -29,14 +30,89 @@ nonisolated enum HealthKitAuthorizationTypes: Sendable {
         return types
     }
 
-    /// 需要请求的写入权限：体能训练、体能训练路线、活跃千卡、骑行距离。
+    /// 需要请求的写入权限：体能训练、体能训练路线、活跃千卡、骑行距离、骑行踏频。
     static var shareTypes: Set<HKSampleType> {
         [
             HKWorkoutType.workoutType(),
             HKSeriesType.workoutRoute(),
             HKQuantityType(.activeEnergyBurned),
             HKQuantityType(.distanceCycling),
+            HKQuantityType(.cyclingCadence),
         ]
+    }
+}
+
+/// 将骑行轨迹 `[TrackPoint]` 中的有效踏频转换为可写入 Apple 健康的 `HKQuantitySample(.cyclingCadence)`（纯逻辑可单测）。
+nonisolated enum WorkoutCadenceSampleConverter: Sendable {
+    static let cadenceType = HKQuantityType(.cyclingCadence)
+    static let rpmUnit = HKUnit.count().unitDivided(by: .minute())
+    static let defaultBatchSize: Int = 500
+
+    /// 过滤有效踏频（`0...PhysiologyBounds.maxValidCadenceRPM`）、按时间升序去重并生成 `HKQuantitySample` 序列。
+    static func makeSamples(
+        from trackPoints: [TrackPoint],
+        startDate: Date? = nil,
+        endDate: Date? = nil
+    ) -> [HKQuantitySample] {
+        guard !trackPoints.isEmpty else { return [] }
+        if let startDate, let endDate, endDate < startDate {
+            return []
+        }
+
+        let orderedPoints: [TrackPoint] = {
+            guard trackPoints.count >= 2 else { return trackPoints }
+            for idx in 1..<trackPoints.count where trackPoints[idx].timestamp < trackPoints[idx - 1].timestamp {
+                return trackPoints.sorted { $0.timestamp < $1.timestamp }
+            }
+            return trackPoints
+        }()
+
+        let maxRPM = PhysiologyBounds.maxValidCadenceRPM
+        var deduped: [(timestamp: Date, rpm: Int)] = []
+        deduped.reserveCapacity(orderedPoints.count)
+
+        for point in orderedPoints {
+            guard let rpm = point.cadence,
+                  rpm >= 0,
+                  rpm <= maxRPM else {
+                continue
+            }
+            let ts = point.timestamp
+            if let startDate, ts < startDate { continue }
+            if let endDate, ts > endDate { continue }
+
+            if let last = deduped.last, abs(ts.timeIntervalSince(last.timestamp)) <= 1e-6 {
+                deduped[deduped.count - 1] = (ts, rpm)
+            } else {
+                deduped.append((ts, rpm))
+            }
+        }
+
+        return deduped.map { item in
+            HKQuantitySample(
+                type: cadenceType,
+                quantity: HKQuantity(unit: rpmUnit, doubleValue: Double(item.rpm)),
+                start: item.timestamp,
+                end: item.timestamp
+            )
+        }
+    }
+
+    static func chunk(
+        _ samples: [HKQuantitySample],
+        batchSize: Int = defaultBatchSize
+    ) -> [[HKQuantitySample]] {
+        guard !samples.isEmpty else { return [] }
+        let safeSize = max(1, batchSize)
+        var batches: [[HKQuantitySample]] = []
+        batches.reserveCapacity((samples.count + safeSize - 1) / safeSize)
+        var start = 0
+        while start < samples.count {
+            let end = min(samples.count, start + safeSize)
+            batches.append(Array(samples[start..<end]))
+            start = end
+        }
+        return batches
     }
 }
 
@@ -1180,6 +1256,18 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         endDate: Date,
         routeLocations: [CLLocation]
     ) async throws -> UUID? {
+        try await finishWorkout(
+            endDate: endDate,
+            routeLocations: routeLocations,
+            cadenceSamples: []
+        )
+    }
+
+    private func finishWorkout(
+        endDate: Date,
+        routeLocations: [CLLocation],
+        cadenceSamples: [HKQuantitySample]
+    ) async throws -> UUID? {
         startupGeneration &+= 1
 
         guard let session = activeSession,
@@ -1231,6 +1319,11 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
             endDate: safeEndDate
         )
 
+        await appendCadenceSamplesIfAuthorized(
+            cadenceSamples,
+            to: builder
+        )
+
         let savedWorkout: HKWorkout?
         do {
             try await builder.endCollection(at: safeEndDate)
@@ -1265,7 +1358,7 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         return workout.uuid
     }
 
-    /// 使用本服务的路线配置直接基于 `[TrackPoint]` 结束并保存锻炼与路线。
+    /// 使用本服务的路线配置直接基于 `[TrackPoint]` 结束并保存锻炼、踏频样本与路线。
     func finishAndSave(
         endDate: Date = Date(),
         trackPoints: [TrackPoint]
@@ -1274,7 +1367,16 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
             from: trackPoints,
             configuration: routeConfiguration
         )
-        return try await finishWorkout(endDate: endDate, routeLocations: routeLocations)
+        let cadenceSamples = WorkoutCadenceSampleConverter.makeSamples(
+            from: trackPoints,
+            startDate: activeStartDate,
+            endDate: activeStartDate.map { max($0, endDate) } ?? endDate
+        )
+        return try await finishWorkout(
+            endDate: endDate,
+            routeLocations: routeLocations,
+            cadenceSamples: cadenceSamples
+        )
     }
 
     /// 清理可能残留的僵尸 `HKWorkoutSession`，并将断点直接保存的室外骑行写入 Apple 健康
@@ -1286,6 +1388,24 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         totalDistanceMeters: Double,
         activeCaloriesKcal: Double,
         routeLocations: [CLLocation]
+    ) async throws -> UUID? {
+        try await saveRecoveredWorkout(
+            startDate: startDate,
+            endDate: endDate,
+            totalDistanceMeters: totalDistanceMeters,
+            activeCaloriesKcal: activeCaloriesKcal,
+            routeLocations: routeLocations,
+            cadenceSamples: []
+        )
+    }
+
+    private func saveRecoveredWorkout(
+        startDate: Date,
+        endDate: Date,
+        totalDistanceMeters: Double,
+        activeCaloriesKcal: Double,
+        routeLocations: [CLLocation],
+        cadenceSamples: [HKQuantitySample]
     ) async throws -> UUID? {
         startupGeneration &+= 1
         discardWorkoutInternal()
@@ -1351,6 +1471,11 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
                 }
             }
 
+            await appendCadenceSamplesIfAuthorized(
+                cadenceSamples,
+                to: builder
+            )
+
             try await builder.endCollection(at: safeEndDate)
             savedWorkout = try await builder.finishWorkout()
         } catch {
@@ -1383,7 +1508,7 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         return workout.uuid
     }
 
-    /// 使用本服务的路线配置直接基于 `[TrackPoint]` 保存断点恢复的锻炼与路线。
+    /// 使用本服务的路线配置直接基于 `[TrackPoint]` 保存断点恢复的锻炼、踏频样本与路线。
     func saveRecoveredWorkout(
         startDate: Date,
         endDate: Date,
@@ -1395,12 +1520,19 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
             from: trackPoints,
             configuration: routeConfiguration
         )
+        let safeEndDate = max(startDate, endDate)
+        let cadenceSamples = WorkoutCadenceSampleConverter.makeSamples(
+            from: trackPoints,
+            startDate: startDate,
+            endDate: safeEndDate
+        )
         return try await saveRecoveredWorkout(
             startDate: startDate,
             endDate: endDate,
             totalDistanceMeters: totalDistanceMeters,
             activeCaloriesKcal: activeCaloriesKcal,
-            routeLocations: routeLocations
+            routeLocations: routeLocations,
+            cadenceSamples: cadenceSamples
         )
     }
 
@@ -1737,6 +1869,28 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
             end: endDate
         )
         try? await builder.addSamples([distanceSample])
+    }
+
+    /// 将有效骑行踏频样本分批写入 `HKWorkoutBuilder`；权限未授或写入失败时仅降级记日志，绝不阻塞主锻炼与路线保存。
+    private func appendCadenceSamplesIfAuthorized(
+        _ samples: [HKQuantitySample],
+        to builder: HKWorkoutBuilder
+    ) async {
+        guard !samples.isEmpty else { return }
+        guard currentAuthorizationStatus(for: WorkoutCadenceSampleConverter.cadenceType) == .sharingAuthorized else {
+            Self.logger.info("Skipping cyclingCadence write to HealthKit: sharing permission not granted")
+            return
+        }
+
+        let batches = WorkoutCadenceSampleConverter.chunk(samples)
+        for batch in batches {
+            do {
+                try await builder.addSamples(batch)
+            } catch {
+                Self.logger.warning("Failed to add cyclingCadence samples to HealthKit workout (degraded non-fatal): \(error.localizedDescription, privacy: .public)")
+                return
+            }
+        }
     }
 
     /// 使用 `HKWorkoutRouteBuilder` 按批次（默认 500 点/批）插入路线并关联至已保存的 `HKWorkout`。

@@ -22,156 +22,6 @@ nonisolated enum Di2ControllerError: Error, Sendable, Equatable {
     case bluetoothUnavailable
 }
 
-/// Di2 扫描排序、防串连 UUID 过滤与电量字节解析纯逻辑。
-nonisolated enum Di2DiscoveryFilter: Sendable {
-    static let unavailableRSSISentinel: Int = 127
-    static let fallbackSortRSSI: Int = -127
-
-    static func matchesTargetPeripheral(discoveredUUID: UUID, boundUUID: UUID) -> Bool {
-        discoveredUUID == boundUUID
-    }
-
-    static func normalizedRSSI(_ rawRSSI: Int) -> Int {
-        rawRSSI == unavailableRSSISentinel ? fallbackSortRSSI : rawRSSI
-    }
-
-    static func sortDiscoveredDevices(_ devices: [DiscoveredDi2Device]) -> [DiscoveredDi2Device] {
-        devices.sorted { lhs, rhs in
-            let leftSignal = normalizedRSSI(lhs.rssi)
-            let rightSignal = normalizedRSSI(rhs.rssi)
-            if leftSignal != rightSignal {
-                return leftSignal > rightSignal
-            }
-            if lhs.name != rhs.name {
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            }
-            return lhs.peripheralUUID < rhs.peripheralUUID
-        }
-    }
-
-    static func parseBatteryLevel(_ data: Data) -> Int? {
-        guard let rawByte = data.first, rawByte <= 100 else { return nil }
-        return Int(rawByte)
-    }
-}
-
-/// Shimano Di2 BLE 连接退避、后台生命周期与状态竞态守卫纯逻辑（供驱动层与单元测试共用）。
-nonisolated enum Di2BLEConnectionGuard: Sendable {
-    /// 连续连接失败的指数退避阶梯（秒）：1s -> 2s -> 5s。
-    static let reconnectBackoffScheduleSeconds: [TimeInterval] = [1.0, 2.0, 5.0]
-
-    enum SessionScope: Sendable, Equatable {
-        case none
-        case settingsVerification(token: UUID)
-        case rideSession(token: UUID)
-    }
-
-    struct CentralStateAction: Sendable, Equatable {
-        let nextConnectionState: Di2ConnectionState?
-        let shouldEmitTelemetry: Bool
-        let shouldFinishUserScan: Bool
-        let shouldCancelPendingReconnect: Bool
-    }
-
-    struct BackgroundTransitionAction: Sendable, Equatable {
-        let shouldDisconnectNonRidingSession: Bool
-        let shouldStopUserScan: Bool
-    }
-
-    static func actionForDidEnterBackground(
-        activeScope: SessionScope,
-        isUserScanning: Bool
-    ) -> BackgroundTransitionAction {
-        switch activeScope {
-        case .rideSession:
-            return BackgroundTransitionAction(
-                shouldDisconnectNonRidingSession: false,
-                shouldStopUserScan: isUserScanning
-            )
-        case .settingsVerification, .none:
-            return BackgroundTransitionAction(
-                shouldDisconnectNonRidingSession: true,
-                shouldStopUserScan: isUserScanning
-            )
-        }
-    }
-
-    static func shouldHandlePeripheralEvent(
-        peripheralUUID: UUID,
-        activePeripheralUUID: UUID?
-    ) -> Bool {
-        guard let activePeripheralUUID else { return false }
-        return peripheralUUID == activePeripheralUUID
-    }
-
-    static func shouldDisconnectSettingsVerification(
-        activeScope: SessionScope,
-        requestedToken: UUID?
-    ) -> Bool {
-        guard case .settingsVerification(let activeToken) = activeScope else {
-            return false
-        }
-        if let requestedToken {
-            return activeToken == requestedToken
-        }
-        return true
-    }
-
-    static func reconnectBackoffDelay(forFailureCount failureCount: Int) -> TimeInterval {
-        guard failureCount > 0 else { return reconnectBackoffScheduleSeconds[0] }
-        let index = min(failureCount - 1, reconnectBackoffScheduleSeconds.count - 1)
-        return reconnectBackoffScheduleSeconds[index]
-    }
-
-    /// 后台蓝牙扫描与系统已连接检索必须显式传入非空 Shimano 主服务 UUID（iOS 后台蓝牙禁止传 `nil`）。
-    static let targetScanServiceUUIDs: [String] = [
-        ShimanoDi2UUIDs.shimanoService,
-    ]
-
-    /// 严格限定仅发现与订阅 `0x2AC1` 实时档位与 `0x2AC2` D-FLY 按键（骑行态与设置页验证态均不触碰 `0x2AC0`/`0x2AC3`/`0x2AC4`）。
-    static let targetShimanoCharacteristicUUIDs: [String] = [
-        ShimanoDi2UUIDs.gearStateCharacteristic,
-        ShimanoDi2UUIDs.dFlyButtonCharacteristic,
-    ]
-
-    static func actionForCentralState(
-        _ state: CBManagerState,
-        hasTargetConnection: Bool,
-        isUserScanning: Bool
-    ) -> CentralStateAction {
-        switch state {
-        case .poweredOff, .unauthorized, .unsupported:
-            return CentralStateAction(
-                nextConnectionState: .bluetoothUnavailable,
-                shouldEmitTelemetry: hasTargetConnection,
-                shouldFinishUserScan: isUserScanning,
-                shouldCancelPendingReconnect: true
-            )
-        case .resetting:
-            return CentralStateAction(
-                nextConnectionState: hasTargetConnection ? .connecting : nil,
-                shouldEmitTelemetry: hasTargetConnection,
-                shouldFinishUserScan: false,
-                shouldCancelPendingReconnect: true
-            )
-        case .poweredOn, .unknown:
-            return CentralStateAction(
-                nextConnectionState: nil,
-                shouldEmitTelemetry: false,
-                shouldFinishUserScan: false,
-                shouldCancelPendingReconnect: false
-            )
-        @unknown default:
-            return CentralStateAction(
-                nextConnectionState: nil,
-                shouldEmitTelemetry: false,
-                shouldFinishUserScan: false,
-                shouldCancelPendingReconnect: false
-            )
-        }
-    }
-}
-
 /// 原生 CoreBluetooth Shimano Di2 控制器与电量服务（单实例惰性驱动）。
 actor CoreBluetoothDi2Service: Di2ControllerServiceProtocol {
     static let shared = CoreBluetoothDi2Service()
@@ -261,7 +111,7 @@ actor CoreBluetoothDi2Service: Di2ControllerServiceProtocol {
     }
 
     /// 诊断与单元测试用：查询当前驱动层连接作用域。
-    var activeSessionScopeForTesting: Di2BLEConnectionGuard.SessionScope {
+    var activeSessionScopeForTesting: BLEDeviceConnectionGuard.SessionScope {
         get async {
             guard let driver else { return .none }
             return await driver.activeSessionScope()
@@ -302,7 +152,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "BLEDi2")
 
     private static let shimanoServiceUUID = CBUUID(string: ShimanoDi2UUIDs.shimanoService)
-    private static let targetScanServiceCBUUIDs: [CBUUID] = Di2BLEConnectionGuard.targetScanServiceUUIDs.map {
+    private static let targetScanServiceCBUUIDs: [CBUUID] = ShimanoDi2UUIDs.targetScanServiceUUIDs.map {
         CBUUID(string: $0)
     }
     private static let gearStateCharacteristicUUID = CBUUID(string: ShimanoDi2UUIDs.gearStateCharacteristic)
@@ -336,7 +186,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
             return false
         }
 
-        var sessionScope: Di2BLEConnectionGuard.SessionScope {
+        var sessionScope: BLEDeviceConnectionGuard.SessionScope {
             switch self {
             case .none:
                 .none
@@ -579,8 +429,8 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         }
     }
 
-    func activeSessionScope() async -> Di2BLEConnectionGuard.SessionScope {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Di2BLEConnectionGuard.SessionScope, Never>) in
+    func activeSessionScope() async -> BLEDeviceConnectionGuard.SessionScope {
+        await withCheckedContinuation { (continuation: CheckedContinuation<BLEDeviceConnectionGuard.SessionScope, Never>) in
             bleQueue.async {
                 continuation.resume(returning: self.connectionMode.sessionScope)
             }
@@ -719,7 +569,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         // 策略 1：优先精确 UUID 系统缓存检索（零盲扫、支持锁屏后台快速重连）
         let knownPeripherals = centralManager.retrievePeripherals(withIdentifiers: [targetUUID])
         if let matched = knownPeripherals.first(where: {
-            Di2DiscoveryFilter.matchesTargetPeripheral(discoveredUUID: $0.identifier, boundUUID: targetUUID)
+            BLEDeviceConnectionGuard.matchesTargetPeripheral(discoveredUUID: $0.identifier, boundUUID: targetUUID)
         }) {
             connectMatchedPeripheralLocked(matched)
             return
@@ -728,7 +578,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         // 策略 2：检查系统级已连接 Shimano Di2 外设列表，严格校验唯一 UUID
         let systemConnected = centralManager.retrieveConnectedPeripherals(withServices: Self.targetScanServiceCBUUIDs)
         if let matched = systemConnected.first(where: {
-            Di2DiscoveryFilter.matchesTargetPeripheral(discoveredUUID: $0.identifier, boundUUID: targetUUID)
+            BLEDeviceConnectionGuard.matchesTargetPeripheral(discoveredUUID: $0.identifier, boundUUID: targetUUID)
         }) {
             connectMatchedPeripheralLocked(matched)
             return
@@ -741,7 +591,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
 
     private func connectMatchedPeripheralLocked(_ peripheral: CBPeripheral) {
         guard let targetUUID = connectionMode.targetUUID,
-              Di2DiscoveryFilter.matchesTargetPeripheral(
+              BLEDeviceConnectionGuard.matchesTargetPeripheral(
                   discoveredUUID: peripheral.identifier,
                   boundUUID: targetUUID
               ) else {
@@ -765,7 +615,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
 
     private func handleConnectedPeripheralLocked(_ peripheral: CBPeripheral) {
         guard let targetUUID = connectionMode.targetUUID,
-              Di2DiscoveryFilter.matchesTargetPeripheral(
+              BLEDeviceConnectionGuard.matchesTargetPeripheral(
                   discoveredUUID: peripheral.identifier,
                   boundUUID: targetUUID
               ) else {
@@ -892,7 +742,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     }
 
     private func handleApplicationDidEnterBackgroundLocked() {
-        let action = Di2BLEConnectionGuard.actionForDidEnterBackground(
+        let action = BLEDeviceConnectionGuard.actionForDidEnterBackground(
             activeScope: connectionMode.sessionScope,
             isUserScanning: isUserScanning
         )
@@ -929,7 +779,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     }
 
     private func performSettingsVerificationDisconnectLocked(matching requestedToken: UUID?) {
-        guard Di2BLEConnectionGuard.shouldDisconnectSettingsVerification(
+        guard BLEDeviceConnectionGuard.shouldDisconnectSettingsVerification(
             activeScope: connectionMode.sessionScope,
             requestedToken: requestedToken
         ) else {
@@ -1057,7 +907,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         data: Data,
         at now: Date
     ) {
-        guard let rawLevel = Di2DiscoveryFilter.parseBatteryLevel(data) else { return }
+        guard let rawLevel = BLEDeviceConnectionGuard.parseBatteryLevel(data) else { return }
         latestBatteryLevel = rawLevel
         flushBatteryReadWaitersLocked(with: rawLevel)
         batteryLevelHandler?(rawLevel, now)
@@ -1083,10 +933,12 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                 initiateTargetedConnectionLocked(to: targetUUID)
             }
         case .poweredOff, .unauthorized, .unsupported:
-            let action = Di2BLEConnectionGuard.actionForCentralState(
+            let action = BLEDeviceConnectionGuard.actionForCentralState(
                 central.state,
                 hasTargetConnection: connectionMode.targetUUID != nil,
-                isUserScanning: isUserScanning
+                isUserScanning: isUserScanning,
+                unavailableState: Di2ConnectionState.bluetoothUnavailable,
+                connectingState: Di2ConnectionState.connecting
             )
             if action.shouldCancelPendingReconnect {
                 cancelPendingReconnectWorkItemLocked()
@@ -1121,10 +973,12 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                 )
             }
         case .resetting:
-            let action = Di2BLEConnectionGuard.actionForCentralState(
+            let action = BLEDeviceConnectionGuard.actionForCentralState(
                 .resetting,
                 hasTargetConnection: connectionMode.targetUUID != nil,
-                isUserScanning: isUserScanning
+                isUserScanning: isUserScanning,
+                unavailableState: Di2ConnectionState.bluetoothUnavailable,
+                connectingState: Di2ConnectionState.connecting
             )
             if action.shouldCancelPendingReconnect {
                 cancelPendingReconnectWorkItemLocked()
@@ -1180,27 +1034,25 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
                 resolvedName = "Shimano Di2 (\(uuidString.prefix(4)))"
             }
 
-            let rawRSSI = RSSI.intValue
-            let resolvedRSSI: Int
-            if rawRSSI == Di2DiscoveryFilter.unavailableRSSISentinel,
-               let existing = discoveredDevices[uuidString] {
-                resolvedRSSI = existing.rssi
-            } else {
-                resolvedRSSI = Di2DiscoveryFilter.normalizedRSSI(rawRSSI)
-            }
-
-            discoveredDevices[uuidString] = DiscoveredDi2Device(
-                peripheralUUID: uuidString,
-                name: resolvedName,
-                rssi: resolvedRSSI
+            let resolvedRSSI = BLEDeviceConnectionGuard.resolvedDiscoveredRSSI(
+                rawRSSI: RSSI.intValue,
+                existingRSSI: discoveredDevices[uuidString]?.rssi
             )
-            let sorted = Di2DiscoveryFilter.sortDiscoveredDevices(Array(discoveredDevices.values))
+
+            let sorted = BLEDeviceConnectionGuard.upsertAndSortDiscovered(
+                DiscoveredDi2Device(
+                    peripheralUUID: uuidString,
+                    name: resolvedName,
+                    rssi: resolvedRSSI
+                ),
+                in: &discoveredDevices
+            )
             scanContinuation?.yield(sorted)
         }
 
         // 2. 骑行/验证定向扫描：严格校验唯一 boundUUID
         if isTargetReconnectScanning, let targetUUID = connectionMode.targetUUID {
-            guard Di2DiscoveryFilter.matchesTargetPeripheral(
+            guard BLEDeviceConnectionGuard.matchesTargetPeripheral(
                 discoveredUUID: peripheral.identifier,
                 boundUUID: targetUUID
             ) else {
@@ -1220,14 +1072,14 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         error: (any Error)?
     ) {
         Self.logger.warning("BLE Di2 peripheral failed to connect: \(error?.localizedDescription ?? "unknown", privacy: .public)")
-        guard Di2BLEConnectionGuard.shouldHandlePeripheralEvent(
+        guard BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(
             peripheralUUID: peripheral.identifier,
             activePeripheralUUID: activePeripheral?.identifier
         ) else {
             return
         }
         guard let targetUUID = connectionMode.targetUUID,
-              Di2DiscoveryFilter.matchesTargetPeripheral(
+              BLEDeviceConnectionGuard.matchesTargetPeripheral(
                   discoveredUUID: peripheral.identifier,
                   boundUUID: targetUUID
               ) else {
@@ -1236,7 +1088,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
 
         if connectionMode.isRideSession, central.state == .poweredOn {
             consecutiveConnectFailureCount += 1
-            let backoffSeconds = Di2BLEConnectionGuard.reconnectBackoffDelay(
+            let backoffSeconds = BLEDeviceConnectionGuard.reconnectBackoffDelay(
                 forFailureCount: consecutiveConnectFailureCount
             )
             connectionState = .connecting
@@ -1271,7 +1123,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         didDisconnectPeripheral peripheral: CBPeripheral,
         error: (any Error)?
     ) {
-        guard Di2BLEConnectionGuard.shouldHandlePeripheralEvent(
+        guard BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(
             peripheralUUID: peripheral.identifier,
             activePeripheralUUID: activePeripheral?.identifier
         ) else {
@@ -1289,7 +1141,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         flushBatteryReadWaitersLocked(with: nil)
 
         if case .rideSession(let targetUUID, _, _) = connectionMode,
-           Di2DiscoveryFilter.matchesTargetPeripheral(
+           BLEDeviceConnectionGuard.matchesTargetPeripheral(
                discoveredUUID: peripheral.identifier,
                boundUUID: targetUUID
            ) {
@@ -1316,7 +1168,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
     // MARK: - CBPeripheralDelegate
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: (any Error)?) {
-        guard Di2BLEConnectionGuard.shouldHandlePeripheralEvent(
+        guard BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(
             peripheralUUID: peripheral.identifier,
             activePeripheralUUID: activePeripheral?.identifier
         ) else {
@@ -1334,7 +1186,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
 
         for service in prioritizedServices {
             if service.uuid == Self.shimanoServiceUUID {
-                let targetCBUUIDs = Di2BLEConnectionGuard.targetShimanoCharacteristicUUIDs
+                let targetCBUUIDs = ShimanoDi2UUIDs.targetShimanoCharacteristicUUIDs
                     .map { CBUUID(string: $0) }
                 peripheral.discoverCharacteristics(targetCBUUIDs, for: service)
             } else if service.uuid == Self.batteryServiceUUID,
@@ -1356,7 +1208,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         didDiscoverCharacteristicsFor service: CBService,
         error: (any Error)?
     ) {
-        guard Di2BLEConnectionGuard.shouldHandlePeripheralEvent(
+        guard BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(
             peripheralUUID: peripheral.identifier,
             activePeripheralUUID: activePeripheral?.identifier
         ) else {
@@ -1400,7 +1252,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         didUpdateNotificationStateFor characteristic: CBCharacteristic,
         error: (any Error)?
     ) {
-        guard Di2BLEConnectionGuard.shouldHandlePeripheralEvent(
+        guard BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(
             peripheralUUID: peripheral.identifier,
             activePeripheralUUID: activePeripheral?.identifier
         ) else {
@@ -1458,7 +1310,7 @@ private nonisolated final class CoreBluetoothDi2Driver: NSObject, CBCentralManag
         didUpdateValueFor characteristic: CBCharacteristic,
         error: (any Error)?
     ) {
-        guard Di2BLEConnectionGuard.shouldHandlePeripheralEvent(
+        guard BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(
             peripheralUUID: peripheral.identifier,
             activePeripheralUUID: activePeripheral?.identifier
         ) else {

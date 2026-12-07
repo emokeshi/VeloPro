@@ -51,6 +51,8 @@ nonisolated struct HealthKitExternalWorkoutSnapshot: Sendable, Equatable {
     let activeCaloriesKcal: Double?
     let averageHeartRate: Int?
     let maxHeartRate: Int?
+    let averageCadence: Int?
+    let maxCadence: Int?
     let title: String?
     let pausedIntervals: [WorkoutPauseInterval]
 
@@ -64,6 +66,8 @@ nonisolated struct HealthKitExternalWorkoutSnapshot: Sendable, Equatable {
         activeCaloriesKcal: Double? = nil,
         averageHeartRate: Int? = nil,
         maxHeartRate: Int? = nil,
+        averageCadence: Int? = nil,
+        maxCadence: Int? = nil,
         title: String? = nil,
         pausedIntervals: [WorkoutPauseInterval] = []
     ) {
@@ -76,6 +80,8 @@ nonisolated struct HealthKitExternalWorkoutSnapshot: Sendable, Equatable {
         self.activeCaloriesKcal = activeCaloriesKcal
         self.averageHeartRate = averageHeartRate
         self.maxHeartRate = maxHeartRate
+        self.averageCadence = averageCadence
+        self.maxCadence = maxCadence
         self.title = title
         self.pausedIntervals = pausedIntervals
     }
@@ -84,7 +90,8 @@ nonisolated struct HealthKitExternalWorkoutSnapshot: Sendable, Equatable {
         let distanceType = HKQuantityType(.distanceCycling)
         let energyType = HKQuantityType(.activeEnergyBurned)
         let heartRateType = HKQuantityType(.heartRate)
-        let bpmUnit = HKUnit.count().unitDivided(by: .minute())
+        let cadenceType = HKQuantityType(.cyclingCadence)
+        let perMinuteUnit = HKUnit.count().unitDivided(by: .minute())
 
         let distanceMeters = workout
             .statistics(for: distanceType)?
@@ -97,10 +104,16 @@ nonisolated struct HealthKitExternalWorkoutSnapshot: Sendable, Equatable {
             .doubleValue(for: .kilocalorie())
 
         let hrStats = workout.statistics(for: heartRateType)
-        let avgHR = (hrStats?.averageQuantity()?.doubleValue(for: bpmUnit))
+        let avgHR = (hrStats?.averageQuantity()?.doubleValue(for: perMinuteUnit))
             .flatMap { Self.validRoundedHeartRate($0) }
-        let peakHR = (hrStats?.maximumQuantity()?.doubleValue(for: bpmUnit))
+        let peakHR = (hrStats?.maximumQuantity()?.doubleValue(for: perMinuteUnit))
             .flatMap { Self.validRoundedHeartRate($0) }
+
+        let cadenceStats = workout.statistics(for: cadenceType)
+        let avgCadence = (cadenceStats?.averageQuantity()?.doubleValue(for: perMinuteUnit))
+            .flatMap { Self.validRoundedCadence($0) }
+        let peakCadence = (cadenceStats?.maximumQuantity()?.doubleValue(for: perMinuteUnit))
+            .flatMap { Self.validRoundedCadence($0) }
 
         let safeEndDate = max(workout.startDate, workout.endDate)
         let pausedIntervals = Self.extractPauseIntervals(
@@ -119,6 +132,8 @@ nonisolated struct HealthKitExternalWorkoutSnapshot: Sendable, Equatable {
             activeCaloriesKcal: caloriesKcal,
             averageHeartRate: avgHR,
             maxHeartRate: peakHR,
+            averageCadence: avgCadence,
+            maxCadence: peakCadence,
             title: nil,
             pausedIntervals: pausedIntervals
         )
@@ -180,6 +195,11 @@ nonisolated struct HealthKitExternalWorkoutSnapshot: Sendable, Equatable {
         guard PhysiologyBounds.isValidHeartRateSample(bpm) else { return nil }
         return Int(bpm.rounded())
     }
+
+    private static func validRoundedCadence(_ rpm: Double) -> Int? {
+        guard rpm.isFinite, rpm > 0, rpm <= Double(PhysiologyBounds.maxValidCadenceRPM) else { return nil }
+        return Int(rpm.rounded())
+    }
 }
 
 /// 转换后的可持久化骑行导入载荷（`nonisolated Sendable`，可在后台线程完成全部计算）。
@@ -203,6 +223,8 @@ nonisolated struct HealthKitImportedRidePayload: Sendable, Equatable {
     let normalizedPowerWatts: Double?
     let activeCalories: Double
     let heartRateZoneSeconds: [String: TimeInterval]
+    let averageCadence: Int?
+    let maxCadence: Int?
     let trackPoints: [TrackPoint]
 
     /// 在主线程构建 SwiftData `RideRecord` 持久化实体。
@@ -237,7 +259,9 @@ nonisolated struct HealthKitImportedRidePayload: Sendable, Equatable {
             healthKitWorkoutUUID: healthKitWorkoutUUID,
             importAlgorithmVersion: HealthKitImportAlgorithm.currentVersion,
             syncStatus: isTooShort ? .localOnly : .pendingUpload,
-            updatedAt: endDate
+            updatedAt: endDate,
+            averageCadence: averageCadence,
+            maxCadence: maxCadence
         )
     }
 }
@@ -274,6 +298,8 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
     private static let speedSmoothingHalfWindowSeconds: TimeInterval = 1.5
     private static let heartRateEdgeMatchWindowSeconds: TimeInterval = 20.0
     private static let heartRateMaxBridgeGapSeconds: TimeInterval = PhysiologyBounds.importedHeartRateMaxBridgeGapSeconds
+    private static let cadenceEdgeMatchWindowSeconds: TimeInterval = 10.0
+    private static let cadenceMaxBridgeGapSeconds: TimeInterval = 15.0
     /// 相邻轨迹点间隔大于 10 秒判定为暂停/停顿间隙，不计入移动时间与连续平滑（统一源自 `RideMotionThresholds.offlinePauseGapSeconds`）。
     static let pauseGapThresholdSeconds: TimeInterval = RideMotionThresholds.offlinePauseGapSeconds
     /// 区间速度低于 0.7 m/s（约 2.5 km/h）判定为红灯/停车静止段，不计入移动时间（统一源自 `RideMotionThresholds.offlineMovingSpeedMetersPerSecond`）。
@@ -283,6 +309,7 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
         snapshot: HealthKitExternalWorkoutSnapshot,
         locations: [CLLocation],
         heartRateSamples: [(Date, Double)],
+        cadenceSamples: [(Date, Double)] = [],
         settings: RideSettings = .default,
         recordID: UUID = UUID()
     ) -> HealthKitImportedRidePayload {
@@ -306,6 +333,7 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
             HeartRateSamplePoint(timestamp: $0.timestamp, bpm: $0.bpm)
         }
         let rawHeartRateTuples = despikedHeartRateTuples
+        let sortedCadences = sanitizeAndSortCadences(cadenceSamples)
 
         // 标题生成（优先使用外部指定标题，否则使用统一自然中文时段标题）
         let trimmedTitle = snapshot.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -351,6 +379,11 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
                 ? min(fallbackDuration, unpausedElapsed)
                 : fallbackDuration
             let avgSpeed = movingTime > 0 ? (totalDistance / movingTime) : 0
+            let indoorCadence = summarizeCadenceSamples(
+                sortedCadences,
+                fallbackAverage: snapshot.averageCadence,
+                fallbackMax: snapshot.maxCadence
+            )
 
             return HealthKitImportedRidePayload(
                 recordID: recordID,
@@ -372,6 +405,8 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
                 normalizedPowerWatts: nil,
                 activeCalories: preferredHKCalories ?? 0,
                 heartRateZoneSeconds: hrSnapshot.rawZoneSeconds,
+                averageCadence: indoorCadence.averageCadence,
+                maxCadence: indoorCadence.maxCadence,
                 trackPoints: []
             )
         }
@@ -407,6 +442,7 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
 
         var cumulativeDistance: Double = 0
         var hrCursor = 0
+        var cadenceCursor = 0
         var latestAltitudeSnapshot = altitudeProcessor.snapshot()
         var firstValidAltitude: Double?
 
@@ -486,7 +522,16 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
                 maxBridgeGapSeconds: heartRateMaxBridgeGapSeconds
             )
 
-            // 估算功率与机械功千卡计算：仅在有效移动段积分功率，红灯静止与暂停间隙清零且不稀释平均功率
+            // 踏频时间对齐：短间隔内（<= 15 秒）按时间戳线性对齐，首尾边界 ±10 秒，避免跨停顿凭空编造踏频
+            let matchedCadence = matchedCadence(
+                at: location.timestamp,
+                in: sortedCadences,
+                cursor: &cadenceCursor,
+                edgeWindowSeconds: cadenceEdgeMatchWindowSeconds,
+                maxBridgeGapSeconds: cadenceMaxBridgeGapSeconds
+            )
+
+            // 估算功率与机械功千卡计算：仅在有效移动段积分功率，红灯静止、暂停间隙与 0 RPM 滑行清零且不稀释平均功率
             let segmentDistanceSpeed = (dt > 0) ? (effectiveDistanceDelta / dt) : smoothedSpeed
             let isActiveMovingStep: Bool
             if index == 0 {
@@ -508,7 +553,7 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
                     altitudeMeters: latestAltitudeSnapshot.currentAltitude,
                     dt: effectivePowerDt
                 )
-                pointEstimatedPower = powerSnapshot.currentPower
+                pointEstimatedPower = (matchedCadence == 0) ? 0 : powerSnapshot.currentPower
             } else {
                 if index > 0 {
                     powerEstimator.pause()
@@ -528,7 +573,8 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
                 heartRate: matchedHR,
                 estimatedPower: pointEstimatedPower,
                 grade: latestAltitudeSnapshot.currentGrade,
-                distanceFromStart: cumulativeDistance
+                distanceFromStart: cumulativeDistance,
+                cadence: matchedCadence
             )
             trackPoints.append(point)
             pointPowerDts.append(effectivePowerDt)
@@ -707,6 +753,19 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
         }
 
         let resolvedCalories = preferredHKCalories ?? finalPowerCalories
+        let trackCadenceSummary = CadenceMetricsProcessor.summarize(trackPoints: trackPoints)
+        let fallbackCadence = summarizeCadenceSamples(
+            sortedCadences,
+            fallbackAverage: snapshot.averageCadence,
+            fallbackMax: snapshot.maxCadence
+        )
+        let resolvedAverageCadence = trackCadenceSummary.averageCadence ?? fallbackCadence.averageCadence
+        let rawMaxCadence = trackCadenceSummary.maxCadence ?? fallbackCadence.maxCadence
+        let resolvedMaxCadence: Int? = if let peak = rawMaxCadence, let avg = resolvedAverageCadence {
+            max(peak, avg)
+        } else {
+            rawMaxCadence ?? resolvedAverageCadence
+        }
 
         return HealthKitImportedRidePayload(
             recordID: recordID,
@@ -728,6 +787,8 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
             normalizedPowerWatts: normalizedPower,
             activeCalories: resolvedCalories,
             heartRateZoneSeconds: hrSnapshot.rawZoneSeconds,
+            averageCadence: resolvedAverageCadence,
+            maxCadence: resolvedMaxCadence,
             trackPoints: trackPoints
         )
     }
@@ -1433,6 +1494,86 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
 
         let trailingDiff = targetDate.timeIntervalSince(current.timestamp)
         return trailingDiff <= edgeWindowSeconds ? Int(current.bpm.rounded()) : nil
+    }
+
+    private struct CadenceSamplePoint {
+        let timestamp: Date
+        let rpm: Double
+    }
+
+    private static func sanitizeAndSortCadences(_ samples: [(Date, Double)]) -> [CadenceSamplePoint] {
+        let maxRPM = Double(PhysiologyBounds.maxValidCadenceRPM)
+        return samples
+            .compactMap { date, rpm -> CadenceSamplePoint? in
+                guard rpm.isFinite, rpm >= 0, rpm <= maxRPM else { return nil }
+                return CadenceSamplePoint(timestamp: date, rpm: rpm)
+            }
+            .sorted { $0.timestamp < $1.timestamp }
+    }
+
+    private static func matchedCadence(
+        at targetDate: Date,
+        in samples: [CadenceSamplePoint],
+        cursor: inout Int,
+        edgeWindowSeconds: TimeInterval,
+        maxBridgeGapSeconds: TimeInterval
+    ) -> Int? {
+        guard !samples.isEmpty else { return nil }
+
+        while cursor + 1 < samples.count && samples[cursor + 1].timestamp <= targetDate {
+            cursor += 1
+        }
+
+        let current = samples[cursor]
+        if targetDate < current.timestamp {
+            let diff = current.timestamp.timeIntervalSince(targetDate)
+            return diff <= edgeWindowSeconds ? Int(current.rpm.rounded()) : nil
+        }
+
+        if cursor + 1 < samples.count {
+            let next = samples[cursor + 1]
+            let leftDiff = targetDate.timeIntervalSince(current.timestamp)
+            let rightDiff = next.timestamp.timeIntervalSince(targetDate)
+            let gap = next.timestamp.timeIntervalSince(current.timestamp)
+
+            if gap <= maxBridgeGapSeconds {
+                guard gap > 1e-6 else {
+                    return Int(((current.rpm + next.rpm) * 0.5).rounded())
+                }
+                let fraction = min(1.0, max(0.0, leftDiff / gap))
+                let interpolated = current.rpm + (next.rpm - current.rpm) * fraction
+                return Int(interpolated.rounded())
+            }
+
+            let minDiff = min(leftDiff, rightDiff)
+            guard minDiff <= edgeWindowSeconds else { return nil }
+            let chosen = leftDiff <= rightDiff ? current : next
+            return Int(chosen.rpm.rounded())
+        }
+
+        let trailingDiff = targetDate.timeIntervalSince(current.timestamp)
+        return trailingDiff <= edgeWindowSeconds ? Int(current.rpm.rounded()) : nil
+    }
+
+    private static func summarizeCadenceSamples(
+        _ samples: [CadenceSamplePoint],
+        fallbackAverage: Int?,
+        fallbackMax: Int?
+    ) -> (averageCadence: Int?, maxCadence: Int?) {
+        let positive = samples.map(\.rpm).filter { $0 > 0 }
+        let avgFromSamples: Int? = positive.isEmpty
+            ? nil
+            : Int((positive.reduce(0, +) / Double(positive.count)).rounded())
+        let maxFromSamples: Int? = positive.max().map { Int($0.rounded()) }
+
+        let resolvedAvg = avgFromSamples ?? fallbackAverage
+        let rawMax = maxFromSamples ?? fallbackMax
+        let resolvedMax: Int? = if let peak = rawMax, let avg = resolvedAvg {
+            max(peak, avg)
+        } else {
+            rawMax ?? resolvedAvg
+        }
+        return (resolvedAvg, resolvedMax)
     }
 }
 

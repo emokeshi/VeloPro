@@ -898,3 +898,16 @@ nonisolated enum RouteSmoothing {
         return smoothed
     }
 }
+
+// MARK: - 通用系统文件分享面板（GPX 导出与海报工坊共用）
+
+/// 统一封装 `UIActivityViewController`，用于分享本地导出文件（GPX 轨迹 / PNG 海报等）。
+struct ActivityShareSheet: UIViewControllerRepresentable {
+    let fileURL: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}

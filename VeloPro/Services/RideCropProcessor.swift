@@ -22,6 +22,43 @@ nonisolated enum RideCropError: Error, Sendable, Equatable {
     case tooFewRemainingPoints
 }
 
+/// 裁剪滑块 O(1) 实时预览指标快照。
+nonisolated struct RideCropPreviewMetrics: Sendable, Equatable {
+    let distance: Double
+    let movingTime: TimeInterval
+    let averageMovingSpeed: Double
+}
+
+/// 裁剪滑块 O(1) 实时预览前缀和索引（与 `RideCropProcessor.crop` 共享唯一距离与移动时间算法口径）。
+nonisolated struct RideCropPreviewPrefix: Sendable, Equatable {
+    let distances: [Double]
+    let movingTimes: [TimeInterval]
+
+    static let empty = RideCropPreviewPrefix(distances: [], movingTimes: [])
+
+    func distance(at index: Int) -> Double {
+        guard distances.indices.contains(index) else { return 0 }
+        return distances[index]
+    }
+
+    func metrics(startIndex: Int, endIndex: Int) -> RideCropPreviewMetrics {
+        guard startIndex >= 0,
+              endIndex < distances.count,
+              endIndex < movingTimes.count,
+              startIndex < endIndex else {
+            return RideCropPreviewMetrics(distance: 0, movingTime: 0, averageMovingSpeed: 0)
+        }
+        let dist = max(0, distances[endIndex] - distances[startIndex])
+        let moving = max(0, movingTimes[endIndex] - movingTimes[startIndex])
+        let avgSpeed = moving > 0 ? (dist / moving) : 0
+        return RideCropPreviewMetrics(
+            distance: dist,
+            movingTime: moving,
+            averageMovingSpeed: avgSpeed
+        )
+    }
+}
+
 /// 裁剪重算后的完整结构化结果。
 nonisolated struct RideCropResult: Sendable, Equatable {
     let trackPoints: [TrackPoint]
@@ -50,6 +87,27 @@ nonisolated enum RideCropProcessor: Sendable {
     static let movingSpeedThresholdMetersPerSecond: Double = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
     static let pauseGapThresholdSeconds: TimeInterval = RideMotionThresholds.offlinePauseGapSeconds
     private static let maxPowerIntegrationGapSeconds: TimeInterval = PhysiologyBounds.offlinePowerIntegrationMaxGapSeconds
+
+    /// 构建供裁剪双滑块 O(1) 实时预览的前缀距离与移动时间数组，与正式 `crop(...)` 共享唯一口径。
+    static func buildPreviewPrefix(from trackPoints: [TrackPoint]) -> RideCropPreviewPrefix {
+        guard !trackPoints.isEmpty else { return .empty }
+        let rebased = rebaseDistances(in: trackPoints)
+        let count = rebased.count
+        var distances = Array(repeating: 0.0, count: count)
+        var movingTimes = Array(repeating: 0.0, count: count)
+
+        for index in 0..<count {
+            distances[index] = rebased[index].distanceFromStart
+            if index > 0 {
+                let prev = rebased[index - 1]
+                let curr = rebased[index]
+                let stepDist = max(0, distances[index] - distances[index - 1])
+                let delta = movingSegmentDuration(from: prev, to: curr, stepDistance: stepDist)
+                movingTimes[index] = movingTimes[index - 1] + delta
+            }
+        }
+        return RideCropPreviewPrefix(distances: distances, movingTimes: movingTimes)
+    }
 
     /// 按闭区间 `startIndex...endIndex` 裁剪轨迹并重算全部汇总指标。
     /// - Parameters:
@@ -188,34 +246,41 @@ nonisolated enum RideCropProcessor: Sendable {
         return dist.isFinite ? max(0, dist) : 0
     }
 
+    private static func movingSegmentDuration(
+        from prev: TrackPoint,
+        to curr: TrackPoint,
+        stepDistance: Double
+    ) -> TimeInterval {
+        let dt = curr.timestamp.timeIntervalSince(prev.timestamp)
+        guard dt.isFinite, dt > 0 else { return 0 }
+
+        let safeStepDist = max(0, stepDistance)
+        let segmentSpeed = safeStepDist / dt
+
+        // 剔除长时间停滞/暂停断档（与分段、HealthKit 导入保持统一离线移动阈值口径）
+        if dt > pauseGapThresholdSeconds && segmentSpeed < movingSpeedThresholdMetersPerSecond {
+            return 0
+        }
+
+        let prevSpeed = prev.speed.isFinite ? max(0, prev.speed) : 0
+        let currSpeed = curr.speed.isFinite ? max(0, curr.speed) : 0
+        let hasMovementSpeed = currSpeed >= movingSpeedThresholdMetersPerSecond
+            || prevSpeed >= movingSpeedThresholdMetersPerSecond
+            || segmentSpeed >= movingSpeedThresholdMetersPerSecond
+        let hasMeaningfulMovement = safeStepDist > RideMotionThresholds.offlineMinimumMovementDistanceMeters
+            || currSpeed >= movingSpeedThresholdMetersPerSecond
+            || prevSpeed >= movingSpeedThresholdMetersPerSecond
+
+        return (hasMovementSpeed && hasMeaningfulMovement) ? dt : 0
+    }
+
     private static func computeMovingTime(from points: [TrackPoint]) -> TimeInterval {
         var moving: TimeInterval = 0
         for index in 1..<points.count {
             let prev = points[index - 1]
             let curr = points[index]
-            let dt = curr.timestamp.timeIntervalSince(prev.timestamp)
-            guard dt.isFinite, dt > 0 else { continue }
-
             let stepDist = max(0, curr.distanceFromStart - prev.distanceFromStart)
-            let segmentSpeed = stepDist / dt
-
-            // 剔除长时间停滞/暂停断档（与分段、HealthKit 导入保持统一离线移动阈值口径）
-            if dt > pauseGapThresholdSeconds && segmentSpeed < movingSpeedThresholdMetersPerSecond {
-                continue
-            }
-
-            let prevSpeed = prev.speed.isFinite ? max(0, prev.speed) : 0
-            let currSpeed = curr.speed.isFinite ? max(0, curr.speed) : 0
-            let hasMovementSpeed = currSpeed >= movingSpeedThresholdMetersPerSecond
-                || prevSpeed >= movingSpeedThresholdMetersPerSecond
-                || segmentSpeed >= movingSpeedThresholdMetersPerSecond
-            let hasMeaningfulMovement = stepDist > RideMotionThresholds.offlineMinimumMovementDistanceMeters
-                || currSpeed >= movingSpeedThresholdMetersPerSecond
-                || prevSpeed >= movingSpeedThresholdMetersPerSecond
-
-            if hasMovementSpeed && hasMeaningfulMovement {
-                moving += dt
-            }
+            moving += movingSegmentDuration(from: prev, to: curr, stepDistance: stepDist)
         }
         return moving
     }

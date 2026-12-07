@@ -22,6 +22,17 @@ nonisolated enum ShimanoDi2UUIDs: Sendable {
     static let batteryService = "180F"
     /// Bluetooth SIG 标准电池电量特征 UUID（0x2A19）。
     static let batteryLevelCharacteristic = "2A19"
+
+    /// 后台蓝牙扫描与系统已连接检索必须显式传入非空 Shimano 主服务 UUID（iOS 后台蓝牙禁止传 `nil`）。
+    static let targetScanServiceUUIDs: [String] = [
+        shimanoService,
+    ]
+
+    /// 严格限定仅发现与订阅 `0x2AC1` 实时档位与 `0x2AC2` D-FLY 按键（骑行态与设置页验证态均不触碰 `0x2AC0`/`0x2AC3`/`0x2AC4`）。
+    static let targetShimanoCharacteristicUUIDs: [String] = [
+        gearStateCharacteristic,
+        dFlyButtonCharacteristic,
+    ]
 }
 
 /// Shimano Di2 `0x2AC2` D-FLY 按键报文有状态解析器。

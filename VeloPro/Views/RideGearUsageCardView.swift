@@ -110,19 +110,29 @@ struct RideGearUsageCardView: View {
                     .lineLimit(1)
 
                 VStack(spacing: 2) {
-                    VeloMetricValueText(
-                        value: "\(summary.mostUsedCog.frontTeeth)×\(summary.mostUsedCog.rearTeeth)",
-                        unit: "T",
-                        valueFontSize: 22,
-                        valueColor: VeloPalette.cyclingOrange,
-                        unitColor: VeloPalette.cyclingOrange.opacity(0.85)
-                    )
+                    if let frontTeeth = summary.mostUsedCog.frontTeeth,
+                       let rearTeeth = summary.mostUsedCog.rearTeeth,
+                       let ratio = summary.mostUsedCog.gearRatio {
+                        VeloMetricValueText(
+                            value: "\(frontTeeth)×\(rearTeeth)",
+                            unit: "T",
+                            valueFontSize: 22,
+                            valueColor: VeloPalette.cyclingOrange,
+                            unitColor: VeloPalette.cyclingOrange.opacity(0.85)
+                        )
 
-                    Text(String(format: "%.2f", summary.mostUsedCog.gearRatio))
-                        .font(.system(size: 11, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(VeloPalette.secondaryText)
-                        .lineLimit(1)
+                        Text(String(format: "%.2f", ratio))
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(VeloPalette.secondaryText)
+                            .lineLimit(1)
+                    } else {
+                        VeloMetricValueText(
+                            value: summary.mostUsedCog.combinationText,
+                            valueFontSize: 22,
+                            valueColor: VeloPalette.cyclingOrange
+                        )
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .center)
@@ -139,7 +149,7 @@ struct RideGearUsageCardView: View {
                     .lineLimit(1)
 
                 VeloMetricValueText(
-                    value: String(format: "%.2f", summary.weightedAverageRatio),
+                    value: summary.weightedAverageRatio.map { String(format: "%.2f", $0) } ?? "--",
                     valueFontSize: 22
                 )
             }
@@ -277,8 +287,8 @@ struct RideGearUsageCardView: View {
                         }
                 }
 
-                // 底部飞轮齿数标注
-                Text("\(cog.rearTeeth)")
+                // 底部飞轮齿数（或越界档位索引）标注
+                Text(cog.cogAxisLabel)
                     .font(.system(size: 10.5, weight: (isMostUsed || isSelected) ? .bold : .medium))
                     .monospacedDigit()
                     .foregroundStyle(teethLabelColor)

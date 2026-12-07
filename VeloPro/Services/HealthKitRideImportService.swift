@@ -15,11 +15,24 @@ import Synchronization
 
 // MARK: - Apple 健康无感自动导入服务
 
-/// 可测试的外部健康骑行抓取单元（生产路径由真实 `HKHealthStore` 懒加载路线与心率；测试路径可注入任意数量样本）。
+/// 可测试的外部健康骑行抓取单元（生产路径由真实 `HKHealthStore` 懒加载路线、心率与踏频；测试路径可注入任意数量样本）。
 nonisolated struct HealthKitExternalWorkoutBundle: Sendable {
     let snapshot: HealthKitExternalWorkoutSnapshot
     let loadLocations: @Sendable () async -> [CLLocation]
     let loadHeartRateSamples: @Sendable () async -> [(Date, Double)]
+    let loadCadenceSamples: @Sendable () async -> [(Date, Double)]
+
+    init(
+        snapshot: HealthKitExternalWorkoutSnapshot,
+        loadLocations: @escaping @Sendable () async -> [CLLocation],
+        loadHeartRateSamples: @escaping @Sendable () async -> [(Date, Double)],
+        loadCadenceSamples: @escaping @Sendable () async -> [(Date, Double)] = { [] }
+    ) {
+        self.snapshot = snapshot
+        self.loadLocations = loadLocations
+        self.loadHeartRateSamples = loadHeartRateSamples
+        self.loadCadenceSamples = loadCadenceSamples
+    }
 }
 
 /// 负责从 Apple 健康静默拉取外部骑行记录、还原分析数据并写入本地 SwiftData 与轨迹文件。
@@ -128,6 +141,14 @@ final class HealthKitRideImportService {
                                 endDate: snapshot.endDate,
                                 from: store
                             )
+                        },
+                        loadCadenceSamples: {
+                            await Self.fetchCadenceSamples(
+                                for: workout,
+                                startDate: snapshot.startDate,
+                                endDate: snapshot.endDate,
+                                from: store
+                            )
                         }
                     )
                 }
@@ -217,11 +238,13 @@ final class HealthKitRideImportService {
                 } else {
                     hrSamples = await bundle.loadHeartRateSamples()
                 }
+                let cadenceSamples = await bundle.loadCadenceSamples()
 
                 let payload = HealthKitWorkoutImportConverter.convert(
                     snapshot: snapshot,
                     locations: locations,
                     heartRateSamples: hrSamples,
+                    cadenceSamples: cadenceSamples,
                     settings: settings,
                     recordID: existingRecord.id
                 )
@@ -250,6 +273,8 @@ final class HealthKitRideImportService {
                 existingRecord.normalizedPowerWatts = payload.normalizedPowerWatts
                 existingRecord.activeCalories = payload.activeCalories
                 existingRecord.heartRateZoneSeconds = payload.heartRateZoneSeconds
+                existingRecord.averageCadence = payload.averageCadence
+                existingRecord.maxCadence = payload.maxCadence
                 existingRecord.trackFileRelativePath = relativePath
                 existingRecord.trackPointCount = payload.trackPoints.count
                 existingRecord.importAlgorithmVersion = HealthKitImportAlgorithm.currentVersion
@@ -281,14 +306,17 @@ final class HealthKitRideImportService {
 
             async let routeLocations = bundle.loadLocations()
             async let heartRates = bundle.loadHeartRateSamples()
+            async let cadences = bundle.loadCadenceSamples()
 
             let locations = await routeLocations
             let hrSamples = await heartRates
+            let cadenceSamples = await cadences
 
             let payload = HealthKitWorkoutImportConverter.convert(
                 snapshot: snapshot,
                 locations: locations,
                 heartRateSamples: hrSamples,
+                cadenceSamples: cadenceSamples,
                 settings: settings
             )
 
@@ -598,6 +626,51 @@ final class HealthKitRideImportService {
             let bpm = sample.quantity.doubleValue(for: bpmUnit)
             if bpm.isFinite {
                 merged.append((sample.startDate, bpm))
+            }
+        }
+        merged.sort { $0.0 < $1.0 }
+        return merged
+    }
+
+    private nonisolated static func fetchCadenceSamples(
+        for workout: HKWorkout,
+        startDate: Date,
+        endDate: Date,
+        from store: HKHealthStore
+    ) async -> [(Date, Double)] {
+        guard endDate >= startDate else { return [] }
+        let cadenceType = HKQuantityType(.cyclingCadence)
+        let windowPredicate = HKQuery.predicateForSamples(
+            withStart: startDate.addingTimeInterval(-15),
+            end: endDate.addingTimeInterval(15),
+            options: []
+        )
+        let workoutPredicate = HKQuery.predicateForObjects(from: workout)
+
+        let windowDescriptor = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(type: cadenceType, predicate: windowPredicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
+        )
+        let workoutDescriptor = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(type: cadenceType, predicate: workoutPredicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
+        )
+
+        async let windowResult = try? windowDescriptor.result(for: store)
+        async let workoutResult = try? workoutDescriptor.result(for: store)
+
+        let combined = (await windowResult ?? []) + (await workoutResult ?? [])
+        guard !combined.isEmpty else { return [] }
+
+        let rpmUnit = HKUnit.count().unitDivided(by: .minute())
+        var seenUUIDs: Set<UUID> = []
+        var merged: [(Date, Double)] = []
+        merged.reserveCapacity(combined.count)
+
+        for sample in combined where seenUUIDs.insert(sample.uuid).inserted {
+            let rpm = sample.quantity.doubleValue(for: rpmUnit)
+            if rpm.isFinite, rpm >= 0, rpm <= Double(PhysiologyBounds.maxValidCadenceRPM) {
+                merged.append((sample.startDate, rpm))
             }
         }
         merged.sort { $0.0 < $1.0 }

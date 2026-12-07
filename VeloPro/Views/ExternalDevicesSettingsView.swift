@@ -568,7 +568,7 @@ struct ExternalDevicesSettingsView: View {
                                     ScannedBLEDeviceItem(
                                         peripheralUUID: $0.peripheralUUID,
                                         name: $0.name,
-                                        normalizedRSSI: CadenceDiscoveryFilter.normalizedRSSI($0.rssi)
+                                        normalizedRSSI: BLEDeviceConnectionGuard.normalizedRSSI($0.rssi)
                                     )
                                 })
                             }
@@ -607,7 +607,7 @@ struct ExternalDevicesSettingsView: View {
                                     ScannedBLEDeviceItem(
                                         peripheralUUID: $0.peripheralUUID,
                                         name: $0.name,
-                                        normalizedRSSI: Di2DiscoveryFilter.normalizedRSSI($0.rssi)
+                                        normalizedRSSI: BLEDeviceConnectionGuard.normalizedRSSI($0.rssi)
                                     )
                                 })
                             }
@@ -783,7 +783,7 @@ private struct CadenceDeviceDetailView: View {
                                     ScannedBLEDeviceItem(
                                         peripheralUUID: $0.peripheralUUID,
                                         name: $0.name,
-                                        normalizedRSSI: CadenceDiscoveryFilter.normalizedRSSI($0.rssi)
+                                        normalizedRSSI: BLEDeviceConnectionGuard.normalizedRSSI($0.rssi)
                                     )
                                 })
                             }
@@ -1041,7 +1041,6 @@ private struct CadenceDeviceDetailView: View {
 
 private struct Di2DeviceDetailView: View {
     private static let wakeupTimeoutSeconds: Duration = .seconds(8)
-    private static let previewFeedbackThrottleSeconds: TimeInterval = 1.5
     private static let commonSingle1xTeethOptions: [Int] = [46, 48, 50, 52, 54, 56]
 
     @Environment(\.dismiss) private var dismiss
@@ -1168,7 +1167,7 @@ private struct Di2DeviceDetailView: View {
                                     ScannedBLEDeviceItem(
                                         peripheralUUID: $0.peripheralUUID,
                                         name: $0.name,
-                                        normalizedRSSI: Di2DiscoveryFilter.normalizedRSSI($0.rssi)
+                                        normalizedRSSI: BLEDeviceConnectionGuard.normalizedRSSI($0.rssi)
                                     )
                                 })
                             }
@@ -1527,12 +1526,12 @@ private struct Di2DeviceDetailView: View {
             return
         }
         if let lastDate = lastPreviewFeedbackDate,
-           event.timestamp.timeIntervalSince(lastDate) < Self.previewFeedbackThrottleSeconds {
+           event.timestamp.timeIntervalSince(lastDate) < CyclingSessionManager.di2AnnouncementThrottleSeconds {
             return
         }
         lastPreviewFeedbackDate = event.timestamp
         let voice = voiceService
-        Task { await voice.announce(.autoResumed, mode: .soundEffect) }
+        Task { await voice.announce(.buttonConfirmation, mode: .soundEffect) }
     }
 
     private func handleScenePhaseChange(to newPhase: ScenePhase) {

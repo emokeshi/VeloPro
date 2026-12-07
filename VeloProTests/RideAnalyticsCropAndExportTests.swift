@@ -245,6 +245,15 @@ struct RideAnalyticsCropAndExportTests {
             TestSupport.makeTrackPoint(timestamp: start.addingTimeInterval(3), latitude: 30.27446, longitude: 120.15546, altitude: 10, heartRate: nil, estimatedPower: 180, cadence: 260)
         ]
         let trickyTitle = "晨骑 & 爬坡 <测试> \"A\" 'B'"
+        // 3. 裁剪预览前缀和与正式裁剪引擎单数据源完全一致
+        let previewPrefix = RideCropProcessor.buildPreviewPrefix(from: pts)
+        let fullCrop = try RideCropProcessor.crop(trackPoints: pts, startIndex: 0, endIndex: pts.count - 1, settings: .default)
+        let fullPreview = previewPrefix.metrics(startIndex: 0, endIndex: pts.count - 1)
+        #expect(abs(fullPreview.distance - fullCrop.totalDistance) < 1e-6)
+        #expect(abs(fullPreview.movingTime - fullCrop.movingTime) < 1e-6)
+        #expect(abs(fullPreview.averageMovingSpeed - fullCrop.averageMovingSpeed) < 1e-6)
+
+        // 4. GPX 1.1 导出命名空间、XML 特殊字符转义、<gpxtpx:hr>/<gpxtpx:cad>/<power> 门控与安全临时文件名
         let data = try exporter.generateGPXData(title: trickyTitle, startDate: start, trackPoints: pts)
         let xml = try #require(String(data: data, encoding: .utf8))
         #expect(xml.contains("<gpx version=\"1.1\"") && xml.contains("xmlns:gpxtpx=\"http://www.garmin.com/xmlschemas/TrackPointExtension/v1\""))

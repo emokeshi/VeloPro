@@ -36,6 +36,9 @@ nonisolated struct SoundEffectCueSpec: Sendable, Equatable {
         case .rideFinished:
             // 清脆结束提示音
             SoundEffectCueSpec(systemSoundID: 1057, hapticKind: .success)
+        case .buttonConfirmation:
+            // 轻量外接按键确认提示音
+            SoundEffectCueSpec(systemSoundID: 1104, hapticKind: .success)
         }
     }
 }
@@ -131,19 +134,50 @@ nonisolated enum SpeechVoiceSelector: Sendable {
     }
 }
 
-/// 本地兜底中文语音断句与节奏优化器（减少 `AVSpeechSynthesizer` 朗读数字与逗号时的机械顿挫）。
+/// 本地兜底中文语音断句与节奏优化器（减少 `AVSpeechSynthesizer` 朗读数字与中文混排时的机械顿挫）。
 nonisolated enum LocalSpeechUtteranceFormatter: Sendable {
     static func format(_ rawText: String) -> String {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        // 移除数字与中文单位之间多余空格，避免本地引擎拆词生硬停顿
-        return trimmed
-            .replacingOccurrences(of: " 公里", with: "公里")
-            .replacingOccurrences(of: "均速 ", with: "均速")
-            .replacingOccurrences(of: "时速 ", with: "时速")
-            .replacingOccurrences(of: "心率 ", with: "心率")
-            .replacingOccurrences(of: "踏频 ", with: "踏频")
-            .replacingOccurrences(of: "剩余 ", with: "剩余")
+        // 统一移除中文汉字与阿拉伯数字之间的多余空白，避免本地引擎拆词生硬停顿，同时保留英文词间空格
+        let scalars = Array(trimmed.unicodeScalars)
+        var result: [UnicodeScalar] = []
+        result.reserveCapacity(scalars.count)
+
+        var idx = 0
+        while idx < scalars.count {
+            let scalar = scalars[idx]
+            if CharacterSet.whitespaces.contains(scalar) {
+                var end = idx + 1
+                while end < scalars.count && CharacterSet.whitespaces.contains(scalars[end]) {
+                    end += 1
+                }
+                let prev = result.last
+                let next = end < scalars.count ? scalars[end] : nil
+                let bridgesCJKAndDigit = if let prev, let next {
+                    (isCJK(prev) && isASCIIDigit(next)) || (isASCIIDigit(prev) && isCJK(next))
+                } else {
+                    false
+                }
+                if !bridgesCJKAndDigit {
+                    result.append(" ")
+                }
+                idx = end
+            } else {
+                result.append(scalar)
+                idx += 1
+            }
+        }
+        return String(String.UnicodeScalarView(result))
+    }
+
+    private static func isASCIIDigit(_ scalar: UnicodeScalar) -> Bool {
+        scalar.value >= 0x30 && scalar.value <= 0x39
+    }
+
+    private static func isCJK(_ scalar: UnicodeScalar) -> Bool {
+        (0x4E00...0x9FFF).contains(scalar.value)
+            || (0x3400...0x4DBF).contains(scalar.value)
     }
 }
 

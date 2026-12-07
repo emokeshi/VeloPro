@@ -16,12 +16,12 @@ nonisolated struct RideGearCogStat: Equatable, Sendable, Identifiable {
     let frontGearIndex: Int?
     /// 后拨档位索引（1 = 最轻最大飞轮，12 = 最重 11T）。
     let rearGearIndex: Int
-    /// 前盘齿数。
-    let frontTeeth: Int
-    /// 后飞轮齿数。
-    let rearTeeth: Int
-    /// 齿比（`frontTeeth / rearTeeth`）。
-    let gearRatio: Double
+    /// 前盘齿数（索引越界或未配置预设表时为 `nil`，绝不编造虚假齿数）。
+    let frontTeeth: Int?
+    /// 后飞轮齿数（索引越界或未配置预设表时为 `nil`，绝不编造虚假齿数）。
+    let rearTeeth: Int?
+    /// 齿比（`frontTeeth / rearTeeth`，仅当前后齿数均有效时计算，否则为 `nil`）。
+    let gearRatio: Double?
     /// 在该档位有效移动总时长（秒）。
     let durationSeconds: TimeInterval
     /// 占整场有效档位移动总时长的百分比（`0...100`）。
@@ -35,8 +35,31 @@ nonisolated struct RideGearCogStat: Equatable, Sendable, Identifiable {
         "\(frontGearIndex ?? 0)-\(rearGearIndex)"
     }
 
+    /// 是否具备完整前后齿数（可展示 `52×17T` 与真实齿比）。
+    var hasResolvedTeeth: Bool {
+        if let frontTeeth, frontTeeth > 0, let rearTeeth, rearTeeth > 0 {
+            return true
+        }
+        return false
+    }
+
+    /// 档位展示文本：有真实齿数时输出 `52×17T`，否则如实展示档位索引（如 `13档` 或 `1-13档`）。
     var combinationText: String {
-        "\(frontTeeth)×\(rearTeeth)T"
+        if let frontTeeth, frontTeeth > 0, let rearTeeth, rearTeeth > 0 {
+            return "\(frontTeeth)×\(rearTeeth)T"
+        }
+        if let frontGearIndex {
+            return "\(frontGearIndex)-\(rearGearIndex)档"
+        }
+        return "\(rearGearIndex)档"
+    }
+
+    /// 飞轮柱底部标注文本：有真实齿数时输出齿数，否则如实输出档位索引（如 `13档`）。
+    var cogAxisLabel: String {
+        if let rearTeeth, rearTeeth > 0 {
+            return "\(rearTeeth)"
+        }
+        return "\(rearGearIndex)档"
     }
 }
 
@@ -44,7 +67,7 @@ nonisolated struct RideGearCogStat: Equatable, Sendable, Identifiable {
 nonisolated struct RideGearChainringGroup: Equatable, Sendable, Identifiable {
     let id: String
     let frontGearIndex: Int?
-    let frontTeeth: Int
+    let frontTeeth: Int?
     let title: String
     let totalDurationSeconds: TimeInterval
     let usagePercentage: Double
@@ -64,7 +87,8 @@ nonisolated struct RideGearUsageSummary: Equatable, Sendable {
     let totalGearMovingSeconds: TimeInterval
     let groups: [RideGearChainringGroup]
     let mostUsedCog: RideGearCogStat
-    let weightedAverageRatio: Double
+    /// 时间加权平均齿比（仅基于具备有效前后齿数的档位加权计算；若全程无有效齿数则为 `nil`）。
+    let weightedAverageRatio: Double?
 }
 
 /// E-TUBE 风格档位明细文案格式化器（纯逻辑，供卡片与单测复用）。
@@ -100,7 +124,11 @@ nonisolated enum RideGearDetailFormatter: Sendable {
     /// `52×17T (7档) · 18分24秒 (26%) · 均速 29.4 km/h · 踏频 88 RPM`（无踏频自动省略）。
     static func selectedCogLine(for cog: RideGearCogStat) -> String {
         var parts: [String] = []
-        parts.append("\(cog.combinationText) (\(cog.rearGearIndex)档)")
+        if cog.hasResolvedTeeth {
+            parts.append("\(cog.combinationText) (\(cog.rearGearIndex)档)")
+        } else {
+            parts.append(cog.combinationText)
+        }
         if cog.durationSeconds > 0 {
             parts.append("\(durationText(cog.durationSeconds)) (\(percentageText(cog.usagePercentage)))")
         } else {
@@ -125,8 +153,8 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         let dt: TimeInterval
         let frontIndex: Int?
         let rearIndex: Int
-        let frontTeeth: Int
-        let rearTeeth: Int
+        let frontTeeth: Int?
+        let rearTeeth: Int?
         let speedMps: Double
         let cadenceRpm: Int?
     }
@@ -203,21 +231,23 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
 
         // 判断单盘 vs 双盘：只要出现有效前拨档位索引，或观测到多个不同前盘齿数，则按双盘分组展示
         let observedFrontIndices = Set(movingSamples.compactMap(\.frontIndex))
-        let observedFrontTeeth = Set(movingSamples.map(\.frontTeeth))
+        let observedFrontTeeth = Set(movingSamples.compactMap(\.frontTeeth))
         let isSingleChainring = observedFrontIndices.isEmpty && observedFrontTeeth.count <= 1
 
         // 确定后飞轮槽位数（默认 12 速，兼容观测到的更大后飞轮索引上限 13）
         let maxObservedRearIndex = movingSamples.map(\.rearIndex).max() ?? inferredCassette.cogTeeth.count
         let slotCount = max(inferredCassette.cogTeeth.count, min(13, maxObservedRearIndex))
 
-        // 构建每个飞轮槽位的齿数表：以推断飞轮为基底，优先保留轨迹实际记录齿数
+        // 构建每个飞轮槽位的齿数表：以推断飞轮为基底，优先保留轨迹实际记录齿数（越界槽位严禁编造虚假齿数）
         var slotRearTeeth: [Int: Int] = [:]
         for (offset, teeth) in inferredCassette.cogTeeth.enumerated() {
             slotRearTeeth[offset + 1] = teeth
         }
         var rearTeethVotes: [Int: [Int: TimeInterval]] = [:]
         for sample in movingSamples {
-            rearTeethVotes[sample.rearIndex, default: [:]][sample.rearTeeth, default: 0] += sample.dt
+            if let rearTeeth = sample.rearTeeth, rearTeeth > 0 {
+                rearTeethVotes[sample.rearIndex, default: [:]][rearTeeth, default: 0] += sample.dt
+            }
         }
         for (rearIdx, votes) in rearTeethVotes {
             if let dominantTeeth = votes.max(by: { lhs, rhs in
@@ -239,9 +269,16 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         let frontTeethSummary: String
 
         if isSingleChainring {
-            let dominantFrontTeeth = dominantValue(
-                from: movingSamples.map { ($0.frontTeeth, $0.dt) }
-            ) ?? fallbackDrivetrain.chainring.frontTeeth(for: nil)
+            let dominantFrontTeeth: Int? = dominantValue(
+                from: movingSamples.compactMap { sample in
+                    sample.frontTeeth.map { ($0, sample.dt) }
+                }
+            ) ?? {
+                if case .single1x(let t) = fallbackDrivetrain.chainring, t > 0 {
+                    return t
+                }
+                return nil
+            }()
 
             var accumulators: [Int: CogAccumulator] = [:]
             for sample in movingSamples {
@@ -263,7 +300,7 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
                 accumulators: accumulators,
                 totalGearMovingSeconds: totalGearMovingSeconds
             )
-            frontTeethSummary = "\(dominantFrontTeeth)T"
+            frontTeethSummary = dominantFrontTeeth.map { "\($0)T" } ?? "单盘"
             groups = [
                 RideGearChainringGroup(
                     id: "single",
@@ -290,8 +327,12 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
                 let isSmallRing: Bool
                 if let fIdx = sample.frontIndex {
                     isSmallRing = (fIdx == 1)
+                } else if let sampleFront = sample.frontTeeth,
+                          let smallRingTeeth,
+                          let largeRingTeeth {
+                    isSmallRing = abs(sampleFront - smallRingTeeth) < abs(sampleFront - largeRingTeeth)
                 } else {
-                    isSmallRing = abs(sample.frontTeeth - smallRingTeeth) < abs(sample.frontTeeth - largeRingTeeth)
+                    isSmallRing = false
                 }
 
                 if isSmallRing {
@@ -334,13 +375,19 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
                 totalGearMovingSeconds: totalGearMovingSeconds
             )
 
-            frontTeethSummary = "\(largeRingTeeth)-\(smallRingTeeth)T"
+            if let largeRingTeeth, let smallRingTeeth {
+                frontTeethSummary = "\(largeRingTeeth)-\(smallRingTeeth)T"
+            } else {
+                frontTeethSummary = "双盘"
+            }
+            let largeTitle = largeRingTeeth.map { "大盘 \($0)T" } ?? "大盘"
+            let smallTitle = smallRingTeeth.map { "小盘 \($0)T" } ?? "小盘"
             groups = [
                 RideGearChainringGroup(
                     id: "front-2",
                     frontGearIndex: 2,
                     frontTeeth: largeRingTeeth,
-                    title: "大盘 \(largeRingTeeth)T",
+                    title: largeTitle,
                     totalDurationSeconds: largeTotalDuration,
                     usagePercentage: (largeTotalDuration / totalGearMovingSeconds) * 100.0,
                     cogs: largeCogs
@@ -349,7 +396,7 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
                     id: "front-1",
                     frontGearIndex: 1,
                     frontTeeth: smallRingTeeth,
-                    title: "小盘 \(smallRingTeeth)T",
+                    title: smallTitle,
                     totalDurationSeconds: smallTotalDuration,
                     usagePercentage: (smallTotalDuration / totalGearMovingSeconds) * 100.0,
                     cogs: smallCogs
@@ -367,14 +414,24 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
             return nil
         }
 
-        let weightedRatioNumerator = allCogs.reduce(0.0) { partial, cog in
-            partial + cog.gearRatio * cog.durationSeconds
+        var weightedRatioNumerator = 0.0
+        var weightedRatioDuration: TimeInterval = 0
+        for cog in allCogs where cog.durationSeconds > 0 {
+            if let ratio = cog.gearRatio, ratio.isFinite, ratio > 0 {
+                weightedRatioNumerator += ratio * cog.durationSeconds
+                weightedRatioDuration += cog.durationSeconds
+            }
         }
-        let weightedAverageRatio = weightedRatioNumerator / totalGearMovingSeconds
+        let weightedAverageRatio: Double? = weightedRatioDuration > 0
+            ? (weightedRatioNumerator / weightedRatioDuration)
+            : nil
 
-        let minCog = slotRearTeeth[slotCount] ?? inferredCassette.cogTeeth.last ?? 11
-        let maxCog = slotRearTeeth[1] ?? inferredCassette.cogTeeth.first ?? 34
-        let cassetteSpecText = "\(minCog)-\(maxCog)T"
+        let cassetteSpecText: String
+        if let minCog = slotRearTeeth[slotCount], let maxCog = slotRearTeeth[1] {
+            cassetteSpecText = "\(minCog)-\(maxCog)T"
+        } else {
+            cassetteSpecText = "\(slotCount)速"
+        }
         let cassetteLabel = "\(frontTeethSummary) · \(cassetteSpecText)"
 
         return RideGearUsageSummary(
@@ -454,7 +511,7 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         for point: TrackPoint,
         inferredCassette: Di2CassettePreset,
         fallbackDrivetrain: Di2DrivetrainConfig
-    ) -> (frontIndex: Int?, rearIndex: Int, frontTeeth: Int, rearTeeth: Int)? {
+    ) -> (frontIndex: Int?, rearIndex: Int, frontTeeth: Int?, rearTeeth: Int?)? {
         let resolvedRearIndex: Int
         if let rawIdx = point.rearGearIndex, rawIdx >= 1, rawIdx <= 13 {
             resolvedRearIndex = rawIdx
@@ -465,13 +522,12 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
             return nil
         }
 
-        let resolvedRearTeeth: Int
+        // 仅有索引无齿数时严格查预设飞轮表；越界无法匹配预设表时保持 nil，绝不编造虚假齿数
+        let resolvedRearTeeth: Int?
         if let rawRearTeeth = point.rearGearTeeth, rawRearTeeth > 0 {
             resolvedRearTeeth = rawRearTeeth
-        } else if let presetTeeth = inferredCassette.teeth(forRearIndex: resolvedRearIndex) {
-            resolvedRearTeeth = presetTeeth
         } else {
-            return nil
+            resolvedRearTeeth = inferredCassette.teeth(forRearIndex: resolvedRearIndex)
         }
 
         let resolvedFrontIndex: Int? = if let fIdx = point.frontGearIndex, (1...3).contains(fIdx) {
@@ -480,13 +536,25 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
             nil
         }
 
-        let resolvedFrontTeeth: Int
+        let resolvedFrontTeeth: Int?
         if let rawFrontTeeth = point.frontGearTeeth, rawFrontTeeth > 0 {
             resolvedFrontTeeth = rawFrontTeeth
         } else {
-            resolvedFrontTeeth = fallbackDrivetrain.chainring.frontTeeth(for: resolvedFrontIndex)
+            switch fallbackDrivetrain.chainring {
+            case .single1x(let teeth):
+                // 单盘预设仅匹配无前拨索引的单盘轨迹；若出现双盘前拨索引且无实测齿数，绝不臆造另一盘齿数
+                resolvedFrontTeeth = (resolvedFrontIndex == nil && teeth > 0) ? teeth : nil
+            case .double2x(let small, let large):
+                switch resolvedFrontIndex {
+                case 1:
+                    resolvedFrontTeeth = small > 0 ? small : nil
+                case 2, nil:
+                    resolvedFrontTeeth = large > 0 ? large : nil
+                default:
+                    resolvedFrontTeeth = nil
+                }
+            }
         }
-        guard resolvedFrontTeeth > 0 else { return nil }
 
         return (resolvedFrontIndex, resolvedRearIndex, resolvedFrontTeeth, resolvedRearTeeth)
     }
@@ -543,7 +611,7 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
 
     private static func buildCogStats(
         frontGearIndex: Int?,
-        frontTeeth: Int,
+        frontTeeth: Int?,
         slotCount: Int,
         slotRearTeeth: [Int: Int],
         accumulators: [Int: CogAccumulator],
@@ -553,8 +621,12 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         cogs.reserveCapacity(slotCount)
 
         for rearIdx in 1...slotCount {
-            let rearTeeth = slotRearTeeth[rearIdx] ?? max(11, 35 - rearIdx * 2)
-            let ratio = rearTeeth > 0 ? (Double(frontTeeth) / Double(rearTeeth)) : 0
+            let rearTeeth = slotRearTeeth[rearIdx]
+            let ratio: Double? = if let frontTeeth, frontTeeth > 0, let rearTeeth, rearTeeth > 0 {
+                Double(frontTeeth) / Double(rearTeeth)
+            } else {
+                nil
+            }
             let acc = accumulators[rearIdx] ?? CogAccumulator()
             let percentage = totalGearMovingSeconds > 0
                 ? (acc.durationSeconds / totalGearMovingSeconds) * 100.0
@@ -586,24 +658,31 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
     private static func resolveDoubleChainringTeeth(
         from samples: [MovingGearSample],
         fallback: Di2ChainringConfig
-    ) -> (small: Int, large: Int) {
-        let smallVotes = samples.filter { $0.frontIndex == 1 }.map { ($0.frontTeeth, $0.dt) }
-        let largeVotes = samples.filter { $0.frontIndex == 2 }.map { ($0.frontTeeth, $0.dt) }
+    ) -> (small: Int?, large: Int?) {
+        let smallVotes = samples
+            .filter { $0.frontIndex == 1 }
+            .compactMap { sample in sample.frontTeeth.map { ($0, sample.dt) } }
+        let largeVotes = samples
+            .filter { $0.frontIndex == 2 }
+            .compactMap { sample in sample.frontTeeth.map { ($0, sample.dt) } }
 
-        let fallbackSmall: Int
-        let fallbackLarge: Int
+        let fallbackSmall: Int?
+        let fallbackLarge: Int?
         switch fallback {
         case .double2x(let s, let l):
-            fallbackSmall = s
-            fallbackLarge = l
-        case .single1x(let t):
-            fallbackLarge = t
-            fallbackSmall = max(30, t - 16)
+            fallbackSmall = s > 0 ? s : nil
+            fallbackLarge = l > 0 ? l : nil
+        case .single1x:
+            fallbackSmall = nil
+            fallbackLarge = nil
         }
 
         let small = dominantValue(from: smallVotes) ?? fallbackSmall
         let large = dominantValue(from: largeVotes) ?? fallbackLarge
-        return (min(small, large), max(small, large))
+        if let small, let large {
+            return (min(small, large), max(small, large))
+        }
+        return (small, large)
     }
 
     private static func dominantValue(from weighted: [(Int, TimeInterval)]) -> Int? {
