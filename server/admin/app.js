@@ -599,19 +599,25 @@ function formatDrivetrainProfile(drivetrain) {
     };
   }
   const cr = drivetrain.chainring;
-  const cassetteText = cassetteLabels[drivetrain.cassettePreset] || "11-34T";
+  const customCogs = Array.isArray(drivetrain.customCassetteCogs) && drivetrain.customCassetteCogs.length >= 8
+    ? drivetrain.customCassetteCogs
+    : null;
+  const cassetteText = customCogs
+    ? `${Math.min(...customCogs)}-${Math.max(...customCogs)}T`
+    : (cassetteLabels[drivetrain.cassettePreset] || "11-34T");
+  const speedSub = customCogs ? `${customCogs.length} 速自定义飞轮` : "12 速飞轮";
   if (cr.kind === "double2x") {
     const small = Number(cr.smallTeeth) || 36;
     const large = Number(cr.largeTeeth) || 52;
     return {
       value: `${large}-${small}T · ${cassetteText}`,
-      sub: "双盘 2x · 12 速飞轮",
+      sub: `双盘 2x · ${speedSub}`,
     };
   }
   const teeth = Number(cr.teeth) || 52;
   return {
     value: `${teeth}T · ${cassetteText}`,
-    sub: "单盘 1x · 12 速飞轮",
+    sub: `单盘 1x · ${speedSub}`,
   };
 }
 
@@ -761,6 +767,9 @@ async function handleSaveUserProfile(e) {
   const chainringKind = document.getElementById("profile-chainring-kind").value;
   let di2Drivetrain = null;
   const cassettePreset = document.getElementById("profile-cassette-preset").value || "shimano12s11to34";
+  const currentUser = getSelectedUser();
+  const existingCustomCogs = currentUser?.userProfile?.di2Drivetrain?.customCassetteCogs;
+  const existingPreset = currentUser?.userProfile?.di2Drivetrain?.cassettePreset || "shimano12s11to34";
   if (chainringKind === "double2x") {
     const [smallStr, largeStr] = (document.getElementById("profile-double-preset").value || "36-52").split("-");
     di2Drivetrain = {
@@ -773,8 +782,8 @@ async function handleSaveUserProfile(e) {
     };
   } else {
     const singleTeeth = Number.parseInt(document.getElementById("profile-single-teeth").value.trim(), 10);
-    if (!Number.isInteger(singleTeeth) || singleTeeth < 36 || singleTeeth > 58) {
-      showFormErr("单盘前盘齿数须为 36 至 58 之间的整数");
+    if (!Number.isInteger(singleTeeth) || singleTeeth < 24 || singleTeeth > 62) {
+      showFormErr("单盘前盘齿数须为 24 至 62 之间的整数");
       return;
     }
     di2Drivetrain = {
@@ -784,6 +793,9 @@ async function handleSaveUserProfile(e) {
       },
       cassettePreset,
     };
+  }
+  if (Array.isArray(existingCustomCogs) && existingCustomCogs.length >= 8 && cassettePreset === existingPreset) {
+    di2Drivetrain.customCassetteCogs = existingCustomCogs;
   }
 
   const payload = {

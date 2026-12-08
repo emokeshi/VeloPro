@@ -45,10 +45,10 @@ nonisolated struct CadenceBatteryLevelSmoother: Sendable {
     private(set) var lastPersistedAt: Date?
 
     init(
-        windowSize: Int = 5,
-        replacementJumpThreshold: Int = 20,
-        replacementMinimumLevel: Int = 70,
-        persistenceCooldownSeconds: TimeInterval = 60,
+        windowSize: Int = BLEDeviceConnectionGuard.BatteryReadPolicy.coinCellSmoothed.smoothingWindowSize,
+        replacementJumpThreshold: Int = BLEDeviceConnectionGuard.BatteryReadPolicy.coinCellSmoothed.replacementJumpThreshold,
+        replacementMinimumLevel: Int = BLEDeviceConnectionGuard.BatteryReadPolicy.coinCellSmoothed.replacementMinimumLevel,
+        persistenceCooldownSeconds: TimeInterval = BLEDeviceConnectionGuard.BatteryReadPolicy.coinCellSmoothed.persistenceCooldownSeconds,
         initialStableLevel: Int? = nil
     ) {
         self.windowSize = max(1, windowSize)
@@ -267,8 +267,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
     private static let batteryServiceUUID = CBUUID(string: "180F")
     /// Bluetooth SIG Battery Level Characteristic (0x2A19).
     private static let batteryLevelCharacteristicUUID = CBUUID(string: "2A19")
-    /// 建连并发现电量特征后延后首次主动读取时长（秒），避开 GATT 握手与服务发现射频峰值电流导致的纽扣电池瞬时极化压降。
-    private static let initialBatteryReadDelaySeconds: TimeInterval = 1.8
+    /// 踏频传感器 CR2032 纽扣电池读取策略（统一收口至 BLEDeviceConnectionGuard.BatteryReadPolicy）。
+    private static let batteryReadPolicy = BLEDeviceConnectionGuard.BatteryReadPolicy.coinCellSmoothed
 
     private enum ConnectionMode {
         case none
@@ -563,8 +563,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                 self.pendingBatteryReadWaiters.append((id: waiterID, continuation: continuation))
                 peripheral.readValue(for: batteryChar)
 
-                // 超时保护：2 秒内未返回则回退至最近缓存电量，绝不永久挂起调用方
-                self.bleQueue.asyncAfter(deadline: .now() + .seconds(2)) { [weak driver = self] in
+                // 超时保护：超时未返回则回退至最近缓存电量，绝不永久挂起调用方
+                self.bleQueue.asyncAfter(deadline: .now() + Self.batteryReadPolicy.readTimeoutSeconds) { [weak driver = self] in
                     guard let driver else { return }
                     if let idx = driver.pendingBatteryReadWaiters.firstIndex(where: { $0.id == waiterID }) {
                         let waiter = driver.pendingBatteryReadWaiters.remove(at: idx)
@@ -787,7 +787,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
     private func scheduleDeferredBatteryReadLocked(
         for peripheral: CBPeripheral,
         characteristic: CBCharacteristic,
-        delaySeconds: TimeInterval = CoreBluetoothCadenceDriver.initialBatteryReadDelaySeconds
+        delaySeconds: TimeInterval = CoreBluetoothCadenceDriver.batteryReadPolicy.initialReadDelaySeconds
     ) {
         cancelPendingBatteryReadWorkItemLocked()
         let expectedScope = connectionMode.sessionScope

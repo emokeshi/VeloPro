@@ -714,5 +714,16 @@ struct RideSharePosterTests {
         let decodedSmallCG = try #require(decodedSmall.cgImage)
         #expect(decodedSmallCG.width == 800)
         #expect(decodedSmallCG.height == 600)
+
+        // 4. 共享均匀抽稀与海报海拔剪影去单点毛刺
+        let sampled = RouteUniformSampler.sample(Array(0..<100), maxCount: 12)
+        #expect(sampled.count == 12 && sampled.first == 0 && sampled.last == 99)
+
+        let spikeTrack: [TrackPoint] = (0..<12).map { idx in
+            let alt = idx == 5 ? 950.0 : 20.0 + Double(idx)
+            return Self.makeTrackPoint(offsetSeconds: Double(idx * 5), latitude: 31.54 + Double(idx) * 0.0002, longitude: 120.26, altitude: alt)
+        }
+        let profile = RideShareGeometryBuilder.buildElevationProfile(from: spikeTrack, maxPoints: 20)
+        #expect(profile.isDrawable && profile.maxAltitudeMeters < 100.0)
     }
 }

@@ -436,16 +436,28 @@ struct CyclingSessionAndAudioLiveTests {
         await first.value; await second.value
         #expect(await MainActor.run { preemptDriver.playedAudioPayloads == [Data("FRESH".utf8)] })
 
-        // 5. 6 条固定短句预热跳过已缓存项，动态 LRU 绝不淘汰固定短句
+        // 5. 6 条固定短句预热跳过已缓存项，动态 LRU 绝不淘汰固定短句，且坏音频字节绝不写入缓存
         let allFixed = VoiceFixedPhraseCatalog.fixedPhrases(for: .female)
         #expect(allFixed.count == 6)
+        #expect(SystemSpeechAudioDriver.isDecodableAudioData(Data("NOT_AN_MP3".utf8)) == false)
+        let corruptCache = VoiceTTSCacheStore(baseDirectoryURL: try TestSupport.makeTempDirectory(prefix: "CorruptTTS"))
+        let corruptClient = MockNeuralTTSClient(behavior: .success(Data("CORRUPT_HTML_ERROR".utf8)))
+        let corruptService = VoiceCueService(cacheStore: corruptCache, ttsClient: corruptClient, defaultServerSettings: makeServerSettings(style: .female))
+        await corruptService.announce(.rideStarted, mode: .voice, speakerStyle: .female, serverSettings: makeServerSettings(style: .female))
+        #expect(await corruptCache.hasCachedAudio(for: VoiceCue.rideStarted.spokenText, style: .female) == false)
+
+        let prewarmDriver = await MainActor.run { StubSpeechAudioDriver() }
         let prewarmClient = MockNeuralTTSClient(behavior: .perPhrase { text, style in Data("MP3:\(style.rawValue):\(text)".utf8) })
-        let prewarmService = VoiceCueService(cacheStore: cacheStore, ttsClient: prewarmClient, defaultServerSettings: makeServerSettings(style: .female))
+        let prewarmService = VoiceCueService(cacheStore: cacheStore, ttsClient: prewarmClient, defaultServerSettings: makeServerSettings(style: .female), driverFactory: { prewarmDriver })
         await prewarmService.prewarmFixedVoiceCuesIfNeeded(style: .female, serverSettings: makeServerSettings(style: .female))
         let firstPrewarmCount = await prewarmClient.requests.count
         #expect(firstPrewarmCount == allFixed.count - 1) // 1 条 autoPaused 已预写
         await prewarmService.prewarmFixedVoiceCuesIfNeeded(style: .female, serverSettings: makeServerSettings(style: .female))
         #expect((await prewarmClient.requests).count == firstPrewarmCount)
+
+        // 参数化低电提示支持自定义设备标签与百分比
+        let customLowBat = RideMetricsSpeechFormatter.lowBatteryText(deviceLabel: "踏频传感器", percent: 15)
+        #expect(customLowBat.contains("踏频传感器") && customLowBat.contains("15"))
 
         for idx in 1...6 {
             try await cacheStore.saveAudio(Data("DYN-\(idx)".utf8), for: "\(idx).0 公里，均速 28.0", style: .female, isPinned: false)

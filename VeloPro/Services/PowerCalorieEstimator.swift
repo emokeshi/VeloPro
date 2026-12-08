@@ -104,6 +104,20 @@ nonisolated struct PowerCheckpointStats: Codable, Sendable, Equatable {
     let activeCaloriesAtLastHealthKitUpdate: Double
     let powerCaloriesAtLastHealthKitUpdate: Double
 
+    static let empty = PowerCheckpointStats(
+        maxPower: 0,
+        totalMechanicalWorkJoules: 0,
+        activePowerDuration: 0,
+        powerEstimatedCalories: 0,
+        latestHealthKitCalories: nil,
+        activeCalories: 0,
+        hasActivePowerData: false,
+        ridingElapsedClock: 0,
+        lastHealthKitUpdateClock: nil,
+        activeCaloriesAtLastHealthKitUpdate: 0,
+        powerCaloriesAtLastHealthKitUpdate: 0
+    )
+
     var averagePower: Double? {
         guard hasActivePowerData else { return nil }
         return activePowerDuration > 0 ? (totalMechanicalWorkJoules / activePowerDuration) : 0

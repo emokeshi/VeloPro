@@ -484,12 +484,13 @@ nonisolated struct Di2DeviceBinding: Codable, Equatable, Sendable {
     }
 }
 
-/// Shimano Di2 牙盘规格配置（支持单盘 1x 自定义 36...58T 与公路双盘 2x 常用预设）。
+/// Shimano Di2 / 通用电子变速牙盘规格配置（支持单盘 1x `24...62T` 与双盘 2x `20...65T`）。
 nonisolated enum Di2ChainringConfig: Codable, Equatable, Sendable {
     case single1x(teeth: Int)
     case double2x(smallTeeth: Int, largeTeeth: Int)
 
-    static let single1xTeethRange: ClosedRange<Int> = 36...58
+    static let single1xTeethRange: ClosedRange<Int> = 24...62
+    static let double2xTeethRange: ClosedRange<Int> = 20...65
     static let default1x: Di2ChainringConfig = .single1x(teeth: 52)
     static let default2x: Di2ChainringConfig = .double2x(smallTeeth: 36, largeTeeth: 52)
 
@@ -518,31 +519,42 @@ nonisolated enum Di2ChainringConfig: Codable, Equatable, Sendable {
         case .single1x(let teeth):
             return "\(Self.clampedSingleTeeth(teeth))T"
         case .double2x(let smallTeeth, let largeTeeth):
-            let resolvedSmall = max(20, min(smallTeeth, largeTeeth))
-            let resolvedLarge = max(resolvedSmall, largeTeeth)
-            return "\(resolvedLarge)-\(resolvedSmall)T"
+            let clamped = Self.clampedDoubleTeeth(small: smallTeeth, large: largeTeeth)
+            return "\(clamped.large)-\(clamped.small)T"
         }
     }
 
     /// 将硬件上报的前拨档位索引解析为精确前盘齿数。
-    /// - 单盘模式（含硬件无前拨上报 `frontIndex == nil`）：始终返回单盘配置齿数（默认 52T）；
-    /// - 双盘模式：`1` = 小盘、`2` = 大盘，`nil` 安全回退大盘。
-    func frontTeeth(for frontIndex: Int?) -> Int {
+    /// - 单盘模式（硬件无前拨 `frontIndex == nil`）：返回单盘配置齿数；若出现多盘前拨索引则返回 `nil`；
+    /// - 双盘模式：`1` = 小盘、`2` = 大盘；缺失前拨索引 `nil` 或其他越界索引严格返回 `nil`，绝不硬猜大盘。
+    func frontTeeth(for frontIndex: Int?) -> Int? {
         switch self {
         case .single1x(let teeth):
+            guard frontIndex == nil else { return nil }
             return Self.clampedSingleTeeth(teeth)
         case .double2x(let smallTeeth, let largeTeeth):
-            let resolvedSmall = max(20, min(smallTeeth, largeTeeth))
-            let resolvedLarge = max(resolvedSmall, largeTeeth)
-            if frontIndex == 1 {
-                return resolvedSmall
+            let clamped = Self.clampedDoubleTeeth(small: smallTeeth, large: largeTeeth)
+            switch frontIndex {
+            case 1:
+                return clamped.small
+            case 2:
+                return clamped.large
+            default:
+                return nil
             }
-            return resolvedLarge
         }
     }
 
     static func clampedSingleTeeth(_ raw: Int) -> Int {
         min(single1xTeethRange.upperBound, max(single1xTeethRange.lowerBound, raw))
+    }
+
+    static func clampedDoubleTeeth(small rawSmall: Int, large rawLarge: Int) -> (small: Int, large: Int) {
+        let clampedA = min(double2xTeethRange.upperBound, max(double2xTeethRange.lowerBound, rawSmall))
+        let clampedB = min(double2xTeethRange.upperBound, max(double2xTeethRange.lowerBound, rawLarge))
+        let small = min(clampedA, clampedB)
+        let large = max(clampedA, clampedB)
+        return (small: small, large: max(small, large))
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -559,9 +571,8 @@ nonisolated enum Di2ChainringConfig: Codable, Equatable, Sendable {
         case "double2x":
             let small = (try? container.decodeIfPresent(Int.self, forKey: .smallTeeth)) ?? 36
             let large = (try? container.decodeIfPresent(Int.self, forKey: .largeTeeth)) ?? 52
-            let resolvedSmall = max(20, min(small, large))
-            let resolvedLarge = max(resolvedSmall, large)
-            self = .double2x(smallTeeth: resolvedSmall, largeTeeth: resolvedLarge)
+            let clamped = Self.clampedDoubleTeeth(small: small, large: large)
+            self = .double2x(smallTeeth: clamped.small, largeTeeth: clamped.large)
         default:
             let teeth = (try? container.decodeIfPresent(Int.self, forKey: .teeth)) ?? 52
             self = .single1x(teeth: Self.clampedSingleTeeth(teeth))
@@ -575,9 +586,10 @@ nonisolated enum Di2ChainringConfig: Codable, Equatable, Sendable {
             try container.encode("single1x", forKey: .kind)
             try container.encode(Self.clampedSingleTeeth(teeth), forKey: .teeth)
         case .double2x(let smallTeeth, let largeTeeth):
+            let clamped = Self.clampedDoubleTeeth(small: smallTeeth, large: largeTeeth)
             try container.encode("double2x", forKey: .kind)
-            try container.encode(smallTeeth, forKey: .smallTeeth)
-            try container.encode(largeTeeth, forKey: .largeTeeth)
+            try container.encode(clamped.small, forKey: .smallTeeth)
+            try container.encode(clamped.large, forKey: .largeTeeth)
         }
     }
 }
@@ -634,10 +646,16 @@ nonisolated struct Di2ResolvedGear: Equatable, Sendable {
     }
 }
 
-/// Shimano Di2 传动齿比配置（牙盘规格 + 12 速飞轮预设）。
+/// Shimano Di2 / 通用传动齿比配置（牙盘规格 + Shimano 12 速预设或通用 8~13 速自定义飞轮齿数组）。
 nonisolated struct Di2DrivetrainConfig: Codable, Equatable, Sendable {
+    static let validCassetteSpeedCountRange: ClosedRange<Int> = 8...13
+    static let validCassetteCogTeethRange: ClosedRange<Int> = 9...60
+
     var chainring: Di2ChainringConfig
     var cassettePreset: Di2CassettePreset
+    /// 可选自定义飞轮齿数组（支持 8~13 速，严格按 1 档最轻大飞 -> 末档最重小飞单调递减，如 `[42, 36, ..., 11]`）。
+    /// 为 `nil` 时沿用 `cassettePreset.cogTeeth`，与既有 12 速预设协议 100% 兼容。
+    var customCassetteCogs: [Int]?
 
     static let default1x52 = Di2DrivetrainConfig(
         chainring: .single1x(teeth: 52),
@@ -646,15 +664,33 @@ nonisolated struct Di2DrivetrainConfig: Codable, Equatable, Sendable {
 
     init(
         chainring: Di2ChainringConfig = .single1x(teeth: 52),
-        cassettePreset: Di2CassettePreset = .shimano12s11to34
+        cassettePreset: Di2CassettePreset = .shimano12s11to34,
+        customCassetteCogs: [Int]? = nil
     ) {
         self.chainring = chainring
         self.cassettePreset = cassettePreset
+        self.customCassetteCogs = Self.sanitizeCustomCassetteCogs(customCassetteCogs)
+    }
+
+    /// 校验并规范化自定义飞轮齿数组（长度 8~13 速，齿数 9~60T，严格单调递减，支持自动降序归一化）。
+    static func sanitizeCustomCassetteCogs(_ raw: [Int]?) -> [Int]? {
+        guard let raw, validCassetteSpeedCountRange.contains(raw.count) else {
+            return nil
+        }
+        guard raw.allSatisfy({ validCassetteCogTeethRange.contains($0) }) else {
+            return nil
+        }
+        let uniqueSortedDesc = Array(Set(raw)).sorted(by: >)
+        guard uniqueSortedDesc.count == raw.count else {
+            return nil
+        }
+        return uniqueSortedDesc
     }
 
     private enum CodingKeys: String, CodingKey {
         case chainring
         case cassettePreset
+        case customCassetteCogs
     }
 
     init(from decoder: any Decoder) throws {
@@ -663,19 +699,71 @@ nonisolated struct Di2DrivetrainConfig: Codable, Equatable, Sendable {
             ?? Self.default1x52.chainring
         self.cassettePreset = (try? container.decodeIfPresent(Di2CassettePreset.self, forKey: .cassettePreset))
             ?? Self.default1x52.cassettePreset
+        let rawCustom = try? container.decodeIfPresent([Int].self, forKey: .customCassetteCogs)
+        self.customCassetteCogs = Self.sanitizeCustomCassetteCogs(rawCustom)
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(chainring, forKey: .chainring)
+        try container.encode(cassettePreset, forKey: .cassettePreset)
+        if let sanitizedCustom = Self.sanitizeCustomCassetteCogs(customCassetteCogs) {
+            try container.encode(sanitizedCustom, forKey: .customCassetteCogs)
+        }
+    }
+
+    /// 生效飞轮齿数表（优先自定义 8~13 速数组，未配置时采用预设 12 速齿数表）。
+    var effectiveCassetteCogs: [Int] {
+        Self.sanitizeCustomCassetteCogs(customCassetteCogs) ?? cassettePreset.cogTeeth
+    }
+
+    var rearSpeedCount: Int {
+        effectiveCassetteCogs.count
+    }
+
+    var cassetteDisplayLabel: String {
+        if let custom = Self.sanitizeCustomCassetteCogs(customCassetteCogs),
+           let largest = custom.first,
+           let smallest = custom.last {
+            return "\(smallest)-\(largest)T(\(custom.count)速)"
+        }
+        return cassettePreset.displayLabel
     }
 
     var specSummaryLabel: String {
-        "\(chainring.displayLabel) · \(cassettePreset.displayLabel)"
+        "\(chainring.displayLabel) · \(cassetteDisplayLabel)"
+    }
+
+    /// 稳定指纹摘要（供云端档案签名与 AI 上下文指纹双端对齐）。
+    var fingerprintToken: String {
+        let chainringToken: String = switch chainring {
+        case .single1x(let teeth):
+            "1x\(Di2ChainringConfig.clampedSingleTeeth(teeth))"
+        case .double2x(let small, let large):
+            {
+                let clamped = Di2ChainringConfig.clampedDoubleTeeth(small: small, large: large)
+                return "2x\(clamped.small)-\(clamped.large)"
+            }()
+        }
+        let cogsToken = effectiveCassetteCogs.map(String.init).joined(separator: ",")
+        return "\(chainringToken)@\(cogsToken)"
+    }
+
+    /// 按后拨档位索引（`1...rearSpeedCount`）查表获取对应飞轮齿数。
+    func rearTeeth(forRearIndex rearIndex: Int) -> Int? {
+        let cogs = effectiveCassetteCogs
+        guard rearIndex >= 1, rearIndex <= cogs.count else { return nil }
+        return cogs[rearIndex - 1]
     }
 
     /// 结合当前传动配置，将硬件上报的前后档位索引换算为精确前后齿数与齿比。
     func resolveGear(frontIndex: Int?, rearIndex: Int) -> Di2ResolvedGear? {
-        guard let rearTeeth = cassettePreset.teeth(forRearIndex: rearIndex), rearTeeth > 0 else {
+        guard let rearTeeth = rearTeeth(forRearIndex: rearIndex), rearTeeth > 0 else {
             return nil
         }
-        let frontTeeth = chainring.frontTeeth(for: frontIndex)
-        guard frontTeeth > 0 else { return nil }
+        guard let frontTeeth = chainring.frontTeeth(for: frontIndex), frontTeeth > 0 else {
+            return nil
+        }
         return Di2ResolvedGear(
             frontIndex: frontIndex,
             rearIndex: rearIndex,
@@ -1056,26 +1144,17 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
     }
 
     /// 比较双端需要云同步的 `UserProfile` 核心字段是否一致（用于自动推进 `profileUpdatedAt` 与防抖上云）。
+    /// - Note: 外设只读遥测字段（踏频/电变名称、电量与电量更新时间）不参与档案变更裁决，
+    ///   绝不允许瞬态电池采样推进 `profileUpdatedAt` 反向覆写云端档案。
     func hasSameSyncedProfile(as other: RideSettings) -> Bool {
-        guard bikeType == other.bikeType,
-              abs(riderWeightKg - other.riderWeightKg) < 0.05,
-              abs(bikeWeightKg - other.bikeWeightKg) < 0.05,
-              maxHeartRate == other.maxHeartRate,
-              restingHeartRate == other.restingHeartRate,
-              isMaxHeartRateLockedManually == other.isMaxHeartRateLockedManually,
-              isRestingHeartRateLockedManually == other.isRestingHeartRateLockedManually,
-              di2DrivetrainConfig == other.di2DrivetrainConfig,
-              pairedCadenceSensor?.name == other.pairedCadenceSensor?.name,
-              pairedCadenceSensor?.lastBatteryLevel == other.pairedCadenceSensor?.lastBatteryLevel,
-              pairedDi2Device?.name == other.pairedDi2Device?.name,
-              pairedDi2Device?.lastBatteryLevel == other.pairedDi2Device?.lastBatteryLevel else {
-            return false
-        }
-        let lhsCadenceStamp = pairedCadenceSensor?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
-        let rhsCadenceStamp = other.pairedCadenceSensor?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
-        let lhsDi2Stamp = pairedDi2Device?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
-        let rhsDi2Stamp = other.pairedDi2Device?.lastBatteryUpdatedAt.map { Int64($0.timeIntervalSince1970.rounded()) }
-        return lhsCadenceStamp == rhsCadenceStamp && lhsDi2Stamp == rhsDi2Stamp
+        bikeType == other.bikeType
+            && abs(riderWeightKg - other.riderWeightKg) < 0.05
+            && abs(bikeWeightKg - other.bikeWeightKg) < 0.05
+            && maxHeartRate == other.maxHeartRate
+            && restingHeartRate == other.restingHeartRate
+            && isMaxHeartRateLockedManually == other.isMaxHeartRateLockedManually
+            && isRestingHeartRateLockedManually == other.isRestingHeartRateLockedManually
+            && di2DrivetrainConfig == other.di2DrivetrainConfig
     }
 
     /// 是否已配置有效的云端同步服务器地址。
@@ -1127,15 +1206,18 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
 
     /// 计算基于 Karvonen 储备心率法（60%/70%/80%/90% HRR）的 Z2~Z5 起始整点心率边界（bpm）。
     func heartRateZoneBoundaries() -> (z2Lower: Int, z3Lower: Int, z4Lower: Int, z5Lower: Int) {
-        let maxHR = max(PhysiologyBounds.validMaxHeartRateRange.lowerBound, maxHeartRate)
-        let restHR = min(max(PhysiologyBounds.validHeartRateSampleRange.lowerBound, restingHeartRate), maxHR - 1)
-        let hrr = Double(max(1, maxHR - restHR))
-        let rest = Double(restHR)
+        let canonical = PhysiologyBounds.canonicalHeartRateBounds(
+            maxHeartRate: maxHeartRate,
+            restingHeartRate: restingHeartRate
+        )
+        let hrr = Double(max(1, canonical.maxHeartRate - canonical.restingHeartRate))
+        let rest = Double(canonical.restingHeartRate)
+        let fractions = PhysiologyBounds.karvonenZoneHRRFractions
 
-        let z2Lower = Int((rest + 0.60 * hrr).rounded())
-        let z3Lower = max(z2Lower + 1, Int((rest + 0.70 * hrr).rounded()))
-        let z4Lower = max(z3Lower + 1, Int((rest + 0.80 * hrr).rounded()))
-        let z5Lower = max(z4Lower + 1, Int((rest + 0.90 * hrr).rounded()))
+        let z2Lower = Int((rest + fractions.z2 * hrr).rounded())
+        let z3Lower = max(z2Lower + 1, Int((rest + fractions.z3 * hrr).rounded()))
+        let z4Lower = max(z3Lower + 1, Int((rest + fractions.z4 * hrr).rounded()))
+        let z5Lower = max(z4Lower + 1, Int((rest + fractions.z5 * hrr).rounded()))
         return (z2Lower, z3Lower, z4Lower, z5Lower)
     }
 

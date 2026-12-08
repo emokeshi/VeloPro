@@ -338,7 +338,7 @@ struct BLECadenceAndDi2Tests {
             powerStats: PowerCalorieEstimator().exportCheckpointStats(),
             settings: settings
         )
-        await cpManager.resumeFromCheckpoint(cp)
+        await cpManager.resumeFromCheckpoint(cp, latestSettings: settings)
         #expect(cpManager.liveState.averageCadence == 80 && cpManager.liveState.maxCadence == 80)
         await cpCadence.emitSample(CadenceTelemetrySample(timestamp: baseDate.addingTimeInterval(11), connectionState: .connected, crankMeasurement: BLECSCCrankMeasurement(cumulativeCrankRevolutions: 500, lastCrankEventTime: 2_000)))
         cpClock.set(baseDate.addingTimeInterval(15))
@@ -367,6 +367,16 @@ struct BLECadenceAndDi2Tests {
         #expect(compact.parse(Data([0x15, 0x03]), at: baseDate.addingTimeInterval(0.1)).isEmpty)
         #expect(compact.parse(Data([0x16, 0x03]), at: baseDate.addingTimeInterval(1)).count == 1)
         #expect(compact.parse(Data([0x17, 0x03]), at: baseDate.addingTimeInterval(2)).count == 1)
+        // 未知 2 字节心跳/状态帧（非已核实 0x03 载荷）绝不误触发按键
+        #expect(compact.parse(Data([0x18, 0x05]), at: baseDate.addingTimeInterval(3)).isEmpty)
+        #expect(compact.parse(Data([0x19, 0x02]), at: baseDate.addingTimeInterval(4)).isEmpty)
+        // 重连降频策略与电池读电策略表
+        #expect(BLEDeviceConnectionGuard.reconnectBackoffDelay(forFailureCount: 1) == 1.0)
+        #expect(BLEDeviceConnectionGuard.reconnectBackoffDelay(forFailureCount: 6) == 5.0)
+        #expect(BLEDeviceConnectionGuard.reconnectBackoffDelay(forFailureCount: 7) == 30.0)
+        #expect(BLEDeviceConnectionGuard.reconnectBackoffDelay(forFailureCount: 13) == 60.0)
+        #expect(BLEDeviceConnectionGuard.BatteryReadPolicy.coinCellSmoothed.smoothingWindowSize > 1)
+        #expect(BLEDeviceConnectionGuard.BatteryReadPolicy.directPrimary.smoothingWindowSize == 1)
 
         btnParser.resetBaseline()
         #expect(btnParser.parse(Data([0x01, 0x00, 0x00]), at: baseDate).isEmpty)
@@ -454,6 +464,9 @@ struct BLECadenceAndDi2Tests {
         await service.simulateBatteryValueForTesting(Data([99]), at: baseDate.addingTimeInterval(5.2))
         await service.simulateBatteryValueForTesting(Data([101]), at: baseDate.addingTimeInterval(5.4))
         await service.simulateBatteryValueForTesting(Data([90]), at: baseDate.addingTimeInterval(5.6))
+        await service.simulateSecondaryBatteryValueForTesting(Data([80]), serviceIndex: 1, at: baseDate.addingTimeInterval(5.7))
+        await service.simulateSecondaryBatteryValueForTesting(Data([70]), serviceIndex: 2, at: baseDate.addingTimeInterval(5.8))
+        #expect(await service.currentSecondaryBatteryLevels() == [80, 70])
 
         await service.disconnect()
         let (gears, streamBats) = await collector.value
@@ -507,6 +520,17 @@ struct BLECadenceAndDi2Tests {
         #expect(!unconfigured2xSummary.isSingleChainring)
         #expect(unconfigured2xSummary.groups.allSatisfy { $0.frontTeeth == nil })
         #expect(unconfigured2xSummary.mostUsedCog.gearRatio == nil && unconfigured2xSummary.weightedAverageRatio == nil)
+        // 无 fallbackDrivetrain 时不臆造 52T，双盘前拨 nil 时不硬猜大盘，且支持 1x 24..62T 与自定义 13 速飞轮
+        let noFallbackSummary = try #require(RideGearAnalyticsProcessor.analyze(trackPoints: outOfRangePts, fallbackDrivetrain: nil))
+        #expect(noFallbackSummary.mostUsedCog.frontTeeth == nil && noFallbackSummary.mostUsedCog.rearTeeth == nil)
+        #expect(Di2ChainringConfig.double2x(smallTeeth: 34, largeTeeth: 50).frontTeeth(for: nil) == nil)
+        let custom13s = Di2DrivetrainConfig(
+            chainring: .single1x(teeth: 28),
+            cassettePreset: .shimano12s11to34,
+            customCassetteCogs: [46, 40, 36, 32, 28, 25, 22, 19, 17, 15, 13, 12, 10]
+        )
+        let custom13sSummary = try #require(RideGearAnalyticsProcessor.analyze(trackPoints: outOfRangePts, fallbackDrivetrain: custom13s))
+        #expect(custom13sSummary.mostUsedCog.frontTeeth == 28 && custom13sSummary.mostUsedCog.rearTeeth == 10)
 
         // 1C. 结算页附加指标对称成对构建（踏频峰值 + Di2 主力齿比/总换挡；无数据隐藏）
         let finishRows = RideFinishExtraMetricsBuilder.buildRows(averageCadence: 88, maxCadence: 105, trackPoints: gearPts, fallbackDrivetrain: .default1x52)

@@ -8,9 +8,112 @@
 
 import Foundation
 
+/// 断点恢复所需的最小骑行设置快照（严格剔除服务器地址、API Key、蓝牙外设绑定与音频偏好，
+/// 杜绝敏感凭据或无关外设状态落盘至 `ActiveRideCheckpoint.json`）。
+nonisolated struct RideCheckpointSettingsSnapshot: Codable, Sendable, Equatable {
+    let bikeType: BikeType
+    let riderWeightKg: Double
+    let bikeWeightKg: Double
+    let rollingResistanceCoefficient: Double
+    let dragAreaCdA: Double
+    let isAutoPauseEnabled: Bool
+    let autoPauseSpeedThresholdKmh: Double
+    let autoResumeSpeedThresholdKmh: Double
+    let maxHeartRate: Int
+    let restingHeartRate: Int
+    let isMaxHeartRateLockedManually: Bool
+    let isRestingHeartRateLockedManually: Bool
+    let di2DrivetrainConfig: Di2DrivetrainConfig
+
+    init(from settings: RideSettings) {
+        self.bikeType = settings.bikeType
+        self.riderWeightKg = settings.riderWeightKg
+        self.bikeWeightKg = settings.bikeWeightKg
+        self.rollingResistanceCoefficient = settings.rollingResistanceCoefficient
+        self.dragAreaCdA = settings.dragAreaCdA
+        self.isAutoPauseEnabled = settings.isAutoPauseEnabled
+        self.autoPauseSpeedThresholdKmh = settings.autoPauseSpeedThresholdKmh
+        self.autoResumeSpeedThresholdKmh = settings.autoResumeSpeedThresholdKmh
+        self.maxHeartRate = settings.maxHeartRate
+        self.restingHeartRate = settings.restingHeartRate
+        self.isMaxHeartRateLockedManually = settings.isMaxHeartRateLockedManually
+        self.isRestingHeartRateLockedManually = settings.isRestingHeartRateLockedManually
+        self.di2DrivetrainConfig = settings.di2DrivetrainConfig
+    }
+
+    static let `default` = RideCheckpointSettingsSnapshot(from: .default)
+
+    private enum CodingKeys: String, CodingKey {
+        case bikeType
+        case riderWeightKg
+        case bikeWeightKg
+        case rollingResistanceCoefficient
+        case dragAreaCdA
+        case isAutoPauseEnabled
+        case autoPauseSpeedThresholdKmh
+        case autoResumeSpeedThresholdKmh
+        case maxHeartRate
+        case restingHeartRate
+        case isMaxHeartRateLockedManually
+        case isRestingHeartRateLockedManually
+        case di2DrivetrainConfig
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = RideSettings.default
+        let decodedBikeType = (try? container.decodeIfPresent(BikeType.self, forKey: .bikeType)) ?? defaults.bikeType
+        self.bikeType = decodedBikeType
+        self.riderWeightKg = (try? container.decodeIfPresent(Double.self, forKey: .riderWeightKg)) ?? defaults.riderWeightKg
+        self.bikeWeightKg = (try? container.decodeIfPresent(Double.self, forKey: .bikeWeightKg)) ?? defaults.bikeWeightKg
+        self.rollingResistanceCoefficient = (try? container.decodeIfPresent(Double.self, forKey: .rollingResistanceCoefficient))
+            ?? decodedBikeType.defaultRollingResistance
+        self.dragAreaCdA = (try? container.decodeIfPresent(Double.self, forKey: .dragAreaCdA))
+            ?? decodedBikeType.defaultDragArea
+        self.isAutoPauseEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .isAutoPauseEnabled))
+            ?? defaults.isAutoPauseEnabled
+        self.autoPauseSpeedThresholdKmh = (try? container.decodeIfPresent(Double.self, forKey: .autoPauseSpeedThresholdKmh))
+            ?? defaults.autoPauseSpeedThresholdKmh
+        self.autoResumeSpeedThresholdKmh = (try? container.decodeIfPresent(Double.self, forKey: .autoResumeSpeedThresholdKmh))
+            ?? defaults.autoResumeSpeedThresholdKmh
+        self.maxHeartRate = (try? container.decodeIfPresent(Int.self, forKey: .maxHeartRate)) ?? defaults.maxHeartRate
+        self.restingHeartRate = (try? container.decodeIfPresent(Int.self, forKey: .restingHeartRate)) ?? defaults.restingHeartRate
+        self.isMaxHeartRateLockedManually = (try? container.decodeIfPresent(Bool.self, forKey: .isMaxHeartRateLockedManually))
+            ?? defaults.isMaxHeartRateLockedManually
+        self.isRestingHeartRateLockedManually = (try? container.decodeIfPresent(Bool.self, forKey: .isRestingHeartRateLockedManually))
+            ?? defaults.isRestingHeartRateLockedManually
+        self.di2DrivetrainConfig = (try? container.decodeIfPresent(Di2DrivetrainConfig.self, forKey: .di2DrivetrainConfig))
+            ?? defaults.di2DrivetrainConfig
+    }
+
+    /// 将最小恢复快照投影到目标 `RideSettings`（保留宿主的云端凭据、外设绑定与音频设置）。
+    func applying(to base: RideSettings) -> RideSettings {
+        var resolved = base
+        resolved.bikeType = bikeType
+        resolved.riderWeightKg = riderWeightKg
+        resolved.bikeWeightKg = bikeWeightKg
+        resolved.rollingResistanceCoefficient = rollingResistanceCoefficient
+        resolved.dragAreaCdA = dragAreaCdA
+        resolved.isAutoPauseEnabled = isAutoPauseEnabled
+        resolved.autoPauseSpeedThresholdKmh = autoPauseSpeedThresholdKmh
+        resolved.autoResumeSpeedThresholdKmh = autoResumeSpeedThresholdKmh
+        resolved.maxHeartRate = maxHeartRate
+        resolved.restingHeartRate = restingHeartRate
+        resolved.isMaxHeartRateLockedManually = isMaxHeartRateLockedManually
+        resolved.isRestingHeartRateLockedManually = isRestingHeartRateLockedManually
+        resolved.di2DrivetrainConfig = di2DrivetrainConfig
+        return resolved
+    }
+
+    /// 导出无凭据、无外设绑定的标准 `RideSettings` 副本。
+    func toRideSettings() -> RideSettings {
+        applying(to: .default)
+    }
+}
+
 /// 断点轻量元数据与状态机累计器快照（落盘于 `ActiveRideCheckpoint.json`，保持约 1–2 KB 原子写入，不内嵌全量轨迹点）。
 nonisolated struct RideCheckpointMetadata: Codable, Sendable, Equatable {
-    static let currentFormatVersion = 2
+    static let currentFormatVersion = 3
 
     let formatVersion: Int
     let rideID: UUID
@@ -27,7 +130,36 @@ nonisolated struct RideCheckpointMetadata: Codable, Sendable, Equatable {
     let maxSpeed: Double
     let heartRateStats: HeartRateCheckpointStats
     let powerStats: PowerCheckpointStats
-    let settings: RideSettings
+    let cadenceStats: CadenceCheckpointStats?
+    let lastDi2Gear: Di2GearState?
+    let settingsSnapshot: RideCheckpointSettingsSnapshot
+
+    /// 便捷视图：将最小设置快照投影为无凭据 `RideSettings`。
+    var settings: RideSettings {
+        settingsSnapshot.toRideSettings()
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case formatVersion
+        case rideID
+        case startDate
+        case savedAt
+        case state
+        case trackPointCount
+        case movingTime
+        case elapsedTime
+        case totalDistance
+        case totalElevationGain
+        case totalElevationLoss
+        case currentAltitude
+        case maxSpeed
+        case heartRateStats
+        case powerStats
+        case cadenceStats
+        case lastDi2Gear
+        case settingsSnapshot
+        case legacySettings = "settings"
+    }
 
     init(
         formatVersion: Int = RideCheckpointMetadata.currentFormatVersion,
@@ -45,7 +177,9 @@ nonisolated struct RideCheckpointMetadata: Codable, Sendable, Equatable {
         maxSpeed: Double,
         heartRateStats: HeartRateCheckpointStats,
         powerStats: PowerCheckpointStats,
-        settings: RideSettings
+        cadenceStats: CadenceCheckpointStats? = nil,
+        lastDi2Gear: Di2GearState? = nil,
+        settingsSnapshot: RideCheckpointSettingsSnapshot
     ) {
         self.formatVersion = formatVersion
         self.rideID = rideID
@@ -62,7 +196,103 @@ nonisolated struct RideCheckpointMetadata: Codable, Sendable, Equatable {
         self.maxSpeed = maxSpeed
         self.heartRateStats = heartRateStats
         self.powerStats = powerStats
-        self.settings = settings
+        self.cadenceStats = cadenceStats
+        self.lastDi2Gear = lastDi2Gear
+        self.settingsSnapshot = settingsSnapshot
+    }
+
+    init(
+        formatVersion: Int = RideCheckpointMetadata.currentFormatVersion,
+        rideID: UUID,
+        startDate: Date,
+        savedAt: Date,
+        state: RideState,
+        trackPointCount: Int,
+        movingTime: TimeInterval,
+        elapsedTime: TimeInterval,
+        totalDistance: Double,
+        totalElevationGain: Double,
+        totalElevationLoss: Double,
+        currentAltitude: Double,
+        maxSpeed: Double,
+        heartRateStats: HeartRateCheckpointStats,
+        powerStats: PowerCheckpointStats,
+        cadenceStats: CadenceCheckpointStats? = nil,
+        lastDi2Gear: Di2GearState? = nil,
+        settings: RideSettings
+    ) {
+        self.init(
+            formatVersion: formatVersion,
+            rideID: rideID,
+            startDate: startDate,
+            savedAt: savedAt,
+            state: state,
+            trackPointCount: trackPointCount,
+            movingTime: movingTime,
+            elapsedTime: elapsedTime,
+            totalDistance: totalDistance,
+            totalElevationGain: totalElevationGain,
+            totalElevationLoss: totalElevationLoss,
+            currentAltitude: currentAltitude,
+            maxSpeed: maxSpeed,
+            heartRateStats: heartRateStats,
+            powerStats: powerStats,
+            cadenceStats: cadenceStats,
+            lastDi2Gear: lastDi2Gear,
+            settingsSnapshot: RideCheckpointSettingsSnapshot(from: settings)
+        )
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.formatVersion = (try? container.decodeIfPresent(Int.self, forKey: .formatVersion)) ?? 1
+        self.rideID = try container.decode(UUID.self, forKey: .rideID)
+        self.startDate = try container.decode(Date.self, forKey: .startDate)
+        self.savedAt = (try? container.decodeIfPresent(Date.self, forKey: .savedAt)) ?? self.startDate
+        self.state = (try? container.decodeIfPresent(RideState.self, forKey: .state)) ?? .riding
+        self.trackPointCount = max(0, (try? container.decodeIfPresent(Int.self, forKey: .trackPointCount)) ?? 0)
+        self.movingTime = (try? container.decodeIfPresent(TimeInterval.self, forKey: .movingTime)) ?? 0
+        self.elapsedTime = (try? container.decodeIfPresent(TimeInterval.self, forKey: .elapsedTime)) ?? self.movingTime
+        self.totalDistance = (try? container.decodeIfPresent(Double.self, forKey: .totalDistance)) ?? 0
+        self.totalElevationGain = (try? container.decodeIfPresent(Double.self, forKey: .totalElevationGain)) ?? 0
+        self.totalElevationLoss = (try? container.decodeIfPresent(Double.self, forKey: .totalElevationLoss)) ?? 0
+        self.currentAltitude = (try? container.decodeIfPresent(Double.self, forKey: .currentAltitude)) ?? 0
+        self.maxSpeed = (try? container.decodeIfPresent(Double.self, forKey: .maxSpeed)) ?? 0
+        self.heartRateStats = (try? container.decodeIfPresent(HeartRateCheckpointStats.self, forKey: .heartRateStats)) ?? .empty
+        self.powerStats = (try? container.decodeIfPresent(PowerCheckpointStats.self, forKey: .powerStats)) ?? .empty
+        self.cadenceStats = try? container.decodeIfPresent(CadenceCheckpointStats.self, forKey: .cadenceStats)
+        self.lastDi2Gear = try? container.decodeIfPresent(Di2GearState.self, forKey: .lastDi2Gear)
+        if let snapshot = try? container.decodeIfPresent(RideCheckpointSettingsSnapshot.self, forKey: .settingsSnapshot) {
+            self.settingsSnapshot = snapshot
+        } else if let legacySnapshot = try? container.decodeIfPresent(RideCheckpointSettingsSnapshot.self, forKey: .legacySettings) {
+            self.settingsSnapshot = legacySnapshot
+        } else if let legacyFull = try? container.decodeIfPresent(RideSettings.self, forKey: .legacySettings) {
+            self.settingsSnapshot = RideCheckpointSettingsSnapshot(from: legacyFull)
+        } else {
+            self.settingsSnapshot = .default
+        }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(formatVersion, forKey: .formatVersion)
+        try container.encode(rideID, forKey: .rideID)
+        try container.encode(startDate, forKey: .startDate)
+        try container.encode(savedAt, forKey: .savedAt)
+        try container.encode(state, forKey: .state)
+        try container.encode(trackPointCount, forKey: .trackPointCount)
+        try container.encode(movingTime, forKey: .movingTime)
+        try container.encode(elapsedTime, forKey: .elapsedTime)
+        try container.encode(totalDistance, forKey: .totalDistance)
+        try container.encode(totalElevationGain, forKey: .totalElevationGain)
+        try container.encode(totalElevationLoss, forKey: .totalElevationLoss)
+        try container.encode(currentAltitude, forKey: .currentAltitude)
+        try container.encode(maxSpeed, forKey: .maxSpeed)
+        try container.encode(heartRateStats, forKey: .heartRateStats)
+        try container.encode(powerStats, forKey: .powerStats)
+        try container.encodeIfPresent(cadenceStats, forKey: .cadenceStats)
+        try container.encodeIfPresent(lastDi2Gear, forKey: .lastDi2Gear)
+        try container.encode(settingsSnapshot, forKey: .settingsSnapshot)
     }
 }
 
@@ -82,7 +312,35 @@ nonisolated struct RideCheckpoint: Codable, Sendable, Equatable {
     let maxSpeed: Double
     let heartRateStats: HeartRateCheckpointStats
     let powerStats: PowerCheckpointStats
-    let settings: RideSettings
+    let cadenceStats: CadenceCheckpointStats?
+    let lastDi2Gear: Di2GearState?
+    let settingsSnapshot: RideCheckpointSettingsSnapshot
+
+    /// 便捷视图：将最小设置快照投影为无凭据 `RideSettings`。
+    var settings: RideSettings {
+        settingsSnapshot.toRideSettings()
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case rideID
+        case startDate
+        case savedAt
+        case state
+        case trackPoints
+        case movingTime
+        case elapsedTime
+        case totalDistance
+        case totalElevationGain
+        case totalElevationLoss
+        case currentAltitude
+        case maxSpeed
+        case heartRateStats
+        case powerStats
+        case cadenceStats
+        case lastDi2Gear
+        case settingsSnapshot
+        case legacySettings = "settings"
+    }
 
     init(
         rideID: UUID,
@@ -99,7 +357,9 @@ nonisolated struct RideCheckpoint: Codable, Sendable, Equatable {
         maxSpeed: Double,
         heartRateStats: HeartRateCheckpointStats,
         powerStats: PowerCheckpointStats,
-        settings: RideSettings
+        cadenceStats: CadenceCheckpointStats? = nil,
+        lastDi2Gear: Di2GearState? = nil,
+        settingsSnapshot: RideCheckpointSettingsSnapshot
     ) {
         self.rideID = rideID
         self.startDate = startDate
@@ -115,7 +375,99 @@ nonisolated struct RideCheckpoint: Codable, Sendable, Equatable {
         self.maxSpeed = maxSpeed
         self.heartRateStats = heartRateStats
         self.powerStats = powerStats
-        self.settings = settings
+        self.cadenceStats = cadenceStats
+        self.lastDi2Gear = lastDi2Gear
+        self.settingsSnapshot = settingsSnapshot
+    }
+
+    init(
+        rideID: UUID,
+        startDate: Date,
+        savedAt: Date,
+        state: RideState,
+        trackPoints: [TrackPoint],
+        movingTime: TimeInterval,
+        elapsedTime: TimeInterval,
+        totalDistance: Double,
+        totalElevationGain: Double,
+        totalElevationLoss: Double,
+        currentAltitude: Double,
+        maxSpeed: Double,
+        heartRateStats: HeartRateCheckpointStats,
+        powerStats: PowerCheckpointStats,
+        cadenceStats: CadenceCheckpointStats? = nil,
+        lastDi2Gear: Di2GearState? = nil,
+        settings: RideSettings
+    ) {
+        self.init(
+            rideID: rideID,
+            startDate: startDate,
+            savedAt: savedAt,
+            state: state,
+            trackPoints: trackPoints,
+            movingTime: movingTime,
+            elapsedTime: elapsedTime,
+            totalDistance: totalDistance,
+            totalElevationGain: totalElevationGain,
+            totalElevationLoss: totalElevationLoss,
+            currentAltitude: currentAltitude,
+            maxSpeed: maxSpeed,
+            heartRateStats: heartRateStats,
+            powerStats: powerStats,
+            cadenceStats: cadenceStats,
+            lastDi2Gear: lastDi2Gear,
+            settingsSnapshot: RideCheckpointSettingsSnapshot(from: settings)
+        )
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.rideID = try container.decode(UUID.self, forKey: .rideID)
+        self.startDate = try container.decode(Date.self, forKey: .startDate)
+        self.savedAt = (try? container.decodeIfPresent(Date.self, forKey: .savedAt)) ?? self.startDate
+        self.state = (try? container.decodeIfPresent(RideState.self, forKey: .state)) ?? .riding
+        self.trackPoints = (try? container.decodeIfPresent([TrackPoint].self, forKey: .trackPoints)) ?? []
+        self.movingTime = (try? container.decodeIfPresent(TimeInterval.self, forKey: .movingTime)) ?? 0
+        self.elapsedTime = (try? container.decodeIfPresent(TimeInterval.self, forKey: .elapsedTime)) ?? self.movingTime
+        self.totalDistance = (try? container.decodeIfPresent(Double.self, forKey: .totalDistance)) ?? 0
+        self.totalElevationGain = (try? container.decodeIfPresent(Double.self, forKey: .totalElevationGain)) ?? 0
+        self.totalElevationLoss = (try? container.decodeIfPresent(Double.self, forKey: .totalElevationLoss)) ?? 0
+        self.currentAltitude = (try? container.decodeIfPresent(Double.self, forKey: .currentAltitude)) ?? 0
+        self.maxSpeed = (try? container.decodeIfPresent(Double.self, forKey: .maxSpeed)) ?? 0
+        self.heartRateStats = (try? container.decodeIfPresent(HeartRateCheckpointStats.self, forKey: .heartRateStats)) ?? .empty
+        self.powerStats = (try? container.decodeIfPresent(PowerCheckpointStats.self, forKey: .powerStats)) ?? .empty
+        self.cadenceStats = try? container.decodeIfPresent(CadenceCheckpointStats.self, forKey: .cadenceStats)
+        self.lastDi2Gear = try? container.decodeIfPresent(Di2GearState.self, forKey: .lastDi2Gear)
+        if let snapshot = try? container.decodeIfPresent(RideCheckpointSettingsSnapshot.self, forKey: .settingsSnapshot) {
+            self.settingsSnapshot = snapshot
+        } else if let legacySnapshot = try? container.decodeIfPresent(RideCheckpointSettingsSnapshot.self, forKey: .legacySettings) {
+            self.settingsSnapshot = legacySnapshot
+        } else if let legacyFull = try? container.decodeIfPresent(RideSettings.self, forKey: .legacySettings) {
+            self.settingsSnapshot = RideCheckpointSettingsSnapshot(from: legacyFull)
+        } else {
+            self.settingsSnapshot = .default
+        }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(rideID, forKey: .rideID)
+        try container.encode(startDate, forKey: .startDate)
+        try container.encode(savedAt, forKey: .savedAt)
+        try container.encode(state, forKey: .state)
+        try container.encode(trackPoints, forKey: .trackPoints)
+        try container.encode(movingTime, forKey: .movingTime)
+        try container.encode(elapsedTime, forKey: .elapsedTime)
+        try container.encode(totalDistance, forKey: .totalDistance)
+        try container.encode(totalElevationGain, forKey: .totalElevationGain)
+        try container.encode(totalElevationLoss, forKey: .totalElevationLoss)
+        try container.encode(currentAltitude, forKey: .currentAltitude)
+        try container.encode(maxSpeed, forKey: .maxSpeed)
+        try container.encode(heartRateStats, forKey: .heartRateStats)
+        try container.encode(powerStats, forKey: .powerStats)
+        try container.encodeIfPresent(cadenceStats, forKey: .cadenceStats)
+        try container.encodeIfPresent(lastDi2Gear, forKey: .lastDi2Gear)
+        try container.encode(settingsSnapshot, forKey: .settingsSnapshot)
     }
 
     init(metadata: RideCheckpointMetadata, trackPoints: [TrackPoint]) {
@@ -134,7 +486,9 @@ nonisolated struct RideCheckpoint: Codable, Sendable, Equatable {
             maxSpeed: metadata.maxSpeed,
             heartRateStats: metadata.heartRateStats,
             powerStats: metadata.powerStats,
-            settings: metadata.settings
+            cadenceStats: metadata.cadenceStats,
+            lastDi2Gear: metadata.lastDi2Gear,
+            settingsSnapshot: metadata.settingsSnapshot
         )
     }
 
@@ -155,7 +509,9 @@ nonisolated struct RideCheckpoint: Codable, Sendable, Equatable {
             maxSpeed: maxSpeed,
             heartRateStats: heartRateStats,
             powerStats: powerStats,
-            settings: settings
+            cadenceStats: cadenceStats,
+            lastDi2Gear: lastDi2Gear,
+            settingsSnapshot: settingsSnapshot
         )
     }
 
@@ -189,7 +545,7 @@ nonisolated extension RideCheckpointStoreProtocol {
     }
 }
 
-/// 内部双格式兼容解码载荷：同时兼容新版轻量元数据（无 `trackPoints`）与旧版内嵌 `trackPoints` 断点文件。
+/// 内部双格式兼容解码载荷：同时兼容新版轻量元数据（无 `trackPoints`，最小 `settingsSnapshot`）与旧版内嵌 `trackPoints` / 完整 `settings` 断点文件。
 private nonisolated struct StoredRideCheckpointFile: Decodable {
     let formatVersion: Int?
     let rideID: UUID
@@ -207,7 +563,63 @@ private nonisolated struct StoredRideCheckpointFile: Decodable {
     let maxSpeed: Double
     let heartRateStats: HeartRateCheckpointStats
     let powerStats: PowerCheckpointStats
-    let settings: RideSettings
+    let cadenceStats: CadenceCheckpointStats?
+    let lastDi2Gear: Di2GearState?
+    let settingsSnapshot: RideCheckpointSettingsSnapshot
+
+    private enum CodingKeys: String, CodingKey {
+        case formatVersion
+        case rideID
+        case startDate
+        case savedAt
+        case state
+        case trackPointCount
+        case trackPoints
+        case movingTime
+        case elapsedTime
+        case totalDistance
+        case totalElevationGain
+        case totalElevationLoss
+        case currentAltitude
+        case maxSpeed
+        case heartRateStats
+        case powerStats
+        case cadenceStats
+        case lastDi2Gear
+        case settingsSnapshot
+        case legacySettings = "settings"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.formatVersion = try? container.decodeIfPresent(Int.self, forKey: .formatVersion)
+        self.rideID = try container.decode(UUID.self, forKey: .rideID)
+        self.startDate = try container.decode(Date.self, forKey: .startDate)
+        self.savedAt = (try? container.decodeIfPresent(Date.self, forKey: .savedAt)) ?? self.startDate
+        self.state = (try? container.decodeIfPresent(RideState.self, forKey: .state)) ?? .riding
+        self.trackPointCount = try? container.decodeIfPresent(Int.self, forKey: .trackPointCount)
+        self.trackPoints = try? container.decodeIfPresent([TrackPoint].self, forKey: .trackPoints)
+        self.movingTime = (try? container.decodeIfPresent(TimeInterval.self, forKey: .movingTime)) ?? 0
+        self.elapsedTime = (try? container.decodeIfPresent(TimeInterval.self, forKey: .elapsedTime)) ?? self.movingTime
+        self.totalDistance = (try? container.decodeIfPresent(Double.self, forKey: .totalDistance)) ?? 0
+        self.totalElevationGain = (try? container.decodeIfPresent(Double.self, forKey: .totalElevationGain)) ?? 0
+        self.totalElevationLoss = (try? container.decodeIfPresent(Double.self, forKey: .totalElevationLoss)) ?? 0
+        self.currentAltitude = (try? container.decodeIfPresent(Double.self, forKey: .currentAltitude)) ?? 0
+        self.maxSpeed = (try? container.decodeIfPresent(Double.self, forKey: .maxSpeed)) ?? 0
+        self.heartRateStats = (try? container.decodeIfPresent(HeartRateCheckpointStats.self, forKey: .heartRateStats)) ?? .empty
+        self.powerStats = (try? container.decodeIfPresent(PowerCheckpointStats.self, forKey: .powerStats)) ?? .empty
+        self.cadenceStats = try? container.decodeIfPresent(CadenceCheckpointStats.self, forKey: .cadenceStats)
+        self.lastDi2Gear = try? container.decodeIfPresent(Di2GearState.self, forKey: .lastDi2Gear)
+        if let snapshot = try? container.decodeIfPresent(RideCheckpointSettingsSnapshot.self, forKey: .settingsSnapshot) {
+            self.settingsSnapshot = snapshot
+        } else if let legacySnapshot = try? container.decodeIfPresent(RideCheckpointSettingsSnapshot.self, forKey: .legacySettings) {
+            self.settingsSnapshot = legacySnapshot
+        } else if let legacyFull = try? container.decodeIfPresent(RideSettings.self, forKey: .legacySettings) {
+            self.settingsSnapshot = RideCheckpointSettingsSnapshot(from: legacyFull)
+        } else {
+            self.settingsSnapshot = .default
+        }
+    }
 
     func toMetadata(resolvedTrackPointCount: Int) -> RideCheckpointMetadata {
         RideCheckpointMetadata(
@@ -226,7 +638,9 @@ private nonisolated struct StoredRideCheckpointFile: Decodable {
             maxSpeed: maxSpeed,
             heartRateStats: heartRateStats,
             powerStats: powerStats,
-            settings: settings
+            cadenceStats: cadenceStats,
+            lastDi2Gear: lastDi2Gear,
+            settingsSnapshot: settingsSnapshot
         )
     }
 }

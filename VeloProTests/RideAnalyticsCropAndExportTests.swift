@@ -282,8 +282,8 @@ struct RideAnalyticsCropAndExportTests {
 
     // MARK: - 4. 近 14 天骑行节奏计算器
 
-    @Test("近 14 天骑行节奏：跨月/跨年分桶、同日累加比例缩放与 <50m 误触/异常值过滤")
-    func rhythmCalculatorCrossMonthCrossYearScalingAndFiltering() {
+    @Test("近 14 天骑行节奏：跨月/跨年分桶、同日累加比例缩放、<50m 过滤与 0 RPM 功率门控/展示指标 SSOT")
+    func rhythmCalculatorCrossMonthCrossYearScalingAndFiltering() throws {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .gmt
         func d(_ y: Int, _ m: Int, _ day: Int, _ h: Int = 8) -> Date {
@@ -316,6 +316,40 @@ struct RideAnalyticsCropAndExportTests {
         ]
         let sanitized = RideRhythmCalculator.summarize(samples: dirty, referenceDate: d(2027, 1, 4, 11), calendar: cal)
         #expect(sanitized.recent14DayActiveDays == 1 && !sanitized.hasRideToday && sanitized.days[13].barHeight() == 0)
+
+        // 4. 0 RPM 门控在功率去毛刺后仍然保持 0 W，且展示层不再以 12%/6bpm/15W 容差强行覆写合法持久化指标
+        let base = Date(timeIntervalSince1970: 1_766_200_000)
+        let gatedPts: [TrackPoint] = [
+            TestSupport.makeTrackPoint(timestamp: base, speed: 9.0, heartRate: 145, estimatedPower: 210, distanceFromStart: 0, cadence: 85),
+            TestSupport.makeTrackPoint(timestamp: base.addingTimeInterval(1), speed: 9.0, heartRate: 146, estimatedPower: 180, distanceFromStart: 9, cadence: 0),
+            TestSupport.makeTrackPoint(timestamp: base.addingTimeInterval(2), speed: 9.0, heartRate: 145, estimatedPower: 215, distanceFromStart: 18, cadence: 86),
+        ]
+        let powerSeries = RideChartSeriesBuilder.prepareSeries(from: gatedPts, metric: .power, maxPoints: 100)
+        let coastPoint = try #require(powerSeries.first { abs($0.distanceFromStart - 9.0) < 0.5 })
+        #expect(coastPoint.estimatedPower == 0)
+
+        let snap = RideAnalyticsSnapshot.build(from: gatedPts)
+        let trackMetrics = snap.resolvedDisplayMetrics(
+            persistedAverageSpeed: 8.5,
+            persistedMaxSpeed: 11.0,
+            persistedAverageHeartRate: 145,
+            persistedMaxHeartRate: 162,
+            persistedAveragePower: 200,
+            persistedNormalizedPower: 205,
+            persistedMaxPower: 280
+        )
+        // 有轨迹时直接采用轨迹清洗峰值（不再按 12%/6bpm/15W 容差分支跳变），无轨迹时回退持久化极值
+        #expect(abs(trackMetrics.maxSpeed - 9.0) < 0.01 && trackMetrics.maxHeartRate == 146)
+        let emptySnapMetrics = RideAnalyticsSnapshot.build(from: []).resolvedDisplayMetrics(
+            persistedAverageSpeed: 8.5,
+            persistedMaxSpeed: 11.0,
+            persistedAverageHeartRate: 145,
+            persistedMaxHeartRate: 162,
+            persistedAveragePower: 200,
+            persistedNormalizedPower: 205,
+            persistedMaxPower: 280
+        )
+        #expect(emptySnapMetrics.maxSpeed == 11.0 && emptySnapMetrics.maxHeartRate == 162 && emptySnapMetrics.maxPower == 280)
     }
 }
 

@@ -676,6 +676,7 @@ class TrackPointModel(BaseModel):
     speed: float
     heartRate: int | None = None
     estimatedPower: float = 0.0
+    powerSource: str | None = None
     grade: float = 0.0
     distanceFromStart: float = 0.0
     cadence: int | None = None
@@ -683,6 +684,106 @@ class TrackPointModel(BaseModel):
     rearGearIndex: int | None = None
     frontGearTeeth: int | None = None
     rearGearTeeth: int | None = None
+
+
+def _is_short_excluded_ride(
+    total_distance: float,
+    moving_time: float,
+    track_point_count: int = 1,
+) -> bool:
+    """与 iOS `RideRecord.shouldExcludeFromCloudSync` 唯一对齐的短测试记录过滤判定。"""
+    safe_dist = float(total_distance or 0.0)
+    safe_move = float(moving_time or 0.0)
+    safe_pts = int(track_point_count or 0)
+    return (safe_dist < 50.0 and safe_move < 15.0) or (safe_dist < 50.0 and safe_pts <= 0)
+
+
+RIDES_INSERT_COLUMNS: tuple[str, ...] = (
+    "id",
+    "title",
+    "start_date",
+    "end_date",
+    "total_distance",
+    "moving_time",
+    "elapsed_time",
+    "total_elevation_gain",
+    "total_elevation_loss",
+    "average_moving_speed",
+    "max_speed",
+    "average_heart_rate",
+    "max_heart_rate",
+    "average_power",
+    "max_power",
+    "normalized_power_watts",
+    "active_calories",
+    "heart_rate_zone_seconds",
+    "average_cadence",
+    "max_cadence",
+    "track_point_count",
+    "healthkit_workout_uuid",
+    "location_name",
+    "updated_at",
+    "synced_at",
+)
+
+USER_PROFILE_COLUMNS: tuple[str, ...] = (
+    "max_hr",
+    "rest_hr",
+    "max_hr_locked",
+    "rest_hr_locked",
+    "bike_type",
+    "rider_weight_kg",
+    "bike_weight_kg",
+    "cadence_sensor_name",
+    "cadence_sensor_battery",
+    "cadence_sensor_battery_updated_at",
+    "di2_device_name",
+    "di2_battery",
+    "di2_battery_updated_at",
+    "di2_drivetrain_json",
+    "updated_at",
+)
+
+
+def _insert_ride_row(
+    conn: sqlite3.Connection,
+    row_values: dict[str, Any],
+    *,
+    upsert_on_conflict: bool = False,
+) -> None:
+    """统一收口 `rides` 表 25 列插入/更新映射（唯一 SQL 列映射源，杜绝新增列漏改）。"""
+    cols_sql = ", ".join(RIDES_INSERT_COLUMNS)
+    placeholders = ", ".join("?" for _ in RIDES_INSERT_COLUMNS)
+    params = tuple(row_values.get(col) for col in RIDES_INSERT_COLUMNS)
+    if upsert_on_conflict:
+        update_clauses: list[str] = []
+        for col in RIDES_INSERT_COLUMNS:
+            if col == "id":
+                continue
+            if col == "track_point_count":
+                update_clauses.append(
+                    "track_point_count = CASE WHEN excluded.track_point_count > 0 THEN excluded.track_point_count ELSE rides.track_point_count END"
+                )
+            elif col in ("healthkit_workout_uuid", "location_name"):
+                update_clauses.append(f"{col} = COALESCE(excluded.{col}, rides.{col})")
+            else:
+                update_clauses.append(f"{col} = excluded.{col}")
+        sql = f"INSERT INTO rides ({cols_sql}) VALUES ({placeholders}) ON CONFLICT(id) DO UPDATE SET {', '.join(update_clauses)};"
+    else:
+        sql = f"INSERT INTO rides ({cols_sql}) VALUES ({placeholders});"
+    conn.execute(sql, params)
+
+
+def _upsert_user_profile_row(conn: sqlite3.Connection, row_values: dict[str, Any]) -> None:
+    """统一收口 `user_profile` 单行档案 UPSERT 映射（唯一 SQL 列映射源）。"""
+    cols_sql = ", ".join(("id", *USER_PROFILE_COLUMNS))
+    placeholders = ", ".join(("1", *("?" for _ in USER_PROFILE_COLUMNS)))
+    update_sql = ", ".join(f"{col} = excluded.{col}" for col in USER_PROFILE_COLUMNS)
+    params = tuple(row_values.get(col) for col in USER_PROFILE_COLUMNS)
+    conn.execute(
+        f"INSERT INTO user_profile ({cols_sql}) VALUES ({placeholders}) ON CONFLICT(id) DO UPDATE SET {update_sql};",
+        params,
+    )
 
 
 def normalize_hr_zone_seconds(raw: Any) -> dict[str, float]:
@@ -1058,6 +1159,8 @@ def write_tracks_gzip_atomic(
             "grade": round(pt.grade, 2),
             "distanceFromStart": round(pt.distanceFromStart, 1),
         }
+        if pt.powerSource in ("estimated", "meter") and pt.powerSource != "estimated":
+            item["powerSource"] = pt.powerSource
         safe_cadence = _sanitize_cadence_value(pt.cadence, allow_zero=True)
         if safe_cadence is not None:
             item["cadence"] = safe_cadence
@@ -1370,6 +1473,9 @@ def _write_tts_cache_sync(path: Path, audio_bytes: bytes) -> None:
                 tmp_path.unlink(missing_ok=True)
 
 
+_dashscope_config_lock = threading.Lock()
+
+
 def _synthesize_dashscope_tts_sync(
     *,
     text: str,
@@ -1385,19 +1491,11 @@ def _synthesize_dashscope_tts_sync(
     if dashscope is None or DashScopeSpeechSynthesizer is None or DashScopeAudioFormat is None:
         raise RuntimeError("dashscope package is not installed")
 
-    dashscope.api_key = api_key
-    custom_ws_url = os.environ.get("DASHSCOPE_BASE_WEBSOCKET_URL", "").strip()
-    if custom_ws_url:
-        dashscope.base_websocket_api_url = custom_ws_url
-    elif workspace_id:
-        dashscope.base_websocket_api_url = (
-            getattr(dashscope, "base_websocket_api_url", None) or DASHSCOPE_DEFAULT_WS_URL
-        )
-
     audio_format_value = getattr(DashScopeAudioFormat, audio_format, None)
     if audio_format_value is None:
         raise RuntimeError(f"Unsupported DashScope audio format: {audio_format}")
 
+    custom_ws_url = os.environ.get("DASHSCOPE_BASE_WEBSOCKET_URL", "").strip()
     synth_kwargs: dict[str, Any] = {
         "model": model,
         "voice": voice_id,
@@ -1408,7 +1506,17 @@ def _synthesize_dashscope_tts_sync(
     if workspace_id:
         synth_kwargs["workspace"] = workspace_id
 
-    synthesizer = DashScopeSpeechSynthesizer(**synth_kwargs)
+    # 线程安全：集中加锁初始化/校验全局 dashscope 配置，杜绝并发工作线程无锁覆写全局 api_key/ws_url
+    with _dashscope_config_lock:
+        if getattr(dashscope, "api_key", None) != api_key:
+            dashscope.api_key = api_key
+        if custom_ws_url:
+            if getattr(dashscope, "base_websocket_api_url", None) != custom_ws_url:
+                dashscope.base_websocket_api_url = custom_ws_url
+        elif workspace_id and not getattr(dashscope, "base_websocket_api_url", None):
+            dashscope.base_websocket_api_url = DASHSCOPE_DEFAULT_WS_URL
+        synthesizer = DashScopeSpeechSynthesizer(**synth_kwargs)
+
     timeout_millis = max(200, int(round(timeout_seconds * 1000)))
     audio_bytes = synthesizer.call(text, timeout_millis=timeout_millis)
     if not isinstance(audio_bytes, (bytes, bytearray)) or not audio_bytes:
@@ -1665,76 +1773,36 @@ def upsert_ride(
                 write_tracks_gzip_atomic(paths, ride_id, payload.trackPoints)
                 effective_track_count = 0
 
-        conn.execute(
-            """
-            INSERT INTO rides (
-                id, title, start_date, end_date,
-                total_distance, moving_time, elapsed_time,
-                total_elevation_gain, total_elevation_loss,
-                average_moving_speed, max_speed,
-                average_heart_rate, max_heart_rate,
-                average_power, max_power, normalized_power_watts,
-                active_calories, heart_rate_zone_seconds,
-                average_cadence, max_cadence,
-                track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                start_date = excluded.start_date,
-                end_date = excluded.end_date,
-                total_distance = excluded.total_distance,
-                moving_time = excluded.moving_time,
-                elapsed_time = excluded.elapsed_time,
-                total_elevation_gain = excluded.total_elevation_gain,
-                total_elevation_loss = excluded.total_elevation_loss,
-                average_moving_speed = excluded.average_moving_speed,
-                max_speed = excluded.max_speed,
-                average_heart_rate = excluded.average_heart_rate,
-                max_heart_rate = excluded.max_heart_rate,
-                average_power = excluded.average_power,
-                max_power = excluded.max_power,
-                normalized_power_watts = excluded.normalized_power_watts,
-                active_calories = excluded.active_calories,
-                heart_rate_zone_seconds = excluded.heart_rate_zone_seconds,
-                average_cadence = excluded.average_cadence,
-                max_cadence = excluded.max_cadence,
-                track_point_count = CASE
-                    WHEN excluded.track_point_count > 0 THEN excluded.track_point_count
-                    ELSE rides.track_point_count
-                END,
-                healthkit_workout_uuid = COALESCE(excluded.healthkit_workout_uuid, rides.healthkit_workout_uuid),
-                location_name = COALESCE(excluded.location_name, rides.location_name),
-                updated_at = excluded.updated_at,
-                synced_at = excluded.synced_at;
-            """,
-            (
-                ride_id,
-                payload.title,
-                start_date_str,
-                end_date_str,
-                payload.totalDistance,
-                payload.movingTime,
-                payload.elapsedTime,
-                payload.totalElevationGain,
-                payload.totalElevationLoss,
-                payload.averageMovingSpeed,
-                payload.maxSpeed,
-                payload.averageHeartRate,
-                payload.maxHeartRate,
-                payload.averagePower,
-                payload.maxPower,
-                payload.normalizedPowerWatts,
-                payload.activeCalories,
-                zones_json,
-                effective_avg_cadence,
-                effective_max_cadence,
-                effective_track_count,
-                hk_uuid_str,
-                payload.locationName,
-                updated_at_str,
-                synced_at,
-            ),
+        _insert_ride_row(
+            conn,
+            {
+                "id": ride_id,
+                "title": payload.title,
+                "start_date": start_date_str,
+                "end_date": end_date_str,
+                "total_distance": payload.totalDistance,
+                "moving_time": payload.movingTime,
+                "elapsed_time": payload.elapsedTime,
+                "total_elevation_gain": payload.totalElevationGain,
+                "total_elevation_loss": payload.totalElevationLoss,
+                "average_moving_speed": payload.averageMovingSpeed,
+                "max_speed": payload.maxSpeed,
+                "average_heart_rate": payload.averageHeartRate,
+                "max_heart_rate": payload.maxHeartRate,
+                "average_power": payload.averagePower,
+                "max_power": payload.maxPower,
+                "normalized_power_watts": payload.normalizedPowerWatts,
+                "active_calories": payload.activeCalories,
+                "heart_rate_zone_seconds": zones_json,
+                "average_cadence": effective_avg_cadence,
+                "max_cadence": effective_max_cadence,
+                "track_point_count": effective_track_count,
+                "healthkit_workout_uuid": hk_uuid_str,
+                "location_name": payload.locationName,
+                "updated_at": updated_at_str,
+                "synced_at": synced_at,
+            },
+            upsert_on_conflict=True,
         )
         conn.execute("DELETE FROM deleted_rides WHERE ride_id = ?;", (ride_id,))
         if did_track_or_time_change:
@@ -1751,7 +1819,11 @@ def upsert_ride(
 
     schedule_rolling_backup_if_needed(paths)
 
-    is_short_test_ride = payload.totalDistance < 50.0 and payload.movingTime < 15.0
+    is_short_test_ride = _is_short_excluded_ride(
+        payload.totalDistance,
+        payload.movingTime,
+        effective_track_count,
+    )
     has_fresh_v2_report = (
         cached_report_row is not None
         and int(cached_report_row["schema_version"] or 1) == REPORT_SCHEMA_VERSION
@@ -2214,7 +2286,7 @@ CYCLING_COACH_SYSTEM_PROMPT = """你是一位直率、犀利、有干货的实�
    - 若输入 JSON 包含 `drivetrain` 字段（电变真实齿比与换挡统计，含 `drivetrain_label`、`total_shifts`、`most_used_gear`、`weighted_avg_ratio`、`top_gears`、`climb_avg_ratio`、`climb_most_used_gear`、`flat_avg_ratio`、`heavy_gear_low_cadence_pct`）：
      - **必须**在 `summary` 中自然融入主力齿比（如 `52×17T`）或换挡节奏；
      - **必须至少有一条 `insights`**（结合 `cadence` 踏频与坡度，或在无踏频时独立从 `齿比效率` / `换挡控制` 维度）**直接引用真实齿比（如 `52×17T`、`34T`）与换挡次数**，剖析平路/爬坡齿比落差与重齿比低踏频（参考 `heavy_gear_low_cadence_pct`）对发力效率和膝关节的真实影响；
-     - **必须**在 `nextRideTarget` 与 `advice` 中给出懂公路车、可直接照做的换挡时机与护膝建议（明确点出具体齿比或飞轮齿数，如“进坡前提前退到 27T 或 30T 轻齿比稳住 80 RPM 以上”）；
+     - **必须**在 `nextRideTarget` 与 `advice` 中结合 `rider_profile.bike_type`（`bike_type_cn`）与真实传动规格，给出可直接照做的换挡时机与护膝建议（若有真实齿数则明确点出对应齿比或飞轮齿数，如“进坡前提前退到更轻飞轮稳住 80 RPM 以上”；若仅记录档位索引则按档位号给出建议，绝不编造齿数）；
    - 若无 `drivetrain` 字段，**严禁编造任何具体牙盘齿数、飞轮齿数、齿比组合或换挡次数**；
    - 若 `history_baseline.has_sufficient_baseline` 为 false，绝不编造近 30 天对比，第 3 条洞察改聚焦功率输出（`avg_power_w`、`np_w`、`power_to_weight_w_per_kg`、`mechanical_work_kj`）或爬坡/分段表现；
    - 充分利用 `km_highlights` 各分段速度、爬升与 `avg_hr_bpm`，以及 `half_splits` 的前后半程速度、心率、功率差与心率漂移数值做精准诊断。
@@ -2556,7 +2628,7 @@ def _compute_normalized_power(power_samples: list[float]) -> float | None:
 def _compute_despiked_3s_peak_speed_mps(
     points: list[dict[str, Any]],
     *,
-    gap_threshold_seconds: float = OFFLINE_PAUSE_GAP_SECONDS,
+    gap_threshold_seconds: float = OFFLINE_SERIES_DESPIKE_GAP_SECONDS,
     segment_breaks: set[int] | None = None,
 ) -> float:
     """Single canonical despiked 3-second sustained peak speed engine (m/s) shared by AI analysis and offline recompute."""
@@ -2606,7 +2678,12 @@ def _extract_moving_intervals(points: list[dict[str, Any]]) -> list[dict[str, An
         ds = max(0.0, curr["distance"] - prev["distance"])
         seg_speed = ds / dt
 
-        if dt > OFFLINE_PAUSE_GAP_SECONDS and seg_speed < stationary_threshold:
+        if not math.isfinite(seg_speed) or seg_speed > MAX_VALID_SPEED_MPS:
+            continue
+        if dt > OFFLINE_PAUSE_GAP_SECONDS and (
+            dt > OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS
+            or seg_speed < stationary_threshold
+        ):
             continue
 
         has_movement_speed = (
@@ -3191,7 +3268,7 @@ def _sanitize_di2_drivetrain(raw: Any) -> dict[str, Any] | None:
             teeth_val = int(round(float(raw_teeth)))
         except (TypeError, ValueError):
             return None
-        teeth_val = max(36, min(58, teeth_val))
+        teeth_val = max(24, min(62, teeth_val))
         clean_chainring: dict[str, Any] = {"kind": "single1x", "teeth": teeth_val}
     elif kind == "double2x":
         raw_small = chainring_raw.get("smallTeeth")
@@ -3203,7 +3280,7 @@ def _sanitize_di2_drivetrain(raw: Any) -> dict[str, Any] | None:
             large_val = int(round(float(raw_large)))
         except (TypeError, ValueError):
             return None
-        resolved_small = max(20, min(60, min(small_val, large_val)))
+        resolved_small = max(20, min(65, min(small_val, large_val)))
         resolved_large = max(resolved_small, min(65, max(small_val, large_val)))
         clean_chainring = {
             "kind": "double2x",
@@ -3213,14 +3290,67 @@ def _sanitize_di2_drivetrain(raw: Any) -> dict[str, Any] | None:
     else:
         return None
 
+    raw_custom_cogs = obj.get("customCassetteCogs")
+    clean_custom_cogs: list[int] | None = None
+    if raw_custom_cogs is not None:
+        if not isinstance(raw_custom_cogs, list) or not (8 <= len(raw_custom_cogs) <= 13):
+            return None
+        parsed_cogs: list[int] = []
+        for item in raw_custom_cogs:
+            if isinstance(item, bool):
+                return None
+            try:
+                cog_val = int(round(float(item)))
+            except (TypeError, ValueError):
+                return None
+            if not (9 <= cog_val <= 60):
+                return None
+            parsed_cogs.append(cog_val)
+        unique_desc = sorted(set(parsed_cogs), reverse=True)
+        if len(unique_desc) != len(parsed_cogs):
+            return None
+        clean_custom_cogs = unique_desc
+
     cassette_preset = str(obj.get("cassettePreset") or "").strip()
     if cassette_preset not in DI2_CASSETTE_PRESETS_BY_ID:
-        return None
+        if clean_custom_cogs is not None:
+            cassette_preset = "shimano12s11to34"
+        else:
+            return None
 
-    return {
+    result: dict[str, Any] = {
         "chainring": clean_chainring,
         "cassettePreset": cassette_preset,
     }
+    if clean_custom_cogs is not None:
+        result["customCassetteCogs"] = clean_custom_cogs
+    return result
+
+
+def _drivetrain_effective_cassette_cogs(drivetrain_config: dict[str, Any] | None) -> tuple[int, ...] | None:
+    clean = _sanitize_di2_drivetrain(drivetrain_config)
+    if clean is None:
+        return None
+    custom = clean.get("customCassetteCogs")
+    if isinstance(custom, list) and 8 <= len(custom) <= 13:
+        return tuple(int(c) for c in custom)
+    return DI2_CASSETTE_PRESETS_BY_ID.get(clean["cassettePreset"])
+
+
+def _drivetrain_config_fingerprint_token(drivetrain_config: dict[str, Any] | None) -> str | None:
+    """与 iOS `Di2DrivetrainConfig.fingerprintToken` 100% 字节对齐的传动配置指纹。"""
+    clean = _sanitize_di2_drivetrain(drivetrain_config)
+    if clean is None:
+        return None
+    cr = clean["chainring"]
+    if cr["kind"] == "single1x":
+        cr_token = f"1x{int(cr['teeth'])}"
+    else:
+        cr_token = f"2x{int(cr['smallTeeth'])}-{int(cr['largeTeeth'])}"
+    cogs = _drivetrain_effective_cassette_cogs(clean)
+    if not cogs:
+        return None
+    return f"{cr_token}@{','.join(str(c) for c in cogs)}"
 
 
 def _serialize_di2_drivetrain(config: dict[str, Any] | None) -> str | None:
@@ -3229,93 +3359,143 @@ def _serialize_di2_drivetrain(config: dict[str, Any] | None) -> str | None:
     return json.dumps(config, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
+def _read_user_profile_row_fields(row: sqlite3.Row | None) -> dict[str, Any]:
+    """统一收口 `user_profile` SQL 行读取与字段清洗。"""
+    row_keys = row.keys() if row is not None else ()
+    return {
+        "max_hr": int(row["max_hr"]) if row is not None and row["max_hr"] is not None else None,
+        "rest_hr": int(row["rest_hr"]) if row is not None and row["rest_hr"] is not None else None,
+        "max_hr_locked": bool(row["max_hr_locked"]) if row is not None and "max_hr_locked" in row_keys and row["max_hr_locked"] is not None else False,
+        "rest_hr_locked": bool(row["rest_hr_locked"]) if row is not None and "rest_hr_locked" in row_keys and row["rest_hr_locked"] is not None else False,
+        "bike_type": str(row["bike_type"]) if row is not None and "bike_type" in row_keys and row["bike_type"] else None,
+        "rider_weight_kg": (
+            _sanitize_weight_value(row["rider_weight_kg"], lower=30.0, upper=200.0)
+            if row is not None and "rider_weight_kg" in row_keys
+            else None
+        ),
+        "bike_weight_kg": (
+            _sanitize_weight_value(row["bike_weight_kg"], lower=3.0, upper=50.0)
+            if row is not None and "bike_weight_kg" in row_keys
+            else None
+        ),
+        "cadence_sensor_name": (
+            _sanitize_cadence_sensor_name(row["cadence_sensor_name"])
+            if row is not None and "cadence_sensor_name" in row_keys
+            else None
+        ),
+        "cadence_sensor_battery": (
+            _sanitize_cadence_sensor_battery(row["cadence_sensor_battery"])
+            if row is not None and "cadence_sensor_battery" in row_keys
+            else None
+        ),
+        "cadence_sensor_battery_updated_at": (
+            _sanitize_iso_timestamp(row["cadence_sensor_battery_updated_at"])
+            if row is not None and "cadence_sensor_battery_updated_at" in row_keys
+            else None
+        ),
+        "di2_device_name": (
+            _sanitize_cadence_sensor_name(row["di2_device_name"])
+            if row is not None and "di2_device_name" in row_keys
+            else None
+        ),
+        "di2_battery": (
+            _sanitize_cadence_sensor_battery(row["di2_battery"])
+            if row is not None and "di2_battery" in row_keys
+            else None
+        ),
+        "di2_battery_updated_at": (
+            _sanitize_iso_timestamp(row["di2_battery_updated_at"])
+            if row is not None and "di2_battery_updated_at" in row_keys
+            else None
+        ),
+        "di2_drivetrain": (
+            _sanitize_di2_drivetrain(row["di2_drivetrain_json"])
+            if row is not None and "di2_drivetrain_json" in row_keys
+            else None
+        ),
+        "updated_at": (
+            _sanitize_iso_timestamp(row["updated_at"])
+            if row is not None and "updated_at" in row_keys
+            else None
+        ),
+    }
+
+
 def _load_user_profile(conn: sqlite3.Connection) -> dict[str, Any]:
     row = conn.execute(
         "SELECT * FROM user_profile WHERE id = 1;"
     ).fetchone()
-    row_keys = row.keys() if row is not None else ()
-    stored_max = int(row["max_hr"]) if row is not None and row["max_hr"] is not None else None
-    stored_rest = int(row["rest_hr"]) if row is not None and row["rest_hr"] is not None else None
-    stored_max_locked = bool(row["max_hr_locked"]) if row is not None and "max_hr_locked" in row_keys and row["max_hr_locked"] is not None else False
-    stored_rest_locked = bool(row["rest_hr_locked"]) if row is not None and "rest_hr_locked" in row_keys and row["rest_hr_locked"] is not None else False
-    stored_bike = str(row["bike_type"]) if row is not None and "bike_type" in row_keys and row["bike_type"] else None
-    stored_rider_wt = (
-        _sanitize_weight_value(row["rider_weight_kg"], lower=30.0, upper=200.0)
-        if row is not None and "rider_weight_kg" in row_keys
-        else None
+    raw = _read_user_profile_row_fields(row)
+    clean_max, clean_rest, clean_bike = _sanitize_profile_inputs(
+        raw["max_hr"], raw["rest_hr"], raw["bike_type"]
     )
-    stored_bike_wt = (
-        _sanitize_weight_value(row["bike_weight_kg"], lower=3.0, upper=50.0)
-        if row is not None and "bike_weight_kg" in row_keys
-        else None
-    )
-    stored_sensor_name = (
-        _sanitize_cadence_sensor_name(row["cadence_sensor_name"])
-        if row is not None and "cadence_sensor_name" in row_keys
-        else None
-    )
-    stored_sensor_bat = (
-        _sanitize_cadence_sensor_battery(row["cadence_sensor_battery"])
-        if row is not None and "cadence_sensor_battery" in row_keys
-        else None
-    )
-    stored_sensor_bat_at = (
-        _sanitize_iso_timestamp(row["cadence_sensor_battery_updated_at"])
-        if row is not None and "cadence_sensor_battery_updated_at" in row_keys
-        else None
-    )
-    stored_di2_name = (
-        _sanitize_cadence_sensor_name(row["di2_device_name"])
-        if row is not None and "di2_device_name" in row_keys
-        else None
-    )
-    stored_di2_bat = (
-        _sanitize_cadence_sensor_battery(row["di2_battery"])
-        if row is not None and "di2_battery" in row_keys
-        else None
-    )
-    stored_di2_bat_at = (
-        _sanitize_iso_timestamp(row["di2_battery_updated_at"])
-        if row is not None and "di2_battery_updated_at" in row_keys
-        else None
-    )
-    stored_di2_drivetrain = (
-        _sanitize_di2_drivetrain(row["di2_drivetrain_json"])
-        if row is not None and "di2_drivetrain_json" in row_keys
-        else None
-    )
-    stored_updated_at = (
-        _sanitize_iso_timestamp(row["updated_at"])
-        if row is not None and "updated_at" in row_keys
-        else None
-    )
-
-    clean_max, clean_rest, clean_bike = _sanitize_profile_inputs(stored_max, stored_rest, stored_bike)
     effective_max = clean_max if clean_max is not None else DEFAULT_MAX_HR
     effective_rest = clean_rest if clean_rest is not None else DEFAULT_REST_HR
     effective_rest = _clamp_resting_hr_to_reserve_spread(effective_max, effective_rest)
 
-    eff_rider_wt = stored_rider_wt if stored_rider_wt is not None else DEFAULT_RIDER_WEIGHT_KG
-    eff_bike_wt = stored_bike_wt if stored_bike_wt is not None else DEFAULT_BIKE_WEIGHT_KG
+    eff_rider_wt = raw["rider_weight_kg"] if raw["rider_weight_kg"] is not None else DEFAULT_RIDER_WEIGHT_KG
+    eff_bike_wt = raw["bike_weight_kg"] if raw["bike_weight_kg"] is not None else DEFAULT_BIKE_WEIGHT_KG
 
     return {
         "max_hr": effective_max,
         "rest_hr": effective_rest,
-        "max_hr_locked": stored_max_locked,
-        "rest_hr_locked": stored_rest_locked,
+        "max_hr_locked": raw["max_hr_locked"],
+        "rest_hr_locked": raw["rest_hr_locked"],
         "bike_type": clean_bike,
-        "rider_weight_kg": stored_rider_wt,
-        "bike_weight_kg": stored_bike_wt,
+        "rider_weight_kg": raw["rider_weight_kg"],
+        "bike_weight_kg": raw["bike_weight_kg"],
         "total_mass_kg": round(eff_rider_wt + eff_bike_wt, 1),
-        "cadence_sensor_name": stored_sensor_name,
-        "cadence_sensor_battery": stored_sensor_bat,
-        "cadence_sensor_battery_updated_at": stored_sensor_bat_at,
-        "di2_device_name": stored_di2_name,
-        "di2_battery": stored_di2_bat,
-        "di2_battery_updated_at": stored_di2_bat_at,
-        "di2_drivetrain": stored_di2_drivetrain,
+        "cadence_sensor_name": raw["cadence_sensor_name"],
+        "cadence_sensor_battery": raw["cadence_sensor_battery"],
+        "cadence_sensor_battery_updated_at": raw["cadence_sensor_battery_updated_at"],
+        "di2_device_name": raw["di2_device_name"],
+        "di2_battery": raw["di2_battery"],
+        "di2_battery_updated_at": raw["di2_battery_updated_at"],
+        "di2_drivetrain": raw["di2_drivetrain"],
         "has_custom_hr": (clean_max is not None or clean_rest is not None),
-        "updated_at": stored_updated_at,
+        "updated_at": raw["updated_at"],
+    }
+
+
+def _resolve_effective_analysis_profile(
+    conn: sqlite3.Connection,
+    *,
+    max_hr: int | None = None,
+    rest_hr: int | None = None,
+    bike_type: str | None = None,
+    rider_weight_kg: float | None = None,
+    bike_weight_kg: float | None = None,
+    di2_drivetrain: dict[str, Any] | str | None = None,
+) -> dict[str, Any]:
+    """只读合成用于 AI 分析的生效用户档案（绝不写入 SQLite 或推进 `user_profile.updated_at`）。"""
+    base = _load_user_profile(conn)
+    clean_max, clean_rest, clean_bike = _sanitize_profile_inputs(max_hr, rest_hr, bike_type)
+    clean_rider_wt = _sanitize_weight_value(rider_weight_kg, lower=30.0, upper=200.0)
+    clean_bike_wt = _sanitize_weight_value(bike_weight_kg, lower=3.0, upper=50.0)
+    clean_drivetrain = _sanitize_di2_drivetrain(di2_drivetrain)
+
+    eff_max = clean_max if clean_max is not None else int(base["max_hr"])
+    eff_rest = clean_rest if clean_rest is not None else int(base["rest_hr"])
+    eff_rest = _clamp_resting_hr_to_reserve_spread(eff_max, eff_rest)
+    eff_bike = clean_bike if clean_bike is not None else base.get("bike_type")
+    eff_rider_wt = clean_rider_wt if clean_rider_wt is not None else base.get("rider_weight_kg")
+    eff_bike_wt = clean_bike_wt if clean_bike_wt is not None else base.get("bike_weight_kg")
+    eff_drivetrain = clean_drivetrain if clean_drivetrain is not None else base.get("di2_drivetrain")
+
+    total_mass = round(
+        (eff_rider_wt if eff_rider_wt is not None else DEFAULT_RIDER_WEIGHT_KG)
+        + (eff_bike_wt if eff_bike_wt is not None else DEFAULT_BIKE_WEIGHT_KG),
+        1,
+    )
+    return {
+        **base,
+        "max_hr": eff_max,
+        "rest_hr": eff_rest,
+        "bike_type": eff_bike,
+        "rider_weight_kg": eff_rider_wt,
+        "bike_weight_kg": eff_bike_wt,
+        "total_mass_kg": total_mass,
+        "di2_drivetrain": eff_drivetrain,
     }
 
 
@@ -3534,67 +3714,59 @@ def _upsert_user_profile(
         final_updated_at = clean_updated_at or utc_now_iso()
         if existing_updated_at and final_updated_at < existing_updated_at and did_values_change:
             final_updated_at = utc_now_iso()
-        conn.execute(
-            """
-            INSERT INTO user_profile (
-                id, max_hr, rest_hr, max_hr_locked, rest_hr_locked,
-                bike_type, rider_weight_kg, bike_weight_kg,
-                cadence_sensor_name, cadence_sensor_battery, cadence_sensor_battery_updated_at,
-                di2_device_name, di2_battery, di2_battery_updated_at, di2_drivetrain_json,
-                updated_at
-            )
-            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                max_hr = excluded.max_hr,
-                rest_hr = excluded.rest_hr,
-                max_hr_locked = excluded.max_hr_locked,
-                rest_hr_locked = excluded.rest_hr_locked,
-                bike_type = excluded.bike_type,
-                rider_weight_kg = excluded.rider_weight_kg,
-                bike_weight_kg = excluded.bike_weight_kg,
-                cadence_sensor_name = excluded.cadence_sensor_name,
-                cadence_sensor_battery = excluded.cadence_sensor_battery,
-                cadence_sensor_battery_updated_at = excluded.cadence_sensor_battery_updated_at,
-                di2_device_name = excluded.di2_device_name,
-                di2_battery = excluded.di2_battery,
-                di2_battery_updated_at = excluded.di2_battery_updated_at,
-                di2_drivetrain_json = excluded.di2_drivetrain_json,
-                updated_at = excluded.updated_at;
-            """,
-            (
-                merged_max,
-                merged_rest,
-                1 if merged_max_locked else 0,
-                1 if merged_rest_locked else 0,
-                merged_bike,
-                merged_rider_wt,
-                merged_bike_wt,
-                merged_sensor_name,
-                merged_sensor_bat,
-                merged_sensor_bat_at,
-                merged_di2_name,
-                merged_di2_bat,
-                merged_di2_bat_at,
-                _serialize_di2_drivetrain(merged_di2_drivetrain),
-                final_updated_at,
-            ),
+        _upsert_user_profile_row(
+            conn,
+            {
+                "max_hr": merged_max,
+                "rest_hr": merged_rest,
+                "max_hr_locked": 1 if merged_max_locked else 0,
+                "rest_hr_locked": 1 if merged_rest_locked else 0,
+                "bike_type": merged_bike,
+                "rider_weight_kg": merged_rider_wt,
+                "bike_weight_kg": merged_bike_wt,
+                "cadence_sensor_name": merged_sensor_name,
+                "cadence_sensor_battery": merged_sensor_bat,
+                "cadence_sensor_battery_updated_at": merged_sensor_bat_at,
+                "di2_device_name": merged_di2_name,
+                "di2_battery": merged_di2_bat,
+                "di2_battery_updated_at": merged_di2_bat_at,
+                "di2_drivetrain_json": _serialize_di2_drivetrain(merged_di2_drivetrain),
+                "updated_at": final_updated_at,
+            },
         )
         conn.commit()
 
     return _load_user_profile(conn)
 
 
+def _karvonen_zone_boundaries(max_hr: int, rest_hr: int) -> tuple[int, int, int, int]:
+    """与 iOS `RideSettings.heartRateZoneBoundaries()` 100% 对齐的四舍五入整点 Karvonen HRR 边界。"""
+    clean_max = max_hr if (MIN_VALID_MAX_HR_BPM <= max_hr <= MAX_VALID_MAX_HR_BPM) else DEFAULT_MAX_HR
+    clean_rest = rest_hr if (MIN_VALID_REST_HR <= rest_hr <= MAX_VALID_REST_HR) else FALLBACK_REST_HR
+    clean_rest = _clamp_resting_hr_to_reserve_spread(clean_max, clean_rest)
+    hrr = float(max(1, clean_max - clean_rest))
+    rest_f = float(clean_rest)
+
+    def _round_half_away(x: float) -> int:
+        return int(math.floor(x + 0.5))
+
+    z2_lower = _round_half_away(rest_f + 0.60 * hrr)
+    z3_lower = max(z2_lower + 1, _round_half_away(rest_f + 0.70 * hrr))
+    z4_lower = max(z3_lower + 1, _round_half_away(rest_f + 0.80 * hrr))
+    z5_lower = max(z4_lower + 1, _round_half_away(rest_f + 0.90 * hrr))
+    return z2_lower, z3_lower, z4_lower, z5_lower
+
+
 def _karvonen_zone(hr_bpm: float, max_hr: int, rest_hr: int) -> str:
-    safe_max = max(MIN_VALID_MAX_HR_BPM, max_hr)
-    safe_rest = min(max(MIN_VALID_HR_BPM, rest_hr), safe_max - 1)
-    hrr = float(max(1, safe_max - safe_rest))
-    if hr_bpm < safe_rest + 0.60 * hrr:
+    z2_lower, z3_lower, z4_lower, z5_lower = _karvonen_zone_boundaries(max_hr, rest_hr)
+    hr_int = int(math.floor(hr_bpm + 0.5))
+    if hr_int < z2_lower:
         return "Z1"
-    if hr_bpm < safe_rest + 0.70 * hrr:
+    if hr_int < z3_lower:
         return "Z2"
-    if hr_bpm < safe_rest + 0.80 * hrr:
+    if hr_int < z4_lower:
         return "Z3"
-    if hr_bpm < safe_rest + 0.90 * hrr:
+    if hr_int < z5_lower:
         return "Z4"
     return "Z5"
 
@@ -3983,51 +4155,71 @@ DEFAULT_2X_SMALL_TEETH = 36
 DEFAULT_2X_LARGE_TEETH = 52
 
 
-def _infer_cassette_preset(
+HEAVY_GEAR_LOW_CADENCE_THRESHOLDS_BY_BIKE_TYPE: dict[str, tuple[float, float]] = {
+    "road": (2.8, 2.1),
+    "gravel": (2.4, 1.7),
+    "mountain": (2.0, 1.3),
+    "commuter": (2.5, 1.8),
+}
+
+
+def _infer_cassette_cogs(
     points: list[dict[str, Any]],
     *,
-    preferred_preset: tuple[int, ...] | None = None,
-) -> tuple[int, ...]:
-    default_preset = preferred_preset or SHIMANO_12S_CASSETTE_PRESETS[0]
+    preferred_cogs: tuple[int, ...] | None = None,
+) -> tuple[int, ...] | None:
     observed_pairs: list[tuple[int, int]] = []
     for pt in points:
         r_idx = pt.get("rearGearIndex")
         r_teeth = pt.get("rearGearTeeth")
-        if isinstance(r_idx, int) and 1 <= r_idx <= 12 and isinstance(r_teeth, int) and r_teeth > 0:
+        if isinstance(r_idx, int) and 1 <= r_idx <= 13 and isinstance(r_teeth, int) and r_teeth > 0:
             observed_pairs.append((r_idx, r_teeth))
     if not observed_pairs:
-        return default_preset
-    if all(default_preset[idx - 1] == teeth for idx, teeth in observed_pairs):
-        return default_preset
+        return preferred_cogs
+    if preferred_cogs is not None and all(
+        1 <= idx <= len(preferred_cogs) and preferred_cogs[idx - 1] == teeth
+        for idx, teeth in observed_pairs
+    ):
+        return preferred_cogs
     best_preset = max(
         SHIMANO_12S_CASSETTE_PRESETS,
-        key=lambda preset: sum(1 for idx, teeth in observed_pairs if preset[idx - 1] == teeth),
+        key=lambda preset: sum(
+            1 for idx, teeth in observed_pairs if 1 <= idx <= len(preset) and preset[idx - 1] == teeth
+        ),
     )
-    return best_preset
+    best_score = sum(
+        1 for idx, teeth in observed_pairs if 1 <= idx <= len(best_preset) and best_preset[idx - 1] == teeth
+    )
+    if best_score > 0:
+        return best_preset
+    return preferred_cogs
 
 
 def _resolve_drivetrain_fallback_front_teeth(
     front_idx: int | None,
     drivetrain_config: dict[str, Any] | None,
-) -> int:
-    if isinstance(drivetrain_config, dict):
-        chainring = drivetrain_config.get("chainring")
-        if isinstance(chainring, dict):
-            kind = chainring.get("kind")
-            if kind == "single1x":
-                teeth = chainring.get("teeth")
-                if isinstance(teeth, int) and teeth > 0:
-                    return teeth
-            elif kind == "double2x":
-                small = chainring.get("smallTeeth")
-                large = chainring.get("largeTeeth")
-                if front_idx == 1 and isinstance(small, int) and small > 0:
-                    return small
-                if isinstance(large, int) and large > 0:
-                    return large
-    if front_idx == 1:
-        return DEFAULT_2X_SMALL_TEETH
-    return DEFAULT_1X_FRONT_TEETH
+) -> int | None:
+    """严格按有效传动配置解析前盘齿数；无配置或双盘缺失前拨时返回 None，绝不硬猜 36T/52T。"""
+    if not isinstance(drivetrain_config, dict):
+        return None
+    chainring = drivetrain_config.get("chainring")
+    if not isinstance(chainring, dict):
+        return None
+    kind = chainring.get("kind")
+    if kind == "single1x":
+        if front_idx is not None:
+            return None
+        teeth = chainring.get("teeth")
+        return int(teeth) if (isinstance(teeth, int) and teeth > 0) else None
+    if kind == "double2x":
+        small = chainring.get("smallTeeth")
+        large = chainring.get("largeTeeth")
+        if front_idx == 1:
+            return int(small) if (isinstance(small, int) and small > 0) else None
+        if front_idx == 2:
+            return int(large) if (isinstance(large, int) and large > 0) else None
+        return None
+    return None
 
 
 def _dominant_weighted_int(weighted_pairs: list[tuple[int, float]]) -> int | None:
@@ -4043,15 +4235,14 @@ def _compute_drivetrain_usage(
     track_points: list[dict[str, Any]],
     *,
     drivetrain_config: dict[str, Any] | None = None,
+    bike_type: str | None = None,
 ) -> dict[str, Any] | None:
-    """与 iOS RideGearAnalyticsProcessor 同口径的档位与齿比分析引擎（剔除静止点 + 单拍防抖换挡计数；优先采用用户同步的 di2_drivetrain 齿比配置）。"""
+    """与 iOS RideGearAnalyticsProcessor 同口径的档位与齿比分析引擎（未知齿数时如实按档位索引统计，绝不臆造齿数）。"""
     if not track_points:
         return None
 
     clean_drivetrain = _sanitize_di2_drivetrain(drivetrain_config)
-    preferred_cassette: tuple[int, ...] | None = None
-    if clean_drivetrain is not None:
-        preferred_cassette = DI2_CASSETTE_PRESETS_BY_ID.get(clean_drivetrain["cassettePreset"])
+    preferred_cassette = _drivetrain_effective_cassette_cogs(clean_drivetrain)
 
     # 规范化时间、速度、坡度、踏频与 4 个档位字段（同时兼容原始 JSON dict 与内部 sanitized dict）
     normalized: list[dict[str, Any]] = []
@@ -4086,40 +4277,37 @@ def _compute_drivetrain_usage(
         for i in range(1, len(normalized))
     )
     ordered = normalized if is_ordered else sorted(normalized, key=lambda item: (item["ts"], item["orig_idx"]))
-    inferred_cassette = _infer_cassette_preset(ordered, preferred_preset=preferred_cassette)
+    inferred_cassette = _infer_cassette_cogs(ordered, preferred_cogs=preferred_cassette)
 
     moving_samples: list[dict[str, Any]] = []
     n_ordered = len(ordered)
 
     for idx, pt in enumerate(ordered):
-        if pt["speed"] < OFFLINE_MOVING_SPEED_MPS:
+        if pt["speed"] < OFFLINE_MOVING_SPEED_MPS or pt["speed"] > MAX_VALID_SPEED_MPS:
             continue
 
         raw_rear_idx = pt["rearGearIndex"]
         raw_rear_teeth = pt["rearGearTeeth"]
         if raw_rear_idx is not None and 1 <= raw_rear_idx <= 13:
             rear_idx = raw_rear_idx
-        elif raw_rear_teeth is not None and raw_rear_teeth in inferred_cassette:
+        elif raw_rear_teeth is not None and inferred_cassette is not None and raw_rear_teeth in inferred_cassette:
             rear_idx = inferred_cassette.index(raw_rear_teeth) + 1
         else:
             continue
 
         if raw_rear_teeth is not None and raw_rear_teeth > 0:
-            rear_teeth = raw_rear_teeth
-        elif 1 <= rear_idx <= len(inferred_cassette):
+            rear_teeth: int | None = raw_rear_teeth
+        elif inferred_cassette is not None and 1 <= rear_idx <= len(inferred_cassette):
             rear_teeth = inferred_cassette[rear_idx - 1]
         else:
-            continue
+            rear_teeth = None
 
         front_idx = pt["frontGearIndex"] if (pt["frontGearIndex"] is not None and 1 <= pt["frontGearIndex"] <= 3) else None
         raw_front_teeth = pt["frontGearTeeth"]
         if raw_front_teeth is not None and raw_front_teeth > 0:
-            front_teeth = raw_front_teeth
+            front_teeth: int | None = raw_front_teeth
         else:
             front_teeth = _resolve_drivetrain_fallback_front_teeth(front_idx, clean_drivetrain)
-
-        if front_teeth <= 0 or rear_teeth <= 0:
-            continue
 
         # 与 iOS RideGearAnalyticsProcessor.resolvedPointDuration 完全对齐
         dt = 1.0
@@ -4139,6 +4327,11 @@ def _compute_drivetrain_usage(
         if dt <= 0.0:
             continue
 
+        ratio_val: float | None = (
+            float(front_teeth) / float(rear_teeth)
+            if (front_teeth is not None and front_teeth > 0 and rear_teeth is not None and rear_teeth > 0)
+            else None
+        )
         moving_samples.append(
             {
                 "ts": pt["ts"],
@@ -4147,7 +4340,7 @@ def _compute_drivetrain_usage(
                 "rear_idx": rear_idx,
                 "front_teeth": front_teeth,
                 "rear_teeth": rear_teeth,
-                "ratio": float(front_teeth) / float(rear_teeth),
+                "ratio": ratio_val,
                 "speed": pt["speed"],
                 "grade": pt["grade"],
                 "cadence": pt["cadence"],
@@ -4162,16 +4355,22 @@ def _compute_drivetrain_usage(
         return None
 
     observed_front_indices = {s["front_idx"] for s in moving_samples if s["front_idx"] is not None}
-    observed_front_teeth = {s["front_teeth"] for s in moving_samples}
+    observed_front_teeth = {s["front_teeth"] for s in moving_samples if s["front_teeth"] is not None}
     is_single_chainring = (len(observed_front_indices) == 0) and (len(observed_front_teeth) <= 1)
 
     max_observed_rear_idx = max(s["rear_idx"] for s in moving_samples)
-    slot_count = max(len(inferred_cassette), min(13, max_observed_rear_idx))
+    base_cassette_len = len(inferred_cassette) if inferred_cassette is not None else 0
+    slot_count = max(base_cassette_len, min(13, max_observed_rear_idx))
 
-    slot_rear_teeth: dict[int, int] = {i + 1: teeth for i, teeth in enumerate(inferred_cassette)}
+    slot_rear_teeth: dict[int, int] = (
+        {i + 1: teeth for i, teeth in enumerate(inferred_cassette)}
+        if inferred_cassette is not None
+        else {}
+    )
     rear_teeth_votes: dict[int, list[tuple[int, float]]] = {}
     for s in moving_samples:
-        rear_teeth_votes.setdefault(s["rear_idx"], []).append((s["rear_teeth"], s["dt"]))
+        if s["rear_teeth"] is not None:
+            rear_teeth_votes.setdefault(s["rear_idx"], []).append((int(s["rear_teeth"]), s["dt"]))
     for r_idx, votes in rear_teeth_votes.items():
         dom = _dominant_weighted_int(votes)
         if dom is not None:
@@ -4212,15 +4411,31 @@ def _compute_drivetrain_usage(
             front_shifts += 1
     total_shifts = front_shifts + rear_shifts
 
+    def _gear_display_label(
+        front_gear_index: int | None,
+        rear_gear_index: int,
+        front_teeth_val: int | None,
+        rear_teeth_val: int | None,
+    ) -> str:
+        if front_teeth_val is not None and front_teeth_val > 0 and rear_teeth_val is not None and rear_teeth_val > 0:
+            return f"{front_teeth_val}×{rear_teeth_val}T"
+        if front_gear_index is not None:
+            return f"{front_gear_index}-{rear_gear_index}档"
+        return f"{rear_gear_index}档"
+
     def _build_cog_stats(
         front_gear_index: int | None,
-        front_teeth_val: int,
+        front_teeth_val: int | None,
         acc_map: dict[int, dict[str, float]],
     ) -> list[dict[str, Any]]:
         cogs: list[dict[str, Any]] = []
         for r_idx in range(1, slot_count + 1):
-            r_teeth = slot_rear_teeth.get(r_idx, max(11, 35 - r_idx * 2))
-            ratio = (float(front_teeth_val) / float(r_teeth)) if r_teeth > 0 else 0.0
+            r_teeth = slot_rear_teeth.get(r_idx)
+            ratio: float | None = (
+                float(front_teeth_val) / float(r_teeth)
+                if (front_teeth_val is not None and front_teeth_val > 0 and r_teeth is not None and r_teeth > 0)
+                else None
+            )
             acc = acc_map.get(r_idx)
             dur = acc["dur"] if acc else 0.0
             pct = (dur / total_gear_moving_seconds) * 100.0 if total_gear_moving_seconds > 0 else 0.0
@@ -4237,8 +4452,8 @@ def _compute_drivetrain_usage(
                     "rearGearIndex": r_idx,
                     "frontTeeth": front_teeth_val,
                     "rearTeeth": r_teeth,
-                    "label": f"{front_teeth_val}×{r_teeth}T",
-                    "ratio": round(ratio, 2),
+                    "label": _gear_display_label(front_gear_index, r_idx, front_teeth_val, r_teeth),
+                    "ratio": round(ratio, 2) if ratio is not None else None,
                     "rawRatio": ratio,
                     "durationSeconds": round(dur, 1),
                     "rawDurationSeconds": dur,
@@ -4262,11 +4477,13 @@ def _compute_drivetrain_usage(
 
     groups: list[dict[str, Any]] = []
     if is_single_chainring:
-        dom_front = _dominant_weighted_int([(s["front_teeth"], s["dt"]) for s in moving_samples]) or DEFAULT_1X_FRONT_TEETH
+        dom_front = _dominant_weighted_int(
+            [(int(s["front_teeth"]), s["dt"]) for s in moving_samples if s["front_teeth"] is not None]
+        )
         acc_single: dict[int, dict[str, float]] = {}
         for s in moving_samples:
             _accumulate(acc_single, s)
-        front_teeth_summary = f"{dom_front}T"
+        front_teeth_summary = f"{dom_front}T" if dom_front is not None else "单盘"
         groups.append(
             {
                 "id": "single",
@@ -4279,30 +4496,42 @@ def _compute_drivetrain_usage(
             }
         )
     else:
-        small_votes = [(s["front_teeth"], s["dt"]) for s in moving_samples if s["front_idx"] == 1]
-        large_votes = [(s["front_teeth"], s["dt"]) for s in moving_samples if s["front_idx"] == 2]
+        small_votes = [
+            (int(s["front_teeth"]), s["dt"])
+            for s in moving_samples
+            if s["front_idx"] == 1 and s["front_teeth"] is not None
+        ]
+        large_votes = [
+            (int(s["front_teeth"]), s["dt"])
+            for s in moving_samples
+            if s["front_idx"] == 2 and s["front_teeth"] is not None
+        ]
         raw_small = _dominant_weighted_int(small_votes)
         raw_large = _dominant_weighted_int(large_votes)
-        if raw_small is None or raw_large is None:
+        if (raw_small is None or raw_large is None) and len(observed_front_teeth) >= 2:
             distinct_sorted = sorted(observed_front_teeth)
-            if len(distinct_sorted) >= 2:
-                raw_small = raw_small or distinct_sorted[0]
-                raw_large = raw_large or distinct_sorted[-1]
-            else:
-                raw_small = raw_small or DEFAULT_2X_SMALL_TEETH
-                raw_large = raw_large or DEFAULT_2X_LARGE_TEETH
-        small_teeth = min(raw_small, raw_large)
-        large_teeth = max(raw_small, raw_large)
+            raw_small = raw_small or distinct_sorted[0]
+            raw_large = raw_large or distinct_sorted[-1]
+        if raw_small is not None and raw_large is not None:
+            small_teeth: int | None = min(raw_small, raw_large)
+            large_teeth: int | None = max(raw_small, raw_large)
+        else:
+            small_teeth = raw_small
+            large_teeth = raw_large
 
         small_acc: dict[int, dict[str, float]] = {}
         large_acc: dict[int, dict[str, float]] = {}
         small_dur = 0.0
         large_dur = 0.0
         for s in moving_samples:
-            if s["front_idx"] is not None:
-                is_small = s["front_idx"] == 1
+            if s["front_idx"] == 1:
+                is_small = True
+            elif s["front_idx"] == 2:
+                is_small = False
+            elif s["front_teeth"] is not None and small_teeth is not None and large_teeth is not None:
+                is_small = abs(int(s["front_teeth"]) - small_teeth) < abs(int(s["front_teeth"]) - large_teeth)
             else:
-                is_small = abs(s["front_teeth"] - small_teeth) < abs(s["front_teeth"] - large_teeth)
+                continue
             if is_small:
                 _accumulate(small_acc, s)
                 small_dur += s["dt"]
@@ -4310,13 +4539,16 @@ def _compute_drivetrain_usage(
                 _accumulate(large_acc, s)
                 large_dur += s["dt"]
 
-        front_teeth_summary = f"{large_teeth}-{small_teeth}T"
+        if large_teeth is not None and small_teeth is not None:
+            front_teeth_summary = f"{large_teeth}-{small_teeth}T"
+        else:
+            front_teeth_summary = "双盘"
         groups.append(
             {
                 "id": "front-2",
                 "frontGearIndex": 2,
                 "frontTeeth": large_teeth,
-                "title": f"大盘 {large_teeth}T",
+                "title": f"大盘 {large_teeth}T" if large_teeth is not None else "大盘",
                 "durationSeconds": round(large_dur, 1),
                 "usagePct": round((large_dur / total_gear_moving_seconds) * 100.0, 1),
                 "cogs": _build_cog_stats(2, large_teeth, large_acc),
@@ -4327,7 +4559,7 @@ def _compute_drivetrain_usage(
                 "id": "front-1",
                 "frontGearIndex": 1,
                 "frontTeeth": small_teeth,
-                "title": f"小盘 {small_teeth}T",
+                "title": f"小盘 {small_teeth}T" if small_teeth is not None else "小盘",
                 "durationSeconds": round(small_dur, 1),
                 "usagePct": round((small_dur / total_gear_moving_seconds) * 100.0, 1),
                 "cogs": _build_cog_stats(1, small_teeth, small_acc),
@@ -4339,12 +4571,22 @@ def _compute_drivetrain_usage(
         return None
 
     most_used_cog = max(all_cogs, key=lambda c: (c["rawDurationSeconds"], c["rearGearIndex"]))
-    weighted_ratio_num = sum(c["rawRatio"] * c["rawDurationSeconds"] for c in all_cogs)
-    weighted_avg_ratio = round(weighted_ratio_num / total_gear_moving_seconds, 2)
+    ratio_dur_sum = sum(c["rawDurationSeconds"] for c in all_cogs if c["rawRatio"] is not None)
+    weighted_avg_ratio: float | None = (
+        round(
+            sum(c["rawRatio"] * c["rawDurationSeconds"] for c in all_cogs if c["rawRatio"] is not None)
+            / ratio_dur_sum,
+            2,
+        )
+        if ratio_dur_sum > 0.0
+        else None
+    )
 
-    min_cog = slot_rear_teeth.get(slot_count, inferred_cassette[-1])
-    max_cog = slot_rear_teeth.get(1, inferred_cassette[0])
-    drivetrain_label = f"{front_teeth_summary} · {min_cog}-{max_cog}T"
+    known_cassette_teeth = sorted(set(slot_rear_teeth.values()))
+    if len(known_cassette_teeth) >= 2:
+        drivetrain_label = f"{front_teeth_summary} · {known_cassette_teeth[0]}-{known_cassette_teeth[-1]}T"
+    else:
+        drivetrain_label = f"{front_teeth_summary} · {slot_count}速飞轮"
 
     used_cogs_sorted = sorted(
         [c for c in all_cogs if c["rawDurationSeconds"] > 0.0],
@@ -4368,38 +4610,58 @@ def _compute_drivetrain_usage(
     climb_most_used_gear: dict[str, Any] | None = None
     if len(climb_samples) >= 3:
         climb_dur = sum(s["dt"] for s in climb_samples)
+        climb_ratio_dur = sum(s["dt"] for s in climb_samples if s["ratio"] is not None)
+        if climb_ratio_dur > 0.0:
+            climb_avg_ratio = round(
+                sum(s["ratio"] * s["dt"] for s in climb_samples if s["ratio"] is not None) / climb_ratio_dur,
+                2,
+            )
         if climb_dur > 0.0:
-            climb_avg_ratio = round(sum(s["ratio"] * s["dt"] for s in climb_samples) / climb_dur, 2)
-            climb_gear_dur: dict[tuple[int, int], float] = {}
+            climb_gear_dur: dict[tuple[int | None, int, int | None, int | None], float] = {}
             for s in climb_samples:
-                key = (s["front_teeth"], s["rear_teeth"])
+                key = (s["front_idx"], s["rear_idx"], s["front_teeth"], s["rear_teeth"])
                 climb_gear_dur[key] = climb_gear_dur.get(key, 0.0) + s["dt"]
-            (c_ft, c_rt), c_top_dur = max(climb_gear_dur.items(), key=lambda kv: (kv[1], kv[0][0] / kv[0][1]))
+            (c_fi, c_ri, c_ft, c_rt), c_top_dur = max(
+                climb_gear_dur.items(),
+                key=lambda kv: (kv[1], (kv[0][2] / kv[0][3]) if (kv[0][2] and kv[0][3]) else kv[0][1]),
+            )
             climb_most_used_gear = {
-                "label": f"{c_ft}×{c_rt}T",
-                "ratio": round(float(c_ft) / float(c_rt), 2),
+                "label": _gear_display_label(c_fi, c_ri, c_ft, c_rt),
+                "ratio": round(float(c_ft) / float(c_rt), 2) if (c_ft and c_rt) else None,
                 "usage_pct": round((c_top_dur / climb_dur) * 100.0, 1),
             }
 
-    flat_samples = [s for s in moving_samples if -1.5 <= s["grade"] < 3.0]
+    flat_samples = [s for s in moving_samples if -1.5 <= s["grade"] < 3.0 and s["ratio"] is not None]
     flat_avg_ratio: float | None = None
     if len(flat_samples) >= 3:
         flat_dur = sum(s["dt"] for s in flat_samples)
         if flat_dur > 0.0:
             flat_avg_ratio = round(sum(s["ratio"] * s["dt"] for s in flat_samples) / flat_dur, 2)
 
-    # 偏重齿比且低踏频（< 70 RPM）硬踩磨膝盖时间占比（仅当同时存在非零踏频数据时计算）
+    # 偏重齿比且低踏频（< 70 RPM）硬踩磨膝盖时间占比：按车型策略阈值（无齿比时按飞轮最重 3 档）判定，不再全盘写死公路车 2.8
+    eff_bike = (bike_type or "road").strip().lower()
+    flat_heavy_ratio, climb_heavy_ratio = HEAVY_GEAR_LOW_CADENCE_THRESHOLDS_BY_BIKE_TYPE.get(
+        eff_bike,
+        HEAVY_GEAR_LOW_CADENCE_THRESHOLDS_BY_BIKE_TYPE["road"],
+    )
+    heavy_rear_idx_cutoff = max(1, slot_count - 2)
     cadence_gear_samples = [s for s in moving_samples if s["cadence"] is not None]
     heavy_gear_low_cadence_pct: float | None = None
     if cadence_gear_samples:
         cad_gear_total_dur = sum(s["dt"] for s in cadence_gear_samples)
         if cad_gear_total_dur > 0.0:
-            heavy_low_dur = sum(
-                s["dt"]
-                for s in cadence_gear_samples
-                if int(s["cadence"]) < 70
-                and (s["ratio"] >= 2.8 or (s["grade"] >= 3.0 and s["ratio"] >= 2.1))
-            )
+            heavy_low_dur = 0.0
+            for s in cadence_gear_samples:
+                if int(s["cadence"]) >= 70:
+                    continue
+                if s["ratio"] is not None:
+                    is_heavy = s["ratio"] >= flat_heavy_ratio or (
+                        s["grade"] >= 3.0 and s["ratio"] >= climb_heavy_ratio
+                    )
+                else:
+                    is_heavy = s["rear_idx"] >= heavy_rear_idx_cutoff
+                if is_heavy:
+                    heavy_low_dur += s["dt"]
             heavy_gear_low_cadence_pct = round((heavy_low_dur / cad_gear_total_dur) * 100.0, 1)
 
     # 剥离内部临时原始字段，供管理后台直接序列化
@@ -4845,8 +5107,8 @@ def compute_ride_analysis_features(
 
     llm_features: dict[str, Any] = {
         "rider_profile": {
-            "bike_type": profile_bike_type or "road",
-            "bike_type_cn": bike_type_cn or BIKE_TYPE_CN_MAP["road"],
+            "bike_type": profile_bike_type or "unknown",
+            "bike_type_cn": bike_type_cn or "未指定车型",
             "rider_weight_kg": round(eff_rider_weight_kg, 1),
             "bike_weight_kg": round(eff_bike_weight_kg, 1),
             "total_mass_kg": round(eff_total_mass_kg, 1),
@@ -4921,6 +5183,7 @@ def compute_ride_analysis_features(
     drivetrain_usage = _compute_drivetrain_usage(
         sanitized_points,
         drivetrain_config=profile.get("di2_drivetrain"),
+        bike_type=profile_bike_type,
     )
     llm_drivetrain = _build_llm_drivetrain_payload(drivetrain_usage)
     if llm_drivetrain is not None:
@@ -5530,10 +5793,11 @@ def _build_analysis_context_fingerprint(
     max_cadence: int | None = None,
     gear_token: str | None = None,
 ) -> str:
-    """构建与 iOS `RideAnalysisContextFingerprint` 完全对齐的生理、车型、踏频与电变档位上下文指纹。"""
-    raw_max_hr = (profile or {}).get("max_hr")
-    raw_rest_hr = (profile or {}).get("rest_hr")
-    raw_bike_type = (profile or {}).get("bike_type")
+    """构建与 iOS `RideAnalysisContextFingerprint` 100% 对齐的生理、车型、体重/车重、传动、踏频与电变档位上下文指纹。"""
+    prof = profile or {}
+    raw_max_hr = prof.get("max_hr")
+    raw_rest_hr = prof.get("rest_hr")
+    raw_bike_type = prof.get("bike_type")
     clean_max, clean_rest, clean_bike = _sanitize_profile_inputs(
         int(raw_max_hr) if raw_max_hr is not None else None,
         int(raw_rest_hr) if raw_rest_hr is not None else None,
@@ -5543,6 +5807,9 @@ def _build_analysis_context_fingerprint(
     rest_hr = clean_rest if clean_rest is not None else DEFAULT_REST_HR
     rest_hr = _clamp_resting_hr_to_reserve_spread(max_hr, rest_hr)
     bike_type = clean_bike or "road"
+    rider_wt = _sanitize_weight_value(prof.get("rider_weight_kg"), lower=30.0, upper=200.0)
+    bike_wt = _sanitize_weight_value(prof.get("bike_weight_kg"), lower=3.0, upper=50.0)
+    dt_token = _drivetrain_config_fingerprint_token(prof.get("di2_drivetrain"))
 
     sanitized_recovery = (
         _sanitize_post_workout_recovery(
@@ -5564,9 +5831,13 @@ def _build_analysis_context_fingerprint(
     else:
         rec_token = "none"
 
-    parts = [f"mhr={max_hr}", f"rhr={rest_hr}", f"rec={rec_token}"]
-    if bike_type != "road":
-        parts.append(f"bike={bike_type}")
+    parts = [f"mhr={max_hr}", f"rhr={rest_hr}", f"rec={rec_token}", f"bike={bike_type}"]
+    if rider_wt is not None:
+        parts.append(f"rw={rider_wt:.1f}")
+    if bike_wt is not None:
+        parts.append(f"bw={bike_wt:.1f}")
+    if dt_token:
+        parts.append(f"dt={dt_token}")
 
     clean_avg_cad = _sanitize_cadence_value(average_cadence, allow_zero=False)
     clean_max_cad = _sanitize_cadence_value(max_cadence, allow_zero=False)
@@ -5584,7 +5855,9 @@ def _build_analysis_context_fingerprint(
     return "|".join(parts)
 
 
-def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str, str, str, str] | None:
+def _parse_analysis_context_fingerprint(
+    raw: str | None,
+) -> dict[str, Any] | None:
     if not raw:
         return None
     trimmed = raw.strip()
@@ -5608,11 +5881,55 @@ def _parse_analysis_context_fingerprint(raw: str | None) -> tuple[int, int, str,
                 return None
         else:
             bike = "road"
+        rw = _sanitize_weight_value(float(parsed["rw"]), lower=30.0, upper=200.0) if "rw" in parsed else None
+        bw = _sanitize_weight_value(float(parsed["bw"]), lower=3.0, upper=50.0) if "bw" in parsed else None
+        dt = parsed.get("dt") or None
         cad = parsed.get("cad") or "none"
         gear = parsed.get("gear") or "none"
-        return mhr, rhr, rec, bike, cad, gear
+        return {
+            "mhr": mhr,
+            "rhr": rhr,
+            "rec": rec,
+            "bike": bike,
+            "rw": rw,
+            "bw": bw,
+            "dt": dt,
+            "cad": cad,
+            "gear": gear,
+        }
     except (KeyError, ValueError):
         return None
+
+
+def _extract_recovery_from_fingerprint(raw: str | None) -> dict[str, Any] | None:
+    """从已缓存报告的 `context_fingerprint` 还原 `post_workout_recovery` 摘要，防止后台重刷丢失恢复心率。"""
+    parsed = _parse_analysis_context_fingerprint(raw)
+    if not parsed:
+        return None
+    rec = parsed.get("rec")
+    if not rec or rec == "none":
+        return None
+    m = re.match(r"^d(na|\d+)-s(na|\d+)-e(na|\d+)$", rec)
+    if not m:
+        return None
+    drop_val = None if m.group(1) == "na" else int(m.group(1))
+    start_val = None if m.group(2) == "na" else int(m.group(2))
+    end_val = None if m.group(3) == "na" else int(m.group(3))
+    return _sanitize_post_workout_recovery(
+        recovery_drop_1m=drop_val,
+        recovery_start_hr=start_val,
+        recovery_end_hr=end_val,
+    )
+
+
+def _load_cached_recovery_from_db(conn: sqlite3.Connection, ride_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT context_fingerprint FROM ride_ai_reports WHERE ride_id = ?;",
+        (ride_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return _extract_recovery_from_fingerprint(row["context_fingerprint"])
 
 
 def _analysis_context_fingerprint_matches(
@@ -5621,35 +5938,41 @@ def _analysis_context_fingerprint_matches(
 ) -> bool:
     if not expected_fingerprint:
         return True
-    expected_parsed = _parse_analysis_context_fingerprint(expected_fingerprint)
-    if expected_parsed is None:
+    exp = _parse_analysis_context_fingerprint(expected_fingerprint)
+    if exp is None:
         return True
-    exp_mhr, exp_rhr, exp_rec, exp_bike, exp_cad, exp_gear = expected_parsed
-    exp_has_recovery = exp_rec != "none"
-    exp_has_cadence = exp_cad != "none"
-    exp_has_gear = exp_gear != "none"
+    exp_has_recovery = exp["rec"] != "none"
+    exp_has_cadence = exp["cad"] != "none"
+    exp_has_gear = exp["gear"] != "none"
 
     cached_trimmed = (cached_fingerprint or "").strip()
     if not cached_trimmed:
-        # 向下兼容未记录指纹的旧缓存：默认公路车且无恢复心率/踏频/档位请求允许命中；任一上下文就绪或车型变更时自动刷新
         return (
             (not exp_has_recovery)
             and (not exp_has_cadence)
             and (not exp_has_gear)
-            and (exp_bike == "road")
+            and (exp["bike"] == "road")
+            and (exp["rw"] is None)
+            and (exp["bw"] is None)
+            and (exp["dt"] is None)
         )
 
-    cached_parsed = _parse_analysis_context_fingerprint(cached_trimmed)
-    if cached_parsed is None:
+    cached = _parse_analysis_context_fingerprint(cached_trimmed)
+    if cached is None:
         return False
-    c_mhr, c_rhr, c_rec, c_bike, c_cad, c_gear = cached_parsed
-    if c_mhr != exp_mhr or c_rhr != exp_rhr or c_bike != exp_bike:
+    if cached["mhr"] != exp["mhr"] or cached["rhr"] != exp["rhr"] or cached["bike"] != exp["bike"]:
         return False
-    if exp_cad != c_cad:
+    if exp["rw"] is not None and cached["rw"] != exp["rw"]:
         return False
-    if exp_has_recovery and c_rec != exp_rec:
+    if exp["bw"] is not None and cached["bw"] != exp["bw"]:
         return False
-    if exp_has_gear and c_gear != exp_gear:
+    if exp["dt"] is not None and cached["dt"] != exp["dt"]:
+        return False
+    if exp["cad"] != cached["cad"]:
+        return False
+    if exp_has_recovery and cached["rec"] != exp["rec"]:
+        return False
+    if exp_has_gear and cached["gear"] != exp["gear"]:
         return False
     # 请求未携带恢复心率或档位时，不降级已含更完整上下文的报告
     return True
@@ -6004,7 +6327,11 @@ class RideAnalysisScheduler:
         max_hr: int | None,
         rest_hr: int | None,
         bike_type: str | None,
-        post_workout_recovery: dict[str, Any] | None,
+        rider_weight_kg: float | None = None,
+        bike_weight_kg: float | None = None,
+        di2_drivetrain: dict[str, Any] | str | None = None,
+        post_workout_recovery: dict[str, Any] | None = None,
+        preserve_cached_recovery: bool = False,
     ) -> tuple[str, str, RideAnalysisReportResponse | None]:
         paths = ensure_user_storage_ready(user_id)
         with get_user_db(paths) as conn:
@@ -6018,16 +6345,31 @@ class RideAnalysisScheduler:
                     detail="Ride not found",
                 )
             ride_updated_at = str(ride_row["updated_at"])
-            # 每次请求顺带把该用户的最新心率/车型写入各自独立的 user_profile 表
-            profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
+            # 只读接口严禁调用 _upsert_user_profile 推进 user_profile.updated_at
+            profile = _resolve_effective_analysis_profile(
+                conn,
+                max_hr=max_hr,
+                rest_hr=rest_hr,
+                bike_type=bike_type,
+                rider_weight_kg=rider_weight_kg,
+                bike_weight_kg=bike_weight_kg,
+                di2_drivetrain=di2_drivetrain,
+            )
+            eff_recovery = post_workout_recovery
+            if eff_recovery is None and preserve_cached_recovery:
+                eff_recovery = _load_cached_recovery_from_db(conn, ride_id)
             row_keys = ride_row.keys()
             raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
             gear_token = _drivetrain_fingerprint_token(
-                _compute_drivetrain_usage(raw_track_points, drivetrain_config=profile.get("di2_drivetrain"))
+                _compute_drivetrain_usage(
+                    raw_track_points,
+                    drivetrain_config=profile.get("di2_drivetrain"),
+                    bike_type=profile.get("bike_type"),
+                )
             )
             expected_fingerprint = _build_analysis_context_fingerprint(
                 profile,
-                post_workout_recovery,
+                eff_recovery,
                 average_cadence=ride_row["average_cadence"] if "average_cadence" in row_keys else None,
                 max_cadence=ride_row["max_cadence"] if "max_cadence" in row_keys else None,
                 gear_token=gear_token,
@@ -6054,7 +6396,11 @@ class RideAnalysisScheduler:
         max_hr: int | None,
         rest_hr: int | None,
         bike_type: str | None,
-        post_workout_recovery: dict[str, Any] | None,
+        rider_weight_kg: float | None = None,
+        bike_weight_kg: float | None = None,
+        di2_drivetrain: dict[str, Any] | str | None = None,
+        post_workout_recovery: dict[str, Any] | None = None,
+        preserve_cached_recovery: bool = False,
     ) -> tuple[
         UserStoragePaths,
         str,
@@ -6080,15 +6426,30 @@ class RideAnalysisScheduler:
                     detail="Ride not found",
                 )
             ride_updated_at = str(ride_row["updated_at"])
-            profile = _upsert_user_profile(conn, max_hr=max_hr, rest_hr=rest_hr, bike_type=bike_type)
+            profile = _resolve_effective_analysis_profile(
+                conn,
+                max_hr=max_hr,
+                rest_hr=rest_hr,
+                bike_type=bike_type,
+                rider_weight_kg=rider_weight_kg,
+                bike_weight_kg=bike_weight_kg,
+                di2_drivetrain=di2_drivetrain,
+            )
+            eff_recovery = post_workout_recovery
+            if eff_recovery is None and preserve_cached_recovery:
+                eff_recovery = _load_cached_recovery_from_db(conn, ride_id)
             row_keys = ride_row.keys()
             raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
             gear_token = _drivetrain_fingerprint_token(
-                _compute_drivetrain_usage(raw_track_points, drivetrain_config=profile.get("di2_drivetrain"))
+                _compute_drivetrain_usage(
+                    raw_track_points,
+                    drivetrain_config=profile.get("di2_drivetrain"),
+                    bike_type=profile.get("bike_type"),
+                )
             )
             expected_fingerprint = _build_analysis_context_fingerprint(
                 profile,
-                post_workout_recovery,
+                eff_recovery,
                 average_cadence=ride_row["average_cadence"] if "average_cadence" in row_keys else None,
                 max_cadence=ride_row["max_cadence"] if "max_cadence" in row_keys else None,
                 gear_token=gear_token,
@@ -6110,7 +6471,7 @@ class RideAnalysisScheduler:
                 ride_row=ride_row,
                 raw_track_points=raw_track_points,
                 user_profile=profile,
-                post_workout_recovery=post_workout_recovery,
+                post_workout_recovery=eff_recovery,
             )
             return paths, ride_updated_at, expected_fingerprint, None, llm_features, visual_payload, tag_tone
 
@@ -6171,7 +6532,11 @@ class RideAnalysisScheduler:
         max_hr: int | None,
         rest_hr: int | None,
         bike_type: str | None,
+        rider_weight_kg: float | None = None,
+        bike_weight_kg: float | None = None,
+        di2_drivetrain: dict[str, Any] | str | None = None,
         post_workout_recovery: dict[str, Any] | None = None,
+        preserve_cached_recovery: bool = False,
     ) -> RideAnalysisReportResponse:
         self._ensure_loop_primitives()
         key = (user_id, ride_id)
@@ -6188,7 +6553,11 @@ class RideAnalysisScheduler:
             max_hr=max_hr,
             rest_hr=rest_hr,
             bike_type=bike_type,
+            rider_weight_kg=rider_weight_kg,
+            bike_weight_kg=bike_weight_kg,
+            di2_drivetrain=di2_drivetrain,
             post_workout_recovery=post_workout_recovery,
+            preserve_cached_recovery=preserve_cached_recovery,
         )
         if cached is not None:
             return cached
@@ -6227,7 +6596,11 @@ class RideAnalysisScheduler:
                 max_hr=max_hr,
                 rest_hr=rest_hr,
                 bike_type=bike_type,
+                rider_weight_kg=rider_weight_kg,
+                bike_weight_kg=bike_weight_kg,
+                di2_drivetrain=di2_drivetrain,
                 post_workout_recovery=post_workout_recovery,
+                preserve_cached_recovery=preserve_cached_recovery,
             )
         )
         if not force:
@@ -6248,7 +6621,11 @@ class RideAnalysisScheduler:
         max_hr: int | None,
         rest_hr: int | None,
         bike_type: str | None,
+        rider_weight_kg: float | None = None,
+        bike_weight_kg: float | None = None,
+        di2_drivetrain: dict[str, Any] | str | None = None,
         post_workout_recovery: dict[str, Any] | None = None,
+        preserve_cached_recovery: bool = False,
     ) -> RideAnalysisReportResponse:
         assert self._slot_gate is not None
         await self._slot_gate.acquire(is_foreground=is_foreground)
@@ -6270,7 +6647,11 @@ class RideAnalysisScheduler:
                 max_hr=max_hr,
                 rest_hr=rest_hr,
                 bike_type=bike_type,
+                rider_weight_kg=rider_weight_kg,
+                bike_weight_kg=bike_weight_kg,
+                di2_drivetrain=di2_drivetrain,
                 post_workout_recovery=post_workout_recovery,
+                preserve_cached_recovery=preserve_cached_recovery,
             )
             if cached is not None:
                 return cached
@@ -6356,6 +6737,9 @@ async def get_ride_analysis(
     max_hr: Annotated[int | None, Query(description="User max heart rate (bpm)")] = None,
     rest_hr: Annotated[int | None, Query(description="User resting heart rate (bpm)")] = None,
     bike_type: Annotated[str | None, Query(description="User bike type (road/gravel/mountain/commuter)")] = None,
+    rider_weight_kg: Annotated[float | None, Query(description="Rider weight (kg)")] = None,
+    bike_weight_kg: Annotated[float | None, Query(description="Bike weight (kg)")] = None,
+    di2_drivetrain: Annotated[str | None, Query(description="JSON-encoded drivetrain specification")] = None,
     recovery_drop_1m: Annotated[int | None, Query(description="Post-workout 1-minute heart rate drop (bpm)")] = None,
     recovery_start_hr: Annotated[int | None, Query(description="Post-workout starting heart rate (bpm)")] = None,
     recovery_end_hr: Annotated[int | None, Query(description="Post-workout 3-minute ending heart rate (bpm)")] = None,
@@ -6373,6 +6757,9 @@ async def get_ride_analysis(
         max_hr=max_hr,
         rest_hr=rest_hr,
         bike_type=bike_type,
+        rider_weight_kg=rider_weight_kg,
+        bike_weight_kg=bike_weight_kg,
+        di2_drivetrain=di2_drivetrain,
         post_workout_recovery=recovery_payload,
     )
 
@@ -7263,6 +7650,7 @@ def _dict_points_to_track_models(points: list[dict[str, Any]]) -> list[TrackPoin
                 speed=float(pt.get("speed", 0.0)),
                 heartRate=pt.get("heartRate"),
                 estimatedPower=float(pt.get("power", pt.get("estimatedPower", 0.0))),
+                powerSource=pt.get("powerSource") if pt.get("powerSource") in ("estimated", "meter") else None,
                 grade=float(pt.get("grade", 0.0)),
                 distanceFromStart=float(pt.get("distance", pt.get("distanceFromStart", 0.0))),
                 cadence=_sanitize_cadence_value(pt.get("cadence"), allow_zero=True),
@@ -7396,7 +7784,12 @@ def _recompute_ride_metrics(
             continue
         ds = max(0.0, curr["distance"] - prev["distance"])
         seg_speed = ds / dt
-        if dt > pause_gap_threshold and seg_speed < stationary_threshold:
+        if not math.isfinite(seg_speed) or seg_speed > MAX_VALID_SPEED_MPS:
+            continue
+        if dt > pause_gap_threshold and (
+            dt > OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS
+            or seg_speed < stationary_threshold
+        ):
             continue
         has_move_speed = (
             curr["speed"] >= stationary_threshold
@@ -7413,10 +7806,10 @@ def _recompute_ride_metrics(
 
     average_moving_speed = (total_distance / moving_time) if moving_time > 0.0 else 0.0
 
-    # 2. 3s sustained peak speed (despiked; single canonical engine shared with AI analysis)
+    # 2. 3s sustained peak speed (despiked; unified 15s gap window matching iOS RideCropProcessor & RideAnalyticsProcessor)
     peak_3s_speed = _compute_despiked_3s_peak_speed_mps(
         points,
-        gap_threshold_seconds=pause_gap_threshold,
+        gap_threshold_seconds=OFFLINE_SERIES_DESPIKE_GAP_SECONDS,
         segment_breaks=breaks,
     )
     max_speed = max(peak_3s_speed, average_moving_speed)
@@ -7487,7 +7880,7 @@ def _recompute_ride_metrics(
         raw_powers,
         timestamps,
         max_reasonable=MAX_VALID_POWER_WATTS,
-        gap_threshold_seconds=OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS,
+        gap_threshold_seconds=OFFLINE_SERIES_DESPIKE_GAP_SECONDS,
         segment_breaks=breaks,
     )
     for idx, pt in enumerate(points):
@@ -7526,7 +7919,7 @@ def _recompute_ride_metrics(
         sustained_peak_power = _compute_3s_sustained_peak(
             effective_powers,
             timestamps,
-            gap_threshold_seconds=OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS,
+            gap_threshold_seconds=OFFLINE_SERIES_DESPIKE_GAP_SECONDS,
             window_duration=3.0,
             segment_breaks=breaks,
         )
@@ -8446,62 +8839,22 @@ def admin_patch_user(
             existing = conn.execute(
                 "SELECT * FROM user_profile WHERE id = 1;"
             ).fetchone()
-            existing_keys = existing.keys() if existing is not None else ()
-            cur_max = int(existing["max_hr"]) if existing and existing["max_hr"] is not None else None
-            cur_rest = int(existing["rest_hr"]) if existing and existing["rest_hr"] is not None else None
-            cur_max_locked = bool(existing["max_hr_locked"]) if existing and "max_hr_locked" in existing_keys and existing["max_hr_locked"] is not None else False
-            cur_rest_locked = bool(existing["rest_hr_locked"]) if existing and "rest_hr_locked" in existing_keys and existing["rest_hr_locked"] is not None else False
-            cur_bike = str(existing["bike_type"]) if existing and "bike_type" in existing_keys and existing["bike_type"] else None
-            cur_rider_wt = (
-                _sanitize_weight_value(existing["rider_weight_kg"], lower=30.0, upper=200.0)
-                if existing and "rider_weight_kg" in existing_keys
-                else None
-            )
-            cur_bike_wt = (
-                _sanitize_weight_value(existing["bike_weight_kg"], lower=3.0, upper=50.0)
-                if existing and "bike_weight_kg" in existing_keys
-                else None
-            )
-            cur_sensor_name = (
-                _sanitize_cadence_sensor_name(existing["cadence_sensor_name"])
-                if existing and "cadence_sensor_name" in existing_keys
-                else None
-            )
-            cur_sensor_bat = (
-                _sanitize_cadence_sensor_battery(existing["cadence_sensor_battery"])
-                if existing and "cadence_sensor_battery" in existing_keys
-                else None
-            )
-            cur_sensor_bat_at = (
-                _sanitize_iso_timestamp(existing["cadence_sensor_battery_updated_at"])
-                if existing and "cadence_sensor_battery_updated_at" in existing_keys
-                else None
-            )
-            cur_di2_name = (
-                _sanitize_cadence_sensor_name(existing["di2_device_name"])
-                if existing and "di2_device_name" in existing_keys
-                else None
-            )
-            cur_di2_bat = (
-                _sanitize_cadence_sensor_battery(existing["di2_battery"])
-                if existing and "di2_battery" in existing_keys
-                else None
-            )
-            cur_di2_bat_at = (
-                _sanitize_iso_timestamp(existing["di2_battery_updated_at"])
-                if existing and "di2_battery_updated_at" in existing_keys
-                else None
-            )
-            cur_di2_drivetrain = (
-                _sanitize_di2_drivetrain(existing["di2_drivetrain_json"])
-                if existing and "di2_drivetrain_json" in existing_keys
-                else None
-            )
-            cur_updated_at = (
-                _sanitize_iso_timestamp(existing["updated_at"])
-                if existing and "updated_at" in existing_keys
-                else None
-            )
+            cur = _read_user_profile_row_fields(existing)
+            cur_max = cur["max_hr"]
+            cur_rest = cur["rest_hr"]
+            cur_max_locked = cur["max_hr_locked"]
+            cur_rest_locked = cur["rest_hr_locked"]
+            cur_bike = cur["bike_type"]
+            cur_rider_wt = cur["rider_weight_kg"]
+            cur_bike_wt = cur["bike_weight_kg"]
+            cur_sensor_name = cur["cadence_sensor_name"]
+            cur_sensor_bat = cur["cadence_sensor_battery"]
+            cur_sensor_bat_at = cur["cadence_sensor_battery_updated_at"]
+            cur_di2_name = cur["di2_device_name"]
+            cur_di2_bat = cur["di2_battery"]
+            cur_di2_bat_at = cur["di2_battery_updated_at"]
+            cur_di2_drivetrain = cur["di2_drivetrain"]
+            cur_updated_at = cur["updated_at"]
 
             new_max = body.maxHr if "maxHr" in fields else cur_max
             new_rest = body.restHr if "restHr" in fields else cur_rest
@@ -8547,50 +8900,25 @@ def admin_patch_user(
             bumped_updated_at = (
                 _bump_updated_at_iso(cur_updated_at) if cur_updated_at else utc_now_iso()
             )
-            conn.execute(
-                """
-                INSERT INTO user_profile (
-                    id, max_hr, rest_hr, max_hr_locked, rest_hr_locked,
-                    bike_type, rider_weight_kg, bike_weight_kg,
-                    cadence_sensor_name, cadence_sensor_battery, cadence_sensor_battery_updated_at,
-                    di2_device_name, di2_battery, di2_battery_updated_at, di2_drivetrain_json,
-                    updated_at
-                )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    max_hr = excluded.max_hr,
-                    rest_hr = excluded.rest_hr,
-                    max_hr_locked = excluded.max_hr_locked,
-                    rest_hr_locked = excluded.rest_hr_locked,
-                    bike_type = excluded.bike_type,
-                    rider_weight_kg = excluded.rider_weight_kg,
-                    bike_weight_kg = excluded.bike_weight_kg,
-                    cadence_sensor_name = excluded.cadence_sensor_name,
-                    cadence_sensor_battery = excluded.cadence_sensor_battery,
-                    cadence_sensor_battery_updated_at = excluded.cadence_sensor_battery_updated_at,
-                    di2_device_name = excluded.di2_device_name,
-                    di2_battery = excluded.di2_battery,
-                    di2_battery_updated_at = excluded.di2_battery_updated_at,
-                    di2_drivetrain_json = excluded.di2_drivetrain_json,
-                    updated_at = excluded.updated_at;
-                """,
-                (
-                    new_max,
-                    new_rest,
-                    1 if new_max_locked else 0,
-                    1 if new_rest_locked else 0,
-                    new_bike,
-                    new_rider_wt,
-                    new_bike_wt,
-                    cur_sensor_name,
-                    cur_sensor_bat,
-                    cur_sensor_bat_at,
-                    cur_di2_name,
-                    cur_di2_bat,
-                    cur_di2_bat_at,
-                    _serialize_di2_drivetrain(new_di2_drivetrain),
-                    bumped_updated_at,
-                ),
+            _upsert_user_profile_row(
+                conn,
+                {
+                    "max_hr": new_max,
+                    "rest_hr": new_rest,
+                    "max_hr_locked": 1 if new_max_locked else 0,
+                    "rest_hr_locked": 1 if new_rest_locked else 0,
+                    "bike_type": new_bike,
+                    "rider_weight_kg": new_rider_wt,
+                    "bike_weight_kg": new_bike_wt,
+                    "cadence_sensor_name": cur_sensor_name,
+                    "cadence_sensor_battery": cur_sensor_bat,
+                    "cadence_sensor_battery_updated_at": cur_sensor_bat_at,
+                    "di2_device_name": cur_di2_name,
+                    "di2_battery": cur_di2_bat,
+                    "di2_battery_updated_at": cur_di2_bat_at,
+                    "di2_drivetrain_json": _serialize_di2_drivetrain(new_di2_drivetrain),
+                    "updated_at": bumped_updated_at,
+                },
             )
             conn.commit()
         schedule_rolling_backup_if_needed(paths)
@@ -8889,6 +9217,84 @@ def admin_patch_ride(
                     )
                 updates[col_name] = int(val) if val is not None else None
 
+        # 跨字段物理不变量校验（合并本次编辑值与库内现存值，拒绝物理矛盾脏数据）
+        def _merged_val(col: str) -> Any:
+            return updates[col] if col in updates else row[col]
+
+        eff_moving = float(_merged_val("moving_time") or 0.0)
+        eff_elapsed = float(_merged_val("elapsed_time") or 0.0)
+        if ("moving_time" in updates or "elapsed_time" in updates) and eff_moving > eff_elapsed + 1e-6:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="movingTime must not exceed elapsedTime",
+            )
+
+        eff_avg_spd = float(_merged_val("average_moving_speed") or 0.0)
+        eff_max_spd = float(_merged_val("max_speed") or 0.0)
+        if "average_moving_speed" in updates and eff_avg_spd > MAX_VALID_SPEED_MPS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"averageMovingSpeed must not exceed {MAX_VALID_SPEED_MPS} m/s",
+            )
+        if "max_speed" in updates and eff_max_spd > MAX_VALID_SPEED_MPS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"maxSpeed must not exceed {MAX_VALID_SPEED_MPS} m/s",
+            )
+        if ("average_moving_speed" in updates or "max_speed" in updates) and eff_max_spd > 0.0 and eff_avg_spd > eff_max_spd + 1e-6:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="averageMovingSpeed must not exceed maxSpeed",
+            )
+
+        eff_avg_hr = _merged_val("average_heart_rate")
+        eff_max_hr = _merged_val("max_heart_rate")
+        if ("average_heart_rate" in updates or "max_heart_rate" in updates) and eff_avg_hr is not None and eff_max_hr is not None:
+            if int(eff_avg_hr) > int(eff_max_hr):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="averageHeartRate must not exceed maxHeartRate",
+                )
+
+        eff_avg_p = _merged_val("average_power")
+        eff_np_p = _merged_val("normalized_power_watts")
+        eff_max_p = _merged_val("max_power")
+        for p_label, p_col, p_val in (
+            ("averagePower", "average_power", eff_avg_p),
+            ("normalizedPowerWatts", "normalized_power_watts", eff_np_p),
+            ("maxPower", "max_power", eff_max_p),
+        ):
+            if p_col in updates and p_val is not None and float(p_val) > MAX_VALID_POWER_WATTS:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"{p_label} must not exceed {MAX_VALID_POWER_WATTS} W",
+                )
+        if any(c in updates for c in ("average_power", "normalized_power_watts", "max_power")):
+            if eff_avg_p is not None and eff_np_p is not None and float(eff_avg_p) > float(eff_np_p) + 1e-6:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="averagePower must not exceed normalizedPowerWatts",
+                )
+            if eff_np_p is not None and eff_max_p is not None and float(eff_np_p) > float(eff_max_p) + 1e-6:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="normalizedPowerWatts must not exceed maxPower",
+                )
+            if eff_avg_p is not None and eff_max_p is not None and float(eff_avg_p) > float(eff_max_p) + 1e-6:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="averagePower must not exceed maxPower",
+                )
+
+        eff_avg_cad = _merged_val("average_cadence")
+        eff_max_cad = _merged_val("max_cadence")
+        if ("average_cadence" in updates or "max_cadence" in updates) and eff_avg_cad is not None and eff_max_cad is not None:
+            if int(eff_avg_cad) > int(eff_max_cad):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="averageCadence must not exceed maxCadence",
+                )
+
         new_updated_at = _bump_updated_at_iso(str(row["updated_at"]))
         new_synced_at = utc_now_iso()
         updates["updated_at"] = new_updated_at
@@ -8914,9 +9320,11 @@ def admin_patch_ride(
 
     schedule_rolling_backup_if_needed(paths)
     if metric_fields_changed and get_llm_api_key():
-        dist_val = float(updated_row["total_distance"] or 0.0)
-        move_val = float(updated_row["moving_time"] or 0.0)
-        if not (dist_val < 50.0 and move_val < 15.0):
+        if not _is_short_excluded_ride(
+            float(updated_row["total_distance"] or 0.0),
+            float(updated_row["moving_time"] or 0.0),
+            int(updated_row["track_point_count"] or 0),
+        ):
             _analysis_scheduler.enqueue_background_threadsafe(paths.user_id, normalized_id)
 
     append_admin_audit_log(
@@ -9121,54 +9529,45 @@ def admin_copy_ride(body: AdminRideCopyRequest) -> AdminRideCopyResponse:
     write_tracks_gzip_atomic(target_paths, new_ride_id, track_models)
 
     with get_user_db(target_paths) as tgt_conn:
-        tgt_conn.execute(
-            """
-            INSERT INTO rides (
-                id, title, start_date, end_date,
-                total_distance, moving_time, elapsed_time,
-                total_elevation_gain, total_elevation_loss,
-                average_moving_speed, max_speed,
-                average_heart_rate, max_heart_rate,
-                average_power, max_power, normalized_power_watts,
-                active_calories, heart_rate_zone_seconds,
-                average_cadence, max_cadence,
-                track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """,
-            (
-                new_ride_id,
-                final_title,
-                src_data["start_date"],
-                src_data["end_date"],
-                float(src_data["total_distance"] or 0.0),
-                float(src_data["moving_time"] or 0.0),
-                float(src_data["elapsed_time"] or 0.0),
-                float(src_data["total_elevation_gain"] or 0.0),
-                float(src_data["total_elevation_loss"] or 0.0),
-                float(src_data["average_moving_speed"] or 0.0),
-                float(src_data["max_speed"] or 0.0),
-                avg_hr,
-                max_hr,
-                src_data["average_power"],
-                src_data["max_power"],
-                src_data["normalized_power_watts"],
-                recomputed_calories,
-                json.dumps(zone_dict, ensure_ascii=False),
-                src_data.get("average_cadence"),
-                src_data.get("max_cadence"),
-                len(track_models),
-                None,  # healthkit_workout_uuid = NULL
-                src_data.get("location_name"),
-                now_iso,
-                now_iso,
-            ),
+        _insert_ride_row(
+            tgt_conn,
+            {
+                "id": new_ride_id,
+                "title": final_title,
+                "start_date": src_data["start_date"],
+                "end_date": src_data["end_date"],
+                "total_distance": float(src_data["total_distance"] or 0.0),
+                "moving_time": float(src_data["moving_time"] or 0.0),
+                "elapsed_time": float(src_data["elapsed_time"] or 0.0),
+                "total_elevation_gain": float(src_data["total_elevation_gain"] or 0.0),
+                "total_elevation_loss": float(src_data["total_elevation_loss"] or 0.0),
+                "average_moving_speed": float(src_data["average_moving_speed"] or 0.0),
+                "max_speed": float(src_data["max_speed"] or 0.0),
+                "average_heart_rate": avg_hr,
+                "max_heart_rate": max_hr,
+                "average_power": src_data["average_power"],
+                "max_power": src_data["max_power"],
+                "normalized_power_watts": src_data["normalized_power_watts"],
+                "active_calories": recomputed_calories,
+                "heart_rate_zone_seconds": json.dumps(zone_dict, ensure_ascii=False),
+                "average_cadence": src_data.get("average_cadence"),
+                "max_cadence": src_data.get("max_cadence"),
+                "track_point_count": len(track_models),
+                "healthkit_workout_uuid": None,
+                "location_name": src_data.get("location_name"),
+                "updated_at": now_iso,
+                "synced_at": now_iso,
+            },
         )
         tgt_conn.commit()
         new_row = tgt_conn.execute("SELECT * FROM rides WHERE id = ?;", (new_ride_id,)).fetchone()
 
     schedule_rolling_backup_if_needed(target_paths)
-    is_short = float(new_row["total_distance"] or 0.0) < 50.0 and float(new_row["moving_time"] or 0.0) < 15.0
+    is_short = _is_short_excluded_ride(
+        float(new_row["total_distance"] or 0.0),
+        float(new_row["moving_time"] or 0.0),
+        int(new_row["track_point_count"] or 0),
+    )
     if not is_short and get_llm_api_key():
         _analysis_scheduler.enqueue_background_threadsafe(target_user_id, new_ride_id)
 
@@ -9493,48 +9892,35 @@ def admin_merge_rides(
     write_tracks_gzip_atomic(paths, new_ride_id, track_models)
 
     with get_user_db(paths) as conn:
-        conn.execute(
-            """
-            INSERT INTO rides (
-                id, title, start_date, end_date,
-                total_distance, moving_time, elapsed_time,
-                total_elevation_gain, total_elevation_loss,
-                average_moving_speed, max_speed,
-                average_heart_rate, max_heart_rate,
-                average_power, max_power, normalized_power_watts,
-                active_calories, heart_rate_zone_seconds,
-                average_cadence, max_cadence,
-                track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """,
-            (
-                new_ride_id,
-                resolved_title,
-                metrics["start_date"],
-                metrics["end_date"],
-                metrics["total_distance"],
-                metrics["moving_time"],
-                metrics["elapsed_time"],
-                metrics["total_elevation_gain"],
-                metrics["total_elevation_loss"],
-                metrics["average_moving_speed"],
-                metrics["max_speed"],
-                metrics["average_heart_rate"],
-                metrics["max_heart_rate"],
-                metrics["average_power"],
-                metrics["max_power"],
-                metrics["normalized_power_watts"],
-                metrics["active_calories"],
-                json.dumps(metrics["heart_rate_zone_seconds"], ensure_ascii=False),
-                metrics["average_cadence"],
-                metrics["max_cadence"],
-                len(track_models),
-                None,
-                resolved_location,
-                now_iso,
-                now_iso,
-            ),
+        _insert_ride_row(
+            conn,
+            {
+                "id": new_ride_id,
+                "title": resolved_title,
+                "start_date": metrics["start_date"],
+                "end_date": metrics["end_date"],
+                "total_distance": metrics["total_distance"],
+                "moving_time": metrics["moving_time"],
+                "elapsed_time": metrics["elapsed_time"],
+                "total_elevation_gain": metrics["total_elevation_gain"],
+                "total_elevation_loss": metrics["total_elevation_loss"],
+                "average_moving_speed": metrics["average_moving_speed"],
+                "max_speed": metrics["max_speed"],
+                "average_heart_rate": metrics["average_heart_rate"],
+                "max_heart_rate": metrics["max_heart_rate"],
+                "average_power": metrics["average_power"],
+                "max_power": metrics["max_power"],
+                "normalized_power_watts": metrics["normalized_power_watts"],
+                "active_calories": metrics["active_calories"],
+                "heart_rate_zone_seconds": json.dumps(metrics["heart_rate_zone_seconds"], ensure_ascii=False),
+                "average_cadence": metrics["average_cadence"],
+                "max_cadence": metrics["max_cadence"],
+                "track_point_count": len(track_models),
+                "healthkit_workout_uuid": None,
+                "location_name": resolved_location,
+                "updated_at": now_iso,
+                "synced_at": now_iso,
+            },
         )
         if body.deleteOriginals:
             for item in loaded_rides:
@@ -9557,7 +9943,11 @@ def admin_merge_rides(
             track_file_path(paths, old_id).unlink(missing_ok=True)
 
     schedule_rolling_backup_if_needed(paths)
-    is_short = metrics["total_distance"] < 50.0 and metrics["moving_time"] < 15.0
+    is_short = _is_short_excluded_ride(
+        metrics["total_distance"],
+        metrics["moving_time"],
+        len(track_models),
+    )
     if not is_short and get_llm_api_key():
         _analysis_scheduler.enqueue_background_threadsafe(paths.user_id, new_ride_id)
 
@@ -9704,7 +10094,11 @@ def admin_crop_ride(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
 
     schedule_rolling_backup_if_needed(paths)
-    is_short = metrics["total_distance"] < 50.0 and metrics["moving_time"] < 15.0
+    is_short = _is_short_excluded_ride(
+        metrics["total_distance"],
+        metrics["moving_time"],
+        len(track_models),
+    )
     if not is_short and get_llm_api_key():
         _analysis_scheduler.enqueue_background_threadsafe(paths.user_id, normalized_id)
 
@@ -9767,54 +10161,45 @@ def _admin_import_gpx_sync(
     write_tracks_gzip_atomic(paths, new_ride_id, track_models)
 
     with get_user_db(paths) as conn:
-        conn.execute(
-            """
-            INSERT INTO rides (
-                id, title, start_date, end_date,
-                total_distance, moving_time, elapsed_time,
-                total_elevation_gain, total_elevation_loss,
-                average_moving_speed, max_speed,
-                average_heart_rate, max_heart_rate,
-                average_power, max_power, normalized_power_watts,
-                active_calories, heart_rate_zone_seconds,
-                average_cadence, max_cadence,
-                track_point_count, healthkit_workout_uuid, location_name, updated_at, synced_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """,
-            (
-                new_ride_id,
-                resolved_title,
-                metrics["start_date"],
-                metrics["end_date"],
-                metrics["total_distance"],
-                metrics["moving_time"],
-                metrics["elapsed_time"],
-                metrics["total_elevation_gain"],
-                metrics["total_elevation_loss"],
-                metrics["average_moving_speed"],
-                metrics["max_speed"],
-                metrics["average_heart_rate"],
-                metrics["max_heart_rate"],
-                metrics["average_power"],
-                metrics["max_power"],
-                metrics["normalized_power_watts"],
-                metrics["active_calories"],
-                json.dumps(metrics["heart_rate_zone_seconds"], ensure_ascii=False),
-                metrics["average_cadence"],
-                metrics["max_cadence"],
-                len(track_models),
-                None,
-                resolved_location,
-                now_iso,
-                now_iso,
-            ),
+        _insert_ride_row(
+            conn,
+            {
+                "id": new_ride_id,
+                "title": resolved_title,
+                "start_date": metrics["start_date"],
+                "end_date": metrics["end_date"],
+                "total_distance": metrics["total_distance"],
+                "moving_time": metrics["moving_time"],
+                "elapsed_time": metrics["elapsed_time"],
+                "total_elevation_gain": metrics["total_elevation_gain"],
+                "total_elevation_loss": metrics["total_elevation_loss"],
+                "average_moving_speed": metrics["average_moving_speed"],
+                "max_speed": metrics["max_speed"],
+                "average_heart_rate": metrics["average_heart_rate"],
+                "max_heart_rate": metrics["max_heart_rate"],
+                "average_power": metrics["average_power"],
+                "max_power": metrics["max_power"],
+                "normalized_power_watts": metrics["normalized_power_watts"],
+                "active_calories": metrics["active_calories"],
+                "heart_rate_zone_seconds": json.dumps(metrics["heart_rate_zone_seconds"], ensure_ascii=False),
+                "average_cadence": metrics["average_cadence"],
+                "max_cadence": metrics["max_cadence"],
+                "track_point_count": len(track_models),
+                "healthkit_workout_uuid": None,
+                "location_name": resolved_location,
+                "updated_at": now_iso,
+                "synced_at": now_iso,
+            },
         )
         conn.commit()
         new_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (new_ride_id,)).fetchone()
 
     schedule_rolling_backup_if_needed(paths)
-    is_short = metrics["total_distance"] < 50.0 and metrics["moving_time"] < 15.0
+    is_short = _is_short_excluded_ride(
+        metrics["total_distance"],
+        metrics["moving_time"],
+        len(track_models),
+    )
     if not is_short and get_llm_api_key():
         _analysis_scheduler.enqueue_background_threadsafe(paths.user_id, new_ride_id)
 
@@ -10021,6 +10406,7 @@ async def admin_generate_ride_analysis(
         rest_hr=None,
         bike_type=None,
         post_workout_recovery=None,
+        preserve_cached_recovery=True,
     )
     await asyncio.to_thread(
         append_admin_audit_log,
@@ -10111,7 +10497,10 @@ class AdminBatchAnalysisManager:
                         SELECT r.id
                         FROM rides r
                         LEFT JOIN ride_ai_reports rep ON rep.ride_id = r.id
-                        WHERE NOT (r.total_distance < 50.0 AND r.moving_time < 15.0)
+                        WHERE NOT (
+                              (r.total_distance < 50.0 AND r.moving_time < 15.0)
+                              OR (r.total_distance < 50.0 AND COALESCE(r.track_point_count, 0) <= 0)
+                          )
                           AND (
                               rep.ride_id IS NULL
                               OR COALESCE(rep.schema_version, 0) < ?
@@ -10127,7 +10516,10 @@ class AdminBatchAnalysisManager:
                         """
                         SELECT r.id
                         FROM rides r
-                        WHERE NOT (r.total_distance < 50.0 AND r.moving_time < 15.0)
+                        WHERE NOT (
+                              (r.total_distance < 50.0 AND r.moving_time < 15.0)
+                              OR (r.total_distance < 50.0 AND COALESCE(r.track_point_count, 0) <= 0)
+                          )
                         ORDER BY r.start_date DESC, r.id ASC;
                         """
                     ).fetchall()
@@ -10208,6 +10600,7 @@ class AdminBatchAnalysisManager:
                         rest_hr=None,
                         bike_type=None,
                         post_workout_recovery=None,
+                        preserve_cached_recovery=True,
                     )
                     self._succeeded += 1
                     self._completed += 1

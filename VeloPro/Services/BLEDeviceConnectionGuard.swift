@@ -28,8 +28,51 @@ nonisolated enum BLEDeviceConnectionGuard: Sendable {
     static let unavailableRSSISentinel: Int = 127
     /// 不可读 RSSI 排序时降级使用的保守信号值。
     static let fallbackSortRSSI: Int = -127
-    /// 连续连接失败的指数退避阶梯（秒）：1s -> 2s -> 5s。
+    /// 连续连接失败的高频指数退避阶梯（秒）：1s -> 2s -> 5s。
     static let reconnectBackoffScheduleSeconds: [TimeInterval] = [1.0, 2.0, 5.0]
+    /// 骑行态高频重连（<= 5s）最大连续尝试次数；超过后自动降频，避免未携带外设长途骑行每 5 秒唤醒射频耗电。
+    static let highFrequencyReconnectAttemptCap: Int = 6
+    /// 一级低频探测间隔（秒，失败第 7~12 次）。
+    static let lowFrequencyReconnectIntervalSeconds: TimeInterval = 30.0
+    /// 二级长周期探测阈值与间隔（秒，失败 13 次及以上）。
+    static let extendedLowFrequencyAttemptThreshold: Int = 12
+    static let extendedLowFrequencyReconnectIntervalSeconds: TimeInterval = 60.0
+
+    /// 外设读电与平滑/落盘冷却策略配置表（唯一数据源，区分 CR2032 纽扣电池与主锂电池）。
+    struct BatteryReadPolicy: Sendable, Equatable {
+        /// 建连后延后首次主动读取时长（秒），避开 GATT 握手与 Bonding 射频峰值压降。
+        let initialReadDelaySeconds: TimeInterval
+        /// 主动读电等待超时上限（秒）。
+        let readTimeoutSeconds: TimeInterval
+        /// 同值电量重复持久化落盘的最小冷却时长（秒）。
+        let persistenceCooldownSeconds: TimeInterval
+        /// 电量滑动中位数窗口大小（1 表示直读不平滑）。
+        let smoothingWindowSize: Int
+        /// 换新电池快速放行跃升阈值（仅滑动平滑策略生效）。
+        let replacementJumpThreshold: Int
+        /// 换新电池快速放行最低电量门槛（%）。
+        let replacementMinimumLevel: Int
+
+        /// 踏频传感器 CR2032 纽扣电池策略：延后避峰 + 5 点滑动中位数平滑抗低温电压抖动。
+        static let coinCellSmoothed = BatteryReadPolicy(
+            initialReadDelaySeconds: 1.8,
+            readTimeoutSeconds: 2.0,
+            persistenceCooldownSeconds: 60.0,
+            smoothingWindowSize: 5,
+            replacementJumpThreshold: 20,
+            replacementMinimumLevel: 70
+        )
+
+        /// Di2 电变主锂电池直读策略：延后避峰 + 无平滑实时直读。
+        static let directPrimary = BatteryReadPolicy(
+            initialReadDelaySeconds: 1.8,
+            readTimeoutSeconds: 2.0,
+            persistenceCooldownSeconds: 60.0,
+            smoothingWindowSize: 1,
+            replacementJumpThreshold: 20,
+            replacementMinimumLevel: 70
+        )
+    }
 
     /// 连接作用域分类（区分设置页验证会话与活跃骑行会话，防止跨作用域误断连）。
     enum SessionScope: Sendable, Equatable {
@@ -143,9 +186,19 @@ nonisolated enum BLEDeviceConnectionGuard: Sendable {
         return true
     }
 
-    /// 计算 `didFailToConnect` 连续失败第 `failureCount` 次后的重连退避时长（秒）：`1s -> 2s -> 5s`。
+    /// 计算 `didFailToConnect` 连续失败第 `failureCount` 次后的重连退避时长（秒）：
+    /// - 1~2 次：`1s -> 2s`
+    /// - 3~6 次：`5s`
+    /// - 7~12 次：降频至 `30s` 低频探测
+    /// - 13 次及以上：降频至 `60s` 长周期低频探测，防止未携带传感器长途骑行高频唤醒射频耗电。
     static func reconnectBackoffDelay(forFailureCount failureCount: Int) -> TimeInterval {
         guard failureCount > 0 else { return reconnectBackoffScheduleSeconds[0] }
+        if failureCount > extendedLowFrequencyAttemptThreshold {
+            return extendedLowFrequencyReconnectIntervalSeconds
+        }
+        if failureCount > highFrequencyReconnectAttemptCap {
+            return lowFrequencyReconnectIntervalSeconds
+        }
         let index = min(failureCount - 1, reconnectBackoffScheduleSeconds.count - 1)
         return reconnectBackoffScheduleSeconds[index]
     }

@@ -13,6 +13,23 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// 跨模块统一的等距索引轨迹/序列抽稀工具（唯一数据源，供 `RouteColorizer`、`RideSharePosterEngine`、`RideShareMapSnapshotService` 共用）。
+nonisolated enum RouteUniformSampler: Sendable {
+    static func sample<T>(_ items: [T], maxCount: Int) -> [T] {
+        guard items.count > maxCount, maxCount >= 2 else {
+            return items
+        }
+        var result: [T] = []
+        result.reserveCapacity(maxCount)
+        let lastIndex = items.count - 1
+        for i in 0..<maxCount {
+            let sourceIndex = Int((Double(i) * Double(lastIndex) / Double(maxCount - 1)).rounded())
+            result.append(items[min(max(sourceIndex, 0), lastIndex)])
+        }
+        return result
+    }
+}
+
 /// 轨迹着色模式。
 nonisolated enum RouteColorMode: String, CaseIterable, Identifiable, Sendable, Hashable {
     /// 速度色阶（默认）。
@@ -150,7 +167,7 @@ nonisolated enum RouteColorizer: Sendable {
     static func hasHeartRateData(in points: [TrackPoint]) -> Bool {
         points.contains { point in
             guard let hr = point.heartRate else { return false }
-            return hr > 0
+            return PhysiologyBounds.isValidHeartRateSample(hr)
         }
     }
 
@@ -210,39 +227,50 @@ nonisolated enum RouteColorizer: Sendable {
         }
     }
 
-    /// 基于 Karvonen 储备心率法（HRR）与 Z1~Z5 区间将心率值平滑归一化至 `0.0...1.0`。
-    /// - 映射锚点：50% HRR -> 0.0（Z1 低强度），65% HRR -> 0.30（Z2），75% HRR -> 0.55（Z3），85% HRR -> 0.80（Z4），95%+ HRR -> 1.0（Z5 极限）。
+    /// 基于 Karvonen 储备心率法（HRR）与 `RideSettings.heartRateZoneBoundaries()` 唯一整点边界（60%/70%/80%/90% HRR）将心率值平滑归一化至 `0.0...1.0`。
     static func normalizeHeartRate(
         _ heartRate: Double,
         maxHeartRate: Int,
         restingHeartRate: Int = RideSettings.default.restingHeartRate
     ) -> Double {
-        let safeMaxHR = max(100, maxHeartRate)
-        let safeRestHR = min(max(30, restingHeartRate), safeMaxHR - 1)
-        let hrr = Double(max(1, safeMaxHR - safeRestHR))
+        let canonical = PhysiologyBounds.canonicalHeartRateBounds(
+            maxHeartRate: maxHeartRate,
+            restingHeartRate: restingHeartRate
+        )
+        let refSettings = RideSettings(
+            maxHeartRate: canonical.maxHeartRate,
+            restingHeartRate: canonical.restingHeartRate
+        )
+        let bounds = refSettings.heartRateZoneBoundaries()
         let safeHR = heartRate.isFinite ? max(0, heartRate) : 0
-        let ratio = (safeHR - Double(safeRestHR)) / hrr
+        let z1Floor = Double(canonical.restingHeartRate) + 0.50 * Double(max(1, canonical.maxHeartRate - canonical.restingHeartRate))
+        let z2 = Double(bounds.z2Lower)
+        let z3 = Double(bounds.z3Lower)
+        let z4 = Double(bounds.z4Lower)
+        let z5 = Double(bounds.z5Lower)
+        let maxBound = Double(max(bounds.z5Lower + 1, canonical.maxHeartRate))
 
-        let anchors: [(ratio: Double, normalized: Double)] = [
-            (0.50, 0.00),
-            (0.65, 0.30),
-            (0.75, 0.55),
-            (0.85, 0.80),
-            (0.95, 1.00),
+        let anchors: [(bpm: Double, normalized: Double)] = [
+            (min(z1Floor, z2 - 1.0), 0.00),
+            (z2, 0.25),
+            (z3, 0.50),
+            (z4, 0.75),
+            (z5, 0.92),
+            (maxBound, 1.00),
         ]
 
-        if ratio <= anchors[0].ratio {
+        if safeHR <= anchors[0].bpm {
             return 0.0
         }
-        if ratio >= anchors[anchors.count - 1].ratio {
+        if safeHR >= anchors[anchors.count - 1].bpm {
             return 1.0
         }
 
         for index in 1..<anchors.count {
             let prev = anchors[index - 1]
             let next = anchors[index]
-            if ratio <= next.ratio {
-                let localT = (ratio - prev.ratio) / max(1e-6, next.ratio - prev.ratio)
+            if safeHR <= next.bpm {
+                let localT = (safeHR - prev.bpm) / max(1e-6, next.bpm - prev.bpm)
                 return prev.normalized + (next.normalized - prev.normalized) * localT
             }
         }
@@ -304,7 +332,7 @@ nonisolated enum RouteColorizer: Sendable {
         }
 
         // 均匀抽稀过长轨迹以维持地图与快照渲染 120Hz 流畅，严格保留首尾点
-        let sampledPoints = downsamplePoints(validPoints, maxPoints: max(2, maxRoutePoints))
+        let sampledPoints = RouteUniformSampler.sample(validPoints, maxCount: max(2, maxRoutePoints))
         let arcLocations = computeArcLengthLocations(for: sampledPoints)
 
         let rawNormalized: [Double]
@@ -393,21 +421,6 @@ nonisolated enum RouteColorizer: Sendable {
 
     // MARK: - 内部纯逻辑辅助方法
 
-    private static func downsamplePoints(_ points: [TrackPoint], maxPoints: Int) -> [TrackPoint] {
-        guard points.count > maxPoints, maxPoints >= 2 else {
-            return points
-        }
-        var result: [TrackPoint] = []
-        result.reserveCapacity(maxPoints)
-        let lastIndex = points.count - 1
-        for i in 0..<maxPoints {
-            let sourceIndex = Int((Double(i) * Double(lastIndex) / Double(maxPoints - 1)).rounded())
-            let clampedIndex = min(max(sourceIndex, 0), lastIndex)
-            result.append(points[clampedIndex])
-        }
-        return result
-    }
-
     /// 按相邻两点球面几何距离计算每个点在折线上的归一化弧长位置（`0.0 ... 1.0`），与 `MKGradientPolylineRenderer` 对齐。
     private static func computeArcLengthLocations(for points: [TrackPoint]) -> [Double] {
         guard points.count > 1 else {
@@ -464,7 +477,7 @@ nonisolated enum RouteColorizer: Sendable {
         var validIndices: [Int] = []
         validIndices.reserveCapacity(points.count)
         for (idx, point) in points.enumerated() {
-            if let hr = point.heartRate, hr > 0 {
+            if let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) {
                 validIndices.append(idx)
             }
         }
@@ -476,7 +489,7 @@ nonisolated enum RouteColorizer: Sendable {
         var cursor = 0
 
         for idx in points.indices {
-            if let hr = points[idx].heartRate, hr > 0 {
+            if let hr = points[idx].heartRate, PhysiologyBounds.isValidHeartRateSample(hr) {
                 filled[idx] = Double(hr)
                 while cursor + 1 < validIndices.count && validIndices[cursor + 1] <= idx {
                     cursor += 1

@@ -504,7 +504,7 @@ nonisolated struct Di2ButtonEvent: Sendable, Equatable, Identifiable {
 }
 
 /// Shimano Di2 实时档位状态（解析自 `0x2AC1` 特征）。
-nonisolated struct Di2GearState: Equatable, Sendable {
+nonisolated struct Di2GearState: Codable, Equatable, Sendable {
     /// 前拨当前档位索引（单盘无前拨时为 nil，双盘为 1 = 小盘 / 2 = 大盘）。
     let frontGearIndex: Int?
     /// 后拨当前档位索引（1 = 最轻/最大飞轮，maxRearGears = 最重/最小飞轮 11T）。
@@ -523,11 +523,13 @@ nonisolated struct Di2GearState: Equatable, Sendable {
     }
 }
 
-/// Shimano Di2 实时遥测样本（连接态、电量、实时档位与 D-FLY 按键事件）。
+/// Shimano Di2 实时遥测样本（连接态、主/次级电量、实时档位与 D-FLY 按键事件）。
 nonisolated struct Di2TelemetrySample: Sendable, Equatable {
     let timestamp: Date
     let connectionState: Di2ConnectionState
     let batteryLevel: Int?
+    /// 次级电池（例如无线手变 CR1632 纽扣电池）电量列表，保留全部发现的次级 `0x180F` 服务读数。
+    let secondaryBatteryLevels: [Int]
     let gearState: Di2GearState?
     let buttonEvents: [Di2ButtonEvent]
     let didReconnect: Bool
@@ -536,6 +538,7 @@ nonisolated struct Di2TelemetrySample: Sendable, Equatable {
         timestamp: Date,
         connectionState: Di2ConnectionState = .connected,
         batteryLevel: Int? = nil,
+        secondaryBatteryLevels: [Int] = [],
         gearState: Di2GearState? = nil,
         buttonEvents: [Di2ButtonEvent] = [],
         didReconnect: Bool = false
@@ -543,6 +546,7 @@ nonisolated struct Di2TelemetrySample: Sendable, Equatable {
         self.timestamp = timestamp
         self.connectionState = connectionState
         self.batteryLevel = batteryLevel
+        self.secondaryBatteryLevels = secondaryBatteryLevels
         self.gearState = gearState
         self.buttonEvents = buttonEvents
         self.didReconnect = didReconnect

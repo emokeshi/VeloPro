@@ -117,20 +117,35 @@ struct AIAnalysisServiceTests {
         let cadFracs = try #require(RideAnalysisVisualGeometry.cadenceZoneFractions(for: RideAnalysisCadenceVisual(avgRpm: 82, maxRpm: 98, coastingPct: 12, lowHeavyPct: 20, efficientPct: 65, highPct: 15)))
         #expect(abs(cadFracs.efficient - 0.65) < 0.0001)
 
-        // 指纹：road 无档位保持旧格式，gravel/mountain 追加 bike=，Di2 档位精准追加且不降级已有报告
+        // 指纹：双端对齐输出 bike=/rw=/bw=/dt=，且向下兼容旧版缓存字符串，Di2 档位精准追加且不降级已有报告
         let roadSettings = RideSettings(bikeType: .road, maxHeartRate: 190, restingHeartRate: 55)
         let gravelSettings = RideSettings(bikeType: .gravel, maxHeartRate: 190, restingHeartRate: 55)
+        let expectedDefaultDT = roadSettings.di2DrivetrainConfig.fingerprintToken
         let legacyFP = RideAnalysisContextFingerprint(settings: roadSettings, postWorkoutRecovery: nil, averageCadence: nil, maxCadence: nil, gearSummary: nil)
-        #expect(legacyFP.rawValue == "mhr=190|rhr=55|rec=none")
+        #expect(legacyFP.rawValue == "mhr=190|rhr=55|rec=none|bike=road|rw=70.0|bw=9.0|dt=\(expectedDefaultDT)")
+        // 向下兼容旧版无 bike/rw/bw/dt 键的缓存指纹（当期望未带体重/齿比时命中，带完整上下文时精准刷新）
+        let bareExpectedFP = RideAnalysisContextFingerprint(maxHeartRate: 190, restingHeartRate: 55, recoveryToken: "none")
+        #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: "mhr=190|rhr=55|rec=none", expected: bareExpectedFP) == true)
+        #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: "mhr=190|rhr=55|rec=none", expected: legacyFP) == false)
 
         let gravelFP = RideAnalysisContextFingerprint(settings: gravelSettings, postWorkoutRecovery: nil, averageCadence: nil, maxCadence: nil, gearSummary: nil)
         #expect(gravelFP.rawValue.contains("bike=gravel"))
         #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: legacyFP.rawValue, expected: gravelFP) == false)
 
+        var heavierSettings = roadSettings
+        heavierSettings.riderWeightKg = 76.5
+        let heavierFP = RideAnalysisContextFingerprint(settings: heavierSettings, postWorkoutRecovery: nil, averageCadence: nil, maxCadence: nil, gearSummary: nil)
+        #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: legacyFP.rawValue, expected: heavierFP) == false)
+
+        var customDtSettings = roadSettings
+        customDtSettings.di2DrivetrainConfig = Di2DrivetrainConfig(chainring: .single1x(teeth: 46), cassettePreset: .shimano12s11to30)
+        let customDtFP = RideAnalysisContextFingerprint(settings: customDtSettings, postWorkoutRecovery: nil, averageCadence: nil, maxCadence: nil, gearSummary: nil)
+        #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: legacyFP.rawValue, expected: customDtFP) == false)
+
         let cog = RideGearCogStat(frontGearIndex: nil, rearGearIndex: 7, frontTeeth: 52, rearTeeth: 17, gearRatio: 52.0 / 17.0, durationSeconds: 700, usagePercentage: 38.9, averageSpeedKmh: 30.6, averageCadenceRpm: 86)
         let gearSum = RideGearUsageSummary(totalShifts: 42, frontShifts: 0, rearShifts: 42, isSingleChainring: true, frontTeethSummary: "52T", cassetteLabel: "52T · 11-34T", totalGearMovingSeconds: 1800, groups: [], mostUsedCog: cog, weightedAverageRatio: 2.95)
         let gearFP = RideAnalysisContextFingerprint(settings: roadSettings, postWorkoutRecovery: nil, averageCadence: 86, maxCadence: 102, gearSummary: gearSum)
-        #expect(gearFP.rawValue == "mhr=190|rhr=55|rec=none|cad=a86-m102|gear=s42-g52x17")
+        #expect(gearFP.rawValue == "mhr=190|rhr=55|rec=none|bike=road|rw=70.0|bw=9.0|dt=\(expectedDefaultDT)|cad=a86-m102|gear=s42-g52x17")
 
         let noGearFP = RideAnalysisContextFingerprint(settings: roadSettings, postWorkoutRecovery: nil, averageCadence: 86, maxCadence: 102, gearSummary: nil)
         #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: noGearFP.rawValue, expected: gearFP) == false)

@@ -40,11 +40,12 @@ nonisolated struct HeartRateMetricsConfiguration: Sendable, Equatable {
         maxValidHeartRate: Int = PhysiologyBounds.validHeartRateSampleRange.upperBound,
         maxAccumulationIntervalSeconds: TimeInterval? = nil
     ) {
-        self.maxHeartRate = max(PhysiologyBounds.validMaxHeartRateRange.lowerBound, maxHeartRate)
-        self.restingHeartRate = min(
-            max(PhysiologyBounds.validHeartRateSampleRange.lowerBound, restingHeartRate),
-            self.maxHeartRate - 1
+        let canonical = PhysiologyBounds.canonicalHeartRateBounds(
+            maxHeartRate: maxHeartRate,
+            restingHeartRate: restingHeartRate
         )
+        self.maxHeartRate = canonical.maxHeartRate
+        self.restingHeartRate = canonical.restingHeartRate
         self.signalTimeoutSeconds = max(1.0, signalTimeoutSeconds)
         self.minValidHeartRate = max(1, minValidHeartRate)
         self.maxValidHeartRate = max(self.minValidHeartRate, maxValidHeartRate)
@@ -113,6 +114,17 @@ nonisolated struct HeartRateCheckpointStats: Codable, Sendable, Equatable {
     let weightedHeartRateSum: Double
     let fallbackSampleSum: Double
     let fallbackSampleCount: Int
+
+    static let empty = HeartRateCheckpointStats(
+        lastReceivedHeartRate: nil,
+        lastHeartRateTimestamp: nil,
+        maxHeartRate: nil,
+        zoneSeconds: [:],
+        effectiveDuration: 0,
+        weightedHeartRateSum: 0,
+        fallbackSampleSum: 0,
+        fallbackSampleCount: 0
+    )
 
     var averageHeartRate: Int? {
         if effectiveDuration > 0 {
@@ -199,13 +211,12 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
 
     /// 动态同步完整心率设置（同时更新最大心率与静息心率，不影响已累计的历史区间时长，对后续累计立即生效）。
     mutating func updateSettings(_ settings: RideSettings) {
-        let clampedMax = max(PhysiologyBounds.validMaxHeartRateRange.lowerBound, settings.maxHeartRate)
-        let clampedRest = min(
-            max(PhysiologyBounds.validHeartRateSampleRange.lowerBound, settings.restingHeartRate),
-            clampedMax - 1
+        let canonical = PhysiologyBounds.canonicalHeartRateBounds(
+            maxHeartRate: settings.maxHeartRate,
+            restingHeartRate: settings.restingHeartRate
         )
-        configuration.maxHeartRate = clampedMax
-        configuration.restingHeartRate = clampedRest
+        configuration.maxHeartRate = canonical.maxHeartRate
+        configuration.restingHeartRate = canonical.restingHeartRate
     }
 
     /// 重置全部心率统计与断流状态。
@@ -603,7 +614,7 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
 
         var processor = HeartRateMetricsProcessor(
             settings: settings,
-            signalTimeoutSeconds: 45.0,
+            signalTimeoutSeconds: PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds,
             maxAccumulationIntervalSeconds: effectiveBridgeGap
         )
 
@@ -708,7 +719,7 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
         // 极端兜底：例如整段移动时长为 0 或心率样本仅分布在非移动段时，按样本自身覆盖时长兜底统计
         var fallbackProcessor = HeartRateMetricsProcessor(
             settings: settings,
-            signalTimeoutSeconds: 45.0,
+            signalTimeoutSeconds: PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds,
             maxAccumulationIntervalSeconds: effectiveBridgeGap
         )
         for sample in validSamples {
@@ -835,15 +846,15 @@ nonisolated struct HeartRateBaselineCalibrationResult: Sendable, Equatable {
 }
 
 /// 纯逻辑自适应心率基线校准器：
-/// - 从实时骑行或健康导入序列提取连续 >= 5 秒的真实稳态峰值心率（彻底屏蔽 1~2 秒光学尖峰噪点，合理上限 215 bpm），
+/// - 从实时骑行或健康导入序列提取连续 >= 5 秒的真实稳态峰值心率（彻底屏蔽 1~2 秒光学尖峰噪点，合理上限 `PhysiologyBounds.validMaxHeartRateRange.upperBound`），
 ///   未手动锁定时自动上调 `maxHeartRate`；
-/// - 提取移动/活跃时段持续 >= 5 秒的稳态最低有效心率（>= 40 bpm）写入 `observedLowestActiveHeartRate`，
+/// - 提取移动/活跃时段持续 >= 5 秒的稳态最低有效心率（>= `PhysiologyBounds.minValidActiveHeartRate` 即 40 bpm）写入 `observedLowestActiveHeartRate`，
 ///   强制校验 `restingHeartRate <= min(85, observedLowestActiveHR - 15)` 并清洗越界脏数据（如 103 bpm -> 65 bpm）。
 nonisolated enum HeartRateBaselineCalibrator: Sendable {
     static let minValidRestingHeartRate: Int = PhysiologyBounds.validRestingHeartRateRange.lowerBound
     static let maxValidRestingHeartRate: Int = PhysiologyBounds.validRestingHeartRateRange.upperBound
     static let fallbackRestingHeartRate: Int = PhysiologyBounds.fallbackRestingHeartRate
-    static let minValidActiveHeartRate: Int = PhysiologyBounds.validHeartRateSampleRange.lowerBound
+    static let minValidActiveHeartRate: Int = PhysiologyBounds.minValidActiveHeartRate
     static let minPhysiologicalMaxHeartRate: Int = PhysiologyBounds.validMaxHeartRateRange.lowerBound
     static let maxPhysiologicalMaxHeartRate: Int = PhysiologyBounds.validMaxHeartRateRange.upperBound
     static let sustainedWindowSeconds: TimeInterval = 5.0

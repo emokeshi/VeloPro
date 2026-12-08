@@ -64,7 +64,7 @@ nonisolated struct AutoPauseConfiguration: Sendable, Equatable {
     /// 踏频辅助唤醒所需的连续有效踩踏时长（秒，默认 2.0 秒）。
     var cadenceResumeDelaySeconds: TimeInterval
 
-    static let defaultCadenceResumeThresholdRPM: Int = 30
+    static let defaultCadenceResumeThresholdRPM: Int = PhysiologyBounds.activePedalingCadenceThresholdRPM
     static let defaultCadenceResumeDelaySeconds: TimeInterval = 2.0
     static let `default` = AutoPauseConfiguration(settings: .default)
 

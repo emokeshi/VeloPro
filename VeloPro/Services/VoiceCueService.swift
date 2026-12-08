@@ -181,8 +181,9 @@ nonisolated enum LocalSpeechUtteranceFormatter: Sendable {
     }
 }
 
-/// 实时数据播报与电变低电量提示短句格式化器（纯逻辑，便于确定性单元测试）。
+/// 实时数据播报与外设低电量提示短句格式化器（纯逻辑，便于确定性单元测试）。
 nonisolated enum RideMetricsSpeechFormatter: Sendable {
+    static let defaultDi2PrimaryBatteryLabel = "电变主电池"
     static let lowDi2BatteryPhrase = "电变主电池电量偏低"
 
     static func liveRideMetricsText(
@@ -205,23 +206,37 @@ nonisolated enum RideMetricsSpeechFormatter: Sendable {
             String(format: "%.1f 公里", locale: posixLocale, safeDistanceKm),
             String(format: "%@ %.1f", locale: posixLocale, speedLabel, safeSpeedKmh),
         ]
-        if let heartRateBpm, heartRateBpm > 0 {
+        if let heartRateBpm, PhysiologyBounds.isValidHeartRateSample(heartRateBpm) {
             parts.append("心率 \(heartRateBpm)")
         }
-        if let cadenceRpm, cadenceRpm > 0 {
+        if let cadenceRpm, PhysiologyBounds.isValidCadenceRPM(cadenceRpm, allowZero: false) {
             parts.append("踏频 \(cadenceRpm)")
         }
         return parts.joined(separator: "，")
     }
 
-    /// 电变主电池低电量通用固定提示语（纳入离线永久预缓存，任意低电量百分比均可 100% 命中真人神经语音）。
-    static func lowDi2BatteryText() -> String {
-        lowDi2BatteryPhrase
+    /// 通用低电量播报短句（支持按电池标签与可选百分比动态生成，空百分比时输出通用短语命中预缓存）。
+    static func lowBatteryText(
+        deviceLabel: String = defaultDi2PrimaryBatteryLabel,
+        percent: Int? = nil
+    ) -> String {
+        let trimmedLabel = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLabel = trimmedLabel.isEmpty ? defaultDi2PrimaryBatteryLabel : trimmedLabel
+        guard let percent else {
+            return "\(resolvedLabel)电量偏低"
+        }
+        let clamped = min(100, max(0, percent))
+        return "\(resolvedLabel)电量剩余 \(clamped)%"
     }
 
+    /// 电变主电池低电量通用固定提示语（纳入离线永久预缓存）。
+    static func lowDi2BatteryText() -> String {
+        lowBatteryText(deviceLabel: defaultDi2PrimaryBatteryLabel, percent: nil)
+    }
+
+    /// 电变主电池低电量带百分比提示语。
     static func lowDi2BatteryText(percent: Int) -> String {
-        _ = percent
-        return lowDi2BatteryPhrase
+        lowBatteryText(deviceLabel: defaultDi2PrimaryBatteryLabel, percent: percent)
     }
 }
 
@@ -633,6 +648,8 @@ protocol SpeechAudioDriverProtocol: AnyObject, Sendable {
     func playSoundEffect(_ spec: SoundEffectCueSpec)
     func playAudioData(_ data: Data) -> Bool
     func playAudioDataWithOutcome(_ data: Data) -> AudioPlaybackOutcome
+    /// 写盘缓存前的音频解码有效性校验（拦截 HTML 错误页、截断字节流等坏载荷，严禁污染 `TTSCache`）。
+    func isValidAudioData(_ data: Data) -> Bool
     func speak(_ text: String, languageCode: String)
     func speak(_ text: String, languageCode: String, speakerStyle: VoiceCueSpeakerStyle)
     func stopAll()
@@ -643,6 +660,10 @@ extension SpeechAudioDriverProtocol {
 
     func playAudioDataWithOutcome(_ data: Data) -> AudioPlaybackOutcome {
         playAudioData(data) ? .played : .decodeFailed
+    }
+
+    func isValidAudioData(_ data: Data) -> Bool {
+        data.count >= 4
     }
 
     func speak(_ text: String, languageCode: String, speakerStyle: VoiceCueSpeakerStyle) {
@@ -672,6 +693,21 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     private var isAudioSessionActive = false
     private var deactivationWatchdogTask: Task<Void, Never>?
     private nonisolated(unsafe) var interruptionObserver: (any NSObjectProtocol)?
+
+    /// 实机音频解码有效性校验：使用 `AVAudioPlayer(data:)` 验证 CoreAudio 可解码且时长有效，防止坏包污染 `TTSCache`。
+    nonisolated static func isDecodableAudioData(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        do {
+            let probe = try AVAudioPlayer(data: data)
+            return probe.duration.isFinite && probe.duration > 0
+        } catch {
+            return false
+        }
+    }
+
+    func isValidAudioData(_ data: Data) -> Bool {
+        Self.isDecodableAudioData(data)
+    }
 
     init(
         synthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer(),
@@ -1233,7 +1269,7 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         )
     }
 
-    /// 电变主电池低电量语音提醒（统一固定单句 `电变主电池电量偏低`，100% 命中离线预缓存并压低背景音乐不打断播放）。
+    /// 电变主电池低电量语音提醒（参数化电池标签与剩余百分比，压低背景音乐不打断播放）。
     func announceLowDi2Battery(percent: Int) async {
         await announceLowDi2Battery(percent: percent, speakerStyle: .female, serverSettings: nil)
     }
@@ -1243,8 +1279,25 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         speakerStyle: VoiceCueSpeakerStyle,
         serverSettings: RideSettings?
     ) async {
-        _ = percent
-        let speechText = RideMetricsSpeechFormatter.lowDi2BatteryText()
+        await announceLowBattery(
+            deviceLabel: RideMetricsSpeechFormatter.defaultDi2PrimaryBatteryLabel,
+            percent: percent,
+            speakerStyle: speakerStyle,
+            serverSettings: serverSettings
+        )
+    }
+
+    /// 通用外设低电量语音提醒（支持自定义电池标签与可选百分比）。
+    func announceLowBattery(
+        deviceLabel: String,
+        percent: Int?,
+        speakerStyle: VoiceCueSpeakerStyle,
+        serverSettings: RideSettings?
+    ) async {
+        let speechText = RideMetricsSpeechFormatter.lowBatteryText(
+            deviceLabel: deviceLabel,
+            percent: percent
+        )
         await speakWithNeuralPipeline(
             speechText,
             speakerStyle: speakerStyle,
@@ -1297,7 +1350,7 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
             )
             guard !Task.isCancelled else { break }
 
-            if let audioData, !audioData.isEmpty {
+            if let audioData, !audioData.isEmpty, await validateAudioOnDriver(audioData) {
                 try? await cacheStore.saveAudio(audioData, for: phrase, style: style, isPinned: true)
                 consecutiveFailures = 0
             } else {
@@ -1384,7 +1437,7 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
 
             guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
 
-            if let fetchedAudio, !fetchedAudio.isEmpty {
+            if let fetchedAudio, !fetchedAudio.isEmpty, await validateAudioOnDriver(fetchedAudio) {
                 try? await cacheStore.saveAudio(
                     fetchedAudio,
                     for: speechText,
@@ -1395,6 +1448,9 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
                 if outcome == .played {
                     return
                 }
+                if outcome == .decodeFailed {
+                    await cacheStore.removeAudio(for: speechText, style: speakerStyle)
+                }
             }
         }
 
@@ -1404,6 +1460,13 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         let code = languageCode
         await MainActor.run {
             activeDriver.speak(speechText, languageCode: code, speakerStyle: speakerStyle)
+        }
+    }
+
+    private func validateAudioOnDriver(_ data: Data) async -> Bool {
+        let activeDriver = await ensureDriver()
+        return await MainActor.run {
+            activeDriver.isValidAudioData(data)
         }
     }
 

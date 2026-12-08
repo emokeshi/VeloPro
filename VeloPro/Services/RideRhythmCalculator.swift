@@ -12,10 +12,19 @@ import Foundation
 nonisolated struct RideRhythmSample: Equatable, Sendable {
     let startDate: Date
     let distanceMeters: Double
+    let movingTimeSeconds: TimeInterval?
+    let trackPointCount: Int?
 
-    init(startDate: Date, distanceMeters: Double) {
+    init(
+        startDate: Date,
+        distanceMeters: Double,
+        movingTimeSeconds: TimeInterval? = nil,
+        trackPointCount: Int? = nil
+    ) {
         self.startDate = startDate
         self.distanceMeters = distanceMeters
+        self.movingTimeSeconds = movingTimeSeconds
+        self.trackPointCount = trackPointCount
     }
 }
 
@@ -107,8 +116,18 @@ nonisolated enum RideRhythmCalculator: Sendable {
 
         for sample in samples {
             let safeDistance = sample.distanceMeters.isFinite ? max(0.0, sample.distanceMeters) : 0.0
-            guard safeDistance >= Self.minimumValidDistanceMeters else {
-                continue
+            if let movingTime = sample.movingTimeSeconds, let pointCount = sample.trackPointCount {
+                guard !RideRecord.shouldExcludeFromCloudSync(
+                    totalDistance: safeDistance,
+                    movingTime: movingTime,
+                    trackPointCount: pointCount
+                ) else {
+                    continue
+                }
+            } else {
+                guard safeDistance >= Self.minimumValidDistanceMeters else {
+                    continue
+                }
             }
 
             allTimeDistanceMeters += safeDistance
@@ -175,7 +194,9 @@ nonisolated enum RideRhythmCalculator: Sendable {
         let samples = rides.map { ride in
             RideRhythmSample(
                 startDate: ride.startDate,
-                distanceMeters: ride.totalDistance
+                distanceMeters: ride.totalDistance,
+                movingTimeSeconds: ride.movingTime,
+                trackPointCount: ride.trackPointCount
             )
         }
         return summarize(

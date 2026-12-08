@@ -611,4 +611,102 @@ struct CloudSyncAndIdentityTests {
         #expect((await trackStore.savedTracks[syncedDeletedID]) == nil)
         #expect((await cacheStore.load(for: syncedDeletedID, userID: identity.currentUserID())) == nil)
     }
+
+    @Test("只读外设电量更新绝不推进 profileUpdatedAt，HealthKit 重定向合并收敛本地双份记录且清空云端对称清档案签名")
+    @MainActor
+    func peripheralTelemetryDoesNotBumpProfileAndHealthKitRedirectDedupes() async throws {
+        // 1. 踏频/电变只读电量变化不影响 hasSameSyncedProfile，也不推进 RideSettingsStore.profileUpdatedAt
+        let suiteName = "VeloPro.BatchA.Profile.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let t0 = Date(timeIntervalSince1970: 1_766_000_000)
+        var s0 = RideSettings.default
+        s0.pairedCadenceSensor = CadenceSensorBinding(peripheralUUID: "CAD-1", name: "CAD", lastBatteryLevel: 85, lastBatteryUpdatedAt: t0)
+        s0.pairedDi2Device = Di2DeviceBinding(peripheralUUID: "DI2-1", name: "RD-R7150", lastBatteryLevel: 90, lastBatteryUpdatedAt: t0)
+
+        var sBatteryOnly = s0
+        sBatteryOnly.pairedCadenceSensor?.lastBatteryLevel = 62
+        sBatteryOnly.pairedCadenceSensor?.lastBatteryUpdatedAt = t0.addingTimeInterval(3600)
+        sBatteryOnly.pairedDi2Device?.lastBatteryLevel = 45
+        sBatteryOnly.pairedDi2Device?.lastBatteryUpdatedAt = t0.addingTimeInterval(3600)
+        #expect(s0.hasSameSyncedProfile(as: sBatteryOnly))
+
+        let store = RideSettingsStore(userDefaults: defaults)
+        store.settings = s0
+        let tsBeforeBattery = store.settings.profileUpdatedAt
+        store.settings = sBatteryOnly
+        #expect(store.settings.profileUpdatedAt == tsBeforeBattery)
+
+        // 2. 上传触发服务端 HealthKit canonical_ride_id 重定向时，收敛本地双份记录并清理旧轨迹/AI 缓存
+        let mock = MockURLProtocol.makeSession()
+        defer { mock.invalidate() }
+        let identity = StubUserIdentityStore(userID: "u_dedup00001")
+        let trackStore = StubTrackFileStore(loadThrowsOnMissing: false)
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: try TestSupport.makeTempDirectory(prefix: "DedupAI"))
+        let service = RideSyncService(
+            session: mock.session,
+            trackStore: trackStore,
+            tombstoneStore: RideSyncTombstoneStore(userDefaults: defaults),
+            identityStore: identity,
+            analysisCacheStore: cacheStore,
+            userDefaults: defaults
+        )
+
+        let context = try TestSupport.makeInMemoryModelContext()
+        let hkUUID = UUID()
+        let canonicalID = UUID()
+        let localDupID = UUID()
+        let start = Date(timeIntervalSince1970: 1_766_100_000)
+        let end = start.addingTimeInterval(1800)
+
+        _ = try await trackStore.saveTrackPoints([TestSupport.makeTrackPoint(timestamp: start, speed: 8.0)], for: localDupID)
+        _ = try await trackStore.saveTrackPoints([TestSupport.makeTrackPoint(timestamp: start, speed: 8.0)], for: canonicalID)
+        context.insert(TestSupport.makeRideRecord(id: canonicalID, title: "标准云端记录", startDate: start, duration: 1800, totalDistance: 14_000, trackPointCount: 1, syncStatus: .synced, serverId: canonicalID.uuidString, updatedAt: end, syncedAt: end, healthKitWorkoutUUID: hkUUID))
+        context.insert(TestSupport.makeRideRecord(id: localDupID, title: "本地重复副本", startDate: start, duration: 1800, totalDistance: 14_000, trackPointCount: 1, syncStatus: .pendingUpload, serverId: nil, updatedAt: end.addingTimeInterval(10), healthKitWorkoutUUID: hkUUID))
+        try context.save()
+
+        let profilePutCount = Mutex<Int>(0)
+        mock.setHandler { req, _ in
+            if req.httpMethod == "POST", req.url?.path == "/api/rides" {
+                let body = """
+                {"id":"\(canonicalID.uuidString)","serverId":"\(canonicalID.uuidString)","title":"标准云端记录","startDate":"2026-12-13T00:00:00Z","endDate":"2026-12-13T00:30:00Z","totalDistance":14000,"movingTime":1800,"elapsedTime":1800,"totalElevationGain":0,"averageMovingSpeed":7.78,"maxSpeed":10.0,"activeCalories":300,"heartRateZoneSeconds":{},"trackPointCount":1,"healthKitWorkoutUUID":"\(hkUUID.uuidString)","updatedAt":"2026-12-13T00:30:10Z","syncedAt":"2026-12-13T00:30:10Z"}
+                """
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(body.utf8))
+            }
+            if req.httpMethod == "GET", req.url?.path == "/api/rides" {
+                let listBody = """
+                [{"id":"\(canonicalID.uuidString)","serverId":"\(canonicalID.uuidString)","title":"标准云端记录","startDate":"2026-12-13T00:00:00Z","endDate":"2026-12-13T00:30:00Z","totalDistance":14000,"movingTime":1800,"elapsedTime":1800,"totalElevationGain":0,"averageMovingSpeed":7.78,"maxSpeed":10.0,"activeCalories":300,"heartRateZoneSeconds":{},"trackPointCount":1,"healthKitWorkoutUUID":"\(hkUUID.uuidString)","updatedAt":"2026-12-13T00:30:10Z","syncedAt":"2026-12-13T00:30:10Z"}]
+                """
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(listBody.utf8), headers: ["X-Server-Cursor": "2026-12-13T00:30:10Z"])
+            }
+            if req.url?.path == "/api/ignored-healthkit" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"uuids":[]}"#.utf8))
+            }
+            if req.httpMethod == "GET", req.url?.path == "/api/user/profile" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"maxHr":190,"restHr":60,"hasCustomHr":false}"#.utf8))
+            }
+            if req.httpMethod == "PUT", req.url?.path == "/api/user/profile" {
+                profilePutCount.withLock { $0 += 1 }
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"status":"ok"}"#.utf8))
+            }
+            if req.httpMethod == "DELETE", req.url?.path == "/api/user/data" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"status":"cleared"}"#.utf8))
+            }
+            return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data("{}".utf8))
+        }
+
+        _ = try await service.syncAll(modelContext: context, settings: baseSettings)
+
+        let afterDedup = try context.fetch(FetchDescriptor<RideRecord>())
+        #expect(afterDedup.count == 1 && afterDedup[0].id == canonicalID)
+        #expect((await trackStore.savedTracks[localDupID]) == nil)
+
+        // 3. clearRemoteUserData 对称清理 lastSyncedProfileSignature，随后再次同步档案不再被陈旧签名跳过
+        _ = await service.syncUserProfile(settings: baseSettings)
+        let putsBeforeClear = profilePutCount.withLock { $0 }
+        try await service.clearRemoteUserData(settings: baseSettings)
+        _ = await service.syncUserProfile(settings: baseSettings)
+        #expect(profilePutCount.withLock { $0 } == putsBeforeClear + 1)
+    }
 }

@@ -149,7 +149,7 @@ nonisolated enum RideCropProcessor: Sendable {
         let maxSpeed = max(
             PeakSpeedTracker.computeSustainedPeak(
                 from: rebasedPoints,
-                gapThresholdSeconds: pauseGapThresholdSeconds,
+                gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds,
                 despike: true
             ),
             averageMovingSpeed
@@ -257,13 +257,21 @@ nonisolated enum RideCropProcessor: Sendable {
         let safeStepDist = max(0, stepDistance)
         let segmentSpeed = safeStepDist / dt
 
-        // 剔除长时间停滞/暂停断档（与分段、HealthKit 导入保持统一离线移动阈值口径）
-        if dt > pauseGapThresholdSeconds && segmentSpeed < movingSpeedThresholdMetersPerSecond {
+        // 过滤超出物理速度上限的瞬移跳点，防止异常 GPS 漂移虚增移动时长
+        if !PhysiologyBounds.isValidSpeedMetersPerSecond(segmentSpeed) {
             return 0
         }
 
-        let prevSpeed = prev.speed.isFinite ? max(0, prev.speed) : 0
-        let currSpeed = curr.speed.isFinite ? max(0, curr.speed) : 0
+        // 剔除长时间停滞/暂停断档（与分段、HealthKit 导入保持统一离线移动阈值口径）
+        if dt > pauseGapThresholdSeconds {
+            if dt > PhysiologyBounds.offlinePowerIntegrationMaxGapSeconds
+                || segmentSpeed < movingSpeedThresholdMetersPerSecond {
+                return 0
+            }
+        }
+
+        let prevSpeed = PhysiologyBounds.isValidSpeedMetersPerSecond(prev.speed) ? prev.speed : 0
+        let currSpeed = PhysiologyBounds.isValidSpeedMetersPerSecond(curr.speed) ? curr.speed : 0
         let hasMovementSpeed = currSpeed >= movingSpeedThresholdMetersPerSecond
             || prevSpeed >= movingSpeedThresholdMetersPerSecond
             || segmentSpeed >= movingSpeedThresholdMetersPerSecond
@@ -303,7 +311,7 @@ nonisolated enum RideCropProcessor: Sendable {
 
         var processor = HeartRateMetricsProcessor(
             settings: settings,
-            signalTimeoutSeconds: 45.0,
+            signalTimeoutSeconds: PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds,
             maxAccumulationIntervalSeconds: PhysiologyBounds.offlineHeartRateMaxAccumulationGapSeconds
         )
         for sample in despikedSamples {
@@ -333,7 +341,7 @@ nonisolated enum RideCropProcessor: Sendable {
         var despiked = PeakPowerTracker.despikePowerSeries(
             gated,
             timestamps: points.map(\.timestamp),
-            gapThresholdSeconds: maxPowerIntegrationGapSeconds
+            gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
         )
         for idx in points.indices where points[idx].cadence == 0 {
             despiked[idx] = 0
@@ -367,7 +375,7 @@ nonisolated enum RideCropProcessor: Sendable {
             let sustainedPeak = PeakPowerTracker.computeSustainedPeak(
                 powers: despikedCroppedPowers,
                 timestamps: croppedPoints.map(\.timestamp),
-                gapThresholdSeconds: maxPowerIntegrationGapSeconds
+                gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
             )
 
             let perSecondPowers = expandMovingPowersPerSecond(
@@ -482,6 +490,7 @@ private extension TrackPoint {
             speed: speed,
             heartRate: heartRate,
             estimatedPower: estimatedPower,
+            powerSource: powerSource,
             grade: grade,
             distanceFromStart: newDistance,
             cadence: cadence,

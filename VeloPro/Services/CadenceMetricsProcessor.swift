@@ -75,6 +75,26 @@ nonisolated struct CadenceMetricsSnapshot: Sendable, Equatable {
     let maxCadence: Int?
 }
 
+/// 断点持久化的踏频累计统计快照（用于崩溃热恢复精确还原非零时间加权均值与峰值踏频）。
+nonisolated struct CadenceCheckpointStats: Codable, Sendable, Equatable {
+    let weightedCadenceSum: Double
+    let activePedalingSeconds: TimeInterval
+    let maxCadence: Int?
+
+    static let empty = CadenceCheckpointStats(
+        weightedCadenceSum: 0,
+        activePedalingSeconds: 0,
+        maxCadence: nil
+    )
+
+    var averageCadence: Int? {
+        guard activePedalingSeconds > 0, weightedCadenceSum.isFinite else { return nil }
+        let avg = weightedCadenceSum / activePedalingSeconds
+        guard avg.isFinite, avg > 0 else { return nil }
+        return Int(avg.rounded())
+    }
+}
+
 /// 标准 BLE CSC 踏频状态机与专业运动科学统计引擎（纯值类型、严格并发安全）。
 nonisolated struct CadenceMetricsProcessor: Sendable {
     /// Bluetooth SIG CSC 事件时间分辨率：1/1024 秒。
@@ -253,6 +273,33 @@ nonisolated struct CadenceMetricsProcessor: Sendable {
         weightedCadenceSum = 0
         activePedalingSeconds = 0
         maxCadence = nil
+    }
+
+    /// 导出当前非零踩踏累计统计快照供断点持久化。
+    func exportCheckpointStats() -> CadenceCheckpointStats {
+        CadenceCheckpointStats(
+            weightedCadenceSum: weightedCadenceSum,
+            activePedalingSeconds: activePedalingSeconds,
+            maxCadence: maxCadence
+        )
+    }
+
+    /// 从断点累计统计（优先）或轨迹点兜底恢复历史非零踩踏时间加权统计与峰值踏频（锚点置空以安全衔接后续曲柄包）。
+    mutating func restore(from stats: CadenceCheckpointStats?, fallbackTrackPoints: [TrackPoint]) {
+        if let stats, stats.activePedalingSeconds > 0 || stats.maxCadence != nil {
+            reset()
+            weightedCadenceSum = stats.weightedCadenceSum.isFinite ? max(0, stats.weightedCadenceSum) : 0
+            activePedalingSeconds = stats.activePedalingSeconds.isFinite ? max(0, stats.activePedalingSeconds) : 0
+            if let restoredMax = stats.maxCadence,
+               restoredMax > 0,
+               Double(restoredMax) <= Self.maxValidRPM {
+                maxCadence = restoredMax
+            } else {
+                maxCadence = nil
+            }
+            return
+        }
+        restore(from: fallbackTrackPoints)
     }
 
     /// 从断点恢复的轨迹点重算并恢复历史非零踩踏时间加权统计与峰值踏频（锚点置空以安全衔接后续曲柄包）。

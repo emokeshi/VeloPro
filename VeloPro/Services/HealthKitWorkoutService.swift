@@ -134,11 +134,14 @@ nonisolated struct HealthKitBodyProfile: Sendable, Equatable {
         self.restingHeartRate = restingHeartRate
     }
 
-    /// 通过 Tanaka 公式 `208 - 0.7 * 年龄` 自动推算最大心率（限定合理范围 140...220 bpm）。
+    /// 通过 Tanaka 公式 `208 - 0.7 * 年龄` 自动推算最大心率（限定合理范围 `PhysiologyBounds.validMaxHeartRateRange`，即 100...230 bpm）。
     var estimatedMaxHeartRate: Int? {
         guard let ageYears, (5...110).contains(ageYears) else { return nil }
         let tanaka = Int((208.0 - 0.7 * Double(ageYears)).rounded())
-        return min(max(tanaka, 140), 220)
+        return min(
+            max(tanaka, PhysiologyBounds.validMaxHeartRateRange.lowerBound),
+            PhysiologyBounds.validMaxHeartRateRange.upperBound
+        )
     }
 
     /// 从最近多条静息心率样本中过滤异常离群值（严格限定生理静息范围 `38...85 bpm`），
@@ -871,7 +874,7 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         )
         if let latestSample = try? await descriptor.result(for: store).first {
             let rawKg = latestSample.quantity.doubleValue(for: .gramUnit(with: .kilo))
-            if rawKg.isFinite, (30.0...200.0).contains(rawKg) {
+            if rawKg.isFinite, PhysiologyBounds.validRiderWeightKgRange.contains(rawKg) {
                 bodyMassKg = (rawKg * 2.0).rounded() / 2.0
             }
         }
@@ -1206,9 +1209,10 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         }
 
         let heartRateType = HKQuantityType(.heartRate)
+        let edgePadding = PhysiologyBounds.healthKitHeartRateBackfillEdgePaddingSeconds
         let predicate = HKQuery.predicateForSamples(
-            withStart: startDate.addingTimeInterval(-15.0),
-            end: endDate.addingTimeInterval(15.0),
+            withStart: startDate.addingTimeInterval(-edgePadding),
+            end: endDate.addingTimeInterval(edgePadding),
             options: []
         )
         let descriptor = HKSampleQueryDescriptor(

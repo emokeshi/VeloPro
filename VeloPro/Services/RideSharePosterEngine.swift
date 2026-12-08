@@ -119,16 +119,28 @@ nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Se
         }
     }
 
+    /// 赛道海报卡布局尺寸（唯一数据源，由地图快照尺寸与 `TrackPosterView` 共用，杜绝双处硬编码偏移）。
+    struct TrackCardLayoutMetrics: Sendable, Equatable {
+        let horizontalPadding: CGFloat
+        let cardHeight: CGFloat
+    }
+
+    static func trackCardLayoutMetrics(for aspectRatio: RideShareAspectRatio) -> TrackCardLayoutMetrics {
+        TrackCardLayoutMetrics(
+            horizontalPadding: aspectRatio == .story9x16 ? 22 : 24,
+            cardHeight: aspectRatio == .story9x16 ? 316 : 248
+        )
+    }
+
     /// 模板在指定画幅下的地图快照逻辑尺寸（确保居中地图卡片与全出血底图都无裁剪变形）。
     func mapSnapshotSize(for aspectRatio: RideShareAspectRatio) -> CGSize {
         let canvas = aspectRatio.canvasSize
         switch self {
         case .trackPoster:
-            let horizontalPadding: CGFloat = aspectRatio == .story9x16 ? 22 : 24
-            let cardHeight: CGFloat = aspectRatio == .story9x16 ? 316 : 248
+            let layout = Self.trackCardLayoutMetrics(for: aspectRatio)
             return CGSize(
-                width: max(40, canvas.width - horizontalPadding * 2),
-                height: cardHeight
+                width: max(40, canvas.width - layout.horizontalPadding * 2),
+                height: layout.cardHeight
             )
         case .satelliteEditorial, .midnightMinimalMap, .paperPrint, .editorialReceipt, .photoStory:
             return canvas
@@ -596,7 +608,7 @@ nonisolated enum RideShareGeometryBuilder: Sendable {
         }
 
         let targetCount = max(2, maxPoints)
-        let sampled = downsample(validPoints, maxCount: targetCount)
+        let sampled = RouteUniformSampler.sample(validPoints, maxCount: targetCount)
 
         var minLat = Double.infinity
         var maxLat = -Double.infinity
@@ -686,8 +698,17 @@ nonisolated enum RideShareGeometryBuilder: Sendable {
             return .empty
         }
 
+        let despikedRawAltitudes = AltitudeGradeProcessor.despikeAltitudes(
+            validPoints.map(\.altitude),
+            distances: validPoints.map(\.distanceFromStart),
+            timestamps: validPoints.map(\.timestamp)
+        )
+        let despikedPaired: [(point: TrackPoint, altitude: Double)] = zip(validPoints, despikedRawAltitudes).map {
+            (point: $0, altitude: $1)
+        }
         let targetCount = max(2, maxPoints)
-        let sampled = downsample(validPoints, maxCount: targetCount)
+        let sampledPairs = RouteUniformSampler.sample(despikedPaired, maxCount: targetCount)
+        let sampled = sampledPairs.map(\.point)
 
         // 按累计里程计算横轴进度（若里程未递增或全 0，则优雅回退为均匀索引进度）
         let firstDistance = sampled.first?.distanceFromStart ?? 0
@@ -697,7 +718,7 @@ nonisolated enum RideShareGeometryBuilder: Sendable {
             : 0
         let useDistanceAxis = totalDistanceSpan > 1.0
 
-        var altitudes = sampled.map(\.altitude)
+        var altitudes = sampledPairs.map(\.altitude)
         // 两轮轻度三角核平滑，得到杂志级流畅山脊线条
         if altitudes.count >= 3 {
             for _ in 0..<2 {
@@ -769,20 +790,6 @@ nonisolated enum RideShareGeometryBuilder: Sendable {
     }
 
     // MARK: - 内部采样辅助
-
-    private static func downsample<T>(_ items: [T], maxCount: Int) -> [T] {
-        guard items.count > maxCount, maxCount >= 2 else {
-            return items
-        }
-        var result: [T] = []
-        result.reserveCapacity(maxCount)
-        let lastIndex = items.count - 1
-        for i in 0..<maxCount {
-            let sourceIndex = Int((Double(i) * Double(lastIndex) / Double(maxCount - 1)).rounded())
-            result.append(items[min(max(sourceIndex, 0), lastIndex)])
-        }
-        return result
-    }
 
     private static func normalizedProgressX(
         index: Int,
@@ -917,7 +924,7 @@ nonisolated struct RideSharePosterPayload: Sendable, Equatable {
     static func build(
         from snapshot: RideShareRideSnapshot,
         trackPoints: [TrackPoint],
-        fallbackDrivetrain: Di2DrivetrainConfig = .default1x52,
+        fallbackDrivetrain: Di2DrivetrainConfig? = nil,
         calendar: Calendar = .current
     ) -> RideSharePosterPayload {
         let trimmedTitle = snapshot.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -949,8 +956,8 @@ nonisolated struct RideSharePosterPayload: Sendable, Equatable {
         }()
         let hasValidCadence = resolvedAverageCadence != nil
         let hasValidHeartRate: Bool = {
-            guard let hr = snapshot.averageHeartRate, hr > 0 else { return false }
-            return true
+            guard let hr = snapshot.averageHeartRate else { return false }
+            return PhysiologyBounds.isValidHeartRateSample(hr)
         }()
         let gearSummary = RideGearAnalyticsProcessor.analyze(
             trackPoints: trackPoints,
@@ -1103,7 +1110,7 @@ nonisolated struct RideSharePosterPayload: Sendable, Equatable {
     static func build(
         from ride: RideRecord,
         trackPoints: [TrackPoint],
-        fallbackDrivetrain: Di2DrivetrainConfig = .default1x52,
+        fallbackDrivetrain: Di2DrivetrainConfig? = nil,
         calendar: Calendar = .current
     ) -> RideSharePosterPayload {
         build(

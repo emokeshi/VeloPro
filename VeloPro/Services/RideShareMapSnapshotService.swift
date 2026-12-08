@@ -350,7 +350,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
             return nil
         }
 
-        let sampled = downsamplePoints(trackPoints, maxCount: 420)
+        let sampled = RouteUniformSampler.sample(trackPoints, maxCount: 420)
         // 单次 WGS-84 -> GCJ-02 显示层纠偏 + 轻度平滑（与 RideRouteSnapshotStore 完全一致）
         let displayCoords = sampled.map {
             ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate)
@@ -480,19 +480,5 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
             )
         )
         cg.restoreGState()
-    }
-
-    private static func downsamplePoints(_ points: [TrackPoint], maxCount: Int) -> [TrackPoint] {
-        guard points.count > maxCount, maxCount >= 2 else {
-            return points
-        }
-        var result: [TrackPoint] = []
-        result.reserveCapacity(maxCount)
-        let lastIndex = points.count - 1
-        for i in 0..<maxCount {
-            let sourceIndex = Int((Double(i) * Double(lastIndex) / Double(maxCount - 1)).rounded())
-            result.append(points[min(max(sourceIndex, 0), lastIndex)])
-        }
-        return result
     }
 }

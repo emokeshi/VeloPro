@@ -811,8 +811,8 @@ final class CyclingSessionManager {
         } else if hasSyncedLatestPreferences {
             effectiveSettings = currentSettings
         } else {
-            effectiveSettings = checkpoint.settings
-            currentSettings = checkpoint.settings
+            effectiveSettings = checkpoint.settingsSnapshot.applying(to: currentSettings)
+            currentSettings = effectiveSettings
         }
         cancelAllTasks()
 
@@ -872,8 +872,12 @@ final class CyclingSessionManager {
         )
         heartRateProcessor.restore(from: checkpoint.heartRateStats, settings: effectiveSettings)
         applyHeartRateSnapshot(heartRateProcessor.snapshot())
-        cadenceProcessor.restore(from: checkpoint.trackPoints)
+        cadenceProcessor.restore(
+            from: checkpoint.cadenceStats,
+            fallbackTrackPoints: checkpoint.trackPoints
+        )
         applyCadenceSnapshot(cadenceProcessor.snapshot)
+        liveState.currentDi2Gear = checkpoint.lastDi2Gear
         powerEstimator.restore(from: checkpoint.powerStats, settings: effectiveSettings)
         applyPowerSnapshot(powerEstimator.snapshot())
         autoPauseController = AutoPauseController(settings: effectiveSettings)
@@ -1007,12 +1011,22 @@ final class CyclingSessionManager {
             trackPointCount: audited.trackPoints.count
         )
         let initialSyncStatus: RideSyncStatus = isTooShortForCloud ? .localOnly : .pendingUpload
-        let checkpointCadence = CadenceMetricsProcessor.summarize(trackPoints: audited.trackPoints)
+        let fallbackTrackCadence = CadenceMetricsProcessor.summarize(trackPoints: audited.trackPoints)
+        let checkpointAverageCadence = checkpoint.cadenceStats?.averageCadence ?? fallbackTrackCadence.averageCadence
+        let checkpointMaxCadence: Int? = if let maxCad = checkpoint.cadenceStats?.maxCadence ?? fallbackTrackCadence.maxCadence,
+                                            let avgCad = checkpointAverageCadence {
+            max(maxCad, avgCad)
+        } else {
+            checkpoint.cadenceStats?.maxCadence ?? fallbackTrackCadence.maxCadence ?? checkpointAverageCadence
+        }
+        let baseSettingsForCheckpoint = hasSyncedLatestPreferences
+            ? currentSettings
+            : checkpoint.settingsSnapshot.applying(to: currentSettings)
         let checkpointCalibration = HeartRateBaselineCalibrator.calibrate(
-            settings: checkpoint.settings,
+            settings: baseSettingsForCheckpoint,
             trackPoints: audited.trackPoints
         )
-        var finalCheckpointSettings = checkpoint.settings
+        var finalCheckpointSettings = baseSettingsForCheckpoint
         var checkpointZoneSeconds = checkpoint.heartRateStats.zoneSeconds
         if checkpointCalibration.didChange {
             finalCheckpointSettings = checkpointCalibration.settings
@@ -1052,8 +1066,8 @@ final class CyclingSessionManager {
             healthKitWorkoutUUID: savedHealthKitWorkoutUUID,
             syncStatus: initialSyncStatus,
             updatedAt: nowProvider(),
-            averageCadence: checkpointCadence.averageCadence,
-            maxCadence: checkpointCadence.maxCadence
+            averageCadence: checkpointAverageCadence,
+            maxCadence: checkpointMaxCadence
         )
 
         modelContext.insert(record)
@@ -1278,7 +1292,7 @@ final class CyclingSessionManager {
         guard var sensor = currentSettings.pairedCadenceSensor else { return }
         let levelChanged = sensor.lastBatteryLevel != level
         let cooldownElapsed = sensor.lastBatteryUpdatedAt.map {
-            updatedAt.timeIntervalSince($0) >= 60
+            updatedAt.timeIntervalSince($0) >= BLEDeviceConnectionGuard.BatteryReadPolicy.coinCellSmoothed.persistenceCooldownSeconds
         } ?? true
         if levelChanged || cooldownElapsed {
             sensor.lastBatteryLevel = level
@@ -1409,7 +1423,7 @@ final class CyclingSessionManager {
         if var device = currentSettings.pairedDi2Device {
             let levelChanged = device.lastBatteryLevel != level
             let cooldownElapsed = device.lastBatteryUpdatedAt.map {
-                updatedAt.timeIntervalSince($0) >= 60
+                updatedAt.timeIntervalSince($0) >= BLEDeviceConnectionGuard.BatteryReadPolicy.directPrimary.persistenceCooldownSeconds
             } ?? true
             if levelChanged || cooldownElapsed {
                 device.lastBatteryLevel = level
@@ -2072,7 +2086,12 @@ final class CyclingSessionManager {
         at timestamp: Date,
         trackPointCount: Int
     ) -> RideCheckpointMetadata {
-        RideCheckpointMetadata(
+        let exportedCadenceStats = cadenceProcessor.exportCheckpointStats()
+        let persistedCadenceStats: CadenceCheckpointStats? =
+            (exportedCadenceStats.activePedalingSeconds > 0 || exportedCadenceStats.maxCadence != nil)
+            ? exportedCadenceStats
+            : nil
+        return RideCheckpointMetadata(
             rideID: liveState.rideID,
             startDate: liveState.startDate ?? timestamp,
             savedAt: timestamp,
@@ -2087,7 +2106,9 @@ final class CyclingSessionManager {
             maxSpeed: liveState.maxSpeed,
             heartRateStats: heartRateProcessor.exportCheckpointStats(),
             powerStats: powerEstimator.exportCheckpointStats(),
-            settings: currentSettings
+            cadenceStats: persistedCadenceStats,
+            lastDi2Gear: liveState.currentDi2Gear,
+            settingsSnapshot: RideCheckpointSettingsSnapshot(from: currentSettings)
         )
     }
 

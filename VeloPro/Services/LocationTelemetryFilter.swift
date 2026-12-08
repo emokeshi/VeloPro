@@ -16,8 +16,6 @@ nonisolated struct LocationFilterConfiguration: Sendable, Equatable {
     var maxValidSpeed: Double
     /// 当多普勒速度显著低于推导速度时用于识别漂移跳变的推导速度下限（m/s）。
     var dopplerSpikeDerivedSpeedLimit: Double
-    /// 速度指数移动平均（EMA）时间常数（秒）。
-    var speedSmoothingTimeConstant: TimeInterval
     /// 判定为处于移动状态的最低速度阈值（m/s）。
     var stationarySpeedThreshold: Double
     /// 静止时平滑速度归零截断阈值（m/s）。
@@ -34,12 +32,26 @@ nonisolated struct LocationFilterConfiguration: Sendable, Equatable {
     var launchBreakoutAccuracyFactor: Double
     /// 起步静止破冰确认所需的连续自洽前向移动样本数（默认 2，防止单点 GPS 跳变误破冰）。
     var launchBreakoutConfirmationCount: Int
-    /// 踏频传感器加速确认起步破冰的有效踩踏阈值（RPM，默认 25 RPM）。
+    /// 踏频传感器加速确认起步破冰的有效踩踏阈值（RPM，与自动恢复统一采用 `PhysiologyBounds.activePedalingCadenceThresholdRPM` 即 30 RPM）。
     var launchBreakoutCadenceThresholdRPM: Int
     /// 踏频加速破冰时仍需叠加的最小合理位移（米，默认 4.0m）。
     var launchBreakoutCadenceMinDistance: Double
     /// 踏频加速破冰时的水平精度位移系数（默认 0.40）。
     var launchBreakoutCadenceAccuracyFactor: Double
+    /// 起步破冰单步最小有效移动位移（米，默认 0.5m）。
+    var launchBreakoutMinStepDistance: Double
+    /// 起步破冰前向直线性比率门槛（净位移 / 累计路径，默认 0.70）。
+    var launchBreakoutPathStraightnessRatio: Double
+    /// 稀疏 GPS 大时间步破冰的最小时间跨度（秒，默认 2.0s）。
+    var sparseLaunchBreakoutMinDeltaTime: TimeInterval
+    /// 稀疏 GPS 大时间步破冰的最小净位移下限（米，默认 16.0m）。
+    var sparseLaunchBreakoutMinDistance: Double
+    /// 稀疏 GPS 大时间步破冰相对常规破冰距离的放大倍数（默认 2.0）。
+    var sparseLaunchBreakoutDistanceMultiplier: Double
+    /// 稀疏 GPS 破冰允许的多普勒与衍生速度绝对误差底线（m/s，默认 4.0 m/s）。
+    var sparseLaunchBreakoutSpeedToleranceFloor: Double
+    /// 稀疏 GPS 破冰允许的多普勒与衍生速度相对误差比例（默认 0.50）。
+    var sparseLaunchBreakoutSpeedToleranceRatio: Double
 
     static let `default` = LocationFilterConfiguration()
 
@@ -48,7 +60,6 @@ nonisolated struct LocationFilterConfiguration: Sendable, Equatable {
         maxHorizontalAccuracy: Double = 20.0,
         maxValidSpeed: Double = PhysiologyBounds.maxValidSpeedMetersPerSecond,
         dopplerSpikeDerivedSpeedLimit: Double = 22.0,
-        speedSmoothingTimeConstant: TimeInterval = 2.5,
         stationarySpeedThreshold: Double = RideMotionThresholds.liveStationarySpeedMetersPerSecond,
         stationaryZeroSnapThreshold: Double = RideMotionThresholds.liveStationaryZeroSnapMetersPerSecond,
         stationaryJitterRadius: Double = 5.0,
@@ -57,15 +68,21 @@ nonisolated struct LocationFilterConfiguration: Sendable, Equatable {
         launchBreakoutMinDistance: Double = 8.0,
         launchBreakoutAccuracyFactor: Double = 0.65,
         launchBreakoutConfirmationCount: Int = 2,
-        launchBreakoutCadenceThresholdRPM: Int = 25,
+        launchBreakoutCadenceThresholdRPM: Int = PhysiologyBounds.activePedalingCadenceThresholdRPM,
         launchBreakoutCadenceMinDistance: Double = 4.0,
-        launchBreakoutCadenceAccuracyFactor: Double = 0.40
+        launchBreakoutCadenceAccuracyFactor: Double = 0.40,
+        launchBreakoutMinStepDistance: Double = 0.5,
+        launchBreakoutPathStraightnessRatio: Double = 0.70,
+        sparseLaunchBreakoutMinDeltaTime: TimeInterval = 2.0,
+        sparseLaunchBreakoutMinDistance: Double = 16.0,
+        sparseLaunchBreakoutDistanceMultiplier: Double = 2.0,
+        sparseLaunchBreakoutSpeedToleranceFloor: Double = 4.0,
+        sparseLaunchBreakoutSpeedToleranceRatio: Double = 0.50
     ) {
         self.maxSampleAge = max(0.5, maxSampleAge)
         self.maxHorizontalAccuracy = max(1.0, maxHorizontalAccuracy)
         self.maxValidSpeed = max(1.0, maxValidSpeed)
         self.dopplerSpikeDerivedSpeedLimit = max(5.0, dopplerSpikeDerivedSpeedLimit)
-        self.speedSmoothingTimeConstant = max(0.1, speedSmoothingTimeConstant)
         self.stationarySpeedThreshold = max(0.0, stationarySpeedThreshold)
         self.stationaryZeroSnapThreshold = max(0.0, stationaryZeroSnapThreshold)
         self.stationaryJitterRadius = max(0.5, stationaryJitterRadius)
@@ -77,6 +94,13 @@ nonisolated struct LocationFilterConfiguration: Sendable, Equatable {
         self.launchBreakoutCadenceThresholdRPM = max(1, launchBreakoutCadenceThresholdRPM)
         self.launchBreakoutCadenceMinDistance = max(0.5, launchBreakoutCadenceMinDistance)
         self.launchBreakoutCadenceAccuracyFactor = max(0.0, launchBreakoutCadenceAccuracyFactor)
+        self.launchBreakoutMinStepDistance = max(0.1, launchBreakoutMinStepDistance)
+        self.launchBreakoutPathStraightnessRatio = min(1.0, max(0.1, launchBreakoutPathStraightnessRatio))
+        self.sparseLaunchBreakoutMinDeltaTime = max(0.5, sparseLaunchBreakoutMinDeltaTime)
+        self.sparseLaunchBreakoutMinDistance = max(1.0, sparseLaunchBreakoutMinDistance)
+        self.sparseLaunchBreakoutDistanceMultiplier = max(1.0, sparseLaunchBreakoutDistanceMultiplier)
+        self.sparseLaunchBreakoutSpeedToleranceFloor = max(0.5, sparseLaunchBreakoutSpeedToleranceFloor)
+        self.sparseLaunchBreakoutSpeedToleranceRatio = max(0.05, sparseLaunchBreakoutSpeedToleranceRatio)
     }
 }
 
@@ -746,12 +770,12 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
 
         let stepMovingConsistent: Bool
         if dopplerValid {
-            stepMovingConsistent = stepDistance > 0.5
+            stepMovingConsistent = stepDistance > configuration.launchBreakoutMinStepDistance
                 && derivedSpeed >= configuration.stationarySpeedThreshold
                 && sample.dopplerSpeed >= configuration.stationarySpeedThreshold
         } else {
             let reliableDerivedThreshold = max(configuration.stationarySpeedThreshold, 1.0)
-            stepMovingConsistent = stepDistance > 0.5
+            stepMovingConsistent = stepDistance > configuration.launchBreakoutMinStepDistance
                 && derivedSpeed >= reliableDerivedThreshold
         }
 
@@ -765,7 +789,7 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
 
         if stepMovingConsistent && isForwardFromAnchor {
             let candidatePath = launchPathDistance + stepDistance
-            if distanceFromStart >= candidatePath * 0.70 {
+            if distanceFromStart >= candidatePath * configuration.launchBreakoutPathStraightnessRatio {
                 consecutiveLaunchSamples += 1
                 launchPathDistance = candidatePath
                 lastLaunchAnchorDistance = distanceFromStart
@@ -787,7 +811,7 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
             return true
         }
 
-        // 2. 已连接踏频传感器且有效踩踏 (>= 25 RPM) 叠加合理位移加速破冰
+        // 2. 已连接踏频传感器且有效踩踏 (>= 30 RPM) 叠加合理位移加速破冰
         if let cadenceRPM,
            cadenceRPM >= configuration.launchBreakoutCadenceThresholdRPM,
            stepMovingConsistent {
@@ -802,10 +826,16 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
 
         // 3. 稀疏 GPS 大时间步高置信远距破冰（防止稀疏采样起步卡顿）
         if stepMovingConsistent,
-           dt >= 2.0,
-           distanceFromStart >= max(16.0, breakoutDistance * 2.0) {
+           dt >= configuration.sparseLaunchBreakoutMinDeltaTime,
+           distanceFromStart >= max(
+               configuration.sparseLaunchBreakoutMinDistance,
+               breakoutDistance * configuration.sparseLaunchBreakoutDistanceMultiplier
+           ) {
             let speedConsistentWithDoppler = !dopplerValid
-                || abs(derivedSpeed - sample.dopplerSpeed) <= max(4.0, derivedSpeed * 0.5)
+                || abs(derivedSpeed - sample.dopplerSpeed) <= max(
+                    configuration.sparseLaunchBreakoutSpeedToleranceFloor,
+                    derivedSpeed * configuration.sparseLaunchBreakoutSpeedToleranceRatio
+                )
             if speedConsistentWithDoppler {
                 return true
             }

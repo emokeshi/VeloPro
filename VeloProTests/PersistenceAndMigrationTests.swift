@@ -394,5 +394,50 @@ struct PersistenceAndMigrationTests {
         liveState.cadenceConnectionState = .connected; liveState.cadenceBatteryLevel = 78
         liveState.reset()
         #expect(liveState.currentCadence == nil && liveState.averageCadence == nil && liveState.cadenceConnectionState == .disconnected && liveState.cadenceBatteryLevel == nil)
+
+        // 5. TrackPoint.powerSource 旧版缺省解码为 .estimated，.meter 完整往返
+        #expect(decodedTP.powerSource == .estimated)
+        let meterPoint = TrackPoint(timestamp: Date(timeIntervalSince1970: 1_766_000_000), latitude: 31.5, longitude: 120.2, altitude: 10, horizontalAccuracy: 4, speed: 8.5, estimatedPower: 235, powerSource: .meter)
+        let encodedMeter = try TrackDateCoding.makeEncoder().encode(meterPoint)
+        let decodedMeter = try decoder.decode(TrackPoint.self, from: encodedMeter)
+        #expect(decodedMeter.powerSource == .meter)
+
+        // 6. ActiveRideCheckpoint.json 仅保存最小设置快照（严禁序列化密钥/外设），保留踏频与 Di2 档位，并容错解码旧版 full settings
+        var richSettings = RideSettings.default
+        richSettings.serverAPIKey = "SECRET_SHOULD_NEVER_ENTER_CHECKPOINT"
+        richSettings.serverBaseURL = "https://secret.example.com"
+        richSettings.riderWeightKg = 74.0
+        richSettings.pairedCadenceSensor = CadenceSensorBinding(peripheralUUID: "CAD-PRIV", name: "XOSS")
+        richSettings.pairedDi2Device = Di2DeviceBinding(peripheralUUID: "DI2-PRIV", name: "RD-R7150")
+
+        let cp = RideCheckpoint(
+            rideID: UUID(),
+            startDate: Date(timeIntervalSince1970: 1_766_000_000),
+            savedAt: Date(timeIntervalSince1970: 1_766_000_600),
+            state: .riding,
+            trackPoints: [meterPoint],
+            movingTime: 600,
+            elapsedTime: 600,
+            totalDistance: 5100,
+            totalElevationGain: 20,
+            totalElevationLoss: 15,
+            currentAltitude: 12,
+            maxSpeed: 10,
+            heartRateStats: .empty,
+            powerStats: .empty,
+            cadenceStats: CadenceCheckpointStats(weightedCadenceSum: 5100, activePedalingSeconds: 60, maxCadence: 104),
+            lastDi2Gear: Di2GearState(frontGearIndex: nil, rearGearIndex: 7, maxRearGears: 12),
+            settings: richSettings
+        )
+        let cpData = try TrackDateCoding.makeEncoder().encode(cp)
+        let cpRawString = String(decoding: cpData, as: UTF8.self)
+        #expect(!cpRawString.contains("SECRET_SHOULD_NEVER_ENTER_CHECKPOINT"))
+        #expect(!cpRawString.contains("https://secret.example.com"))
+        #expect(!cpRawString.contains("CAD-PRIV") && !cpRawString.contains("DI2-PRIV"))
+
+        let decodedCP = try decoder.decode(RideCheckpoint.self, from: cpData)
+        #expect(decodedCP.settingsSnapshot.riderWeightKg == 74.0)
+        #expect(decodedCP.cadenceStats?.maxCadence == 104)
+        #expect(decodedCP.lastDi2Gear?.rearGearIndex == 7)
     }
 }

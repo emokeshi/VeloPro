@@ -528,7 +528,10 @@ private struct PreparedSolidAreaChartModel {
         let base = chartPoints.count >= 2 ? chartPoints : (fullTrackPoints.isEmpty ? chartPoints : fullTrackPoints)
         let scrubSourcePoints: [TrackPoint]
         if metric == .heartRate {
-            let validHR = base.filter { ($0.heartRate ?? 0) > 0 }
+            let validHR = base.filter { point in
+                guard let hr = point.heartRate else { return false }
+                return PhysiologyBounds.isValidHeartRateSample(hr)
+            }
             scrubSourcePoints = validHR.isEmpty ? base : validHR
         } else if metric == .cadence {
             let validCadence = base.filter { $0.cadence != nil }
@@ -912,16 +915,17 @@ private struct StravaSolidAreaChart: View {
     private func formatScrubValue(for point: TrackPoint) -> String {
         switch metric {
         case .heartRate:
-            if let hr = point.heartRate, hr > 0 {
+            if let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) {
                 return "\(hr) 次/分"
             }
             return "--"
         case .speed:
             return "\(RideMetricsFormatter.speedKmh(point.speed)) km/h"
         case .power:
-            return "\(RideMetricsFormatter.powerWatts(point.estimatedPower)) W"
+            let effectivePower = point.cadence == 0 ? 0.0 : point.estimatedPower
+            return "\(RideMetricsFormatter.powerWatts(effectivePower)) W"
         case .cadence:
-            if let rpm = point.cadence, rpm >= 0 {
+            if let rpm = point.cadence, PhysiologyBounds.isValidCadenceRPM(rpm, allowZero: true) {
                 return "\(rpm) RPM"
             }
             return "--"

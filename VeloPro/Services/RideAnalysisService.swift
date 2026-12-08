@@ -732,6 +732,32 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
                 URLQueryItem(name: "rest_hr", value: String(bounds.restingHeartRate)),
                 URLQueryItem(name: "bike_type", value: settings.bikeType.rawValue),
             ]
+            if let riderKg = RideAnalysisContextFingerprint.canonicalWeight(
+                settings.riderWeightKg,
+                in: PhysiologyBounds.validRiderWeightKgRange
+            ) {
+                items.append(
+                    URLQueryItem(
+                        name: "rider_weight_kg",
+                        value: String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), riderKg)
+                    )
+                )
+            }
+            if let bikeKg = RideAnalysisContextFingerprint.canonicalWeight(
+                settings.bikeWeightKg,
+                in: PhysiologyBounds.validBikeWeightKgRange
+            ) {
+                items.append(
+                    URLQueryItem(
+                        name: "bike_weight_kg",
+                        value: String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), bikeKg)
+                    )
+                )
+            }
+            if let drivetrainData = try? JSONEncoder().encode(settings.di2DrivetrainConfig),
+               let drivetrainJSON = String(data: drivetrainData, encoding: .utf8) {
+                items.append(URLQueryItem(name: "di2_drivetrain", value: drivetrainJSON))
+            }
             if let cleanRecovery = RideAnalysisContextFingerprint.canonicalRecoveryValues(from: postWorkoutRecovery) {
                 if let drop = cleanRecovery.drop1m {
                     items.append(URLQueryItem(name: "recovery_drop_1m", value: String(drop)))

@@ -38,8 +38,8 @@ nonisolated enum ShimanoDi2UUIDs: Sendable {
 /// Shimano Di2 `0x2AC2` D-FLY 按键报文有状态解析器。
 ///
 /// 载荷布局兼容：
-/// - 2 字节格式：`[counter, ch1]`（同时兼容高 4 位按键码 `0x10`/`0x20`/`0x40` 与实车紧缩非零帧如 `15 03 -> 16 03 -> 17 03`）；
-/// - 3–5 字节格式：`[counter, ch1, ch2, ...]`；不足 2 字节的异常短包返回空数组。
+/// - 2 字节格式：`[counter, ch1]`（支持高 4 位标准按键码 `0x10`/`0x20`/`0x40`，以及经实车核验的紧缩按键载荷白名单 `0x03` 如 `15 03 -> 16 03 -> 17 03`）；
+/// - 3–5 字节格式：`[counter, ch1, ch2, ...]`；不足 2 字节的异常短包与未核验的未知 2 字节心跳/状态帧安全忽略。
 /// 每通道字节高 4 位 `(byte & 0xF0)` 含义：
 /// - `0x00`：释放态（仅更新基线，不触发事件）
 /// - `0xF0`：未映射通道（忽略）
@@ -49,6 +49,11 @@ nonisolated enum ShimanoDi2UUIDs: Sendable {
 /// 首包为空闲（`0x00`）或未映射（`0xF0`）时静默建基线；首包若已是真实按压指令，第 1 下立即触发绝不吞键，同时对后续同态重复帧去重。
 nonisolated struct ShimanoDi2ButtonParser: Sendable {
     private static let channelOrder: [Di2Channel] = [.ch1, .ch2, .ch3, .ch4]
+    /// 经实车核验的 2 字节紧缩按键载荷白名单（例如 ST-R7170 左键 `15 03 -> 16 03 -> 17 03`）。
+    /// 未知的 2 字节固件状态/心跳载荷绝不盲目视为按键，避免误播报。
+    static let verifiedCompactTwoByteButtonPayloads: Set<UInt8> = [0x03]
+    /// 2 字节紧缩按键帧允许的单调步进上限（兼容快速连按或偶发丢帧与 8-bit 计数器回绕）。
+    private static let maxCompactCounterForwardStep: UInt8 = 16
 
     private var lastChannelBytes: [Di2Channel: UInt8] = [:]
     private var lastCompactTwoByteFrame: (counter: UInt8, payload: UInt8)?
@@ -94,11 +99,16 @@ nonisolated struct ShimanoDi2ButtonParser: Sendable {
                 return []
             }
 
-            // 实车 2 字节紧缩按键帧（例如 15 03 -> 16 03 -> 17 03）：非空闲且非未映射，按 (counter, payload) 去重并立即触发 Ch1 单击
-            if let previous = lastCompactTwoByteFrame,
-               previous.counter == counter,
-               previous.payload == ch1Byte {
+            // 仅对已核实的 2 字节紧缩按键载荷（如 `0x03`）执行计数器步进与去重判定；
+            // 其余未知 2 字节心跳/状态帧一律安全忽略，杜绝通配兜底误触发。
+            guard Self.verifiedCompactTwoByteButtonPayloads.contains(ch1Byte) else {
                 return []
+            }
+            if let previous = lastCompactTwoByteFrame, previous.payload == ch1Byte {
+                let forwardDelta = counter &- previous.counter
+                guard forwardDelta >= 1 && forwardDelta <= Self.maxCompactCounterForwardStep else {
+                    return []
+                }
             }
             lastCompactTwoByteFrame = (counter, ch1Byte)
             lastChannelBytes[.ch1] = ch1Byte

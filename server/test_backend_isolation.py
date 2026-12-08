@@ -1089,7 +1089,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
 
         server_main.generate_ride_analysis_with_llm = _fake_llm
         try:
-            # 1. Initial call without recovery HR -> cache miss, stores mhr=190|rhr=60|rec=none
+            # 1. Initial call without recovery HR -> cache miss, stores mhr=190|rhr=60|rec=none|bike=road
             r1 = self.client.get(
                 f"/api/rides/{ride_id}/analysis",
                 params={"force": "false", "max_hr": 190, "rest_hr": 60, "bike_type": "road"},
@@ -1099,7 +1099,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             b1 = r1.json()
             self.assertFalse(b1["cached"])
             self.assertEqual(b1["schemaVersion"], server_main.REPORT_SCHEMA_VERSION)
-            self.assertEqual(b1["contextFingerprint"], "mhr=190|rhr=60|rec=none")
+            self.assertEqual(b1["contextFingerprint"], "mhr=190|rhr=60|rec=none|bike=road")
             self.assertEqual(len(llm_calls), 1)
 
             # 2. Repeat identical request -> cache HIT
@@ -1130,7 +1130,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             b3 = r3.json()
             self.assertFalse(b3["cached"])
             self.assertEqual(b3["tag"], "恢复版190")
-            self.assertEqual(b3["contextFingerprint"], "mhr=190|rhr=60|rec=d24-s140-e108")
+            self.assertEqual(b3["contextFingerprint"], "mhr=190|rhr=60|rec=d24-s140-e108|bike=road")
             self.assertEqual(len(llm_calls), 2)
 
             # 4. Subsequent request without recovery params keeps recovery-enriched cache (no downgrade)
@@ -1162,7 +1162,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             b5 = r5.json()
             self.assertFalse(b5["cached"])
             self.assertEqual(b5["tag"], "恢复版196")
-            self.assertEqual(b5["contextFingerprint"], "mhr=196|rhr=52|rec=d24-s140-e108")
+            self.assertEqual(b5["contextFingerprint"], "mhr=196|rhr=52|rec=d24-s140-e108|bike=road")
             self.assertEqual(len(llm_calls), 3)
         finally:
             server_main.generate_ride_analysis_with_llm = original_llm_fn
@@ -2002,9 +2002,10 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         fp_cad_82 = server_main._build_analysis_context_fingerprint(profile, average_cadence=82, max_cadence=104)
         fp_cad_88 = server_main._build_analysis_context_fingerprint(profile, average_cadence=88, max_cadence=104)
 
-        self.assertEqual(fp_no_cad, "mhr=190|rhr=58|rec=none")
-        self.assertEqual(fp_cad_82, "mhr=190|rhr=58|rec=none|cad=a82-m104")
+        self.assertEqual(fp_no_cad, "mhr=190|rhr=58|rec=none|bike=road")
+        self.assertEqual(fp_cad_82, "mhr=190|rhr=58|rec=none|bike=road|cad=a82-m104")
         self.assertTrue(server_main._analysis_context_fingerprint_matches("", fp_no_cad))
+        self.assertTrue(server_main._analysis_context_fingerprint_matches("mhr=190|rhr=58|rec=none", fp_no_cad))
         self.assertFalse(server_main._analysis_context_fingerprint_matches("", fp_cad_82))
         self.assertFalse(server_main._analysis_context_fingerprint_matches(fp_no_cad, fp_cad_82))
         self.assertFalse(server_main._analysis_context_fingerprint_matches(fp_cad_82, fp_cad_88))
@@ -3827,13 +3828,13 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(llm_features_gear["drivetrain"]["most_used_gear"]["label"], "52×17T")
         self.assertNotIn("drivetrain", llm_features_legacy)
 
-        # Fingerprint exact compatibility: no-gear rides 100% unchanged!
+        # Fingerprint exact compatibility: no-gear rides omit gear token & stay compatible with legacy cached strings
         legacy_fp = server_main._build_analysis_context_fingerprint(
             profile=profile,
             post_workout_recovery=None,
             gear_token=server_main._drivetrain_fingerprint_token(server_main._compute_drivetrain_usage(legacy_pts)),
         )
-        self.assertEqual(legacy_fp, "mhr=190|rhr=55|rec=none")
+        self.assertEqual(legacy_fp, "mhr=190|rhr=55|rec=none|bike=road")
 
         gear_token = server_main._drivetrain_fingerprint_token(server_main._compute_drivetrain_usage(gear_pts))
         self.assertEqual(gear_token, "s1-g52x17")
@@ -3842,7 +3843,9 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             post_workout_recovery=None,
             gear_token=gear_token,
         )
-        self.assertEqual(gear_fp, "mhr=190|rhr=55|rec=none|gear=s1-g52x17")
+        self.assertEqual(gear_fp, "mhr=190|rhr=55|rec=none|bike=road|gear=s1-g52x17")
+        # Legacy cached fingerprint without bike=road still matches legacy_fp
+        self.assertTrue(server_main._analysis_context_fingerprint_matches("mhr=190|rhr=55|rec=none", legacy_fp))
         # Cached legacy report without gear MUST miss when gear_fp is expected
         self.assertFalse(server_main._analysis_context_fingerprint_matches(legacy_fp, gear_fp))
         # Cached gear report MUST NOT downgrade when expected omits gear
@@ -4361,11 +4364,12 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(gear_usage["mostUsedGear"]["rearTeeth"], 30)
         self.assertEqual(gear_usage["drivetrainLabel"], "48T · 11-30T")
 
-        # Without drivetrain_config, fallback remains 52T x 34T
+        # Without drivetrain_config, index-only tracks NEVER fabricate 52T / 34T teeth
         fallback_usage = server_main._compute_drivetrain_usage(index_only_pts, drivetrain_config=None)
         self.assertIsNotNone(fallback_usage)
-        self.assertEqual(fallback_usage["most_used_cog_detail"]["frontTeeth"], 52)
-        self.assertEqual(fallback_usage["most_used_cog_detail"]["rearTeeth"], 34)
+        self.assertIsNone(fallback_usage["most_used_cog_detail"]["frontTeeth"])
+        self.assertIsNone(fallback_usage["most_used_cog_detail"]["rearTeeth"])
+        self.assertEqual(fallback_usage["most_used_cog_detail"]["label"], "1档")
 
         # 4. Admin PATCH updates di2Drivetrain to double2x while preserving read-only Di2 battery summary
         di2_drivetrain_2x = {
@@ -4509,6 +4513,223 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertFalse(edge_male.exists())
         self.assertFalse(stale_format_file.exists())
         self.assertTrue(active_file.exists())
+
+    def test_54_analysis_get_is_read_only_and_preserves_recovery_on_admin_regen(self) -> None:
+        base_dt = datetime(2026, 12, 3, 8, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=30, step_seconds=5, speed_mps=8.2)
+        payload = _make_ride_payload(title="只读分析与恢复心率保留测试", start_dt=base_dt, track_points=pts)
+        ride_id = self._upload_ride(self.USER_A, payload)
+
+        # Save initial user profile with an explicit timestamp
+        initial_ts = "2026-12-03T07:00:00Z"
+        r_prof = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "maxHr": 188,
+                "restHr": 54,
+                "riderWeightKg": 68.0,
+                "bikeWeightKg": 8.2,
+                "bikeType": "road",
+                "updatedAt": initial_ts,
+            },
+        )
+        self.assertEqual(r_prof.status_code, 200, r_prof.text)
+        before_prof = self.client.get("/api/user/profile", headers=self._sync_headers(self.USER_A)).json()
+        self.assertEqual(before_prof["updatedAt"], initial_ts)
+
+        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+        llm_calls: list[dict[str, Any]] = []
+        orig_llm = server_main.generate_ride_analysis_with_llm
+
+        async def _fake_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            llm_calls.append(features)
+            return (
+                _make_v4_llm_report(
+                    tag="稳态测试",
+                    summary="本次骑行节奏稳定，心率输出均匀，整体控制良好。",
+                    advice="下次继续保持稳态有氧节奏。",
+                ),
+                "glm-4.7-flash",
+            )
+
+        server_main.generate_ride_analysis_with_llm = _fake_llm
+        try:
+            dt_json = json.dumps(
+                {
+                    "chainring": {"kind": "single1x", "teeth": 44},
+                    "cassettePreset": "shimano12s11to34",
+                }
+            )
+            # 1. GET /analysis with different query params + recovery HR MUST NOT mutate user_profile
+            r_ana = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={
+                    "force": "false",
+                    "max_hr": 195,
+                    "rest_hr": 50,
+                    "rider_weight_kg": 72.5,
+                    "bike_weight_kg": 9.0,
+                    "bike_type": "gravel",
+                    "di2_drivetrain": dt_json,
+                    "recovery_drop_1m": 31,
+                    "recovery_start_hr": 146,
+                    "recovery_end_hr": 102,
+                },
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_ana.status_code, 200, r_ana.text)
+            body1 = r_ana.json()
+            self.assertIn("bike=gravel", body1["contextFingerprint"])
+            self.assertIn("rw=72.5", body1["contextFingerprint"])
+            self.assertIn("bw=9.0", body1["contextFingerprint"])
+            self.assertIn("dt=1x44@34,30,27,24,21,19,17,15,14,13,12,11", body1["contextFingerprint"])
+            self.assertIn("rec=d31-s146-e102", body1["contextFingerprint"])
+            self.assertEqual(len(llm_calls), 1)
+
+            after_prof = self.client.get("/api/user/profile", headers=self._sync_headers(self.USER_A)).json()
+            self.assertEqual(after_prof["updatedAt"], initial_ts)
+            self.assertEqual(after_prof["maxHr"], 188)
+            self.assertEqual(after_prof["bikeType"], "road")
+
+            # 2. Weight change invalidates cache
+            r_ana2 = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={
+                    "force": "false",
+                    "max_hr": 195,
+                    "rest_hr": 50,
+                    "rider_weight_kg": 75.0,
+                    "bike_weight_kg": 9.0,
+                    "bike_type": "gravel",
+                    "di2_drivetrain": dt_json,
+                    "recovery_drop_1m": 31,
+                    "recovery_start_hr": 146,
+                    "recovery_end_hr": 102,
+                },
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_ana2.status_code, 200, r_ana2.text)
+            self.assertFalse(r_ana2.json()["cached"])
+            self.assertEqual(len(llm_calls), 2)
+
+            # 3. Admin force-regenerate preserves cached post_workout_recovery instead of clobbering to None
+            self._login_admin()
+            r_admin_regen = self.client.post(
+                f"/api/admin/users/{self.USER_A}/rides/{ride_id}/analysis",
+                params={"force": "true"},
+            )
+            self.assertEqual(r_admin_regen.status_code, 200, r_admin_regen.text)
+            regen_body = r_admin_regen.json()
+            self.assertIn("rec=d31-s146-e102", regen_body["contextFingerprint"])
+            self.assertIn("post_workout_recovery", llm_calls[-1])
+            self.assertEqual(llm_calls[-1]["post_workout_recovery"]["drop_1m_bpm"], 31)
+        finally:
+            server_main.generate_ride_analysis_with_llm = orig_llm
+
+    def test_55_drivetrain_custom_cassette_anti_fabrication_and_bike_type_heavy_gear(self) -> None:
+        # 1. Custom 13-speed cassette + MTB 28T 1x chainring passes validation and round-trips through profile
+        custom_13s_cogs = [46, 40, 36, 32, 28, 25, 22, 19, 17, 15, 13, 12, 10]
+        custom_cfg = {
+            "chainring": {"kind": "single1x", "teeth": 28},
+            "cassettePreset": "shimano12s11to34",
+            "customCassetteCogs": custom_13s_cogs,
+        }
+        r_put = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={"di2Drivetrain": custom_cfg, "bikeType": "mountain"},
+        )
+        self.assertEqual(r_put.status_code, 200, r_put.text)
+        saved_dt = r_put.json()["di2Drivetrain"]
+        self.assertEqual(saved_dt["chainring"], {"kind": "single1x", "teeth": 28})
+        self.assertEqual(saved_dt["customCassetteCogs"], custom_13s_cogs)
+
+        # 2. 13-speed tracks with custom cassette resolve exact 13th cog (10T), while without config rearTeeth stays None
+        base_dt = datetime(2026, 12, 4, 9, 0, 0, tzinfo=timezone.utc)
+        pts_13s = _make_track_points(start_dt=base_dt, count=15, step_seconds=5, speed_mps=6.5)
+        for pt in pts_13s:
+            pt["cadence"] = 60
+            pt["rearGearIndex"] = 13
+
+        usage_custom = server_main._compute_drivetrain_usage(pts_13s, drivetrain_config=custom_cfg)
+        self.assertIsNotNone(usage_custom)
+        self.assertEqual(usage_custom["most_used_cog_detail"]["frontTeeth"], 28)
+        self.assertEqual(usage_custom["most_used_cog_detail"]["rearTeeth"], 10)
+        self.assertEqual(usage_custom["drivetrain_label"], "28T · 10-46T")
+
+        usage_unknown = server_main._compute_drivetrain_usage(pts_13s, drivetrain_config=None)
+        self.assertIsNotNone(usage_unknown)
+        self.assertIsNone(usage_unknown["most_used_cog_detail"]["frontTeeth"])
+        self.assertIsNone(usage_unknown["most_used_cog_detail"]["rearTeeth"])
+        self.assertEqual(usage_unknown["most_used_cog_detail"]["label"], "13档")
+
+        # 3. Bike-type-aware heavy-gear-low-cadence threshold: ratio=2.4 triggers for mountain (>=2.0) but not road (>=2.8)
+        pts_ratio_24 = _make_track_points(start_dt=base_dt, count=20, step_seconds=5, speed_mps=6.0)
+        for pt in pts_ratio_24:
+            pt["cadence"] = 58
+            pt["rearGearIndex"] = 8
+            pt["frontGearTeeth"] = 36
+            pt["rearGearTeeth"] = 15  # ratio = 2.40
+
+        usage_mtb = server_main._compute_drivetrain_usage(pts_ratio_24, bike_type="mountain")
+        usage_road = server_main._compute_drivetrain_usage(pts_ratio_24, bike_type="road")
+        self.assertIsNotNone(usage_mtb)
+        self.assertIsNotNone(usage_road)
+        self.assertGreater(usage_mtb["heavy_gear_low_cadence_pct"], 90.0)
+        self.assertEqual(usage_road["heavy_gear_low_cadence_pct"], 0.0)
+
+    def test_56_karvonen_rounding_admin_patch_invariants_power_source_and_short_filter(self) -> None:
+        # 1. Karvonen integer-rounded boundaries aligned with iOS RideSettings.heartRateZoneBoundaries()
+        # rest=60, max=190 => hrr=130 => bounds: 138, 151, 164, 177
+        self.assertEqual(server_main._karvonen_zone(137, 190, 60), "Z1")
+        self.assertEqual(server_main._karvonen_zone(138, 190, 60), "Z2")
+        self.assertEqual(server_main._karvonen_zone(150, 190, 60), "Z2")
+        self.assertEqual(server_main._karvonen_zone(151, 190, 60), "Z3")
+        self.assertEqual(server_main._karvonen_zone(164, 190, 60), "Z4")
+        self.assertEqual(server_main._karvonen_zone(177, 190, 60), "Z5")
+
+        # 2. Short excluded ride SSOT aligns with iOS RideRecord.shouldExcludeFromCloudSync:
+        #    (<50m && <15s) OR (<50m && track_point_count <= 0)
+        self.assertTrue(server_main._is_short_excluded_ride(20.0, 120.0, 0))
+        self.assertFalse(server_main._is_short_excluded_ride(1000.0, 120.0, 0))
+        self.assertTrue(server_main._is_short_excluded_ride(30.0, 10.0, 5))
+        self.assertFalse(server_main._is_short_excluded_ride(100.0, 20.0, 5))
+
+        # 3. TrackPoint powerSource='meter' round-trips cleanly & admin_patch_ride enforces cross-field invariants
+        base_dt = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=12, step_seconds=5, speed_mps=8.0)
+        for pt in pts:
+            pt["power"] = 215.0
+            pt["powerSource"] = "meter"
+            pt["cadence"] = 88
+        payload = _make_ride_payload(title="功率来源与物理不变量校验", start_dt=base_dt, track_points=pts)
+        payload["averagePower"] = 215.0
+        payload["normalizedPower"] = 220.0
+        payload["maxPower"] = 250.0
+        payload["averageCadence"] = 88
+        payload["maxCadence"] = 96
+        ride_id = self._upload_ride(self.USER_A, payload)
+
+        res_tracks = self.client.get(f"/api/rides/{ride_id}/tracks", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(res_tracks.status_code, 200, res_tracks.text)
+        returned_pts = res_tracks.json()
+        self.assertEqual(returned_pts[0]["powerSource"], "meter")
+
+        self._login_admin()
+        for bad_patch in (
+            {"movingTime": 9999.0, "elapsedTime": 100.0},
+            {"averageMovingSpeed": 15.0, "maxSpeed": 10.0},
+            {"averageHeartRate": 170, "maxHeartRate": 150},
+            {"averagePower": 260.0, "maxPower": 200.0},
+            {"normalizedPower": 260.0, "maxPower": 200.0},
+            {"averageCadence": 110, "maxCadence": 95},
+        ):
+            r_bad = self.client.patch(
+                f"/api/admin/users/{self.USER_A}/rides/{ride_id}",
+                json=bad_patch,
+            )
+            self.assertEqual(r_bad.status_code, 400, f"Expected 400 for {bad_patch}, got {r_bad.status_code}: {r_bad.text}")
 
 
 if __name__ == "__main__":

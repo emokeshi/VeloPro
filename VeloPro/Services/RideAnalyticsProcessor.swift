@@ -589,7 +589,7 @@ nonisolated enum RideSplitCalculator: Sendable {
                 intervalHR = nil
             }
 
-            if let hr = intervalHR, hr.isFinite, hr > 0 {
+            if let hr = intervalHR, PhysiologyBounds.isValidHeartRateSample(hr) {
                 hrWeightedSum += hr * safeDt
                 hrDuration += safeDt
                 hrFallbackSum += hr
@@ -839,7 +839,7 @@ nonisolated enum HeartRateZoneAnalyzer: Sendable {
 
         var processor = HeartRateMetricsProcessor(
             settings: settings,
-            signalTimeoutSeconds: 45.0,
+            signalTimeoutSeconds: PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds,
             maxAccumulationIntervalSeconds: PhysiologyBounds.offlineHeartRateMaxAccumulationGapSeconds
         )
         for item in despikedHRPoints {
@@ -861,57 +861,24 @@ nonisolated enum HeartRateZoneAnalyzer: Sendable {
         return fallback
     }
 
-    /// 优先使用持久化心率区间；若总时长为 0、持久化结果完全坍缩于单一 Z1 区间但轨迹心率在当前设置下包含有效中高强度（Z2~Z5 >= 5 秒），
-    /// 或持久化结果出现高于去毛刺最大心率对应区间的孤立毛刺污染时，使用当前 `RideSettings` 现场重算 Z1~Z5 分布。
+    /// 统一按当前 `RideSettings` 与 SSOT 心率边界计算 Z1~Z5 分布：
+    /// - 只要轨迹包含有效心率样本（`30...240 bpm`），直接基于当前 `settings` 实时计算，彻底移除历史症状补丁；
+    /// - 仅当轨迹缺失有效心率样本（如无轨迹摘要记录）时回退使用规范化的持久化区间分布。
     static func resolveZoneSeconds(
         persisted: [String: TimeInterval],
         trackPoints: [TrackPoint],
         settings: RideSettings
     ) -> [String: TimeInterval] {
-        let normalizedPersisted = HeartRateZoneCodec.normalize(persisted)
-        let persistedTotal = totalDuration(of: normalizedPersisted)
-        let rawHRPoints = trackPoints.compactMap { point -> (timestamp: Date, bpm: Double)? in
-            guard let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) else { return nil }
-            return (point.timestamp, Double(hr))
+        let hasTrackHeartRate = trackPoints.contains { point in
+            guard let hr = point.heartRate else { return false }
+            return PhysiologyBounds.isValidHeartRateSample(hr)
         }
-        let hasTrackHeartRate = !rawHRPoints.isEmpty
-
-        if persistedTotal > 0 {
-            if hasTrackHeartRate {
-                let persistedHigherZones = (normalizedPersisted[HeartRateZone.z2.rawValue] ?? 0)
-                    + (normalizedPersisted[HeartRateZone.z3.rawValue] ?? 0)
-                    + (normalizedPersisted[HeartRateZone.z4.rawValue] ?? 0)
-                    + (normalizedPersisted[HeartRateZone.z5.rawValue] ?? 0)
-                if persistedHigherZones <= 1e-3 {
-                    let recomputed = calculateZoneSeconds(from: trackPoints, settings: settings)
-                    let recomputedHigherZones = (recomputed[HeartRateZone.z2.rawValue] ?? 0)
-                        + (recomputed[HeartRateZone.z3.rawValue] ?? 0)
-                        + (recomputed[HeartRateZone.z4.rawValue] ?? 0)
-                        + (recomputed[HeartRateZone.z5.rawValue] ?? 0)
-                    if recomputedHigherZones >= 5.0 {
-                        return recomputed
-                    }
-                }
-
-                // 若持久化区间在高于清洗后最大心率所属区间的位置存在非零耗时（典型历史光学单点 195 bpm 毛刺污染 Z5），现场重算自洽分布
-                let despikedHRs = HeartRateMetricsProcessor.despikeSamples(
-                    rawHRPoints.sorted { $0.timestamp < $1.timestamp }
-                )
-                if let maxCleanHR = despikedHRs.map({ Int($0.bpm.rounded()) }).max() {
-                    let maxAllowedZoneIndex = HeartRateZone.allCases.firstIndex(of: settings.heartRateZone(for: maxCleanHR)) ?? 0
-                    let hasImpossibleHighZone = HeartRateZone.allCases.enumerated().contains { idx, zone in
-                        idx > maxAllowedZoneIndex && (normalizedPersisted[zone.rawValue] ?? 0) > 1e-3
-                    }
-                    if hasImpossibleHighZone {
-                        return calculateZoneSeconds(from: trackPoints, settings: settings)
-                    }
-                }
-            }
-            return normalizedPersisted
-        }
-
         if hasTrackHeartRate {
             return calculateZoneSeconds(from: trackPoints, settings: settings)
+        }
+        let normalizedPersisted = HeartRateZoneCodec.normalize(persisted)
+        if totalDuration(of: normalizedPersisted) > 0 {
+            return normalizedPersisted
         }
         return HeartRateZone.zeroRawDistribution
     }
@@ -927,8 +894,15 @@ nonisolated enum HeartRateZoneAnalyzer: Sendable {
 nonisolated enum RideChartSeriesBuilder: Sendable {
     static let defaultSpeedPowerBins: Int = 200
     private static let duplicateDistanceEpsilonMeters: Double = 0.5
-    private static let pauseGapSeconds: TimeInterval = 5.0
+    private static let pauseGapSeconds: TimeInterval = RideMotionThresholds.offlinePauseGapSeconds
     private static let stationarySpeedThresholdMps: Double = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
+
+    private static func effectivePower(for point: TrackPoint) -> Double {
+        if point.cadence == 0 {
+            return 0
+        }
+        return point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
+    }
 
     /// 按指标类型构建严格单调 X 轴、无重复距离粘连、滤除单点假毛刺且忠实保留真实持续峰值的图表轨迹序列。
     static func prepareSeries(
@@ -1177,7 +1151,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         let movingPoints = slice.filter { $0.speed >= stationarySpeedThresholdMps }
         let speedSource = (preferMovingSpeed && !movingPoints.isEmpty) ? movingPoints : Array(slice)
         let avgSpeed = speedSource.reduce(0.0) { $0 + max(0, $1.speed) } / Double(speedSource.count)
-        let avgPower = speedSource.reduce(0.0) { $0 + max(0, $1.estimatedPower) } / Double(speedSource.count)
+        let avgPower = speedSource.reduce(0.0) { $0 + effectivePower(for: $1) } / Double(speedSource.count)
 
         let resolvedAltitude: Double
         if let globalMax = globalMaxAltitude,
@@ -1192,9 +1166,9 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
 
         let avgGrade = slice.reduce(0.0) { $0 + $1.grade } / Double(slice.count)
 
-        let validHRs = slice.compactMap(\.heartRate).filter { $0 > 0 }
+        let validHRs = slice.compactMap(\.heartRate).filter { PhysiologyBounds.isValidHeartRateSample($0) }
         let avgHR: Int? = validHRs.isEmpty
-            ? base.heartRate
+            ? base.heartRate.flatMap { PhysiologyBounds.isValidHeartRateSample($0) ? $0 : nil }
             : Int((Double(validHRs.reduce(0, +)) / Double(validHRs.count)).rounded())
 
         let validCadences = slice.compactMap(\.cadence).filter { $0 >= 0 && Double($0) <= CadenceMetricsProcessor.maxValidRPM }
@@ -1241,13 +1215,19 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
             )
             : nil
-        let despikedPowers: [Double]? = metric == .power
-            ? PeakPowerTracker.despikePowerSeries(
-                points.map(\.estimatedPower),
+        let despikedPowers: [Double]? = {
+            guard metric == .power else { return nil }
+            let gated = points.map(effectivePower(for:))
+            var despiked = PeakPowerTracker.despikePowerSeries(
+                gated,
                 timestamps: timestamps,
                 gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
             )
-            : nil
+            for idx in points.indices where points[idx].cadence == 0 {
+                despiked[idx] = 0
+            }
+            return despiked
+        }()
 
         var result = points
         for idx in points.indices {
@@ -1284,7 +1264,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
     ) -> [TrackPoint] {
         guard points.count >= 3, metric == .speed || metric == .power else { return points }
         let windowSeconds: TimeInterval = 3.0
-        let maxGap: TimeInterval = 15.0
+        let maxGap: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds
 
         var result = points
         var windowStart = 0
@@ -1306,12 +1286,35 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             let windowCount = idx - windowStart + 1
             guard windowCount >= 2 else { continue }
 
+            let old = points[idx]
+            if metric == .power && old.cadence == 0 {
+                if old.estimatedPower != 0 {
+                    result[idx] = TrackPoint(
+                        timestamp: old.timestamp,
+                        latitude: old.latitude,
+                        longitude: old.longitude,
+                        altitude: old.altitude,
+                        horizontalAccuracy: old.horizontalAccuracy,
+                        speed: old.speed,
+                        heartRate: old.heartRate,
+                        estimatedPower: 0,
+                        grade: old.grade,
+                        distanceFromStart: old.distanceFromStart,
+                        cadence: old.cadence,
+                        frontGearIndex: old.frontGearIndex,
+                        rearGearIndex: old.rearGearIndex,
+                        frontGearTeeth: old.frontGearTeeth,
+                        rearGearTeeth: old.rearGearTeeth
+                    )
+                }
+                continue
+            }
+
             var sum = 0.0
             for j in windowStart...idx {
-                sum += (metric == .speed) ? max(0, points[j].speed) : max(0, points[j].estimatedPower)
+                sum += (metric == .speed) ? max(0, points[j].speed) : effectivePower(for: points[j])
             }
             let avg = sum / Double(windowCount)
-            let old = points[idx]
             result[idx] = TrackPoint(
                 timestamp: old.timestamp,
                 latitude: old.latitude,
@@ -1345,7 +1348,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         let binWidth = span / Double(interiorBins)
 
         let globalPeakValue: Double = points.reduce(0.0) { partial, pt in
-            let v = (metric == .speed) ? max(0, pt.speed) : max(0, pt.estimatedPower)
+            let v = (metric == .speed) ? max(0, pt.speed) : effectivePower(for: pt)
             return max(partial, v)
         }
         let peakProminenceAbsThreshold: Double = (metric == .power) ? 25.0 : 1.0
@@ -1373,17 +1376,18 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             let binStartCursor = cursor
             while cursor < lastIndex && points[cursor].distanceFromStart <= binEnd {
                 let pt = points[cursor]
-                let metricVal = (metric == .speed) ? max(0, pt.speed) : max(0, pt.estimatedPower)
+                let ptPower = effectivePower(for: pt)
+                let metricVal = (metric == .speed) ? max(0, pt.speed) : ptPower
                 if metricVal > peakValInBin {
                     peakValInBin = metricVal
                     peakIndexInBin = cursor
                 }
                 sumDist += pt.distanceFromStart
                 sumSpeed += max(0, pt.speed)
-                sumPower += max(0, pt.estimatedPower)
+                sumPower += ptPower
                 sumAlt += pt.altitude
                 sumGrade += pt.grade
-                if let hr = pt.heartRate, hr > 0 {
+                if let hr = pt.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) {
                     sumHR += Double(hr)
                     hrCount += 1
                 }
@@ -1412,7 +1416,9 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             }
 
             let resolvedSpeed = (metric == .speed && usePeak) ? max(0, anchor.speed) : meanSpeed
-            let resolvedPower = (metric == .power && usePeak) ? max(0, anchor.estimatedPower) : meanPower
+            let resolvedPower = (metric == .power && usePeak)
+                ? effectivePower(for: anchor)
+                : (anchor.cadence == 0 ? 0 : meanPower)
 
             output.append(
                 TrackPoint(
@@ -1452,7 +1458,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         guard points.count >= 3 else { return points }
 
         let globalPeak: Double = points.reduce(0.0) { partial, pt in
-            let v = (metric == .speed) ? pt.speed : pt.estimatedPower
+            let v = (metric == .speed) ? pt.speed : effectivePower(for: pt)
             return max(partial, v.isFinite ? v : 0)
         }
 
@@ -1462,9 +1468,13 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             let curr = points[idx]
             let next = points[idx + 1]
 
-            let currVal = (metric == .speed) ? curr.speed : curr.estimatedPower
-            let prevVal = (metric == .speed) ? prev.speed : prev.estimatedPower
-            let nextVal = (metric == .speed) ? next.speed : next.estimatedPower
+            if metric == .power && curr.cadence == 0 {
+                continue
+            }
+
+            let currVal = (metric == .speed) ? curr.speed : effectivePower(for: curr)
+            let prevVal = (metric == .speed) ? prev.speed : effectivePower(for: prev)
+            let nextVal = (metric == .speed) ? next.speed : effectivePower(for: next)
 
             // 保护全局持续峰值与显著局部波峰不被 3 点平滑二次削平，确保图表视觉最高点与下方统计数字口径一致
             let isGlobalPeak = globalPeak > 0 && currVal >= globalPeak - 1e-4
@@ -1478,8 +1488,8 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 ? (prev.speed * 0.25 + curr.speed * 0.50 + next.speed * 0.25)
                 : curr.speed
             let smoothedPower = metric == .power
-                ? (prev.estimatedPower * 0.25 + curr.estimatedPower * 0.50 + next.estimatedPower * 0.25)
-                : curr.estimatedPower
+                ? (prevVal * 0.25 + currVal * 0.50 + nextVal * 0.25)
+                : effectivePower(for: curr)
 
             result[idx] = TrackPoint(
                 timestamp: curr.timestamp,
@@ -1581,14 +1591,14 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 let pt = points[cursor]
                 sumDist += pt.distanceFromStart
                 sumSpeed += max(0, pt.speed)
-                sumPower += max(0, pt.estimatedPower)
+                sumPower += effectivePower(for: pt)
                 sumAlt += pt.altitude
                 sumGrade += pt.grade
-                if let hr = pt.heartRate, hr > 0 {
+                if let hr = pt.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) {
                     sumHR += Double(hr)
                     hrCount += 1
                 }
-                if let rpm = pt.cadence, rpm >= 0, Double(rpm) <= CadenceMetricsProcessor.maxValidRPM {
+                if let rpm = pt.cadence, PhysiologyBounds.isValidCadenceRPM(rpm, allowZero: true) {
                     sumCadence += Double(rpm)
                     cadenceCount += 1
                     if rpm > peakCadenceInBin {
@@ -1667,7 +1677,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         let globalPeak = points.compactMap(\.cadence)
             .filter { $0 > 0 && Double($0) <= CadenceMetricsProcessor.maxValidRPM }
             .max() ?? 0
-        let maxBridgeGapSeconds: TimeInterval = 15.0
+        let maxBridgeGapSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds
 
         var result = points
         for idx in 1..<(points.count - 1) {
@@ -1738,7 +1748,8 @@ nonisolated enum HeartRateChartSmoother: Sendable {
         var segmentStart = 0
 
         while segmentStart < points.count {
-            guard let firstHR = points[segmentStart].heartRate, firstHR > 0 else {
+            guard let firstHR = points[segmentStart].heartRate,
+                  PhysiologyBounds.isValidHeartRateSample(firstHR) else {
                 segmentStart += 1
                 continue
             }
@@ -1747,7 +1758,8 @@ nonisolated enum HeartRateChartSmoother: Sendable {
             while segmentEnd + 1 < points.count {
                 let curr = points[segmentEnd]
                 let next = points[segmentEnd + 1]
-                guard let nextHR = next.heartRate, nextHR > 0 else { break }
+                guard let nextHR = next.heartRate,
+                      PhysiologyBounds.isValidHeartRateSample(nextHR) else { break }
                 let dt = next.timestamp.timeIntervalSince(curr.timestamp)
                 if !dt.isFinite || dt < 0 || dt > maxBridgeGapSeconds {
                     break
@@ -1779,7 +1791,7 @@ nonisolated enum HeartRateChartSmoother: Sendable {
         guard points.count >= 3 else { return points }
 
         let globalPeakHR: Int? = preserveGlobalPeak
-            ? points.compactMap(\.heartRate).filter { $0 > 0 }.max()
+            ? points.compactMap(\.heartRate).filter { PhysiologyBounds.isValidHeartRateSample($0) }.max()
             : nil
 
         var result = points
@@ -1788,9 +1800,9 @@ nonisolated enum HeartRateChartSmoother: Sendable {
             let curr = points[index]
             let next = points[index + 1]
 
-            guard let prevHR = prev.heartRate, prevHR > 0,
-                  let currHR = curr.heartRate, currHR > 0,
-                  let nextHR = next.heartRate, nextHR > 0 else {
+            guard let prevHR = prev.heartRate, PhysiologyBounds.isValidHeartRateSample(prevHR),
+                  let currHR = curr.heartRate, PhysiologyBounds.isValidHeartRateSample(currHR),
+                  let nextHR = next.heartRate, PhysiologyBounds.isValidHeartRateSample(nextHR) else {
                 continue
             }
 
@@ -2015,12 +2027,18 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
 
     /// 轨迹是否包含有效心率样本。
     var hasHeartRateData: Bool {
-        trackPoints.contains { ($0.heartRate ?? 0) > 0 }
+        trackPoints.contains { point in
+            guard let hr = point.heartRate else { return false }
+            return PhysiologyBounds.isValidHeartRateSample(hr)
+        }
     }
 
-    /// 轨迹是否包含有效功率样本。
+    /// 轨迹是否包含有效功率样本（严格遵循 `cadence == 0 -> 0 W` 门控）。
     var hasPowerData: Bool {
-        trackPoints.contains { $0.estimatedPower.isFinite && $0.estimatedPower > 0 }
+        trackPoints.contains { point in
+            guard point.cadence != 0 else { return false }
+            return point.estimatedPower.isFinite && point.estimatedPower > 0
+        }
     }
 
     /// 轨迹是否包含有效踏频样本（存在非零有效踩踏点）。
@@ -2072,24 +2090,27 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
 
     /// 功率图表渲染序列的视觉峰值（W）。
     var chartPeakPower: Double? {
-        let values = chartPoints(for: .power).map(\.estimatedPower).filter { $0.isFinite && $0 > 0 }
+        let values = chartPoints(for: .power).compactMap { point -> Double? in
+            guard point.cadence != 0, point.estimatedPower.isFinite, point.estimatedPower > 0 else { return nil }
+            return point.estimatedPower
+        }
         return values.max()
     }
 
     /// 心率图表渲染序列的视觉峰值（bpm）。
     var chartPeakHeartRate: Int? {
-        chartPoints(for: .heartRate).compactMap(\.heartRate).filter { $0 > 0 }.max()
+        chartPoints(for: .heartRate).compactMap(\.heartRate).filter { PhysiologyBounds.isValidHeartRateSample($0) }.max()
     }
 
     /// 踏频图表渲染序列的视觉峰值（RPM）。
     var chartPeakCadence: Int? {
-        chartPoints(for: .cadence).compactMap(\.cadence).filter { $0 > 0 }.max()
+        chartPoints(for: .cadence).compactMap(\.cadence).filter { PhysiologyBounds.isValidCadenceRPM($0, allowZero: false) }.max()
     }
 
-    /// 融合持久化记录与清洗后轨迹稳健指标，生成与四张面积图严格同源一致的展示汇总数字：
-    /// - 正常新记录直接保留精确持久化值；
-    /// - 历史旧记录若存在单点毛刺导致持久化极值明显偏离清洗后轨迹/图表持续峰值，自动平滑采用稳健值；
-    /// - 严格满足全部数学不变量：`avgSpeed <= maxSpeed`、`avgPower <= NP <= maxPower`、`avgHR <= maxHR`、`minAltitude <= maxAltitude`。
+    /// 按 SSOT 物理边界与轨迹清洗同源结果汇总展示指标：
+    /// - 存在有效轨迹清洗序列时，直接采用去毛刺后的同源统计峰值，彻底移除 12% / 6 bpm / 15 W 展示层容差补丁；
+    /// - 无轨迹记录时优雅回退至经 `PhysiologyBounds` 清洗后的持久化摘要值；
+    /// - 严格满足全部数学不变量：`avgSpeed <= maxSpeed`、`avgPower <= NP <= maxPower`、`avgHR <= maxHR`、`minAltitude <= maxAltitude`、`avgCadence <= maxCadence`。
     func resolvedDisplayMetrics(
         persistedAverageSpeed: Double,
         persistedMaxSpeed: Double,
@@ -2101,47 +2122,43 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         persistedAverageCadence: Int? = nil,
         persistedMaxCadence: Int? = nil
     ) -> RideDisplayMetrics {
-        let safeAvgSpeed = persistedAverageSpeed.isFinite ? max(0, persistedAverageSpeed) : 0
-        let safePersistedMaxSpeed = persistedMaxSpeed.isFinite ? max(0, persistedMaxSpeed) : 0
+        let safeAvgSpeed = PhysiologyBounds.isValidSpeedMetersPerSecond(persistedAverageSpeed)
+            ? persistedAverageSpeed
+            : 0
+        let safePersistedMaxSpeed = PhysiologyBounds.isValidSpeedMetersPerSecond(persistedMaxSpeed)
+            ? persistedMaxSpeed
+            : 0
 
-        // 1. 速度：与清洗后 3 秒持续峰值 / 速度面积图峰值对齐
+        // 1. 速度：有轨迹时直接采用清洗后 3 秒持续峰值 / 曲线峰值，无轨迹时回退持久化极速
         let resolvedMaxSpeed: Double
         if let trackPeakSpeed = [sustainedMaxSpeed, chartPeakSpeed].compactMap({ $0 }).max(),
            trackPeakSpeed > 0 {
-            let consistentTrackPeak = max(trackPeakSpeed, safeAvgSpeed)
-            let speedDeviation = abs(safePersistedMaxSpeed - consistentTrackPeak)
-            let speedTolerance = max(1.0, consistentTrackPeak * 0.12)
-            if safePersistedMaxSpeed <= 0
-                || safePersistedMaxSpeed + 0.05 < safeAvgSpeed
-                || speedDeviation > speedTolerance {
-                resolvedMaxSpeed = consistentTrackPeak
-            } else {
-                resolvedMaxSpeed = max(safePersistedMaxSpeed, safeAvgSpeed)
-            }
+            resolvedMaxSpeed = min(
+                PhysiologyBounds.maxValidSpeedMetersPerSecond,
+                max(trackPeakSpeed, safeAvgSpeed)
+            )
         } else {
             resolvedMaxSpeed = max(safePersistedMaxSpeed, safeAvgSpeed)
         }
 
-        // 2. 心率：与去毛刺后心率曲线峰值对齐并保证 avgHR <= maxHR
-        let validPersistedAvgHR = (persistedAverageHeartRate ?? 0) > 0 ? persistedAverageHeartRate : nil
-        let validPersistedMaxHR = (persistedMaxHeartRate ?? 0) > 0 ? persistedMaxHeartRate : nil
+        // 2. 心率：统一采用 `PhysiologyBounds.isValidHeartRateSample`，有轨迹时与去毛刺曲线峰值同源
+        let validPersistedAvgHR = persistedAverageHeartRate.flatMap {
+            PhysiologyBounds.isValidHeartRateSample($0) ? $0 : nil
+        }
+        let validPersistedMaxHR = persistedMaxHeartRate.flatMap {
+            PhysiologyBounds.isValidHeartRateSample($0) ? $0 : nil
+        }
         let resolvedAverageHeartRate: Int?
         let resolvedMaxHeartRate: Int?
         if hasHeartRateData, let trackPeakHR = chartPeakHeartRate ?? robustMaxHeartRate {
             let candidateAvg = validPersistedAvgHR ?? robustAverageHeartRate
-            let candidateMax: Int
-            if let pMax = validPersistedMaxHR, abs(pMax - trackPeakHR) <= 6 {
-                candidateMax = pMax
-            } else {
-                candidateMax = trackPeakHR
-            }
-            if let avg = candidateAvg, avg > candidateMax {
-                let fallbackAvg = min(robustAverageHeartRate ?? candidateMax, candidateMax)
+            if let avg = candidateAvg, avg > trackPeakHR {
+                let fallbackAvg = min(robustAverageHeartRate ?? trackPeakHR, trackPeakHR)
                 resolvedAverageHeartRate = fallbackAvg
-                resolvedMaxHeartRate = max(candidateMax, fallbackAvg)
+                resolvedMaxHeartRate = max(trackPeakHR, fallbackAvg)
             } else {
                 resolvedAverageHeartRate = candidateAvg
-                resolvedMaxHeartRate = candidateMax
+                resolvedMaxHeartRate = trackPeakHR
             }
         } else {
             resolvedAverageHeartRate = validPersistedAvgHR ?? robustAverageHeartRate
@@ -2153,17 +2170,16 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             }
         }
 
-        // 3. 功率：若持久化 maxPower（如 521 W 单点毛刺）明显偏离清洗后持续峰值/图峰值（如 200 W），自动切换为同源稳健峰值，
-        //    并严格保证 avgPower <= normalizedPower <= maxPower
-        let validPersistedAvgPower = (persistedAveragePower?.isFinite == true && (persistedAveragePower ?? 0) > 0)
-            ? persistedAveragePower
-            : nil
-        let validPersistedMaxPower = (persistedMaxPower?.isFinite == true && (persistedMaxPower ?? 0) > 0)
-            ? persistedMaxPower
-            : nil
-        let validPersistedNP = (persistedNormalizedPower?.isFinite == true && (persistedNormalizedPower ?? 0) > 0)
-            ? persistedNormalizedPower
-            : nil
+        // 3. 功率：有轨迹时直接采用去毛刺 3 秒持续峰值与同源不变量，无轨迹时回退持久化功率
+        let validPersistedAvgPower = persistedAveragePower.flatMap {
+            (PhysiologyBounds.isValidPowerWatts($0) && $0 > 0) ? $0 : nil
+        }
+        let validPersistedMaxPower = persistedMaxPower.flatMap {
+            (PhysiologyBounds.isValidPowerWatts($0) && $0 > 0) ? $0 : nil
+        }
+        let validPersistedNP = persistedNormalizedPower.flatMap {
+            (PhysiologyBounds.isValidPowerWatts($0) && $0 > 0) ? $0 : nil
+        }
 
         let resolvedAvgPower: Double?
         let resolvedNP: Double?
@@ -2171,26 +2187,17 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         if hasPowerData,
            let trackPeakPower = [sustainedMaxPower, chartPeakPower].compactMap({ $0 }).max(),
            trackPeakPower > 0 {
-            let maxDeviation = validPersistedMaxPower.map { abs($0 - trackPeakPower) } ?? .infinity
-            let maxTolerance = max(15.0, trackPeakPower * 0.12)
-            let chosenMax: Double
-            if let pMax = validPersistedMaxPower, maxDeviation <= maxTolerance {
-                chosenMax = pMax
-            } else {
-                chosenMax = trackPeakPower
-            }
-
+            let chosenMax = min(PhysiologyBounds.maxValidPowerWatts, trackPeakPower)
             let chosenAvg: Double?
-            if let pAvg = validPersistedAvgPower, pAvg <= chosenMax + 1.0 {
+            if let pAvg = validPersistedAvgPower, pAvg <= chosenMax {
                 chosenAvg = pAvg
             } else {
                 chosenAvg = robustAveragePower ?? validPersistedAvgPower
             }
-
             let chosenNP: Double?
             if let pNP = validPersistedNP,
-               pNP <= chosenMax + 1.0,
-               (chosenAvg == nil || pNP + 1.0 >= (chosenAvg ?? 0)) {
+               pNP <= chosenMax,
+               (chosenAvg == nil || pNP >= (chosenAvg ?? 0)) {
                 chosenNP = pNP
             } else {
                 chosenNP = robustNormalizedPower ?? validPersistedNP
@@ -2227,19 +2234,11 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         }
 
         // 5. 踏频：保留专业非零均踏频与有效峰值（过滤 <= 0 或 > 220 RPM，并严格保证 avgCadence <= maxCadence）
-        let validPersistedAvgCadence: Int? = if let avg = persistedAverageCadence,
-            avg > 0,
-            Double(avg) <= CadenceMetricsProcessor.maxValidRPM {
-            avg
-        } else {
-            nil
+        let validPersistedAvgCadence = persistedAverageCadence.flatMap {
+            PhysiologyBounds.isValidCadenceRPM($0, allowZero: false) ? $0 : nil
         }
-        let validPersistedMaxCadence: Int? = if let peak = persistedMaxCadence,
-            peak > 0,
-            Double(peak) <= CadenceMetricsProcessor.maxValidRPM {
-            peak
-        } else {
-            nil
+        let validPersistedMaxCadence = persistedMaxCadence.flatMap {
+            PhysiologyBounds.isValidCadenceRPM($0, allowZero: false) ? $0 : nil
         }
 
         let resolvedAverageCadence = validPersistedAvgCadence ?? robustAverageCadence
@@ -2318,10 +2317,14 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         )
         let sustainedMaxSpeed: Double? = sustainedSpeedVal > 0 ? sustainedSpeedVal : nil
 
-        // 功率去毛刺后统一计算均功、3 秒持续峰值与标准化功率
+        // 功率去毛刺前后统一执行 `cadence == 0 -> 0 W` 门控，再计算均功、3 秒持续峰值与标准化功率
         let timestamps = sanitizedPoints.map(\.timestamp)
+        let gatedRawPowers = sanitizedPoints.map { point -> Double in
+            guard point.cadence != 0 else { return 0 }
+            return point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
+        }
         var despikedPowers = PeakPowerTracker.despikePowerSeries(
-            sanitizedPoints.map(\.estimatedPower),
+            gatedRawPowers,
             timestamps: timestamps,
             gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
         )

@@ -59,7 +59,7 @@ nonisolated enum RideUserProfileMerger: Sendable {
         }
         if let riderWeight = remoteProfile.riderWeightKg,
            riderWeight.isFinite,
-           (30.0...200.0).contains(riderWeight) {
+           PhysiologyBounds.validRiderWeightKgRange.contains(riderWeight) {
             if abs(updated.riderWeightKg - riderWeight) >= 0.05 {
                 updated.riderWeightKg = riderWeight
                 didChange = true
@@ -71,7 +71,7 @@ nonisolated enum RideUserProfileMerger: Sendable {
         }
         if let bikeWeight = remoteProfile.bikeWeightKg,
            bikeWeight.isFinite,
-           (3.0...50.0).contains(bikeWeight),
+           PhysiologyBounds.validBikeWeightKgRange.contains(bikeWeight),
            abs(updated.bikeWeightKg - bikeWeight) >= 0.05 {
             updated.bikeWeightKg = bikeWeight
             didChange = true
@@ -268,18 +268,8 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         let bike = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), settings.bikeWeightKg)
         let maxLocked = settings.isMaxHeartRateLockedManually ? "1" : "0"
         let restLocked = settings.isRestingHeartRateLockedManually ? "1" : "0"
-        let sensorName = settings.pairedCadenceSensor?.name ?? ""
-        let sensorBattery = settings.pairedCadenceSensor?.lastBatteryLevel.map(String.init) ?? ""
-        let sensorBatteryAt = settings.pairedCadenceSensor?.lastBatteryUpdatedAt.map {
-            String(Int64($0.timeIntervalSince1970.rounded()))
-        } ?? ""
-        let di2Name = settings.pairedDi2Device?.name ?? ""
-        let di2Battery = settings.pairedDi2Device?.lastBatteryLevel.map(String.init) ?? ""
-        let di2BatteryAt = settings.pairedDi2Device?.lastBatteryUpdatedAt.map {
-            String(Int64($0.timeIntervalSince1970.rounded()))
-        } ?? ""
-        let drivetrain = "\(settings.di2DrivetrainConfig.chainring.isSingle1x ? "1x" : "2x"):\(settings.di2DrivetrainConfig.specSummaryLabel)"
-        return "\(settings.maxHeartRate)|\(settings.restingHeartRate)|\(maxLocked)|\(restLocked)|\(settings.bikeType.rawValue)|\(rider)|\(bike)|\(sensorName)|\(sensorBattery)|\(sensorBatteryAt)|\(di2Name)|\(di2Battery)|\(di2BatteryAt)|\(drivetrain)"
+        let drivetrain = settings.di2DrivetrainConfig.fingerprintToken
+        return "\(settings.maxHeartRate)|\(settings.restingHeartRate)|\(maxLocked)|\(restLocked)|\(settings.bikeType.rawValue)|\(rider)|\(bike)|\(drivetrain)"
     }
 
     func needsUserProfileSync(settings: RideSettings) -> Bool {
@@ -315,7 +305,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         guard settings.hasConfiguredServer else {
             return false
         }
-        guard !ride.isDeleted, ride.modelContext != nil else {
+        guard !ride.isDeleted, let modelContext = ride.modelContext else {
             return false
         }
 
@@ -325,10 +315,22 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             guard !ride.isDeleted, ride.modelContext != nil else {
                 return false
             }
-            ride.syncStatus = .synced
-            ride.serverId = receipt.serverId
-            ride.syncedAt = receipt.syncedAt
-            try? ride.modelContext?.save()
+            if let canonicalID = Self.parseCanonicalUUID(receipt.serverId), canonicalID != ride.id {
+                let activeUserID = normalizedUserID()
+                await convergeRedirectedUpload(
+                    localRide: ride,
+                    canonicalID: canonicalID,
+                    receipt: receipt,
+                    trackPoints: trackPoints,
+                    modelContext: modelContext,
+                    activeUserID: activeUserID
+                )
+            } else {
+                ride.syncStatus = .synced
+                ride.serverId = receipt.serverId
+                ride.syncedAt = receipt.syncedAt
+                try? modelContext.save()
+            }
             return true
         } catch {
             guard !ride.isDeleted, ride.modelContext != nil else {
@@ -337,6 +339,114 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             ride.syncStatus = .failed
             try? ride.modelContext?.save()
             return false
+        }
+    }
+
+    private static func parseCanonicalUUID(_ raw: String?) -> UUID? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return UUID(uuidString: trimmed)
+    }
+
+    @MainActor
+    private func convergeRedirectedUpload(
+        localRide: RideRecord,
+        canonicalID: UUID,
+        receipt: RideSyncReceipt,
+        trackPoints: [TrackPoint],
+        modelContext: ModelContext,
+        activeUserID: String
+    ) async {
+        let oldID = localRide.id
+        let oldTrackPath = localRide.trackFileRelativePath
+        let oldCanonicalPath = trackStore.relativePath(for: oldID)
+
+        let existingRides = (try? modelContext.fetch(FetchDescriptor<RideRecord>())) ?? []
+        if let existingCanonical = existingRides.first(where: { $0.id == canonicalID && !$0.isDeleted }) {
+            existingCanonical.syncStatus = .synced
+            existingCanonical.serverId = receipt.serverId
+            existingCanonical.syncedAt = receipt.syncedAt
+            if existingCanonical.healthKitWorkoutUUID == nil {
+                existingCanonical.healthKitWorkoutUUID = localRide.healthKitWorkoutUUID
+            }
+            if (existingCanonical.locationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty,
+               let loc = localRide.locationName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !loc.isEmpty {
+                existingCanonical.locationName = loc
+            }
+            modelContext.delete(localRide)
+            try? modelContext.save()
+        } else {
+            let canonicalTrackPath: String
+            if !trackPoints.isEmpty,
+               let savedPath = try? await trackStore.saveTrackPoints(trackPoints, for: canonicalID) {
+                canonicalTrackPath = savedPath
+            } else {
+                canonicalTrackPath = trackStore.relativePath(for: canonicalID)
+            }
+
+            let canonicalRecord = RideRecord(
+                id: canonicalID,
+                title: localRide.title,
+                startDate: localRide.startDate,
+                endDate: localRide.endDate,
+                totalDistance: localRide.totalDistance,
+                movingTime: localRide.movingTime,
+                elapsedTime: localRide.elapsedTime,
+                totalElevationGain: localRide.totalElevationGain,
+                totalElevationLoss: localRide.totalElevationLoss,
+                averageMovingSpeed: localRide.averageMovingSpeed,
+                maxSpeed: localRide.maxSpeed,
+                averageHeartRate: localRide.averageHeartRate,
+                maxHeartRate: localRide.maxHeartRate,
+                averagePower: localRide.averagePower,
+                maxPower: localRide.maxPower,
+                normalizedPowerWatts: localRide.normalizedPowerWatts,
+                activeCalories: localRide.activeCalories,
+                heartRateZoneSeconds: localRide.heartRateZoneSeconds,
+                trackFileRelativePath: canonicalTrackPath,
+                trackPointCount: localRide.trackPointCount,
+                healthKitWorkoutUUID: localRide.healthKitWorkoutUUID,
+                syncStatus: .synced,
+                serverId: receipt.serverId,
+                updatedAt: localRide.updatedAt,
+                syncedAt: receipt.syncedAt,
+                locationName: localRide.locationName,
+                averageCadence: localRide.averageCadence,
+                maxCadence: localRide.maxCadence
+            )
+            modelContext.delete(localRide)
+            modelContext.insert(canonicalRecord)
+            try? modelContext.save()
+        }
+
+        await cleanupSupersededLocalRideArtifacts(
+            rideID: oldID,
+            previousPath: oldTrackPath,
+            canonicalPath: oldCanonicalPath,
+            activeUserID: activeUserID
+        )
+    }
+
+    private func cleanupSupersededLocalRideArtifacts(
+        rideID: UUID,
+        previousPath: String,
+        canonicalPath: String,
+        activeUserID: String
+    ) async {
+        cancelInFlightTrackFetch(for: rideID)
+        if !previousPath.isEmpty {
+            try? await trackStore.deleteTrackFile(relativePath: previousPath)
+        }
+        if canonicalPath != previousPath, !canonicalPath.isEmpty {
+            try? await trackStore.deleteTrackFile(relativePath: canonicalPath)
+        }
+        await RideRouteSnapshotStore.shared.removeSnapshots(for: rideID)
+        await analysisCacheStore.delete(for: rideID, userID: activeUserID)
+        if analysisCacheStore === RideAnalysisCacheStore.shared {
+            await RideAnalysisService.shared.deleteCachedReport(for: rideID)
         }
     }
 
@@ -474,9 +584,20 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 guard !ride.isDeleted, ride.modelContext != nil else {
                     continue
                 }
-                ride.syncStatus = .synced
-                ride.serverId = receipt.serverId
-                ride.syncedAt = receipt.syncedAt
+                if let canonicalID = Self.parseCanonicalUUID(receipt.serverId), canonicalID != ride.id {
+                    await convergeRedirectedUpload(
+                        localRide: ride,
+                        canonicalID: canonicalID,
+                        receipt: receipt,
+                        trackPoints: points,
+                        modelContext: modelContext,
+                        activeUserID: normalizedUserID()
+                    )
+                } else {
+                    ride.syncStatus = .synced
+                    ride.serverId = receipt.serverId
+                    ride.syncedAt = receipt.syncedAt
+                }
                 uploadedCount += 1
             } catch RideSyncError.unauthorized {
                 if !ride.isDeleted, ride.modelContext != nil {
@@ -551,7 +672,13 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         let remoteDeletedRideIDs = Set(headerDeletedRideIDs + envelopeDeletedRideIDs)
             .subtracting(liveRemoteRideIDs)
 
-        var localByID = Dictionary(uniqueKeysWithValues: localRides.map { ($0.id, $0) })
+        let refreshedLocalRides = (try? modelContext.fetch(FetchDescriptor<RideRecord>())) ?? localRides
+        var localByID = Dictionary(
+            refreshedLocalRides
+                .filter { !$0.isDeleted && $0.modelContext != nil }
+                .map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var downloadedCount = 0
         var metricUpdatedRideIDs: [UUID] = []
         var metadataOnlyRebinds: [(rideID: UUID, updatedAt: Date)] = []
@@ -563,7 +690,43 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             if tombstoneStore.pendingDeleteRideIDs.contains(remote.id) {
                 continue
             }
+
+            // 识别服务端 HealthKit 去重重定向或同源健康记录导致的本地重复壳，统一收敛至 canonical remote.id
+            let aliasDuplicates: [RideRecord] = localByID.values.filter { candidate in
+                guard candidate.id != remote.id,
+                      !candidate.isDeleted,
+                      candidate.modelContext != nil else {
+                    return false
+                }
+                if let redirectedID = Self.parseCanonicalUUID(candidate.serverId), redirectedID == remote.id {
+                    return true
+                }
+                if let remoteHK = remote.healthKitWorkoutUUID,
+                   let localHK = candidate.healthKitWorkoutUUID,
+                   localHK == remoteHK {
+                    return true
+                }
+                return false
+            }
+
             if let existing = localByID[remote.id] {
+                for dup in aliasDuplicates {
+                    if (existing.locationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty,
+                       let dupLoc = dup.locationName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !dupLoc.isEmpty {
+                        existing.locationName = dupLoc
+                    }
+                    remotelyDeletedCleanups.append(
+                        (
+                            rideID: dup.id,
+                            previousPath: dup.trackFileRelativePath,
+                            canonicalPath: trackStore.relativePath(for: dup.id)
+                        )
+                    )
+                    modelContext.delete(dup)
+                    localByID.removeValue(forKey: dup.id)
+                }
+
                 if existing.syncStatus == .synced, remote.updatedAt > existing.updatedAt {
                     let previousUpdatedAt = existing.updatedAt
                     let previousTrackPath = existing.trackFileRelativePath
@@ -639,6 +802,9 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                     }
                 }
             } else {
+                let fallbackLocation = remote.locationName ?? aliasDuplicates.compactMap(\.locationName).first(where: {
+                    !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                })
                 let restored = RideRecord(
                     id: remote.id,
                     title: remote.title,
@@ -665,13 +831,26 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                     serverId: remote.serverId,
                     updatedAt: remote.updatedAt,
                     syncedAt: remote.syncedAt,
-                    locationName: remote.locationName,
+                    locationName: fallbackLocation,
                     averageCadence: remote.averageCadence.flatMap { $0 > 0 ? $0 : nil },
                     maxCadence: remote.maxCadence.flatMap { $0 > 0 ? $0 : nil }
                 )
+                for dup in aliasDuplicates {
+                    remotelyDeletedCleanups.append(
+                        (
+                            rideID: dup.id,
+                            previousPath: dup.trackFileRelativePath,
+                            canonicalPath: trackStore.relativePath(for: dup.id)
+                        )
+                    )
+                    modelContext.delete(dup)
+                    localByID.removeValue(forKey: dup.id)
+                }
                 modelContext.insert(restored)
                 localByID[remote.id] = restored
-                downloadedCount += 1
+                if aliasDuplicates.isEmpty {
+                    downloadedCount += 1
+                }
             }
         }
 
@@ -700,18 +879,12 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         try modelContext.save()
 
         for item in remotelyDeletedCleanups {
-            cancelInFlightTrackFetch(for: item.rideID)
-            if !item.previousPath.isEmpty {
-                try? await trackStore.deleteTrackFile(relativePath: item.previousPath)
-            }
-            if item.canonicalPath != item.previousPath, !item.canonicalPath.isEmpty {
-                try? await trackStore.deleteTrackFile(relativePath: item.canonicalPath)
-            }
-            await RideRouteSnapshotStore.shared.removeSnapshots(for: item.rideID)
-            await analysisCacheStore.delete(for: item.rideID, userID: activeUserID)
-            if analysisCacheStore === RideAnalysisCacheStore.shared {
-                await RideAnalysisService.shared.deleteCachedReport(for: item.rideID)
-            }
+            await cleanupSupersededLocalRideArtifacts(
+                rideID: item.rideID,
+                previousPath: item.previousPath,
+                canonicalPath: item.canonicalPath,
+                activeUserID: activeUserID
+            )
         }
 
         for item in staleTrackInvalidations {
@@ -1125,6 +1298,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         tombstoneStore.clearIgnoredHealthKitWorkoutUUIDs()
 
         let activeUserID = identityStore.currentUserID()
+        userDefaults.removeObject(forKey: StorageKey.lastSyncedProfileSignature(for: normalizedUserID(activeUserID)))
         await analysisCacheStore.clearUser(activeUserID)
         if analysisCacheStore === RideAnalysisCacheStore.shared {
             await RideAnalysisService.shared.clearCachedReports(forUserID: activeUserID)

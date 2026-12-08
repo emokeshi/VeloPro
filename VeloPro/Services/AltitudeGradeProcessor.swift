@@ -93,7 +93,7 @@ nonisolated struct AltitudeGradeProcessor: Sendable {
     private var gradeWindow: GradeSlidingWindow
     private var lastGradeSampleTimestamp: Date?
 
-    private static let maxContinuousGradeGapSeconds: TimeInterval = 10.0
+    private static let maxContinuousGradeGapSeconds: TimeInterval = RideMotionThresholds.offlinePauseGapSeconds
     private static let maxSingleStepBarometerJumpFloorMeters: Double = 15.0
     private static let maxSingleStepBarometerVerticalSpeedMps: Double = 10.0
     private static let maxSingleStepFallbackGPSJumpFloorMeters: Double = 15.0

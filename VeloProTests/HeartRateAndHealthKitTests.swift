@@ -148,7 +148,11 @@ struct HeartRateAndHealthKitTests {
         let age = HealthKitBodyProfile.age(from: DateComponents(year: 1996, month: 5, day: 10), referenceDate: referenceDate, calendar: shanghaiCalendar)
         #expect(age == 30)
         #expect(HealthKitBodyProfile(bodyMassKg: 66.5, ageYears: age, restingHeartRate: 52).estimatedMaxHeartRate == 187)
-        #expect(HealthKitBodyProfile(bodyMassKg: 65.0, ageYears: 105).estimatedMaxHeartRate == 140)
+        #expect(HealthKitBodyProfile(bodyMassKg: 65.0, ageYears: 105).estimatedMaxHeartRate == 135)
+        #expect(HealthKitBodyProfile(bodyMassKg: 65.0, ageYears: 110).estimatedMaxHeartRate == 131)
+        #expect(HealthKitBodyProfile(bodyMassKg: 65.0, ageYears: 111).estimatedMaxHeartRate == nil)
+        #expect(HeartRateBaselineCalibrator.minValidActiveHeartRate == PhysiologyBounds.minValidActiveHeartRate && PhysiologyBounds.minValidActiveHeartRate == 40)
+        #expect(PhysiologyBounds.healthKitHeartRateBackfillEdgePaddingSeconds == 30.0 && PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds == 45.0)
         #expect(HealthKitBodyProfile.sanitizedRestingHeartRate(from: [54, 56, 62, 78, 84, 92, 103]) == 56)
         #expect(HealthKitBodyProfile.sanitizedRestingHeartRate(from: [96, 105, 115]) == nil)
 

@@ -498,16 +498,18 @@ nonisolated struct RideAnalysisHighlightItem: Identifiable, Sendable, Equatable,
     }
 }
 
-/// 骑行分析生理上下文指纹（覆盖用户最大/静息心率基线、训练后 3 分钟恢复心率可用态、车型、踏频与电变档位统计）。
+/// 骑行分析生理与器材上下文指纹（双端完全对齐：覆盖最大/静息心率、恢复心率、车型、体重/车重、有效传动齿比、踏频与电变档位统计）。
 /// - 保持 `schemaVersion == 4` 协议兼容；
-/// - 默认公路车（`.road`）省略 `bike=` 段，不改车型对历史 v4 报告零影响；切换车型后附加 `bike=<type>` 自动触发缓存刷新；
-/// - 当恢复心率就绪/更新、用户修改心率基线/车型或轨迹包含电变档位数据时触发缓存精确失效重算；
+/// - 修改最大/静息心率、车型、人车重量或传动齿比配置时自动精准触发缓存失效与刷新；
 /// - 当后台预热或离线读取未携带恢复心率或尚未解码档位时，绝不将已含更完整上下文的报告降级覆写。
 nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable {
     let maxHeartRate: Int
     let restingHeartRate: Int
     let recoveryToken: String
     let bikeType: BikeType
+    let riderWeightKg: Double?
+    let bikeWeightKg: Double?
+    let drivetrainToken: String?
     let cadenceToken: String
     let gearToken: String
 
@@ -528,9 +530,16 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
             "mhr=\(maxHeartRate)",
             "rhr=\(restingHeartRate)",
             "rec=\(recoveryToken)",
+            "bike=\(bikeType.rawValue)",
         ]
-        if bikeType != .road {
-            parts.append("bike=\(bikeType.rawValue)")
+        if let riderWeightKg {
+            parts.append(String(format: "rw=%.1f", locale: Locale(identifier: "en_US_POSIX"), riderWeightKg))
+        }
+        if let bikeWeightKg {
+            parts.append(String(format: "bw=%.1f", locale: Locale(identifier: "en_US_POSIX"), bikeWeightKg))
+        }
+        if let drivetrainToken, !drivetrainToken.isEmpty {
+            parts.append("dt=\(drivetrainToken)")
         }
         if hasCadence {
             parts.append("cad=\(cadenceToken)")
@@ -549,6 +558,11 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
     static let validRecoveryDropRange: ClosedRange<Int> = PhysiologyBounds.validRecoveryDropRange
     static let validRecoveryHeartRateRange: ClosedRange<Int> = PhysiologyBounds.validHeartRateSampleRange
     static let validCadenceRange: ClosedRange<Int> = 1...PhysiologyBounds.maxValidCadenceRPM
+
+    static func canonicalWeight(_ raw: Double?, in range: ClosedRange<Double>) -> Double? {
+        guard let raw, raw.isFinite, range.contains(raw) else { return nil }
+        return (raw * 10.0).rounded() / 10.0
+    }
 
     static func canonicalCadenceToken(
         averageCadence: Int?,
@@ -620,6 +634,9 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         restingHeartRate: Int,
         recoveryToken: String = "none",
         bikeType: BikeType = .road,
+        riderWeightKg: Double? = nil,
+        bikeWeightKg: Double? = nil,
+        drivetrainToken: String? = nil,
         cadenceToken: String = "none",
         gearToken: String = "none"
     ) {
@@ -631,6 +648,10 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         self.restingHeartRate = bounds.restingHeartRate
         self.recoveryToken = recoveryToken.isEmpty ? "none" : recoveryToken
         self.bikeType = bikeType
+        self.riderWeightKg = Self.canonicalWeight(riderWeightKg, in: PhysiologyBounds.validRiderWeightKgRange)
+        self.bikeWeightKg = Self.canonicalWeight(bikeWeightKg, in: PhysiologyBounds.validBikeWeightKgRange)
+        let trimmedDT = drivetrainToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.drivetrainToken = (trimmedDT?.isEmpty == false) ? trimmedDT : nil
         self.cadenceToken = cadenceToken.isEmpty ? "none" : cadenceToken
         self.gearToken = gearToken.isEmpty ? "none" : gearToken
     }
@@ -661,6 +682,9 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
             restingHeartRate: settings.restingHeartRate,
             recoveryToken: token,
             bikeType: settings.bikeType,
+            riderWeightKg: settings.riderWeightKg,
+            bikeWeightKg: settings.bikeWeightKg,
+            drivetrainToken: settings.di2DrivetrainConfig.fingerprintToken,
             cadenceToken: cadToken,
             gearToken: resolvedGearToken
         )
@@ -673,6 +697,9 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         var parsedRestHR: Int?
         var parsedRec: String?
         var parsedBike: BikeType = .road
+        var parsedRiderWeight: Double?
+        var parsedBikeWeight: Double?
+        var parsedDrivetrain: String?
         var parsedCad: String?
         var parsedGear: String?
         for segment in trimmed.split(separator: "|") {
@@ -692,6 +719,12 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
                     return nil
                 }
                 parsedBike = decodedBike
+            case "rw":
+                parsedRiderWeight = Double(value)
+            case "bw":
+                parsedBikeWeight = Double(value)
+            case "dt":
+                parsedDrivetrain = value
             case "cad":
                 parsedCad = value
             case "gear":
@@ -711,23 +744,29 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
             restingHeartRate: restHR,
             recoveryToken: rec,
             bikeType: parsedBike,
+            riderWeightKg: parsedRiderWeight,
+            bikeWeightKg: parsedBikeWeight,
+            drivetrainToken: parsedDrivetrain,
             cadenceToken: parsedCad ?? "none",
             gearToken: parsedGear ?? "none"
         )
     }
 
-    /// 判断已缓存报告的生理、车型、踏频与电变档位上下文指纹是否满足当前请求的上下文要求。
+    /// 判断已缓存报告的生理、车型、重量、传动、踏频与电变档位上下文指纹是否满足当前请求的上下文要求。
     static func matches(
         cachedFingerprint: String?,
         expected: RideAnalysisContextFingerprint
     ) -> Bool {
         let trimmed = cachedFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if trimmed.isEmpty {
-            // 向下兼容未记录指纹的旧缓存：默认公路车且无恢复心率/踏频/档位请求允许命中；任一上下文就绪或车型变更则自动刷新
+            // 向下兼容未记录指纹的旧缓存：仅当请求均为默认公路车且未带恢复心率/踏频/档位/重量/传动变更时允许命中
             return !expected.hasRecovery
                 && !expected.hasCadence
                 && !expected.hasGear
                 && expected.bikeType == .road
+                && expected.riderWeightKg == nil
+                && expected.bikeWeightKg == nil
+                && expected.drivetrainToken == nil
         }
         guard let cached = RideAnalysisContextFingerprint(rawValue: trimmed) else {
             return false
@@ -736,6 +775,15 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
               cached.restingHeartRate == expected.restingHeartRate,
               cached.bikeType == expected.bikeType,
               cached.cadenceToken == expected.cadenceToken else {
+            return false
+        }
+        if let expRW = expected.riderWeightKg, cached.riderWeightKg != expRW {
+            return false
+        }
+        if let expBW = expected.bikeWeightKg, cached.bikeWeightKg != expBW {
+            return false
+        }
+        if let expDT = expected.drivetrainToken, cached.drivetrainToken != expDT {
             return false
         }
         if expected.hasRecovery, cached.recoveryToken != expected.recoveryToken {

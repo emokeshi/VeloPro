@@ -166,10 +166,11 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         var cadenceWeightedSumRpm: Double = 0
     }
 
-    /// 分析整场轨迹的 Shimano Di2 档位与齿比分布；若无有效移动档位数据则返回 `nil`。
+    /// 分析整场轨迹的 Shimano Di2 / 电子变速档位与齿比分布；若无有效移动档位数据则返回 `nil`。
+    /// - Note: 不默认强假设 `.default1x52`，无显式配置且轨迹未带齿数时如实按档位索引统计，绝不编造齿数。
     static func analyze(
         trackPoints: [TrackPoint],
-        fallbackDrivetrain: Di2DrivetrainConfig = .default1x52
+        fallbackDrivetrain: Di2DrivetrainConfig? = nil
     ) -> RideGearUsageSummary? {
         guard !trackPoints.isEmpty else { return nil }
 
@@ -177,9 +178,9 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
             ? trackPoints
             : trackPoints.sorted { $0.timestamp < $1.timestamp }
 
-        let inferredCassette = inferCassettePreset(
+        let inferredCassetteCogs = inferCassetteCogs(
             from: orderedPoints,
-            fallback: fallbackDrivetrain.cassettePreset
+            fallback: fallbackDrivetrain?.effectiveCassetteCogs
         )
 
         var movingSamples: [MovingGearSample] = []
@@ -187,13 +188,13 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
 
         for idx in orderedPoints.indices {
             let point = orderedPoints[idx]
-            guard point.speed.isFinite,
+            guard PhysiologyBounds.isValidSpeedMetersPerSecond(point.speed),
                   point.speed >= RideMotionThresholds.offlineMovingSpeedMetersPerSecond else {
                 continue
             }
             guard let resolved = resolveSampleGear(
                 for: point,
-                inferredCassette: inferredCassette,
+                inferredCassetteCogs: inferredCassetteCogs,
                 fallbackDrivetrain: fallbackDrivetrain
             ) else {
                 continue
@@ -203,8 +204,7 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
             guard dt > 0 else { continue }
 
             let validCadence: Int? = if let rpm = point.cadence,
-                                        rpm > 0,
-                                        Double(rpm) <= CadenceMetricsProcessor.maxValidRPM {
+                                        PhysiologyBounds.isValidCadenceRPM(rpm, allowZero: false) {
                 rpm
             } else {
                 nil
@@ -234,14 +234,22 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         let observedFrontTeeth = Set(movingSamples.compactMap(\.frontTeeth))
         let isSingleChainring = observedFrontIndices.isEmpty && observedFrontTeeth.count <= 1
 
-        // 确定后飞轮槽位数（默认 12 速，兼容观测到的更大后飞轮索引上限 13）
-        let maxObservedRearIndex = movingSamples.map(\.rearIndex).max() ?? inferredCassette.cogTeeth.count
-        let slotCount = max(inferredCassette.cogTeeth.count, min(13, maxObservedRearIndex))
+        // 确定后飞轮槽位数（按生效飞轮齿表与观测后拨最大档位动态收敛，最高支持 13 速）
+        let maxObservedRearIndex = movingSamples.map(\.rearIndex).max() ?? inferredCassetteCogs?.count ?? 1
+        let slotCount = max(
+            1,
+            max(
+                inferredCassetteCogs?.count ?? 0,
+                min(Di2DrivetrainConfig.validCassetteSpeedCountRange.upperBound, maxObservedRearIndex)
+            )
+        )
 
-        // 构建每个飞轮槽位的齿数表：以推断飞轮为基底，优先保留轨迹实际记录齿数（越界槽位严禁编造虚假齿数）
+        // 构建每个飞轮槽位的齿数表：以生效飞轮为基底，优先保留轨迹实际记录齿数（无配置或越界槽位严禁编造虚假齿数）
         var slotRearTeeth: [Int: Int] = [:]
-        for (offset, teeth) in inferredCassette.cogTeeth.enumerated() {
-            slotRearTeeth[offset + 1] = teeth
+        if let inferredCassetteCogs {
+            for (offset, teeth) in inferredCassetteCogs.enumerated() {
+                slotRearTeeth[offset + 1] = teeth
+            }
         }
         var rearTeethVotes: [Int: [Int: TimeInterval]] = [:]
         for sample in movingSamples {
@@ -274,7 +282,7 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
                     sample.frontTeeth.map { ($0, sample.dt) }
                 }
             ) ?? {
-                if case .single1x(let t) = fallbackDrivetrain.chainring, t > 0 {
+                if let fallbackDrivetrain, case .single1x(let t) = fallbackDrivetrain.chainring, t > 0 {
                     return t
                 }
                 return nil
@@ -315,7 +323,7 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         } else {
             let (smallRingTeeth, largeRingTeeth) = resolveDoubleChainringTeeth(
                 from: movingSamples,
-                fallback: fallbackDrivetrain.chainring
+                fallback: fallbackDrivetrain?.chainring
             )
 
             var smallAccumulators: [Int: CogAccumulator] = [:]
@@ -477,57 +485,72 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         return defaultTickDurationSeconds
     }
 
-    private static func inferCassettePreset(
+    private static func inferCassetteCogs(
         from points: [TrackPoint],
-        fallback: Di2CassettePreset
-    ) -> Di2CassettePreset {
+        fallback: [Int]?
+    ) -> [Int]? {
         var observedPairs: [(index: Int, teeth: Int)] = []
         for point in points {
             if let idx = point.rearGearIndex, let teeth = point.rearGearTeeth,
-               idx >= 1, idx <= 12, teeth > 0 {
+               idx >= 1, idx <= Di2DrivetrainConfig.validCassetteSpeedCountRange.upperBound, teeth > 0 {
                 observedPairs.append((idx, teeth))
             }
         }
         guard !observedPairs.isEmpty else { return fallback }
 
         // 先检查 fallback 是否完全吻合，吻合则直接沿用
-        let fallbackMatchesAll = observedPairs.allSatisfy { pair in
-            fallback.teeth(forRearIndex: pair.index) == pair.teeth
-        }
-        if fallbackMatchesAll {
-            return fallback
+        if let fallback {
+            let fallbackMatchesAll = observedPairs.allSatisfy { pair in
+                pair.index >= 1 && pair.index <= fallback.count && fallback[pair.index - 1] == pair.teeth
+            }
+            if fallbackMatchesAll {
+                return fallback
+            }
         }
 
-        // 否则寻找吻合度最高的原厂飞轮预设
+        // 否则寻找吻合度最高的原厂飞轮预设（至少命中 1 个观测对才采用，否则保留 fallback）
         let bestPreset = Di2CassettePreset.allCases.max { lhs, rhs in
             let lhsScore = observedPairs.reduce(0) { $0 + (lhs.teeth(forRearIndex: $1.index) == $1.teeth ? 1 : 0) }
             let rhsScore = observedPairs.reduce(0) { $0 + (rhs.teeth(forRearIndex: $1.index) == $1.teeth ? 1 : 0) }
             return lhsScore < rhsScore
         }
-        return bestPreset ?? fallback
+        if let bestPreset {
+            let score = observedPairs.reduce(0) { $0 + (bestPreset.teeth(forRearIndex: $1.index) == $1.teeth ? 1 : 0) }
+            if score > 0 {
+                return bestPreset.cogTeeth
+            }
+        }
+        return fallback
     }
 
     private static func resolveSampleGear(
         for point: TrackPoint,
-        inferredCassette: Di2CassettePreset,
-        fallbackDrivetrain: Di2DrivetrainConfig
+        inferredCassetteCogs: [Int]?,
+        fallbackDrivetrain: Di2DrivetrainConfig?
     ) -> (frontIndex: Int?, rearIndex: Int, frontTeeth: Int?, rearTeeth: Int?)? {
         let resolvedRearIndex: Int
-        if let rawIdx = point.rearGearIndex, rawIdx >= 1, rawIdx <= 13 {
+        if let rawIdx = point.rearGearIndex,
+           rawIdx >= 1,
+           rawIdx <= Di2DrivetrainConfig.validCassetteSpeedCountRange.upperBound {
             resolvedRearIndex = rawIdx
         } else if let rawRearTeeth = point.rearGearTeeth,
-                  let matchedOffset = inferredCassette.cogTeeth.firstIndex(of: rawRearTeeth) {
+                  let cogs = inferredCassetteCogs,
+                  let matchedOffset = cogs.firstIndex(of: rawRearTeeth) {
             resolvedRearIndex = matchedOffset + 1
         } else {
             return nil
         }
 
-        // 仅有索引无齿数时严格查预设飞轮表；越界无法匹配预设表时保持 nil，绝不编造虚假齿数
+        // 仅有索引无齿数时严格查生效飞轮表；无配置或越界时保持 nil，绝不编造虚假齿数
         let resolvedRearTeeth: Int?
         if let rawRearTeeth = point.rearGearTeeth, rawRearTeeth > 0 {
             resolvedRearTeeth = rawRearTeeth
+        } else if let cogs = inferredCassetteCogs,
+                  resolvedRearIndex >= 1,
+                  resolvedRearIndex <= cogs.count {
+            resolvedRearTeeth = cogs[resolvedRearIndex - 1]
         } else {
-            resolvedRearTeeth = inferredCassette.teeth(forRearIndex: resolvedRearIndex)
+            resolvedRearTeeth = nil
         }
 
         let resolvedFrontIndex: Int? = if let fIdx = point.frontGearIndex, (1...3).contains(fIdx) {
@@ -539,21 +562,10 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         let resolvedFrontTeeth: Int?
         if let rawFrontTeeth = point.frontGearTeeth, rawFrontTeeth > 0 {
             resolvedFrontTeeth = rawFrontTeeth
+        } else if let fallbackDrivetrain {
+            resolvedFrontTeeth = fallbackDrivetrain.chainring.frontTeeth(for: resolvedFrontIndex)
         } else {
-            switch fallbackDrivetrain.chainring {
-            case .single1x(let teeth):
-                // 单盘预设仅匹配无前拨索引的单盘轨迹；若出现双盘前拨索引且无实测齿数，绝不臆造另一盘齿数
-                resolvedFrontTeeth = (resolvedFrontIndex == nil && teeth > 0) ? teeth : nil
-            case .double2x(let small, let large):
-                switch resolvedFrontIndex {
-                case 1:
-                    resolvedFrontTeeth = small > 0 ? small : nil
-                case 2, nil:
-                    resolvedFrontTeeth = large > 0 ? large : nil
-                default:
-                    resolvedFrontTeeth = nil
-                }
-            }
+            resolvedFrontTeeth = nil
         }
 
         return (resolvedFrontIndex, resolvedRearIndex, resolvedFrontTeeth, resolvedRearTeeth)
@@ -657,7 +669,7 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
 
     private static func resolveDoubleChainringTeeth(
         from samples: [MovingGearSample],
-        fallback: Di2ChainringConfig
+        fallback: Di2ChainringConfig?
     ) -> (small: Int?, large: Int?) {
         let smallVotes = samples
             .filter { $0.frontIndex == 1 }
@@ -669,10 +681,10 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         let fallbackSmall: Int?
         let fallbackLarge: Int?
         switch fallback {
-        case .double2x(let s, let l):
+        case .some(.double2x(let s, let l)):
             fallbackSmall = s > 0 ? s : nil
             fallbackLarge = l > 0 ? l : nil
-        case .single1x:
+        case .some(.single1x), .none:
             fallbackSmall = nil
             fallbackLarge = nil
         }

@@ -191,7 +191,7 @@ private struct SatelliteEditorialPosterView: View {
     }
 
     var body: some View {
-        let metrics = configuration.resolvedMetrics(for: payload, limit: 3)
+        let metrics = configuration.resolvedMetrics(for: payload, limit: RideSharePosterTemplate.satelliteEditorial.maxDisplayedMetrics)
         let horizontalPadding: CGFloat = isStory ? 22 : 24
 
         ZStack {
@@ -320,7 +320,7 @@ private struct MidnightMinimalMapPosterView: View {
     }
 
     var body: some View {
-        let metrics = configuration.resolvedMetrics(for: payload, limit: 4)
+        let metrics = configuration.resolvedMetrics(for: payload, limit: RideSharePosterTemplate.midnightMinimalMap.maxDisplayedMetrics)
         let horizontalPadding: CGFloat = isStory ? 20 : 22
 
         ZStack {
@@ -449,7 +449,7 @@ private struct PaperPrintPosterView: View {
     }
 
     var body: some View {
-        let metrics = configuration.resolvedMetrics(for: payload, limit: 3)
+        let metrics = configuration.resolvedMetrics(for: payload, limit: RideSharePosterTemplate.paperPrint.maxDisplayedMetrics)
         let primary = PosterPalette.primaryText(for: tone)
         let secondary = PosterPalette.secondaryText(for: tone)
         let hairline = PosterPalette.hairline(for: tone)
@@ -588,9 +588,10 @@ private struct TrackPosterView: View {
     }
 
     var body: some View {
-        let metrics = configuration.resolvedMetrics(for: payload, limit: 3)
-        let horizontalPadding: CGFloat = isStory ? 22 : 24
-        let cardHeight: CGFloat = isStory ? 316 : 248
+        let metrics = configuration.resolvedMetrics(for: payload, limit: RideSharePosterTemplate.trackPoster.maxDisplayedMetrics)
+        let cardLayout = RideSharePosterTemplate.trackCardLayoutMetrics(for: configuration.aspectRatio)
+        let horizontalPadding = cardLayout.horizontalPadding
+        let cardHeight = cardLayout.cardHeight
 
         ZStack {
             // 1. 哑光碳黑质感底
@@ -719,7 +720,7 @@ private struct EditorialReceiptPosterView: View {
     }
 
     var body: some View {
-        let metrics = configuration.resolvedMetrics(for: payload, limit: 6)
+        let metrics = configuration.resolvedMetrics(for: payload, limit: RideSharePosterTemplate.editorialReceipt.maxDisplayedMetrics)
         let primary = PosterPalette.primaryText(for: tone)
         let secondary = PosterPalette.secondaryText(for: tone)
         let hairline = PosterPalette.hairline(for: tone)
@@ -871,7 +872,7 @@ private struct PhotoStoryPosterView: View {
     }
 
     var body: some View {
-        let metrics = configuration.resolvedMetrics(for: payload, limit: 3)
+        let metrics = configuration.resolvedMetrics(for: payload, limit: RideSharePosterTemplate.photoStory.maxDisplayedMetrics)
         let horizontalPadding: CGFloat = isStory ? 22 : 24
 
         ZStack {
