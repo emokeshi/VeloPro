@@ -4786,6 +4786,8 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         ):
             res = self.client.get(path)
             self.assertEqual(res.status_code, 404, f"Expected 404 for wrong token on {path}")
+            res_head = self.client.head(path)
+            self.assertEqual(res_head.status_code, 404, f"Expected HEAD 404 for wrong token on {path}")
 
         # 3. Valid token with SIDESTORE_PUBLIC_BASE_URL configured
         os.environ["SIDESTORE_PUBLIC_BASE_URL"] = "https://source.example.test/velopro-source/"
@@ -4835,6 +4837,17 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             ver["downloadURL"],
             "https://source.example.test/velopro-source/unit-test-sidestore-secret-token/releases/VeloPro-3.1-b32.ipa",
         )
+        # Top-level AltStore/SideStore compatibility fields must mirror versions[0]
+        self.assertEqual(app_entry["version"], ver["version"])
+        self.assertEqual(app_entry["versionDate"], ver["date"])
+        self.assertEqual(app_entry["versionDescription"], ver["localizedDescription"])
+        self.assertEqual(app_entry["downloadURL"], ver["downloadURL"])
+        self.assertEqual(app_entry["size"], ver["size"])
+
+        res_src_head = self.client.head("/sidestore/unit-test-sidestore-secret-token/source.json")
+        self.assertEqual(res_src_head.status_code, 200)
+        self.assertEqual(res_src_head.headers.get("cache-control"), "no-cache, max-age=0")
+        self.assertEqual(int(res_src_head.headers.get("content-length", "0")), len(res_src.content))
 
         # 4. Fallback to X-Forwarded-Proto + Host + /sidestore when SIDESTORE_PUBLIC_BASE_URL is unset
         os.environ.pop("SIDESTORE_PUBLIC_BASE_URL", None)
@@ -4875,10 +4888,21 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(r_icon.headers.get("content-type"), "image/png")
         self.assertEqual(r_icon.content, icon_bytes)
 
+        r_icon_head = self.client.head(f"/sidestore/{token}/icon.png")
+        self.assertEqual(r_icon_head.status_code, 200)
+        self.assertEqual(int(r_icon_head.headers.get("content-length", "0")), len(icon_bytes))
+
         r_ipa = self.client.get(f"/sidestore/{token}/releases/VeloPro-3.1-b32.ipa")
         self.assertEqual(r_ipa.status_code, 200)
         self.assertEqual(r_ipa.headers.get("content-type"), "application/octet-stream")
+        self.assertEqual(r_ipa.headers.get("cache-control"), "public, max-age=31536000, immutable")
         self.assertEqual(r_ipa.content, ipa_bytes)
+
+        r_ipa_head = self.client.head(f"/sidestore/{token}/releases/VeloPro-3.1-b32.ipa")
+        self.assertEqual(r_ipa_head.status_code, 200)
+        self.assertEqual(r_ipa_head.headers.get("content-type"), "application/octet-stream")
+        self.assertEqual(r_ipa_head.headers.get("cache-control"), "public, max-age=31536000, immutable")
+        self.assertEqual(int(r_ipa_head.headers.get("content-length", "0")), len(ipa_bytes))
 
         # Path traversal, non-.ipa, double-dot, and symlink escape must all be blocked
         outside_secret = sidestore_dir / "secret.ipa"

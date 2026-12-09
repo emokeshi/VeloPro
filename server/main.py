@@ -10792,7 +10792,7 @@ def _load_sidestore_releases() -> list[dict[str, Any]]:
     return []
 
 
-@app.get("/sidestore/{token}/source.json", include_in_schema=False)
+@app.api_route("/sidestore/{token}/source.json", methods=["GET", "HEAD"], include_in_schema=False)
 def serve_sidestore_source_manifest(token: str, request: Request) -> JSONResponse:
     verified_token = _verify_sidestore_token(token)
     base_url = _resolve_sidestore_public_base_url(request)
@@ -10828,6 +10828,38 @@ def serve_sidestore_source_manifest(token: str, request: Request) -> JSONRespons
         }
         versions.append(version_item)
 
+    app_entry: dict[str, Any] = {
+        "name": SIDESTORE_SOURCE_NAME,
+        "bundleIdentifier": SIDESTORE_APP_BUNDLE_ID,
+        "developerName": "Aaron",
+        "subtitle": "iOS 骑行码表",
+        "localizedDescription": "记录路线、速度、海拔、心率、踏频与电子变速档位，骑完自动整理数据并生成海报。",
+        "iconURL": icon_url,
+        "tintColor": SIDESTORE_TINT_COLOR,
+        "category": "lifestyle",
+        "versions": versions,
+        "appPermissions": {
+            "entitlements": [
+                "com.apple.developer.healthkit",
+            ],
+            "privacy": {
+                "NSLocationWhenInUseUsageDescription": "骑行时记录路线、速度和距离。",
+                "NSLocationAlwaysAndWhenInUseUsageDescription": "锁屏或切到后台时继续记录骑行路线。",
+                "NSMotionUsageDescription": "读取气压变化，计算海拔和坡度。",
+                "NSHealthShareUsageDescription": "读取心率数据和过往骑行记录。",
+                "NSHealthUpdateUsageDescription": "把完成的骑行记录和路线保存到 Apple 健康。",
+                "NSBluetoothAlwaysUsageDescription": "连接踏频器和电子变速器。",
+            },
+        },
+    }
+    if versions:
+        latest = versions[0]
+        app_entry["version"] = latest["version"]
+        app_entry["versionDate"] = latest["date"]
+        app_entry["versionDescription"] = latest["localizedDescription"]
+        app_entry["downloadURL"] = latest["downloadURL"]
+        app_entry["size"] = latest["size"]
+
     payload: dict[str, Any] = {
         "name": SIDESTORE_SOURCE_NAME,
         "identifier": SIDESTORE_SOURCE_IDENTIFIER,
@@ -10836,32 +10868,7 @@ def serve_sidestore_source_manifest(token: str, request: Request) -> JSONRespons
         "iconURL": icon_url,
         "sourceURL": source_url,
         "tintColor": SIDESTORE_TINT_COLOR,
-        "apps": [
-            {
-                "name": SIDESTORE_SOURCE_NAME,
-                "bundleIdentifier": SIDESTORE_APP_BUNDLE_ID,
-                "developerName": "Aaron",
-                "subtitle": "iOS 骑行码表",
-                "localizedDescription": "记录路线、速度、海拔、心率、踏频与电子变速档位，骑完自动整理数据并生成海报。",
-                "iconURL": icon_url,
-                "tintColor": SIDESTORE_TINT_COLOR,
-                "category": "lifestyle",
-                "versions": versions,
-                "appPermissions": {
-                    "entitlements": [
-                        "com.apple.developer.healthkit",
-                    ],
-                    "privacy": {
-                        "NSLocationWhenInUseUsageDescription": "骑行时记录路线、速度和距离。",
-                        "NSLocationAlwaysAndWhenInUseUsageDescription": "锁屏或切到后台时继续记录骑行路线。",
-                        "NSMotionUsageDescription": "读取气压变化，计算海拔和坡度。",
-                        "NSHealthShareUsageDescription": "读取心率数据和过往骑行记录。",
-                        "NSHealthUpdateUsageDescription": "把完成的骑行记录和路线保存到 Apple 健康。",
-                        "NSBluetoothAlwaysUsageDescription": "连接踏频器和电子变速器。",
-                    },
-                },
-            }
-        ],
+        "apps": [app_entry],
         "news": [],
     }
     return JSONResponse(
@@ -10873,7 +10880,7 @@ def serve_sidestore_source_manifest(token: str, request: Request) -> JSONRespons
     )
 
 
-@app.get("/sidestore/{token}/icon.png", include_in_schema=False)
+@app.api_route("/sidestore/{token}/icon.png", methods=["GET", "HEAD"], include_in_schema=False)
 def serve_sidestore_icon(token: str) -> FileResponse:
     _verify_sidestore_token(token)
     sidestore_root = get_sidestore_dir().resolve()
@@ -10890,7 +10897,7 @@ def serve_sidestore_icon(token: str) -> FileResponse:
     )
 
 
-@app.get("/sidestore/{token}/releases/{filename}", include_in_schema=False)
+@app.api_route("/sidestore/{token}/releases/{filename}", methods=["GET", "HEAD"], include_in_schema=False)
 def serve_sidestore_release_ipa(token: str, filename: str) -> FileResponse:
     _verify_sidestore_token(token)
     if not SIDESTORE_IPA_FILENAME_RE.fullmatch(filename) or ".." in filename:
@@ -10908,7 +10915,7 @@ def serve_sidestore_release_ipa(token: str, filename: str) -> FileResponse:
         media_type="application/octet-stream",
         filename=filename,
         headers={
-            "Cache-Control": "no-cache, max-age=0",
+            "Cache-Control": "public, max-age=31536000, immutable",
             "X-Content-Type-Options": "nosniff",
         },
     )
