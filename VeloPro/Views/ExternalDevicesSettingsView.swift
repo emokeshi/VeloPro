@@ -784,9 +784,16 @@ struct ExternalDevicesSettingsView: View {
     private let voiceService: any VoiceAnnouncementServiceProtocol
     private let healthKitService: HealthKitWorkoutService
 
+    private struct ScannerPresentation: Identifiable {
+        let kind: ExternalSensorKind
+        let isReplacing: Bool
+
+        var id: String { "\(kind.rawValue)-\(isReplacing)" }
+    }
+
     @State private var isHeartRateAuthorized = false
     @State private var isRequestingHealthAuth = false
-    @State private var activeScannerKind: ExternalSensorKind?
+    @State private var activeScanner: ScannerPresentation?
     @State private var detailNavigationKindAfterPairing: ExternalSensorKind?
 
     init(
@@ -820,6 +827,10 @@ struct ExternalDevicesSettingsView: View {
         ExternalSensorKind.allCases.filter { !pairedKinds.contains($0) }
     }
 
+    private func isPaired(_ kind: ExternalSensorKind) -> Bool {
+        pairedKinds.contains(kind)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
@@ -839,12 +850,36 @@ struct ExternalDevicesSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarVisibility(.visible, for: .navigationBar)
         .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    ForEach(ExternalSensorKind.allCases) { kind in
+                        let replacing = isPaired(kind)
+                        Button {
+                            HapticFeedback.light()
+                            activeScanner = ScannerPresentation(kind: kind, isReplacing: replacing)
+                        } label: {
+                            Label(
+                                replacing ? kind.replaceActionTitle : kind.addActionTitle,
+                                systemImage: kind.systemImage
+                            )
+                        }
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.cyclingOrange)
+                }
+                .accessibilityLabel("添加或更换传感器")
+                .disabled(isRidingSessionActive)
+            }
+        }
         .task {
             isHeartRateAuthorized = await healthKitService.isWorkoutAuthorized()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background, !isRidingSessionActive {
-                activeScannerKind = nil
+                activeScanner = nil
             }
         }
         .navigationDestination(item: $detailNavigationKindAfterPairing) { kind in
@@ -855,8 +890,8 @@ struct ExternalDevicesSettingsView: View {
                 voiceService: voiceService
             )
         }
-        .sheet(item: $activeScannerKind) { kind in
-            scannerSheet(for: kind, isReplacing: false)
+        .sheet(item: $activeScanner) { presentation in
+            scannerSheet(for: presentation.kind, isReplacing: presentation.isReplacing)
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
                 .presentationBackground(VeloPalette.canvas)
@@ -995,7 +1030,7 @@ struct ExternalDevicesSettingsView: View {
             HairlineDivider(axis: .horizontal).padding(.leading, 52)
 
             HStack(spacing: 12) {
-                Text(info.isEnabled ? "骑行时自动连接" : "已停用（零蓝牙唤醒）")
+                Text(info.isEnabled ? "骑行时自动连接" : "已停用")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
                 Spacer(minLength: 8)
@@ -1026,7 +1061,7 @@ struct ExternalDevicesSettingsView: View {
                     let color = isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.cyclingOrange
                     Button {
                         HapticFeedback.light()
-                        activeScannerKind = kind
+                        activeScanner = ScannerPresentation(kind: kind, isReplacing: false)
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: kind.systemImage)
@@ -1264,7 +1299,7 @@ struct ExternalDevicesSettingsView: View {
                         lastBatteryUpdatedAt: verifiedBattery != nil ? now : (isSame ? existing?.lastBatteryUpdatedAt : nil)
                     )
                 }
-                activeScannerKind = nil
+                activeScanner = nil
                 detailNavigationKindAfterPairing = kind
             }
         )
