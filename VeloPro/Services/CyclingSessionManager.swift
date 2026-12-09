@@ -53,8 +53,8 @@ final class CyclingSessionManager {
     static let gpsSignalStalenessThresholdSeconds: TimeInterval = 5.0
     /// Di2 主动按键语音播报防重按抖动节流间隔（秒），保护在途云端 TTS 合成不被误连按取消。
     static let di2AnnouncementThrottleSeconds: TimeInterval = 2.0
-    /// 电变开骑低电量提醒阈值（<= 20% 每趟骑行仅提醒一次）。
-    static let lowDi2BatteryThresholdPercent: Int = 20
+    /// 电变开骑低电量提醒阈值（唯一数据源收口至 `BLEDeviceConnectionGuard.BatteryReadPolicy.directPrimary`）。
+    static let lowDi2BatteryThresholdPercent: Int = BLEDeviceConnectionGuard.BatteryReadPolicy.directPrimary.lowBatteryWarningThresholdPercent
     private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "CyclingSession")
 
     let liveState: LiveRideState
@@ -689,8 +689,8 @@ final class CyclingSessionManager {
 
     /// 将用户在设置页或快捷面板中修改的偏好实时同步到进行中的骑行会话。
     func syncPreferences(_ settings: RideSettings) {
-        let previousBoundUUID = currentSettings.pairedCadenceSensor?.peripheralUUID
-        let previousBoundDi2UUID = currentSettings.pairedDi2Device?.peripheralUUID
+        let previousActiveCadenceUUID = currentSettings.activeCadenceSensor?.peripheralUUID
+        let previousActiveDi2UUID = currentSettings.activeDi2Device?.peripheralUUID
         currentSettings = settings
         hasSyncedLatestPreferences = true
         guard liveState.state.isActiveSession else { return }
@@ -708,8 +708,8 @@ final class CyclingSessionManager {
             transitionFromAutoPausedToRiding(at: resumeDate, isGpsFresh: isGpsFresh)
         }
 
-        // 若骑行中途主动解绑踏频传感器，立即释放连接
-        if previousBoundUUID != nil, settings.pairedCadenceSensor == nil, isCadenceMonitoringActive {
+        // 若骑行中途主动解绑或停用踏频传感器，立即释放连接
+        if previousActiveCadenceUUID != nil, settings.activeCadenceSensor == nil, isCadenceMonitoringActive {
             cadenceTask?.cancel()
             cadenceTask = nil
             isCadenceMonitoringActive = false
@@ -721,12 +721,13 @@ final class CyclingSessionManager {
             }
         }
 
-        // 若骑行中途主动解绑 Di2 电变，立即释放连接
-        if previousBoundDi2UUID != nil, settings.pairedDi2Device == nil, isDi2MonitoringActive {
+        // 若骑行中途主动解绑或停用 Di2 电变，立即释放连接
+        if previousActiveDi2UUID != nil, settings.activeDi2Device == nil, isDi2MonitoringActive {
             di2Task?.cancel()
             di2Task = nil
             isDi2MonitoringActive = false
             liveState.di2ConnectionState = .disconnected
+            liveState.di2SecondaryBatteryLevels = []
             liveState.lastDi2ButtonEvent = nil
             liveState.currentDi2Gear = nil
             enqueueDi2Effect { [di2Service] in
@@ -1171,10 +1172,12 @@ final class CyclingSessionManager {
     }
 
     private func startCadenceMonitoringIfPaired(using settings: RideSettings) async {
-        // 未绑定踏频传感器时不触碰 CoreBluetooth
-        guard let boundSensor = settings.pairedCadenceSensor else {
+        // 未绑定或已停用踏频传感器时绝不触碰 CoreBluetooth
+        guard let boundSensor = settings.activeCadenceSensor else {
             isCadenceMonitoringActive = false
             hasReceivedRawCrankPacket = false
+            liveState.cadenceConnectionState = .disconnected
+            liveState.cadenceBatteryLevel = nil
             return
         }
 
@@ -1303,15 +1306,19 @@ final class CyclingSessionManager {
     }
 
     private func startDi2MonitoringIfPaired(using settings: RideSettings) async {
-        // 未绑定 Di2 设备时不触碰 CoreBluetooth
-        guard let boundDevice = settings.pairedDi2Device else {
+        // 未绑定或已停用 Di2 设备时绝不触碰 CoreBluetooth
+        guard let boundDevice = settings.activeDi2Device else {
             isDi2MonitoringActive = false
+            liveState.di2ConnectionState = .disconnected
+            liveState.di2BatteryLevel = nil
+            liveState.di2SecondaryBatteryLevels = []
             liveState.currentDi2Gear = nil
             return
         }
 
         isDi2MonitoringActive = true
         liveState.di2BatteryLevel = boundDevice.lastBatteryLevel
+        liveState.di2SecondaryBatteryLevels = []
         liveState.di2ConnectionState = .connecting
         liveState.currentDi2Gear = nil
 
@@ -1352,6 +1359,7 @@ final class CyclingSessionManager {
         await di2Service.disconnect()
         isDi2MonitoringActive = false
         liveState.di2ConnectionState = .disconnected
+        liveState.di2SecondaryBatteryLevels = []
         liveState.lastDi2ButtonEvent = nil
         liveState.currentDi2Gear = nil
     }
@@ -1363,8 +1371,14 @@ final class CyclingSessionManager {
         if sample.connectionState != .connected {
             // 任意非在线态立即清空实时档位，绝不把断连前旧档位错盖在后续轨迹上
             liveState.currentDi2Gear = nil
-        } else if let gear = sample.gearState {
-            liveState.currentDi2Gear = gear
+            liveState.di2SecondaryBatteryLevels = []
+        } else {
+            if let gear = sample.gearState {
+                liveState.currentDi2Gear = gear
+            }
+            if !sample.secondaryBatteryLevels.isEmpty {
+                liveState.di2SecondaryBatteryLevels = sample.secondaryBatteryLevels
+            }
         }
 
         if let battery = sample.batteryLevel {

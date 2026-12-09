@@ -2,19 +2,13 @@
 //  CoreBluetoothCadenceService.swift
 //  VeloPro
 //
-//  标准 Bluetooth SIG Cycling Speed and Cadence (0x1816 / 0x2A5B) 与 Battery Service (0x180F / 0x2A19) 服务：
-//  - 惰性初始化 CBCentralManager（未绑定且未主动扫描时不初始化）；
-//  - 骑行态严格按 boundUUID 定向连接与过滤；
-//  - 骑行结束、放弃或非骑行态离页时立即停扫并物理断连；
-//  - 所有 CoreBluetooth 状态与回调收敛在专用串行 DispatchQueue。
+//  标准 Bluetooth SIG Cycling Speed and Cadence (0x1816 / 0x2A5B / 0x2A5C) 与 Battery Service (0x180F / 0x2A19) 服务：
+//  - 底层扫描、15 秒自动停扫、定向回连、退避降频与退后台强制断连全部复用共享 `BLECentralPeripheralCoordinator`；
+//  - 本文件仅聚焦 CSC 曲柄踏频解析、速度模式防呆校验（0x2A5C + 0x2A5B）与 CR2032 平滑电量策略。
 //
 
 @preconcurrency import CoreBluetooth
 import Foundation
-import OSLog
-#if canImport(UIKit)
-import UIKit
-#endif
 
 /// BLE 踏频传感器连接错误类型。
 nonisolated enum CadenceSensorError: Error, Sendable, Equatable {
@@ -151,8 +145,12 @@ actor CoreBluetoothCadenceService: CadenceSensorServiceProtocol {
     }
 
     func startScanning() async -> AsyncStream<[DiscoveredCadenceSensor]> {
+        await startScanning(timeoutSeconds: BLEDeviceConnectionGuard.userScanTimeoutSeconds)
+    }
+
+    func startScanning(timeoutSeconds: TimeInterval) async -> AsyncStream<[DiscoveredCadenceSensor]> {
         let driver = ensureDriver()
-        return driver.startScanning()
+        return driver.startScanning(timeoutSeconds: timeoutSeconds)
     }
 
     func stopScanning() async {
@@ -254,195 +252,84 @@ actor CoreBluetoothCadenceService: CadenceSensorServiceProtocol {
     }
 }
 
-// MARK: - 串行队列封闭的 CoreBluetooth 驱动实现
+// MARK: - 复用共享 BLECentralPeripheralCoordinator 的 CSC 协议层驱动
 
-private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @unchecked Sendable {
-    private static let logger = Logger(subsystem: "com.aaron.VeloPro", category: "BLECadence")
-
-    /// Bluetooth SIG Cycling Speed and Cadence Service (0x1816).
+private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfileHandler, @unchecked Sendable {
     private static let cscServiceUUID = CBUUID(string: "1816")
-    /// Bluetooth SIG CSC Measurement Characteristic (0x2A5B).
     private static let cscMeasurementCharacteristicUUID = CBUUID(string: "2A5B")
-    /// Bluetooth SIG Battery Service (0x180F).
+    private static let cscFeatureCharacteristicUUID = CBUUID(string: "2A5C")
     private static let batteryServiceUUID = CBUUID(string: "180F")
-    /// Bluetooth SIG Battery Level Characteristic (0x2A19).
     private static let batteryLevelCharacteristicUUID = CBUUID(string: "2A19")
-    /// 踏频传感器 CR2032 纽扣电池读取策略（统一收口至 BLEDeviceConnectionGuard.BatteryReadPolicy）。
     private static let batteryReadPolicy = BLEDeviceConnectionGuard.BatteryReadPolicy.coinCellSmoothed
 
-    private enum ConnectionMode {
-        case none
-        case settingsVerification(targetUUID: UUID, binding: CadenceSensorBinding, sessionToken: UUID)
-        case rideSession(targetUUID: UUID, binding: CadenceSensorBinding, sessionToken: UUID)
+    let logCategory = "BLECadence"
+    let queueLabel = "com.aaron.VeloPro.ble.cadence"
+    let scanServiceCBUUIDs: [CBUUID] = [CoreBluetoothCadenceDriver.cscServiceUUID]
+    let discoverServiceCBUUIDs: [CBUUID] = [
+        CoreBluetoothCadenceDriver.cscServiceUUID,
+        CoreBluetoothCadenceDriver.batteryServiceUUID,
+    ]
+    let fallbackDeviceNamePrefix = "踏频传感器"
 
-        var targetUUID: UUID? {
-            switch self {
-            case .none:
-                nil
-            case .settingsVerification(let uuid, _, _), .rideSession(let uuid, _, _):
-                uuid
-            }
-        }
+    private var coordinator: BLECentralPeripheralCoordinator!
+    private var domainConnectionState: CadenceSensorConnectionState = .disconnected
+    private var isProtocolVerified = false
 
-        var isRideSession: Bool {
-            if case .rideSession = self {
-                return true
-            }
-            return false
-        }
-
-        var sessionScope: BLEDeviceConnectionGuard.SessionScope {
-            switch self {
-            case .none:
-                .none
-            case .settingsVerification(_, _, let token):
-                .settingsVerification(token: token)
-            case .rideSession(_, _, let token):
-                .rideSession(token: token)
-            }
-        }
-    }
-
-    private let bleQueue = DispatchQueue(label: "com.aaron.VeloPro.ble.cadence", qos: .userInitiated)
-    private var centralManager: CBCentralManager!
-
-    private var connectionMode: ConnectionMode = .none
-    private var connectionState: CadenceSensorConnectionState = .disconnected
-    private var isUserScanning = false
-    private var isTargetReconnectScanning = false
-    private var hasConnectedOnceInCurrentSession = false
-    private var consecutiveConnectFailureCount = 0
-    private var pendingReconnectWorkItem: DispatchWorkItem?
-    private var pendingBatteryReadWorkItem: DispatchWorkItem?
-    private var backgroundObserver: (any NSObjectProtocol)?
-
-    private var activePeripheral: CBPeripheral?
     private var cscMeasurementCharacteristic: CBCharacteristic?
+    private var cscFeatureCharacteristic: CBCharacteristic?
     private var batteryLevelCharacteristic: CBCharacteristic?
+    private var pendingBatteryReadWorkItem: DispatchWorkItem?
     private var latestBatteryLevel: Int?
     private var batterySmoother = CadenceBatteryLevelSmoother()
-
     private var cadenceProcessor = CadenceMetricsProcessor()
-    private var discoveredSensors: [String: DiscoveredCadenceSensor] = [:]
-
-    private var scanStreamToken: UUID?
-    private var scanContinuation: AsyncStream<[DiscoveredCadenceSensor]>.Continuation?
 
     private var telemetryStreamToken: UUID?
     private var telemetryContinuation: AsyncStream<CadenceTelemetrySample>.Continuation?
-
     private var batteryLevelHandler: (@Sendable (Int, Date) -> Void)?
     private var pendingBatteryReadWaiters: [(id: UUID, continuation: CheckedContinuation<Int?, Never>)] = []
 
     init(batteryLevelHandler: (@Sendable (Int, Date) -> Void)?) {
         self.batteryLevelHandler = batteryLevelHandler
-        super.init()
-        bleQueue.sync {
-            self.centralManager = CBCentralManager(
-                delegate: self,
-                queue: self.bleQueue,
-                options: [CBCentralManagerOptionShowPowerAlertKey: false]
-            )
-        }
-        #if canImport(UIKit)
-        self.backgroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.handleApplicationDidEnterBackground()
-        }
-        #endif
+        self.coordinator = BLECentralPeripheralCoordinator(handler: self)
     }
 
     deinit {
-        if let backgroundObserver {
-            NotificationCenter.default.removeObserver(backgroundObserver)
-        }
-        pendingReconnectWorkItem?.cancel()
         pendingBatteryReadWorkItem?.cancel()
     }
 
-    // MARK: - 公开线程安全入口（全部转发至 bleQueue）
+    // MARK: - 公开线程安全入口
 
     func setBatteryLevelHandler(_ handler: (@Sendable (Int, Date) -> Void)?) {
-        bleQueue.async {
+        coordinator.performOnQueue {
             self.batteryLevelHandler = handler
         }
     }
 
-    func startScanning() -> AsyncStream<[DiscoveredCadenceSensor]> {
-        let token = UUID()
-        let (stream, continuation) = AsyncStream.makeStream(of: [DiscoveredCadenceSensor].self)
-        continuation.onTermination = { [weak self] _ in
-            guard let driver = self else { return }
-            driver.bleQueue.async {
-                guard driver.scanStreamToken == token else { return }
-                driver.stopUserScanLocked()
-            }
-        }
-
-        bleQueue.async {
-            // 非骑行会话下切入主动扫描时，先清理残留的设置页定向验证连接意图与外设，防止旧绑定设备在扫描期间偷偷连上
-            if !self.connectionMode.isRideSession {
-                self.cancelPendingReconnectWorkItemLocked()
-                self.cancelPendingBatteryReadWorkItemLocked()
-                self.connectionMode = .none
-                self.isTargetReconnectScanning = false
-                self.hasConnectedOnceInCurrentSession = false
-                self.consecutiveConnectFailureCount = 0
-                if let existing = self.activePeripheral {
-                    self.cancelPeripheralConnectionLocked(existing)
+    func startScanning(timeoutSeconds: TimeInterval) -> AsyncStream<[DiscoveredCadenceSensor]> {
+        let rawStream = coordinator.startScanning(timeoutSeconds: timeoutSeconds)
+        return AsyncStream { continuation in
+            let task = Task {
+                for await peripherals in rawStream {
+                    continuation.yield(
+                        peripherals.map {
+                            DiscoveredCadenceSensor(
+                                peripheralUUID: $0.peripheralUUID,
+                                name: $0.name,
+                                rssi: $0.rssi
+                            )
+                        }
+                    )
                 }
-                self.cadenceProcessor.reset()
-                self.telemetryStreamToken = nil
-                self.telemetryContinuation?.finish()
-                self.telemetryContinuation = nil
-            }
-
-            self.scanContinuation?.finish()
-            self.discoveredSensors.removeAll()
-
-            switch self.centralManager.state {
-            case .poweredOn:
-                self.scanStreamToken = token
-                self.scanContinuation = continuation
-                self.isUserScanning = true
-                self.beginCentralScanLocked(allowDuplicates: true)
-                if self.activePeripheral?.state != .connected && self.activePeripheral?.state != .connecting {
-                    self.connectionState = .scanning
-                }
-                continuation.yield([])
-            case .poweredOff, .unauthorized, .unsupported:
-                // 蓝牙关闭或未授权时立刻结束扫描流并标记不可用，杜绝未绑定界面无限转圈
-                self.isUserScanning = false
-                self.scanStreamToken = nil
-                self.scanContinuation = nil
-                self.connectionState = .bluetoothUnavailable
-                continuation.finish()
-            case .unknown, .resetting:
-                self.scanStreamToken = token
-                self.scanContinuation = continuation
-                self.isUserScanning = true
-                if self.activePeripheral?.state != .connected && self.activePeripheral?.state != .connecting {
-                    self.connectionState = .scanning
-                }
-                continuation.yield([])
-            @unknown default:
-                self.isUserScanning = false
-                self.scanStreamToken = nil
-                self.scanContinuation = nil
                 continuation.finish()
             }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
         }
-
-        return stream
     }
 
     func stopScanning() {
-        bleQueue.async {
-            self.stopUserScanLocked()
-        }
+        coordinator.stopScanning()
     }
 
     func startConnection(
@@ -451,106 +338,60 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         isRideSession: Bool,
         sessionToken: UUID
     ) -> AsyncStream<CadenceTelemetrySample> {
-        let token = UUID()
+        let streamToken = UUID()
         let (stream, continuation) = AsyncStream.makeStream(of: CadenceTelemetrySample.self)
         continuation.onTermination = { [weak self] _ in
             guard let driver = self else { return }
-            driver.bleQueue.async {
-                guard driver.telemetryStreamToken == token else { return }
+            driver.coordinator.performOnQueue {
+                guard driver.telemetryStreamToken == streamToken else { return }
                 driver.telemetryContinuation = nil
                 driver.telemetryStreamToken = nil
             }
         }
 
-        bleQueue.async {
-            self.cancelPendingReconnectWorkItemLocked()
-            self.cancelPendingBatteryReadWorkItemLocked()
-            self.consecutiveConnectFailureCount = 0
+        coordinator.startConnection(
+            targetUUID: targetUUID,
+            isRideSession: isRideSession,
+            sessionToken: sessionToken
+        ) { [weak self] in
+            guard let self else { return }
             self.telemetryContinuation?.finish()
-            self.telemetryStreamToken = token
+            self.telemetryStreamToken = streamToken
             self.telemetryContinuation = continuation
-
-            // 切入定向连接时停止用户扫描，避免广播干扰与额外功耗
-            if self.isUserScanning {
-                self.stopUserScanLocked()
-            }
-            self.isTargetReconnectScanning = false
-
-            // 若已有其他外设连接，或同目标外设正卡在 pending connecting，先取消以便发起干净的新连接
-            if let existing = self.activePeripheral,
-               existing.identifier != targetUUID || existing.state == .connecting {
-                self.cancelPeripheralConnectionLocked(existing)
-            }
-
-            self.connectionMode = isRideSession
-                ? .rideSession(targetUUID: targetUUID, binding: binding, sessionToken: sessionToken)
-                : .settingsVerification(targetUUID: targetUUID, binding: binding, sessionToken: sessionToken)
-            self.hasConnectedOnceInCurrentSession = false
-            self.cadenceProcessor.reset()
             self.latestBatteryLevel = nil
             self.batterySmoother.reset(initialStableLevel: binding.lastBatteryLevel)
-
-            self.handlePendingConnectionForCurrentCentralStateLocked()
+            self.cadenceProcessor.reset()
+            self.isProtocolVerified = false
         }
 
         return stream
     }
 
     func disconnect() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            bleQueue.async {
-                self.performFullPhysicalDisconnectLocked()
-                continuation.resume()
-            }
-        }
+        await coordinator.disconnect()
     }
 
     func disconnectSettingsVerification(matching requestedToken: UUID?) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            bleQueue.async {
-                self.performSettingsVerificationDisconnectLocked(matching: requestedToken)
-                continuation.resume()
-            }
-        }
-    }
-
-    func handleApplicationDidEnterBackground() {
-        bleQueue.async {
-            self.handleApplicationDidEnterBackgroundLocked()
-        }
+        await coordinator.disconnectSettingsVerification(matching: requestedToken)
     }
 
     func handleApplicationDidEnterBackgroundAndWait() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            bleQueue.async {
-                self.handleApplicationDidEnterBackgroundLocked()
-                continuation.resume()
-            }
-        }
+        await coordinator.handleApplicationDidEnterBackgroundAndWait()
     }
 
     func activeSessionScope() async -> BLEDeviceConnectionGuard.SessionScope {
-        await withCheckedContinuation { (continuation: CheckedContinuation<BLEDeviceConnectionGuard.SessionScope, Never>) in
-            bleQueue.async {
-                continuation.resume(returning: self.connectionMode.sessionScope)
-            }
-        }
+        await coordinator.activeSessionScope()
     }
 
     func simulateNonRideTerminalDisconnectForTesting() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            bleQueue.async {
-                self.clearNonRideSessionAfterTerminalEventLocked()
-                continuation.resume()
-            }
-        }
+        await coordinator.simulateNonRideTerminalDisconnectForTesting()
     }
 
     func readBatteryLevel() async -> Int? {
         let waiterID = UUID()
         return await withCheckedContinuation { (continuation: CheckedContinuation<Int?, Never>) in
-            bleQueue.async {
-                guard let peripheral = self.activePeripheral,
+            coordinator.performOnQueue {
+                guard let peripheral = self.coordinator.activePeripheral,
                       peripheral.state == .connected else {
                     continuation.resume(returning: nil)
                     return
@@ -563,8 +404,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                 self.pendingBatteryReadWaiters.append((id: waiterID, continuation: continuation))
                 peripheral.readValue(for: batteryChar)
 
-                // 超时保护：超时未返回则回退至最近缓存电量，绝不永久挂起调用方
-                self.bleQueue.asyncAfter(deadline: .now() + Self.batteryReadPolicy.readTimeoutSeconds) { [weak driver = self] in
+                self.coordinator.bleQueue.asyncAfter(deadline: .now() + Self.batteryReadPolicy.readTimeoutSeconds) { [weak driver = self] in
                     guard let driver else { return }
                     if let idx = driver.pendingBatteryReadWaiters.firstIndex(where: { $0.id == waiterID }) {
                         let waiter = driver.pendingBatteryReadWaiters.remove(at: idx)
@@ -576,184 +416,62 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
     }
 
     func currentConnectionState() async -> CadenceSensorConnectionState {
-        await withCheckedContinuation { (continuation: CheckedContinuation<CadenceSensorConnectionState, Never>) in
-            bleQueue.async {
-                continuation.resume(returning: self.connectionState)
+        await coordinator.performOnQueueAndWait {
+            if self.domainConnectionState == .wrongModeSpeedOnly {
+                return .wrongModeSpeedOnly
             }
+            return Self.mapState(self.coordinator.connectionState)
         }
     }
 
     func resetCadenceAnchor() {
-        bleQueue.async {
+        coordinator.performOnQueue {
             self.cadenceProcessor.resetAnchorForResumeOrReconnect()
         }
     }
 
-    // MARK: - 内部状态机（全部仅在 bleQueue 上调用）
+    // MARK: - BLEPeripheralProfileHandler（均在 coordinator.bleQueue 上回调）
 
-    private func handlePendingConnectionForCurrentCentralStateLocked() {
-        guard let targetUUID = connectionMode.targetUUID else { return }
-
-        switch centralManager.state {
-        case .poweredOn:
-            initiateTargetedConnectionLocked(to: targetUUID)
-        case .poweredOff, .unauthorized, .unsupported:
-            connectionState = .bluetoothUnavailable
-            emitTelemetryLocked(
-                timestamp: Date(),
-                currentCadence: nil,
-                connectionState: .bluetoothUnavailable,
-                batteryLevel: nil
-            )
-        case .unknown, .resetting:
-            connectionState = .connecting
-            emitTelemetryLocked(
-                timestamp: Date(),
-                currentCadence: nil,
-                connectionState: .connecting,
-                batteryLevel: nil
-            )
-        @unknown default:
-            break
-        }
-    }
-
-    private func initiateTargetedConnectionLocked(to targetUUID: UUID) {
-        guard centralManager.state == .poweredOn else { return }
-
-        // 若已经连接至同一个目标外设，直接复用并重锚、确保踏频订阅有效且强制重读电量
-        if let existing = activePeripheral,
-           existing.identifier == targetUUID,
-           existing.state == .connected {
-            connectionState = .connected
-            hasConnectedOnceInCurrentSession = true
-            cadenceProcessor.resetAnchorForResumeOrReconnect()
-            emitTelemetryLocked(
-                timestamp: Date(),
-                currentCadence: nil,
-                connectionState: .connected,
-                batteryLevel: nil
-            )
-            if let cscChar = cscMeasurementCharacteristic, !cscChar.isNotifying {
-                existing.setNotifyValue(true, for: cscChar)
-            }
-            if let batteryChar = batteryLevelCharacteristic {
-                scheduleDeferredBatteryReadLocked(for: existing, characteristic: batteryChar)
-            } else {
-                existing.discoverServices([Self.cscServiceUUID, Self.batteryServiceUUID])
-            }
-            return
-        }
-
-        connectionState = .connecting
-        emitTelemetryLocked(
-            timestamp: Date(),
-            currentCadence: nil,
-            connectionState: .connecting,
-            batteryLevel: nil
-        )
-
-        // 策略 1：优先使用系统缓存精确 UUID 定向检索，零盲扫、支持锁屏后台唤醒即连
-        let knownPeripherals = centralManager.retrievePeripherals(withIdentifiers: [targetUUID])
-        if let matched = knownPeripherals.first(where: {
-            BLEDeviceConnectionGuard.matchesTargetPeripheral(discoveredUUID: $0.identifier, boundUUID: targetUUID)
-        }) {
-            connectMatchedPeripheralLocked(matched)
-            return
-        }
-
-        // 策略 2：检查系统级已连接 CSC 外设列表，严格校验唯一 UUID
-        let systemConnected = centralManager.retrieveConnectedPeripherals(withServices: [Self.cscServiceUUID])
-        if let matched = systemConnected.first(where: {
-            BLEDeviceConnectionGuard.matchesTargetPeripheral(discoveredUUID: $0.identifier, boundUUID: targetUUID)
-        }) {
-            connectMatchedPeripheralLocked(matched)
-            return
-        }
-
-        // 策略 3：设备尚未被系统缓存时，定向扫描 0x1816，并在 didDiscover 严格丢弃一切非 boundUUID 广播
-        isTargetReconnectScanning = true
-        beginCentralScanLocked(allowDuplicates: false)
-    }
-
-    private func connectMatchedPeripheralLocked(_ peripheral: CBPeripheral) {
-        guard let targetUUID = connectionMode.targetUUID,
-              BLEDeviceConnectionGuard.matchesTargetPeripheral(
-                  discoveredUUID: peripheral.identifier,
-                  boundUUID: targetUUID
-              ) else {
-            return
-        }
-
-        isTargetReconnectScanning = false
-        if !isUserScanning, centralManager.state == .poweredOn {
-            centralManager.stopScan()
-        }
-
-        activePeripheral = peripheral
-        peripheral.delegate = self
-
-        if peripheral.state == .connected {
-            handleConnectedPeripheralLocked(peripheral)
-        } else if peripheral.state != .connecting {
-            centralManager.connect(peripheral, options: nil)
-        }
-    }
-
-    private func handleConnectedPeripheralLocked(_ peripheral: CBPeripheral) {
-        guard let targetUUID = connectionMode.targetUUID,
-              BLEDeviceConnectionGuard.matchesTargetPeripheral(
-                  discoveredUUID: peripheral.identifier,
-                  boundUUID: targetUUID
-              ) else {
-            // 二次防串连保险：任何非目标外设连上立刻物理断开
-            cancelPeripheralConnectionLocked(peripheral)
-            return
-        }
-
-        let isReconnect = hasConnectedOnceInCurrentSession
-        hasConnectedOnceInCurrentSession = true
-        consecutiveConnectFailureCount = 0
-        cancelPendingReconnectWorkItemLocked()
+    func coordinatorDidPrepareNewConnection(_ coordinator: BLECentralPeripheralCoordinator, isRideSession: Bool) {
         cancelPendingBatteryReadWorkItemLocked()
-        connectionState = .connected
-        cadenceProcessor.resetAnchorForResumeOrReconnect()
+    }
 
+    func coordinator(_ coordinator: BLECentralPeripheralCoordinator, didReuseConnectedPeripheral peripheral: CBPeripheral) {
+        domainConnectionState = .connected
+        cadenceProcessor.resetAnchorForResumeOrReconnect()
         emitTelemetryLocked(
             timestamp: Date(),
             currentCadence: nil,
             connectionState: .connected,
             batteryLevel: nil,
-            didReconnect: isReconnect
+            isProtocolVerified: isProtocolVerified
         )
-
-        peripheral.discoverServices([Self.cscServiceUUID, Self.batteryServiceUUID])
-    }
-
-    private func beginCentralScanLocked(allowDuplicates: Bool) {
-        guard centralManager.state == .poweredOn else { return }
-        centralManager.scanForPeripherals(
-            withServices: [Self.cscServiceUUID],
-            options: [CBCentralManagerScanOptionAllowDuplicatesKey: allowDuplicates]
-        )
-    }
-
-    private func stopUserScanLocked() {
-        isUserScanning = false
-        discoveredSensors.removeAll()
-        scanStreamToken = nil
-        scanContinuation?.finish()
-        scanContinuation = nil
-
-        if !isTargetReconnectScanning, centralManager.state == .poweredOn {
-            centralManager.stopScan()
+        if let cscChar = cscMeasurementCharacteristic, !cscChar.isNotifying {
+            peripheral.setNotifyValue(true, for: cscChar)
         }
-        if connectionState == .scanning {
-            connectionState = .disconnected
+        if let batteryChar = batteryLevelCharacteristic {
+            scheduleDeferredBatteryReadLocked(for: peripheral, characteristic: batteryChar)
+        } else {
+            peripheral.discoverServices(discoverServiceCBUUIDs)
         }
     }
 
-    private func cancelPeripheralConnectionLocked(_ peripheral: CBPeripheral) {
+    func coordinator(_ coordinator: BLECentralPeripheralCoordinator, didConnectPeripheral peripheral: CBPeripheral, isReconnect: Bool) {
+        cancelPendingBatteryReadWorkItemLocked()
+        isProtocolVerified = false
+        domainConnectionState = .connected
+        cadenceProcessor.resetAnchorForResumeOrReconnect()
+        emitTelemetryLocked(
+            timestamp: Date(),
+            currentCadence: nil,
+            connectionState: .connected,
+            batteryLevel: nil,
+            didReconnect: isReconnect,
+            isProtocolVerified: false
+        )
+    }
+
+    func coordinator(_ coordinator: BLECentralPeripheralCoordinator, willCancelConnectionFor peripheral: CBPeripheral) {
         cancelPendingBatteryReadWorkItemLocked()
         if peripheral.state == .connected {
             if let cscChar = cscMeasurementCharacteristic, cscChar.isNotifying {
@@ -763,20 +481,231 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
                 peripheral.setNotifyValue(false, for: batteryChar)
             }
         }
-        peripheral.delegate = nil
-        if centralManager.state == .poweredOn || centralManager.state == .resetting {
-            centralManager.cancelPeripheralConnection(peripheral)
+        cscMeasurementCharacteristic = nil
+        cscFeatureCharacteristic = nil
+        batteryLevelCharacteristic = nil
+        isProtocolVerified = false
+    }
+
+    func coordinator(
+        _ coordinator: BLECentralPeripheralCoordinator,
+        didUpdateConnectionState state: BLECentralConnectionState,
+        isReconnect: Bool
+    ) {
+        let mapped = Self.mapState(state)
+        domainConnectionState = mapped
+        if mapped != .connected {
+            isProtocolVerified = false
         }
-        if activePeripheral?.identifier == peripheral.identifier {
-            activePeripheral = nil
-            cscMeasurementCharacteristic = nil
-            batteryLevelCharacteristic = nil
+        emitTelemetryLocked(
+            timestamp: Date(),
+            currentCadence: nil,
+            connectionState: mapped,
+            batteryLevel: nil,
+            didReconnect: isReconnect,
+            isProtocolVerified: isProtocolVerified
+        )
+    }
+
+    func coordinatorDidResetPeripheralState(
+        _ coordinator: BLECentralPeripheralCoordinator,
+        finishTelemetryStream: Bool,
+        clearBatteryHandler: Bool,
+        emitDisconnectedTelemetry: Bool
+    ) {
+        cancelPendingBatteryReadWorkItemLocked()
+        cscMeasurementCharacteristic = nil
+        cscFeatureCharacteristic = nil
+        batteryLevelCharacteristic = nil
+        isProtocolVerified = false
+        flushBatteryReadWaitersLocked(with: nil)
+
+        if finishTelemetryStream {
+            latestBatteryLevel = nil
+            batterySmoother.reset()
+            cadenceProcessor.reset()
+            domainConnectionState = Self.mapState(coordinator.connectionState)
+            telemetryStreamToken = nil
+            telemetryContinuation?.finish()
+            telemetryContinuation = nil
+        } else {
+            cadenceProcessor.resetAnchorForResumeOrReconnect()
+            domainConnectionState = Self.mapState(coordinator.connectionState)
+        }
+
+        if clearBatteryHandler {
+            batteryLevelHandler = nil
+        }
+
+        if emitDisconnectedTelemetry {
+            domainConnectionState = .disconnected
+            emitTelemetryLocked(
+                timestamp: Date(),
+                currentCadence: nil,
+                connectionState: .disconnected,
+                batteryLevel: nil
+            )
         }
     }
 
-    private func cancelPendingReconnectWorkItemLocked() {
-        pendingReconnectWorkItem?.cancel()
-        pendingReconnectWorkItem = nil
+    func coordinator(_ coordinator: BLECentralPeripheralCoordinator, peripheral: CBPeripheral, didDiscoverServices error: (any Error)?) {
+        guard error == nil, let services = peripheral.services else { return }
+        for service in services {
+            if service.uuid == Self.cscServiceUUID {
+                peripheral.discoverCharacteristics(
+                    [Self.cscMeasurementCharacteristicUUID, Self.cscFeatureCharacteristicUUID],
+                    for: service
+                )
+            } else if service.uuid == Self.batteryServiceUUID {
+                peripheral.discoverCharacteristics([Self.batteryLevelCharacteristicUUID], for: service)
+            }
+        }
+    }
+
+    func coordinator(
+        _ coordinator: BLECentralPeripheralCoordinator,
+        peripheral: CBPeripheral,
+        didDiscoverCharacteristicsFor service: CBService,
+        error: (any Error)?
+    ) {
+        guard error == nil, let characteristics = service.characteristics else { return }
+        for characteristic in characteristics {
+            if service.uuid == Self.cscServiceUUID {
+                if characteristic.uuid == Self.cscMeasurementCharacteristicUUID {
+                    cscMeasurementCharacteristic = characteristic
+                    peripheral.setNotifyValue(true, for: characteristic)
+                } else if characteristic.uuid == Self.cscFeatureCharacteristicUUID {
+                    cscFeatureCharacteristic = characteristic
+                    if characteristic.properties.contains(.read) {
+                        peripheral.readValue(for: characteristic)
+                    }
+                }
+            } else if service.uuid == Self.batteryServiceUUID,
+                      characteristic.uuid == Self.batteryLevelCharacteristicUUID {
+                batteryLevelCharacteristic = characteristic
+                if characteristic.properties.contains(.notify) {
+                    peripheral.setNotifyValue(true, for: characteristic)
+                }
+                if characteristic.properties.contains(.read) {
+                    scheduleDeferredBatteryReadLocked(for: peripheral, characteristic: characteristic)
+                }
+            }
+        }
+    }
+
+    func coordinator(
+        _ coordinator: BLECentralPeripheralCoordinator,
+        peripheral: CBPeripheral,
+        didUpdateNotificationStateFor characteristic: CBCharacteristic,
+        error: (any Error)?
+    ) {
+        guard error == nil,
+              characteristic.uuid == Self.cscMeasurementCharacteristicUUID,
+              characteristic.isNotifying else {
+            return
+        }
+        // 若外设未暴露 0x2A5C 能力特征，在成功订阅 0x2A5B 后放行协议验证（后续若收到纯速度包仍会立刻切为 .wrongModeSpeedOnly）
+        if cscFeatureCharacteristic == nil && domainConnectionState != .wrongModeSpeedOnly {
+            isProtocolVerified = true
+            domainConnectionState = .connected
+            emitTelemetryLocked(
+                timestamp: Date(),
+                currentCadence: cadenceProcessor.currentCadence,
+                connectionState: .connected,
+                batteryLevel: nil,
+                isProtocolVerified: true
+            )
+        }
+    }
+
+    func coordinator(
+        _ coordinator: BLECentralPeripheralCoordinator,
+        peripheral: CBPeripheral,
+        didUpdateValueFor characteristic: CBCharacteristic,
+        error: (any Error)?
+    ) {
+        guard error == nil, let data = characteristic.value, !data.isEmpty else { return }
+        let now = Date()
+
+        if characteristic.uuid == Self.cscFeatureCharacteristicUUID {
+            guard let feature = BLEDeviceConnectionGuard.parseCSCFeature(data) else { return }
+            if feature.wheelSupported && !feature.crankSupported {
+                isProtocolVerified = false
+                domainConnectionState = .wrongModeSpeedOnly
+                emitTelemetryLocked(
+                    timestamp: now,
+                    currentCadence: nil,
+                    connectionState: .wrongModeSpeedOnly,
+                    batteryLevel: nil,
+                    isProtocolVerified: false
+                )
+            } else if feature.crankSupported {
+                isProtocolVerified = true
+                domainConnectionState = .connected
+                emitTelemetryLocked(
+                    timestamp: now,
+                    currentCadence: cadenceProcessor.currentCadence,
+                    connectionState: .connected,
+                    batteryLevel: nil,
+                    isProtocolVerified: true
+                )
+            }
+        } else if characteristic.uuid == Self.cscMeasurementCharacteristicUUID {
+            switch BLECSCCadenceParser.parse(data) {
+            case .crank(let measurement):
+                coordinator.markConnectedLocked()
+                domainConnectionState = .connected
+                isProtocolVerified = true
+                let snapshot = cadenceProcessor.ingest(measurement, at: now)
+                emitTelemetryLocked(
+                    timestamp: now,
+                    currentCadence: snapshot.currentCadence,
+                    connectionState: .connected,
+                    batteryLevel: nil,
+                    crankMeasurement: measurement,
+                    isProtocolVerified: true
+                )
+            case .speedModeOnly:
+                isProtocolVerified = false
+                domainConnectionState = .wrongModeSpeedOnly
+                emitTelemetryLocked(
+                    timestamp: now,
+                    currentCadence: nil,
+                    connectionState: .wrongModeSpeedOnly,
+                    batteryLevel: nil,
+                    isProtocolVerified: false
+                )
+            case .malformed:
+                break
+            }
+        } else if characteristic.uuid == Self.batteryLevelCharacteristicUUID {
+            guard let rawLevel = BLEDeviceConnectionGuard.parseBatteryLevel(data),
+                  let smoothed = batterySmoother.ingest(rawLevel, at: now) else { return }
+            latestBatteryLevel = smoothed.smoothedLevel
+            flushBatteryReadWaitersLocked(with: smoothed.smoothedLevel)
+            if smoothed.didChangeDisplayLevel || smoothed.shouldPersist {
+                batteryLevelHandler?(smoothed.smoothedLevel, now)
+                emitTelemetryLocked(
+                    timestamp: now,
+                    currentCadence: cadenceProcessor.currentCadence,
+                    connectionState: domainConnectionState,
+                    batteryLevel: smoothed.smoothedLevel,
+                    isProtocolVerified: isProtocolVerified
+                )
+            }
+        }
+    }
+
+    // MARK: - 内部辅助
+
+    private static func mapState(_ state: BLECentralConnectionState) -> CadenceSensorConnectionState {
+        switch state {
+        case .disconnected: .disconnected
+        case .scanning: .scanning
+        case .connecting: .connecting
+        case .connected: .connected
+        case .bluetoothUnavailable: .bluetoothUnavailable
+        }
     }
 
     private func cancelPendingBatteryReadWorkItemLocked() {
@@ -790,15 +719,15 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         delaySeconds: TimeInterval = CoreBluetoothCadenceDriver.batteryReadPolicy.initialReadDelaySeconds
     ) {
         cancelPendingBatteryReadWorkItemLocked()
-        let expectedScope = connectionMode.sessionScope
+        let expectedScope = coordinator.currentSessionScopeLocked
         let peripheralUUID = peripheral.identifier
         let characteristicUUID = characteristic.uuid
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingBatteryReadWorkItem = nil
-            guard self.connectionMode.sessionScope == expectedScope,
-                  self.centralManager.state == .poweredOn,
-                  let active = self.activePeripheral,
+            guard self.coordinator.currentSessionScopeLocked == expectedScope,
+                  self.coordinator.isCentralPoweredOnLocked,
+                  let active = self.coordinator.activePeripheral,
                   active.identifier == peripheralUUID,
                   active.state == .connected,
                   let batteryChar = self.batteryLevelCharacteristic,
@@ -808,117 +737,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
             active.readValue(for: batteryChar)
         }
         pendingBatteryReadWorkItem = workItem
-        bleQueue.asyncAfter(deadline: .now() + delaySeconds, execute: workItem)
-    }
-
-    private func handleApplicationDidEnterBackgroundLocked() {
-        let action = BLEDeviceConnectionGuard.actionForDidEnterBackground(
-            activeScope: connectionMode.sessionScope,
-            isUserScanning: isUserScanning
-        )
-        if action.shouldDisconnectNonRidingSession {
-            performFullPhysicalDisconnectLocked()
-            batteryLevelHandler = nil
-        } else if action.shouldStopUserScan {
-            stopUserScanLocked()
-        }
-    }
-
-    private func clearNonRideSessionAfterTerminalEventLocked() {
-        guard !connectionMode.isRideSession else { return }
-        cancelPendingReconnectWorkItemLocked()
-        cancelPendingBatteryReadWorkItemLocked()
-        connectionMode = .none
-        isTargetReconnectScanning = false
-        hasConnectedOnceInCurrentSession = false
-        consecutiveConnectFailureCount = 0
-        activePeripheral = nil
-        cscMeasurementCharacteristic = nil
-        batteryLevelCharacteristic = nil
-        flushBatteryReadWaitersLocked(with: nil)
-        connectionState = .disconnected
-        emitTelemetryLocked(
-            timestamp: Date(),
-            currentCadence: nil,
-            connectionState: .disconnected,
-            batteryLevel: nil
-        )
-    }
-
-    private func performSettingsVerificationDisconnectLocked(matching requestedToken: UUID?) {
-        // 严格作用域与令牌守卫：绝不误杀活跃 .rideSession、其他验证会话或新发起的扫描
-        guard BLEDeviceConnectionGuard.shouldDisconnectSettingsVerification(
-            activeScope: connectionMode.sessionScope,
-            requestedToken: requestedToken
-        ) else {
-            return
-        }
-
-        cancelPendingReconnectWorkItemLocked()
-        cancelPendingBatteryReadWorkItemLocked()
-        connectionMode = .none
-        isTargetReconnectScanning = false
-        hasConnectedOnceInCurrentSession = false
-        consecutiveConnectFailureCount = 0
-        batteryLevelHandler = nil
-
-        if !isUserScanning, centralManager.state == .poweredOn {
-            centralManager.stopScan()
-        }
-
-        if let peripheral = activePeripheral {
-            cancelPeripheralConnectionLocked(peripheral)
-        }
-
-        cscMeasurementCharacteristic = nil
-        batteryLevelCharacteristic = nil
-        latestBatteryLevel = nil
-        batterySmoother.reset()
-        cadenceProcessor.reset()
-        connectionState = isUserScanning ? .scanning : .disconnected
-
-        flushBatteryReadWaitersLocked(with: nil)
-
-        telemetryStreamToken = nil
-        telemetryContinuation?.finish()
-        telemetryContinuation = nil
-    }
-
-    private func performFullPhysicalDisconnectLocked() {
-        // 先清空重连意图，再停扫与物理断连，杜绝 didDisconnect 触发二次重连
-        cancelPendingReconnectWorkItemLocked()
-        cancelPendingBatteryReadWorkItemLocked()
-        connectionMode = .none
-        isTargetReconnectScanning = false
-        isUserScanning = false
-        hasConnectedOnceInCurrentSession = false
-        consecutiveConnectFailureCount = 0
-        discoveredSensors.removeAll()
-
-        if centralManager.state == .poweredOn {
-            centralManager.stopScan()
-        }
-
-        if let peripheral = activePeripheral {
-            cancelPeripheralConnectionLocked(peripheral)
-        }
-
-        cscMeasurementCharacteristic = nil
-        batteryLevelCharacteristic = nil
-        latestBatteryLevel = nil
-        batterySmoother.reset()
-        cadenceProcessor.reset()
-        connectionState = .disconnected
-
-        flushBatteryReadWaitersLocked(with: nil)
-
-        scanStreamToken = nil
-        scanContinuation?.finish()
-        scanContinuation = nil
-
-        telemetryStreamToken = nil
-        telemetryContinuation?.finish()
-        telemetryContinuation = nil
+        coordinator.bleQueue.asyncAfter(deadline: .now() + delaySeconds, execute: workItem)
     }
 
     private func flushBatteryReadWaitersLocked(with level: Int?) {
@@ -936,7 +755,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
         connectionState: CadenceSensorConnectionState,
         batteryLevel: Int?,
         crankMeasurement: BLECSCCrankMeasurement? = nil,
-        didReconnect: Bool = false
+        didReconnect: Bool = false,
+        isProtocolVerified: Bool = false
     ) {
         let sample = CadenceTelemetrySample(
             timestamp: timestamp,
@@ -946,363 +766,9 @@ private nonisolated final class CoreBluetoothCadenceDriver: NSObject, CBCentralM
             connectionState: connectionState,
             batteryLevel: batteryLevel,
             crankMeasurement: crankMeasurement,
-            didReconnect: didReconnect
+            didReconnect: didReconnect,
+            isProtocolVerified: isProtocolVerified
         )
         telemetryContinuation?.yield(sample)
-    }
-
-    // MARK: - CBCentralManagerDelegate
-
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        switch central.state {
-        case .poweredOn:
-            if isUserScanning {
-                beginCentralScanLocked(allowDuplicates: true)
-                if connectionMode.targetUUID == nil {
-                    connectionState = .scanning
-                }
-            }
-            if let targetUUID = connectionMode.targetUUID {
-                initiateTargetedConnectionLocked(to: targetUUID)
-            }
-        case .poweredOff, .unauthorized, .unsupported:
-            let action = BLEDeviceConnectionGuard.actionForCentralState(
-                central.state,
-                hasTargetConnection: connectionMode.targetUUID != nil,
-                isUserScanning: isUserScanning,
-                unavailableState: CadenceSensorConnectionState.bluetoothUnavailable,
-                connectingState: CadenceSensorConnectionState.connecting
-            )
-            if action.shouldCancelPendingReconnect {
-                cancelPendingReconnectWorkItemLocked()
-            }
-            cancelPendingBatteryReadWorkItemLocked()
-            consecutiveConnectFailureCount = 0
-            isTargetReconnectScanning = false
-            activePeripheral?.delegate = nil
-            activePeripheral = nil
-            cscMeasurementCharacteristic = nil
-            batteryLevelCharacteristic = nil
-            flushBatteryReadWaitersLocked(with: nil)
-            cadenceProcessor.resetAnchorForResumeOrReconnect()
-            if action.shouldFinishUserScan {
-                isUserScanning = false
-                discoveredSensors.removeAll()
-                scanStreamToken = nil
-                scanContinuation?.finish()
-                scanContinuation = nil
-            }
-            if let nextState = action.nextConnectionState {
-                connectionState = nextState
-            }
-            if action.shouldEmitTelemetry {
-                emitTelemetryLocked(
-                    timestamp: Date(),
-                    currentCadence: nil,
-                    connectionState: .bluetoothUnavailable,
-                    batteryLevel: nil
-                )
-            }
-        case .resetting:
-            let action = BLEDeviceConnectionGuard.actionForCentralState(
-                .resetting,
-                hasTargetConnection: connectionMode.targetUUID != nil,
-                isUserScanning: isUserScanning,
-                unavailableState: CadenceSensorConnectionState.bluetoothUnavailable,
-                connectingState: CadenceSensorConnectionState.connecting
-            )
-            if action.shouldCancelPendingReconnect {
-                cancelPendingReconnectWorkItemLocked()
-            }
-            cancelPendingBatteryReadWorkItemLocked()
-            consecutiveConnectFailureCount = 0
-            isTargetReconnectScanning = false
-            activePeripheral?.delegate = nil
-            activePeripheral = nil
-            cscMeasurementCharacteristic = nil
-            batteryLevelCharacteristic = nil
-            flushBatteryReadWaitersLocked(with: nil)
-            cadenceProcessor.resetAnchorForResumeOrReconnect()
-            if let nextState = action.nextConnectionState {
-                connectionState = nextState
-            }
-            if action.shouldEmitTelemetry {
-                emitTelemetryLocked(
-                    timestamp: Date(),
-                    currentCadence: nil,
-                    connectionState: .connecting,
-                    batteryLevel: nil
-                )
-            }
-        case .unknown:
-            break
-        @unknown default:
-            break
-        }
-    }
-
-    func centralManager(
-        _ central: CBCentralManager,
-        didDiscover peripheral: CBPeripheral,
-        advertisementData: [String: Any],
-        rssi RSSI: NSNumber
-    ) {
-        let uuidString = peripheral.identifier.uuidString
-
-        // 1. 设置页主动扫描：仅收集并按信号强度排序，绝不自动绑定或自动连接
-        if isUserScanning {
-            let advertisedName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let peripheralName = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedName: String
-            if let peripheralName, !peripheralName.isEmpty {
-                resolvedName = peripheralName
-            } else if let advertisedName, !advertisedName.isEmpty {
-                resolvedName = advertisedName
-            } else {
-                resolvedName = "踏频传感器 (\(uuidString.prefix(4)))"
-            }
-
-            let resolvedRSSI = BLEDeviceConnectionGuard.resolvedDiscoveredRSSI(
-                rawRSSI: RSSI.intValue,
-                existingRSSI: discoveredSensors[uuidString]?.rssi
-            )
-
-            let sorted = BLEDeviceConnectionGuard.upsertAndSortDiscovered(
-                DiscoveredCadenceSensor(
-                    peripheralUUID: uuidString,
-                    name: resolvedName,
-                    rssi: resolvedRSSI
-                ),
-                in: &discoveredSensors
-            )
-            scanContinuation?.yield(sorted)
-        }
-
-        // 2. 骑行/验证定向扫描：严格校验 peripheral.identifier == boundUUID，其他任何踏频器广播一律丢弃
-        if isTargetReconnectScanning, let targetUUID = connectionMode.targetUUID {
-            guard BLEDeviceConnectionGuard.matchesTargetPeripheral(
-                discoveredUUID: peripheral.identifier,
-                boundUUID: targetUUID
-            ) else {
-                return
-            }
-            connectMatchedPeripheralLocked(peripheral)
-        }
-    }
-
-    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        handleConnectedPeripheralLocked(peripheral)
-    }
-
-    func centralManager(
-        _ central: CBCentralManager,
-        didFailToConnect peripheral: CBPeripheral,
-        error: (any Error)?
-    ) {
-        Self.logger.warning("BLE cadence peripheral failed to connect: \(error?.localizedDescription ?? "unknown", privacy: .public)")
-        guard BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(
-            peripheralUUID: peripheral.identifier,
-            activePeripheralUUID: activePeripheral?.identifier
-        ) else {
-            return
-        }
-        guard let targetUUID = connectionMode.targetUUID,
-              BLEDeviceConnectionGuard.matchesTargetPeripheral(
-                  discoveredUUID: peripheral.identifier,
-                  boundUUID: targetUUID
-              ) else {
-            return
-        }
-
-        if connectionMode.isRideSession, central.state == .poweredOn {
-            consecutiveConnectFailureCount += 1
-            let backoffSeconds = BLEDeviceConnectionGuard.reconnectBackoffDelay(
-                forFailureCount: consecutiveConnectFailureCount
-            )
-            connectionState = .connecting
-            emitTelemetryLocked(
-                timestamp: Date(),
-                currentCadence: nil,
-                connectionState: .connecting,
-                batteryLevel: nil
-            )
-
-            // 指数退避重连（1s -> 2s -> 5s），杜绝射频异常时紧循环重连耗电
-            cancelPendingReconnectWorkItemLocked()
-            cancelPendingBatteryReadWorkItemLocked()
-            let expectedScope = connectionMode.sessionScope
-            let workItem = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.pendingReconnectWorkItem = nil
-                guard self.connectionMode.sessionScope == expectedScope,
-                      self.connectionMode.targetUUID == targetUUID,
-                      self.centralManager.state == .poweredOn,
-                      self.activePeripheral?.identifier == peripheral.identifier else {
-                    return
-                }
-                self.centralManager.connect(peripheral, options: nil)
-            }
-            pendingReconnectWorkItem = workItem
-            bleQueue.asyncAfter(deadline: .now() + backoffSeconds, execute: workItem)
-        } else {
-            clearNonRideSessionAfterTerminalEventLocked()
-        }
-    }
-
-    func centralManager(
-        _ central: CBCentralManager,
-        didDisconnectPeripheral peripheral: CBPeripheral,
-        error: (any Error)?
-    ) {
-        // 严格校验断连外设是否为当前活跃外设，绝不让已切换掉的旧外设回调误杀新连接
-        guard BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(
-            peripheralUUID: peripheral.identifier,
-            activePeripheralUUID: activePeripheral?.identifier
-        ) else {
-            return
-        }
-
-        cancelPendingBatteryReadWorkItemLocked()
-        cscMeasurementCharacteristic = nil
-        batteryLevelCharacteristic = nil
-        flushBatteryReadWaitersLocked(with: nil)
-
-        // 仅活跃骑行会话内发生意外断连时，针对唯一 boundUUID 自动重连并重锚；
-        // 骑行已结束、放弃或设置页验证会话断连后绝不滞留后台重连，保障传感器正常休眠。
-        if case .rideSession(let targetUUID, _, _) = connectionMode,
-           BLEDeviceConnectionGuard.matchesTargetPeripheral(
-               discoveredUUID: peripheral.identifier,
-               boundUUID: targetUUID
-           ) {
-            cadenceProcessor.resetAnchorForResumeOrReconnect()
-            cancelPendingReconnectWorkItemLocked()
-            if central.state == .poweredOn {
-                connectionState = .connecting
-                emitTelemetryLocked(
-                    timestamp: Date(),
-                    currentCadence: nil,
-                    connectionState: .connecting,
-                    batteryLevel: nil
-                )
-                central.connect(peripheral, options: nil)
-            } else {
-                connectionState = .bluetoothUnavailable
-                emitTelemetryLocked(
-                    timestamp: Date(),
-                    currentCadence: nil,
-                    connectionState: .bluetoothUnavailable,
-                    batteryLevel: nil
-                )
-            }
-        } else {
-            clearNonRideSessionAfterTerminalEventLocked()
-        }
-    }
-
-    // MARK: - CBPeripheralDelegate
-
-    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: (any Error)?) {
-        guard BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(
-            peripheralUUID: peripheral.identifier,
-            activePeripheralUUID: activePeripheral?.identifier
-        ) else {
-            return
-        }
-        guard error == nil, let services = peripheral.services else { return }
-        for service in services {
-            if service.uuid == Self.cscServiceUUID {
-                peripheral.discoverCharacteristics([Self.cscMeasurementCharacteristicUUID], for: service)
-            } else if service.uuid == Self.batteryServiceUUID {
-                peripheral.discoverCharacteristics([Self.batteryLevelCharacteristicUUID], for: service)
-            }
-        }
-    }
-
-    func peripheral(
-        _ peripheral: CBPeripheral,
-        didDiscoverCharacteristicsFor service: CBService,
-        error: (any Error)?
-    ) {
-        guard BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(
-            peripheralUUID: peripheral.identifier,
-            activePeripheralUUID: activePeripheral?.identifier
-        ) else {
-            return
-        }
-        guard error == nil, let characteristics = service.characteristics else { return }
-        for characteristic in characteristics {
-            if service.uuid == Self.cscServiceUUID,
-               characteristic.uuid == Self.cscMeasurementCharacteristicUUID {
-                cscMeasurementCharacteristic = characteristic
-                peripheral.setNotifyValue(true, for: characteristic)
-            } else if service.uuid == Self.batteryServiceUUID,
-                      characteristic.uuid == Self.batteryLevelCharacteristicUUID {
-                batteryLevelCharacteristic = characteristic
-                // 若传感器支持 Notify 先开启电量通知；首次主动读取延迟 1.8s 避开 GATT 握手与服务发现的射频峰值压降
-                if characteristic.properties.contains(.notify) {
-                    peripheral.setNotifyValue(true, for: characteristic)
-                }
-                if characteristic.properties.contains(.read) {
-                    scheduleDeferredBatteryReadLocked(for: peripheral, characteristic: characteristic)
-                }
-            }
-        }
-    }
-
-    func peripheral(
-        _ peripheral: CBPeripheral,
-        didUpdateValueFor characteristic: CBCharacteristic,
-        error: (any Error)?
-    ) {
-        guard BLEDeviceConnectionGuard.shouldHandlePeripheralEvent(
-            peripheralUUID: peripheral.identifier,
-            activePeripheralUUID: activePeripheral?.identifier
-        ) else {
-            return
-        }
-        guard error == nil, let data = characteristic.value, !data.isEmpty else { return }
-        let now = Date()
-
-        if characteristic.uuid == Self.cscMeasurementCharacteristicUUID {
-            switch BLECSCCadenceParser.parse(data) {
-            case .crank(let measurement):
-                if connectionState != .connected {
-                    connectionState = .connected
-                }
-                let snapshot = cadenceProcessor.ingest(measurement, at: now)
-                emitTelemetryLocked(
-                    timestamp: now,
-                    currentCadence: snapshot.currentCadence,
-                    connectionState: .connected,
-                    batteryLevel: nil,
-                    crankMeasurement: measurement
-                )
-            case .speedModeOnly:
-                connectionState = .wrongModeSpeedOnly
-                emitTelemetryLocked(
-                    timestamp: now,
-                    currentCadence: nil,
-                    connectionState: .wrongModeSpeedOnly,
-                    batteryLevel: nil
-                )
-            case .malformed:
-                break
-            }
-        } else if characteristic.uuid == Self.batteryLevelCharacteristicUUID {
-            guard let rawLevel = BLEDeviceConnectionGuard.parseBatteryLevel(data),
-                  let smoothed = batterySmoother.ingest(rawLevel, at: now) else { return }
-            latestBatteryLevel = smoothed.smoothedLevel
-            flushBatteryReadWaitersLocked(with: smoothed.smoothedLevel)
-            if smoothed.didChangeDisplayLevel || smoothed.shouldPersist {
-                batteryLevelHandler?(smoothed.smoothedLevel, now)
-                emitTelemetryLocked(
-                    timestamp: now,
-                    currentCadence: cadenceProcessor.currentCadence,
-                    connectionState: connectionState,
-                    batteryLevel: smoothed.smoothedLevel
-                )
-            }
-        }
     }
 }

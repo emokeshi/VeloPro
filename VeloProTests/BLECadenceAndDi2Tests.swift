@@ -171,10 +171,80 @@ struct BLECadenceAndDi2Tests {
         #expect(BLEDeviceConnectionGuard.resolvedDiscoveredRSSI(rawRSSI: 127, existingRSSI: -61) == -61)
         #expect(BLEDeviceConnectionGuard.resolvedDiscoveredRSSI(rawRSSI: 127, existingRSSI: nil) == -127)
         #expect(BLEDeviceConnectionGuard.parseBatteryLevel(Data([85])) == 85 && BLEDeviceConnectionGuard.parseBatteryLevel(Data([101])) == nil && BLEDeviceConnectionGuard.parseBatteryLevel(Data()) == nil)
+        #expect(BLEDeviceConnectionGuard.parseCSCFeature(Data([0x01, 0x00]))?.wheelSupported == true && BLEDeviceConnectionGuard.parseCSCFeature(Data([0x01, 0x00]))?.crankSupported == false)
+        #expect(BLEDeviceConnectionGuard.parseCSCFeature(Data([0x02, 0x00]))?.crankSupported == true)
+        #expect(BLEDeviceConnectionGuard.shortIdentifier(for: "12345678-1234-1234-1234-12345678ab9f") == "AB9F")
 
-        #expect(CadenceSettingsBadgeState.resolve(connectionState: .connecting, isAwaitingWakeup: false, isRidingSessionActive: false) == .connecting)
-        #expect(CadenceSettingsBadgeState.resolve(connectionState: .connecting, isAwaitingWakeup: true, isRidingSessionActive: false) == .awaitingWakeup)
-        #expect(CadenceSettingsBadgeState.resolve(connectionState: .wrongModeSpeedOnly, isAwaitingWakeup: false, isRidingSessionActive: false) == .wrongModeSpeedOnly)
+        // 统一传感器徽标状态机：准确区分停用/连接中/待唤醒/未连接/蓝牙关闭/模式不符，非骑行默认未连接绝不一刀切待唤醒
+        #expect(ExternalSensorBadgeState.resolve(isEnabled: false, connectionState: .connected, isAwaitingWakeup: false, isRidingSessionActive: false) == .disabled)
+        #expect(ExternalSensorBadgeState.resolve(isEnabled: true, connectionState: .disconnected, isAwaitingWakeup: false, isRidingSessionActive: false) == .disconnected)
+        #expect(ExternalSensorBadgeState.resolve(isEnabled: true, connectionState: .disconnected, isAwaitingWakeup: true, isRidingSessionActive: false) == .awaitingWakeup)
+        #expect(ExternalSensorBadgeState.resolve(isEnabled: true, connectionState: .connecting, isAwaitingWakeup: false, isRidingSessionActive: false) == .connecting)
+        #expect(ExternalSensorBadgeState.resolve(isEnabled: true, connectionState: .connecting, isAwaitingWakeup: true, isRidingSessionActive: false) == .awaitingWakeup)
+        #expect(ExternalSensorBadgeState.resolve(isEnabled: true, connectionState: .wrongModeSpeedOnly, isAwaitingWakeup: false, isRidingSessionActive: false) == .wrongModeSpeedOnly)
+        #expect(ExternalSensorBadgeState.resolve(isEnabled: true, connectionState: .bluetoothUnavailable, isAwaitingWakeup: false, isRidingSessionActive: false) == .bluetoothUnavailable)
+
+        // 扫描自动超时与实连协议握手防误绑校验（纯速度模式拒绑、协议就绪通过）
+        let scanTimeoutService = CoreBluetoothCadenceService()
+        let timedStream = await scanTimeoutService.startScanning(timeoutSeconds: 0.08)
+        for await _ in timedStream {}
+        #expect(await scanTimeoutService.activeSessionScopeForTesting == .none)
+
+        let speedOnlyStub = StubCadenceSensorService()
+        let speedVerifyTask = Task {
+            await ExternalSensorPairingVerifier.verifyCadence(
+                peripheralUUID: UUID().uuidString,
+                name: "SPD-ONLY",
+                service: speedOnlyStub,
+                timeoutSeconds: 1.5
+            )
+        }
+        while await speedOnlyStub.connectCount == 0 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        await speedOnlyStub.emitSample(CadenceTelemetrySample(timestamp: baseDate, connectionState: .wrongModeSpeedOnly))
+        #expect(await speedVerifyTask.value == .wrongModeSpeedOnly)
+
+        let validCadStub = StubCadenceSensorService()
+        let validVerifyTask = Task {
+            await ExternalSensorPairingVerifier.verifyCadence(
+                peripheralUUID: UUID().uuidString,
+                name: "CAD-OK",
+                service: validCadStub,
+                timeoutSeconds: 1.5
+            )
+        }
+        while await validCadStub.connectCount == 0 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        await validCadStub.emitSample(CadenceTelemetrySample(timestamp: baseDate, connectionState: .connected, batteryLevel: 88, isProtocolVerified: true))
+        #expect(await validVerifyTask.value == .verified(batteryLevel: 88))
+
+        // 外接设备入口摘要：已绑定外设时不吞掉心率状态，停用态与连接态准确反映
+        let summaryWithHRAndBoth = ExternalDevicesEntrySummary.resolve(
+            isHeartRateActive: false,
+            isHeartRateAuthorized: true,
+            pairedCadence: CadenceSensorBinding(peripheralUUID: "C1", name: "XOSS", isEnabled: true, lastBatteryLevel: 85),
+            cadenceBattery: 85,
+            cadenceState: .disconnected,
+            pairedDi2: Di2DeviceBinding(peripheralUUID: "D1", name: "RDR7150", isEnabled: true, lastBatteryLevel: 90),
+            di2Battery: 90,
+            di2State: .disconnected,
+            isRidingSessionActive: false
+        )
+        #expect(summaryWithHRAndBoth.isHighlighted && summaryWithHRAndBoth.subtitle.contains("心率"))
+        let summaryAllDisabled = ExternalDevicesEntrySummary.resolve(
+            isHeartRateActive: false,
+            isHeartRateAuthorized: false,
+            pairedCadence: CadenceSensorBinding(peripheralUUID: "C1", name: "XOSS", isEnabled: false),
+            cadenceBattery: nil,
+            cadenceState: .disconnected,
+            pairedDi2: nil,
+            di2Battery: nil,
+            di2State: .disconnected,
+            isRidingSessionActive: false
+        )
+        #expect(!summaryAllDisabled.isHighlighted)
 
         // 2. CadenceBatteryLevelSmoother：抖动吸收、冷却节流、跨会话预热防单拍骤降、换新电池秒放行
         var smoother = CadenceBatteryLevelSmoother(persistenceCooldownSeconds: 60)
@@ -255,6 +325,17 @@ struct BLECadenceAndDi2Tests {
         let scanCount = await cadence.startScanningCount
         let monitorCount = await cadence.startSessionMonitoringCount
         #expect(scanCount == 0 && monitorCount == 0)
+        await manager.discardRide()
+
+        // 1B. 已绑定但停用（isEnabled == false）同样零 BLE 唤醒，且骑行中途停用立即断连
+        settings.pairedCadenceSensor = CadenceSensorBinding(
+            peripheralUUID: UUID().uuidString,
+            name: "TRAINER_CAD",
+            alias: "骑行台踏频",
+            isEnabled: false
+        )
+        await manager.startRide(settings: settings)
+        #expect(await cadence.startSessionMonitoringCount == 0)
         await manager.discardRide()
 
         // 2. 已绑定闭环：定向连接、3s 停脚归零、暂停 90s 重锚防回绕、速度模式防呆、电量同步、断连防假 0、0 RPM 门控
@@ -382,10 +463,25 @@ struct BLECadenceAndDi2Tests {
         #expect(btnParser.parse(Data([0x01, 0x00, 0x00]), at: baseDate).isEmpty)
         #expect(btnParser.parse(Data([0x02, 0x14, 0x00, 0xF0, 0xF0]), at: baseDate.addingTimeInterval(1)).first?.pressType == .single)
 
-        // 2. ActionMap 仅包含 .none 与 .announceRideMetrics
+        // 2. ActionMap 支持全通道 ch1...ch4 可扩展策略表与旧版 6 键 JSON 向下兼容
         #expect(Di2Action.allCases == [.none, .announceRideMetrics])
         #expect(Di2ButtonActionMap.default.action(for: .ch1, pressType: .single) == .announceRideMetrics)
         #expect(Di2ButtonActionMap.default.action(for: .ch2, pressType: .single) == .none)
+        var extendedMap = Di2ButtonActionMap.default
+        extendedMap.setAction(.announceRideMetrics, for: .ch3, pressType: .double)
+        extendedMap.setAction(.announceRideMetrics, for: .ch4, pressType: .long)
+        let encodedMap = try JSONEncoder().encode(extendedMap)
+        let decodedMap = try JSONDecoder().decode(Di2ButtonActionMap.self, from: encodedMap)
+        #expect(decodedMap.action(for: .ch3, pressType: .double) == .announceRideMetrics)
+        #expect(decodedMap.action(for: .ch4, pressType: .long) == .announceRideMetrics)
+        let legacyMapJSON = Data(#"{"ch1Single":"none","ch2Long":"announceRideMetrics"}"#.utf8)
+        let legacyMap = try JSONDecoder().decode(Di2ButtonActionMap.self, from: legacyMapJSON)
+        #expect(legacyMap.action(for: .ch1, pressType: .single) == .none && legacyMap.action(for: .ch2, pressType: .long) == .announceRideMetrics)
+
+        // 自定义飞轮序列文本解析与边界校验
+        #expect(Di2DrivetrainConfig.parseCustomCassetteText("10, 12, 13, 15, 17, 19, 22, 25, 28, 32, 36, 40, 46") == [46, 40, 36, 32, 28, 25, 22, 19, 17, 15, 13, 12, 10])
+        #expect(Di2DrivetrainConfig.parseCustomCassetteText("11, 12, 13") == nil)
+        #expect(Di2DrivetrainConfig.parseCustomCassetteText("11, 11, 12, 13, 14, 15, 17, 19") == nil)
 
         // 3. 0x2AC1 实车 17 字节样本、1档=34T / 4档=24T / 12档=11T、双盘 2x 与畸形包防护
         let real17 = Data([0x00, 0x00, 0x03, 0xFF, 0xFF, 0x04, 0x0C, 0x80, 0x80, 0x80, 0xFC, 0xEE, 0x12, 0xFF, 0xFF, 0x12, 0x00])

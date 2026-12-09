@@ -93,6 +93,7 @@ final class LiveRideState {
 
     var di2ConnectionState: Di2ConnectionState = .disconnected
     var di2BatteryLevel: Int?
+    var di2SecondaryBatteryLevels: [Int] = []
     var lastDi2ButtonEvent: Di2ButtonEvent?
     var currentDi2Gear: Di2GearState?
 
@@ -131,6 +132,7 @@ final class LiveRideState {
         cadenceBatteryLevel = nil
         di2ConnectionState = .disconnected
         di2BatteryLevel = nil
+        di2SecondaryBatteryLevels = []
         lastDi2ButtonEvent = nil
         currentDi2Gear = nil
         activeCalories = 0
@@ -337,6 +339,16 @@ nonisolated struct WorkoutMetricsSample: Sendable, Equatable {
     let activeCalories: Double?
 }
 
+/// 统一外接 BLE 传感器底层连接态（收敛踏频与电变至唯一状态枚举）。
+nonisolated enum ExternalSensorConnectionState: String, Codable, Sendable, Equatable {
+    case disconnected
+    case scanning
+    case connecting
+    case connected
+    case wrongModeSpeedOnly
+    case bluetoothUnavailable
+}
+
 /// 标准 BLE CSC 踏频传感器连接与工作模式状态。
 nonisolated enum CadenceSensorConnectionState: String, Codable, Sendable, Equatable {
     case disconnected
@@ -353,7 +365,18 @@ nonisolated enum CadenceSensorConnectionState: String, Codable, Sendable, Equata
         case .connecting: "连接中"
         case .connected: "已连接"
         case .wrongModeSpeedOnly: "模式不符"
-        case .bluetoothUnavailable: "蓝牙不可用"
+        case .bluetoothUnavailable: "蓝牙关闭"
+        }
+    }
+
+    var unifiedState: ExternalSensorConnectionState {
+        switch self {
+        case .disconnected: .disconnected
+        case .scanning: .scanning
+        case .connecting: .connecting
+        case .connected: .connected
+        case .wrongModeSpeedOnly: .wrongModeSpeedOnly
+        case .bluetoothUnavailable: .bluetoothUnavailable
         }
     }
 }
@@ -385,6 +408,8 @@ nonisolated struct CadenceTelemetrySample: Sendable, Equatable {
     let crankMeasurement: BLECSCCrankMeasurement?
     /// 标识蓝牙是否刚经历断线重连（通知上层安全重锚，规避 64 秒回绕假飙升）。
     let didReconnect: Bool
+    /// 标识已完成目标 GATT 服务/特征握手校验（用于配对前防误绑验证）。
+    let isProtocolVerified: Bool
 
     init(
         timestamp: Date,
@@ -394,7 +419,8 @@ nonisolated struct CadenceTelemetrySample: Sendable, Equatable {
         connectionState: CadenceSensorConnectionState = .connected,
         batteryLevel: Int? = nil,
         crankMeasurement: BLECSCCrankMeasurement? = nil,
-        didReconnect: Bool = false
+        didReconnect: Bool = false,
+        isProtocolVerified: Bool = false
     ) {
         self.timestamp = timestamp
         self.currentCadence = currentCadence
@@ -404,6 +430,7 @@ nonisolated struct CadenceTelemetrySample: Sendable, Equatable {
         self.batteryLevel = batteryLevel
         self.crankMeasurement = crankMeasurement
         self.didReconnect = didReconnect
+        self.isProtocolVerified = isProtocolVerified
     }
 }
 
@@ -463,7 +490,17 @@ nonisolated enum Di2ConnectionState: String, Codable, Sendable, Equatable {
         case .scanning: "搜索中"
         case .connecting: "连接中"
         case .connected: "已连接"
-        case .bluetoothUnavailable: "蓝牙不可用"
+        case .bluetoothUnavailable: "蓝牙关闭"
+        }
+    }
+
+    var unifiedState: ExternalSensorConnectionState {
+        switch self {
+        case .disconnected: .disconnected
+        case .scanning: .scanning
+        case .connecting: .connecting
+        case .connected: .connected
+        case .bluetoothUnavailable: .bluetoothUnavailable
         }
     }
 }
@@ -533,6 +570,8 @@ nonisolated struct Di2TelemetrySample: Sendable, Equatable {
     let gearState: Di2GearState?
     let buttonEvents: [Di2ButtonEvent]
     let didReconnect: Bool
+    /// 标识已完成 Shimano 0x18EF（0x2AC1/0x2AC2）GATT 特征握手校验（用于配对前防误绑验证）。
+    let isProtocolVerified: Bool
 
     init(
         timestamp: Date,
@@ -541,7 +580,8 @@ nonisolated struct Di2TelemetrySample: Sendable, Equatable {
         secondaryBatteryLevels: [Int] = [],
         gearState: Di2GearState? = nil,
         buttonEvents: [Di2ButtonEvent] = [],
-        didReconnect: Bool = false
+        didReconnect: Bool = false,
+        isProtocolVerified: Bool = false
     ) {
         self.timestamp = timestamp
         self.connectionState = connectionState
@@ -550,6 +590,7 @@ nonisolated struct Di2TelemetrySample: Sendable, Equatable {
         self.gearState = gearState
         self.buttonEvents = buttonEvents
         self.didReconnect = didReconnect
+        self.isProtocolVerified = isProtocolVerified
     }
 }
 
@@ -567,6 +608,7 @@ nonisolated protocol Di2ControllerServiceProtocol: Sendable {
     func disconnectSettingsVerification(sessionToken: UUID?) async
     func setBatteryLevelHandler(_ handler: (@Sendable (Int, Date) -> Void)?) async
     func readBatteryLevel() async -> Int?
+    func currentSecondaryBatteryLevels() async -> [Int]
     func currentConnectionState() async -> Di2ConnectionState
 }
 
@@ -580,6 +622,10 @@ nonisolated extension Di2ControllerServiceProtocol {
 
     func disconnectSettingsVerification(sessionToken: UUID?) async {
         await disconnect()
+    }
+
+    func currentSecondaryBatteryLevels() async -> [Int] {
+        []
     }
 }
 

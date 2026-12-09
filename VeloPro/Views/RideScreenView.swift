@@ -124,7 +124,7 @@ struct RideScreenView: View {
                     liveState: liveState,
                     speedDisplayMode: $floatingSpeedDisplayMode,
                     isScreenLocked: isScreenLocked,
-                    hasPairedCadenceSensor: activeSettings.pairedCadenceSensor != nil,
+                    hasPairedCadenceSensor: activeSettings.activeCadenceSensor != nil,
                     onExpandDashboard: {
                         HapticFeedback.light()
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
@@ -572,8 +572,8 @@ struct RideScreenView: View {
             // 3. 心率传感器（独立子视图收敛 1Hz 心率观测，绝不暴露具体设备硬件型号）
             HeartRateQuickStatusRowView(liveState: liveState)
 
-            // 4. 踏频传感器（仅用户已绑定踏频传感器时展示，独立子视图收敛 1Hz 观测，未绑定用户 0 干扰）
-            if let pairedCadenceSensor = settingsStore.settings.pairedCadenceSensor {
+            // 4. 踏频传感器（仅已绑定且启用的踏频传感器展示，独立子视图收敛 1Hz 观测，停用/未绑定用户 0 干扰）
+            if let pairedCadenceSensor = settingsStore.settings.activeCadenceSensor {
                 quickPanelSeparator
                 CadenceQuickStatusRowView(
                     liveState: liveState,
@@ -581,8 +581,8 @@ struct RideScreenView: View {
                 )
             }
 
-            // 5. 电变状态（仅用户已绑定电变时展示，独立叶节点子视图收敛档位与电量观测，未绑定用户 0 干扰）
-            if let pairedDi2Device = settingsStore.settings.pairedDi2Device {
+            // 5. 电变状态（仅已绑定且启用的电变展示，独立叶节点子视图收敛档位与电量观测，停用/未绑定用户 0 干扰）
+            if let pairedDi2Device = settingsStore.settings.activeDi2Device {
                 quickPanelSeparator
                 Di2QuickStatusRowView(
                     liveState: liveState,
@@ -968,7 +968,7 @@ private struct CadenceQuickStatusRowView: View {
         case .wrongModeSpeedOnly:
             return ("模式不符", VeloPalette.statusAmber, VeloPalette.statusAmber)
         case .bluetoothUnavailable:
-            return ("蓝牙不可用", VeloPalette.statusAmber, VeloPalette.statusAmber)
+            return ("蓝牙关闭", VeloPalette.statusAmber, VeloPalette.statusAmber)
         case .connected:
             if let rpm = liveState.currentCadence {
                 return ("\(rpm) RPM · 已连接", VeloPalette.cyclingOrange, VeloPalette.statusGreen)
@@ -981,9 +981,9 @@ private struct CadenceQuickStatusRowView: View {
         case .disconnected:
             let battery = liveState.cadenceBatteryLevel ?? pairedSensor.lastBatteryLevel
             if let battery {
-                return ("\(pairedSensor.name) · \(battery)%", .secondary, .secondary)
+                return ("\(pairedSensor.displayName) · \(battery)%", .secondary, .secondary)
             }
-            return (pairedSensor.name, .secondary, .secondary)
+            return (pairedSensor.displayName, .secondary, .secondary)
         }
     }
 
@@ -1038,11 +1038,11 @@ nonisolated enum Di2QuickStatusFormatter: Sendable {
     ) -> DisplayState {
         let battery = liveBatteryLevel ?? cachedBatteryLevel
         let batteryText = battery.map { "主电池 \($0)%" }
-        let isLowBattery = (battery ?? 100) <= 20
+        let isLowBattery = (battery ?? 100) <= BLEDeviceConnectionGuard.BatteryReadPolicy.directPrimary.lowBatteryWarningThresholdPercent
 
         switch connectionState {
         case .bluetoothUnavailable:
-            return DisplayState(detailText: "蓝牙不可用", tone: .warning)
+            return DisplayState(detailText: "蓝牙关闭", tone: .warning)
         case .connected:
             var parts: [String] = []
             if let currentGear {

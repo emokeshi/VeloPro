@@ -292,31 +292,190 @@ private nonisolated struct HeartRateZoneArrayOrDictWrapper: Decodable {
     }
 }
 
-/// 已绑定的标准 BLE CSC 踏频传感器持久化信息（用于 CoreBluetooth 静默回连与电量缓存）。
-nonisolated struct CadenceSensorBinding: Codable, Sendable, Equatable {
+/// 统一外接 BLE 传感器类型分类（便于列表、扫描配对与详情页共享底座及后续扩展功率计/雷达）。
+nonisolated enum ExternalSensorKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case cadence
+    case electronicShifting
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .cadence: "踏频传感器"
+        case .electronicShifting: "电子变速"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .cadence: "踏频"
+        case .electronicShifting: "电变"
+        }
+    }
+
+    var addActionTitle: String {
+        switch self {
+        case .cadence: "添加踏频传感器"
+        case .electronicShifting: "添加电子变速"
+        }
+    }
+
+    var replaceActionTitle: String {
+        switch self {
+        case .cadence: "更换踏频传感器"
+        case .electronicShifting: "更换电子变速"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .cadence: "dial.medium"
+        case .electronicShifting: "gearshape.2"
+        }
+    }
+
+    var primaryBatteryTitle: String {
+        switch self {
+        case .cadence: "电池"
+        case .electronicShifting: "主电池"
+        }
+    }
+
+    var wakeupGuidanceText: String {
+        switch self {
+        case .cadence: "转动曲柄 2 至 3 圈以唤醒传感器"
+        case .electronicShifting: "轻按变速键以唤醒电子变速"
+        }
+    }
+
+    var batteryReadPolicy: BLEDeviceConnectionGuard.BatteryReadPolicy {
+        switch self {
+        case .cadence: .coinCellSmoothed
+        case .electronicShifting: .directPrimary
+        }
+    }
+
+    var lowBatteryWarningThreshold: Int {
+        batteryReadPolicy.lowBatteryWarningThresholdPercent
+    }
+}
+
+/// 统一外接 BLE 传感器绑定元信息协议（共享别名、启用开关、短 ID 与电量缓存逻辑）。
+nonisolated protocol ExternalSensorBindingRepresentable: Codable, Sendable, Equatable {
+    var peripheralUUID: String { get }
+    var name: String { get set }
+    var alias: String? { get set }
+    var isEnabled: Bool { get set }
+    var lastBatteryLevel: Int? { get set }
+    var lastBatteryUpdatedAt: Date? { get set }
+    var sensorKind: ExternalSensorKind { get }
+}
+
+nonisolated extension ExternalSensorBindingRepresentable {
+    /// 展示名称：优先用户自定义别名，未设置时回退硬件广播名。
+    var displayName: String {
+        if let trimmed = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            return trimmed
+        }
+        return name
+    }
+
+    /// 是否设置了区别于硬件广播名的自定义别名。
+    var hasCustomAlias: Bool {
+        guard let trimmed = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return false
+        }
+        return trimmed != name
+    }
+
+    /// 短设备标识（UUID 末 4 位大写），用于防重名识别。
+    var shortIdentifier: String {
+        BLEDeviceConnectionGuard.shortIdentifier(for: peripheralUUID)
+    }
+
+    /// 规范化别名（空白或与硬件名一致时归一化为 `nil`）。
+    static func normalizedAlias(_ raw: String?, hardwareName: String) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed != hardwareName else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
+/// 已绑定的标准 BLE CSC 踏频传感器持久化信息（用于 CoreBluetooth 静默回连与电量缓存，100% 兼容旧版 JSON）。
+nonisolated struct CadenceSensorBinding: ExternalSensorBindingRepresentable {
     /// CoreBluetooth 外设标识符（`CBPeripheral.identifier.uuidString`）。
     var peripheralUUID: String
     /// 传感器广播名称（如 `XOSS ARENA C5368`）。
     var name: String
+    /// 用户自定义设备别名（可选，旧版 JSON 缺省为 `nil`）。
+    var alias: String?
+    /// 是否启用该传感器（`false` 时骑行与非骑行态一律零 BLE 扫描与连接，旧版 JSON 缺省为 `true`）。
+    var isEnabled: Bool
     /// 最近一次读取的标准电池电量百分比（0–100）。
     var lastBatteryLevel: Int?
     /// 最近一次电池电量读取时间。
     var lastBatteryUpdatedAt: Date?
 
+    var sensorKind: ExternalSensorKind { .cadence }
+
     init(
         peripheralUUID: String,
         name: String,
+        alias: String? = nil,
+        isEnabled: Bool = true,
         lastBatteryLevel: Int? = nil,
         lastBatteryUpdatedAt: Date? = nil
     ) {
         self.peripheralUUID = peripheralUUID
         self.name = name
+        self.alias = Self.normalizedAlias(alias, hardwareName: name)
+        self.isEnabled = isEnabled
         self.lastBatteryLevel = lastBatteryLevel.map { min(100, max(0, $0)) }
         self.lastBatteryUpdatedAt = lastBatteryUpdatedAt
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case peripheralUUID
+        case name
+        case alias
+        case isEnabled
+        case lastBatteryLevel
+        case lastBatteryUpdatedAt
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let uuid = try container.decode(String.self, forKey: .peripheralUUID)
+        let hwName = try container.decode(String.self, forKey: .name)
+        let decodedAlias = try container.decodeIfPresent(String.self, forKey: .alias)
+        let decodedEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        let decodedBattery = try container.decodeIfPresent(Int.self, forKey: .lastBatteryLevel)
+        let decodedUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .lastBatteryUpdatedAt)
+        self.init(
+            peripheralUUID: uuid,
+            name: hwName,
+            alias: decodedAlias,
+            isEnabled: decodedEnabled,
+            lastBatteryLevel: decodedBattery,
+            lastBatteryUpdatedAt: decodedUpdatedAt
+        )
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(peripheralUUID, forKey: .peripheralUUID)
+        try container.encode(name, forKey: .name)
+        try container.encodeIfPresent(Self.normalizedAlias(alias, hardwareName: name), forKey: .alias)
+        try container.encode(isEnabled, forKey: .isEnabled)
+        try container.encodeIfPresent(lastBatteryLevel, forKey: .lastBatteryLevel)
+        try container.encodeIfPresent(lastBatteryUpdatedAt, forKey: .lastBatteryUpdatedAt)
+    }
 }
 
-/// Shimano Di2 D-FLY 按键通道（左握把常用通道 1 与通道 2）。
+/// Shimano Di2 D-FLY 按键通道（全通道 `ch1...ch4`，不硬锁左右手变）。
 nonisolated enum Di2Channel: Int, Codable, CaseIterable, Identifiable, Sendable {
     case ch1 = 1
     case ch2 = 2
@@ -329,15 +488,6 @@ nonisolated enum Di2Channel: Int, Codable, CaseIterable, Identifiable, Sendable 
         switch self {
         case .ch1: "通道 1"
         case .ch2: "通道 2"
-        case .ch3: "通道 3"
-        case .ch4: "通道 4"
-        }
-    }
-
-    var leftHoodTitle: String {
-        switch self {
-        case .ch1: "左键上"
-        case .ch2: "左键下"
         case .ch3: "通道 3"
         case .ch4: "通道 4"
         }
@@ -361,7 +511,7 @@ nonisolated enum Di2PressType: String, Codable, CaseIterable, Identifiable, Send
     }
 }
 
-/// Shimano Di2 D-FLY 按键映射动作（仅保留无操作与实时数据语音播报）。
+/// Shimano Di2 D-FLY 按键映射动作（可扩展策略表，当前包含无操作与实时数据语音播报）。
 nonisolated enum Di2Action: String, Codable, CaseIterable, Identifiable, Sendable {
     case none
     case announceRideMetrics
@@ -376,7 +526,41 @@ nonisolated enum Di2Action: String, Codable, CaseIterable, Identifiable, Sendabl
     }
 }
 
-/// Di2 按键实时播报速度指标模式（平均速度 / 当前时速）。
+/// Di2 D-FLY 单条触发槽位（通道 × 手势）。
+nonisolated struct Di2ButtonSlot: Codable, Hashable, Sendable, Identifiable {
+    let channel: Di2Channel
+    let pressType: Di2PressType
+
+    var id: String { storageKey }
+
+    var storageKey: String {
+        "ch\(channel.rawValue).\(pressType.rawValue)"
+    }
+
+    var displayLabel: String {
+        "\(channel.displayName) \(pressType.displayName)"
+    }
+
+    init(channel: Di2Channel, pressType: Di2PressType) {
+        self.channel = channel
+        self.pressType = pressType
+    }
+
+    init?(storageKey: String) {
+        let parts = storageKey.split(separator: ".", maxSplits: 1)
+        guard parts.count == 2,
+              parts[0].hasPrefix("ch"),
+              let channelRaw = Int(parts[0].dropFirst(2)),
+              let channel = Di2Channel(rawValue: channelRaw),
+              let pressType = Di2PressType(rawValue: String(parts[1])) else {
+            return nil
+        }
+        self.channel = channel
+        self.pressType = pressType
+    }
+}
+
+/// 按需播报速度指标模式（平均速度 / 当前时速，归属「声音提示」并与具体触发外设解耦）。
 nonisolated enum Di2SpeedAnnouncementMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case averageSpeed
     case currentSpeed
@@ -391,17 +575,37 @@ nonisolated enum Di2SpeedAnnouncementMode: String, Codable, CaseIterable, Identi
     }
 }
 
-/// 左握把 D-FLY 6 槽位（通道 1/2 × 单击/双击/长按）动作映射表。
-/// 默认仅将通道 1 单击设为「播报实时数据」，其余 5 槽位均为「无操作」以杜绝误触。
+/// Shimano Di2 全通道（`ch1...ch4` × 单击/双击/长按）可扩展动作策略表。
+/// 默认仅将通道 1 单击设为「实时播报」，其余槽位为「无」；编解码 100% 向下兼容旧版 6 键 JSON。
 nonisolated struct Di2ButtonActionMap: Codable, Equatable, Sendable {
-    var ch1Single: Di2Action
-    var ch1Double: Di2Action
-    var ch1Long: Di2Action
-    var ch2Single: Di2Action
-    var ch2Double: Di2Action
-    var ch2Long: Di2Action
+    private var slotActions: [Di2ButtonSlot: Di2Action]
 
     static let `default` = Di2ButtonActionMap()
+
+    var ch1Single: Di2Action {
+        get { action(for: .ch1, pressType: .single) }
+        set { setAction(newValue, for: .ch1, pressType: .single) }
+    }
+    var ch1Double: Di2Action {
+        get { action(for: .ch1, pressType: .double) }
+        set { setAction(newValue, for: .ch1, pressType: .double) }
+    }
+    var ch1Long: Di2Action {
+        get { action(for: .ch1, pressType: .long) }
+        set { setAction(newValue, for: .ch1, pressType: .long) }
+    }
+    var ch2Single: Di2Action {
+        get { action(for: .ch2, pressType: .single) }
+        set { setAction(newValue, for: .ch2, pressType: .single) }
+    }
+    var ch2Double: Di2Action {
+        get { action(for: .ch2, pressType: .double) }
+        set { setAction(newValue, for: .ch2, pressType: .double) }
+    }
+    var ch2Long: Di2Action {
+        get { action(for: .ch2, pressType: .long) }
+        set { setAction(newValue, for: .ch2, pressType: .long) }
+    }
 
     init(
         ch1Single: Di2Action = .announceRideMetrics,
@@ -409,14 +613,29 @@ nonisolated struct Di2ButtonActionMap: Codable, Equatable, Sendable {
         ch1Long: Di2Action = .none,
         ch2Single: Di2Action = .none,
         ch2Double: Di2Action = .none,
-        ch2Long: Di2Action = .none
+        ch2Long: Di2Action = .none,
+        extraBindings: [Di2ButtonSlot: Di2Action] = [:]
     ) {
-        self.ch1Single = ch1Single
-        self.ch1Double = ch1Double
-        self.ch1Long = ch1Long
-        self.ch2Single = ch2Single
-        self.ch2Double = ch2Double
-        self.ch2Long = ch2Long
+        var map: [Di2ButtonSlot: Di2Action] = [:]
+        let initial: [(Di2Channel, Di2PressType, Di2Action)] = [
+            (.ch1, .single, ch1Single),
+            (.ch1, .double, ch1Double),
+            (.ch1, .long, ch1Long),
+            (.ch2, .single, ch2Single),
+            (.ch2, .double, ch2Double),
+            (.ch2, .long, ch2Long),
+        ]
+        for (channel, press, action) in initial where action != .none {
+            map[Di2ButtonSlot(channel: channel, pressType: press)] = action
+        }
+        for (slot, action) in extraBindings {
+            if action == .none {
+                map.removeValue(forKey: slot)
+            } else {
+                map[slot] = action
+            }
+        }
+        self.slotActions = map
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -426,61 +645,150 @@ nonisolated struct Di2ButtonActionMap: Codable, Equatable, Sendable {
         case ch2Single
         case ch2Double
         case ch2Long
+        case channelSlots
     }
 
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = Di2ButtonActionMap.default
-        self.ch1Single = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch1Single)) ?? defaults.ch1Single
-        self.ch1Double = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch1Double)) ?? defaults.ch1Double
-        self.ch1Long = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch1Long)) ?? defaults.ch1Long
-        self.ch2Single = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch2Single)) ?? defaults.ch2Single
-        self.ch2Double = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch2Double)) ?? defaults.ch2Double
-        self.ch2Long = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch2Long)) ?? defaults.ch2Long
+        let decodedCh1Single = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch1Single)) ?? defaults.ch1Single
+        let decodedCh1Double = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch1Double)) ?? defaults.ch1Double
+        let decodedCh1Long = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch1Long)) ?? defaults.ch1Long
+        let decodedCh2Single = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch2Single)) ?? defaults.ch2Single
+        let decodedCh2Double = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch2Double)) ?? defaults.ch2Double
+        let decodedCh2Long = (try? container.decodeIfPresent(Di2Action.self, forKey: .ch2Long)) ?? defaults.ch2Long
+
+        var extra: [Di2ButtonSlot: Di2Action] = [:]
+        if let rawSlots = try? container.decodeIfPresent([String: Di2Action].self, forKey: .channelSlots) {
+            for (key, action) in rawSlots {
+                if let slot = Di2ButtonSlot(storageKey: key) {
+                    extra[slot] = action
+                }
+            }
+        }
+        self.init(
+            ch1Single: decodedCh1Single,
+            ch1Double: decodedCh1Double,
+            ch1Long: decodedCh1Long,
+            ch2Single: decodedCh2Single,
+            ch2Double: decodedCh2Double,
+            ch2Long: decodedCh2Long,
+            extraBindings: extra
+        )
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(ch1Single, forKey: .ch1Single)
+        try container.encode(ch1Double, forKey: .ch1Double)
+        try container.encode(ch1Long, forKey: .ch1Long)
+        try container.encode(ch2Single, forKey: .ch2Single)
+        try container.encode(ch2Double, forKey: .ch2Double)
+        try container.encode(ch2Long, forKey: .ch2Long)
+        let extended = Dictionary(
+            uniqueKeysWithValues: slotActions.compactMap { slot, action -> (String, Di2Action)? in
+                guard slot.channel == .ch3 || slot.channel == .ch4, action != .none else { return nil }
+                return (slot.storageKey, action)
+            }
+        )
+        if !extended.isEmpty {
+            try container.encode(extended, forKey: .channelSlots)
+        }
     }
 
     func action(for channel: Di2Channel, pressType: Di2PressType) -> Di2Action {
-        switch (channel, pressType) {
-        case (.ch1, .single): ch1Single
-        case (.ch1, .double): ch1Double
-        case (.ch1, .long): ch1Long
-        case (.ch2, .single): ch2Single
-        case (.ch2, .double): ch2Double
-        case (.ch2, .long): ch2Long
-        case (.ch3, _), (.ch4, _): .none
-        }
+        slotActions[Di2ButtonSlot(channel: channel, pressType: pressType)] ?? .none
     }
 
     mutating func setAction(_ action: Di2Action, for channel: Di2Channel, pressType: Di2PressType) {
-        switch (channel, pressType) {
-        case (.ch1, .single): ch1Single = action
-        case (.ch1, .double): ch1Double = action
-        case (.ch1, .long): ch1Long = action
-        case (.ch2, .single): ch2Single = action
-        case (.ch2, .double): ch2Double = action
-        case (.ch2, .long): ch2Long = action
-        case (.ch3, _), (.ch4, _): break
+        let slot = Di2ButtonSlot(channel: channel, pressType: pressType)
+        if action == .none {
+            slotActions.removeValue(forKey: slot)
+        } else {
+            slotActions[slot] = action
         }
+    }
+
+    /// 全部已配置有效动作的槽位（按通道与单击/双击/长按稳定排序）。
+    var activeSlots: [Di2ButtonSlot] {
+        let pressOrder: [Di2PressType: Int] = [.single: 0, .double: 1, .long: 2]
+        return slotActions.keys.sorted { lhs, rhs in
+            if lhs.channel.rawValue != rhs.channel.rawValue {
+                return lhs.channel.rawValue < rhs.channel.rawValue
+            }
+            return (pressOrder[lhs.pressType] ?? 0) < (pressOrder[rhs.pressType] ?? 0)
+        }
+    }
+
+    func hasActiveAction(on channel: Di2Channel) -> Bool {
+        slotActions.keys.contains { $0.channel == channel }
     }
 }
 
-/// 已绑定的 Shimano Di2 电子变速设备持久化信息（用于骑行定向静默回连与电量缓存）。
-nonisolated struct Di2DeviceBinding: Codable, Equatable, Sendable {
+/// 已绑定的 Shimano Di2 电子变速设备持久化信息（用于骑行定向静默回连与电量缓存，100% 兼容旧版 JSON）。
+nonisolated struct Di2DeviceBinding: ExternalSensorBindingRepresentable {
     var peripheralUUID: String
     var name: String
+    /// 用户自定义设备别名（可选，旧版 JSON 缺省为 `nil`）。
+    var alias: String?
+    /// 是否启用该设备（`false` 时骑行与非骑行态一律零 BLE 扫描与连接，旧版 JSON 缺省为 `true`）。
+    var isEnabled: Bool
     var lastBatteryLevel: Int?
     var lastBatteryUpdatedAt: Date?
+
+    var sensorKind: ExternalSensorKind { .electronicShifting }
 
     init(
         peripheralUUID: String,
         name: String,
+        alias: String? = nil,
+        isEnabled: Bool = true,
         lastBatteryLevel: Int? = nil,
         lastBatteryUpdatedAt: Date? = nil
     ) {
         self.peripheralUUID = peripheralUUID
         self.name = name
+        self.alias = Self.normalizedAlias(alias, hardwareName: name)
+        self.isEnabled = isEnabled
         self.lastBatteryLevel = lastBatteryLevel.map { min(100, max(0, $0)) }
         self.lastBatteryUpdatedAt = lastBatteryUpdatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case peripheralUUID
+        case name
+        case alias
+        case isEnabled
+        case lastBatteryLevel
+        case lastBatteryUpdatedAt
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let uuid = try container.decode(String.self, forKey: .peripheralUUID)
+        let hwName = try container.decode(String.self, forKey: .name)
+        let decodedAlias = try container.decodeIfPresent(String.self, forKey: .alias)
+        let decodedEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        let decodedBattery = try container.decodeIfPresent(Int.self, forKey: .lastBatteryLevel)
+        let decodedUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .lastBatteryUpdatedAt)
+        self.init(
+            peripheralUUID: uuid,
+            name: hwName,
+            alias: decodedAlias,
+            isEnabled: decodedEnabled,
+            lastBatteryLevel: decodedBattery,
+            lastBatteryUpdatedAt: decodedUpdatedAt
+        )
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(peripheralUUID, forKey: .peripheralUUID)
+        try container.encode(name, forKey: .name)
+        try container.encodeIfPresent(Self.normalizedAlias(alias, hardwareName: name), forKey: .alias)
+        try container.encode(isEnabled, forKey: .isEnabled)
+        try container.encodeIfPresent(lastBatteryLevel, forKey: .lastBatteryLevel)
+        try container.encodeIfPresent(lastBatteryUpdatedAt, forKey: .lastBatteryUpdatedAt)
     }
 }
 
@@ -503,7 +811,11 @@ nonisolated enum Di2ChainringConfig: Codable, Equatable, Sendable {
         var config: Di2ChainringConfig { .double2x(smallTeeth: smallTeeth, largeTeeth: largeTeeth) }
     }
 
+    static let single1xQuickPresets: [Int] = [32, 36, 40, 42, 46, 48, 50, 52, 54]
+
     static let double2xPresets: [Double2xPreset] = [
+        Double2xPreset(smallTeeth: 30, largeTeeth: 46),
+        Double2xPreset(smallTeeth: 32, largeTeeth: 48),
         Double2xPreset(smallTeeth: 34, largeTeeth: 50),
         Double2xPreset(smallTeeth: 36, largeTeeth: 52),
         Double2xPreset(smallTeeth: 40, largeTeeth: 54),
@@ -670,6 +982,48 @@ nonisolated struct Di2DrivetrainConfig: Codable, Equatable, Sendable {
         self.chainring = chainring
         self.cassettePreset = cassettePreset
         self.customCassetteCogs = Self.sanitizeCustomCassetteCogs(customCassetteCogs)
+    }
+
+    /// 常用飞轮快速预设选项（涵盖公路 11/12 速、砾石/山地宽齿比与 13 速）。
+    struct CassetteQuickOption: Identifiable, Equatable, Sendable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let preset: Di2CassettePreset?
+        let customCogs: [Int]?
+
+        var effectiveCogs: [Int] {
+            customCogs ?? (preset?.cogTeeth ?? Di2CassettePreset.shimano12s11to34.cogTeeth)
+        }
+    }
+
+    static let cassetteQuickOptions: [CassetteQuickOption] = [
+        CassetteQuickOption(id: "shimano12s_11_30", title: "11-30T", subtitle: "12 速公路", preset: .shimano12s11to30, customCogs: nil),
+        CassetteQuickOption(id: "shimano12s_11_34", title: "11-34T", subtitle: "12 速公路", preset: .shimano12s11to34, customCogs: nil),
+        CassetteQuickOption(id: "shimano12s_11_36", title: "11-36T", subtitle: "12 速耐力", preset: .shimano12s11to36, customCogs: nil),
+        CassetteQuickOption(id: "road11s_11_28", title: "11-28T", subtitle: "11 速公路", preset: nil, customCogs: [28, 25, 23, 21, 19, 17, 15, 14, 13, 12, 11]),
+        CassetteQuickOption(id: "road11s_11_32", title: "11-32T", subtitle: "11 速耐力", preset: nil, customCogs: [32, 28, 25, 22, 20, 18, 16, 14, 13, 12, 11]),
+        CassetteQuickOption(id: "sram12s_10_33", title: "10-33T", subtitle: "12 速公路", preset: nil, customCogs: [33, 28, 24, 21, 19, 17, 15, 14, 13, 12, 11, 10]),
+        CassetteQuickOption(id: "gravel12s_10_44", title: "10-44T", subtitle: "12 速砾石", preset: nil, customCogs: [44, 38, 32, 28, 24, 21, 19, 17, 15, 13, 11, 10]),
+        CassetteQuickOption(id: "mtb12s_10_51", title: "10-51T", subtitle: "12 速山地", preset: nil, customCogs: [51, 45, 39, 33, 28, 24, 21, 18, 16, 14, 12, 10]),
+        CassetteQuickOption(id: "gravel13s_10_46", title: "10-46T", subtitle: "13 速砾石", preset: nil, customCogs: [46, 40, 36, 32, 28, 25, 22, 19, 17, 15, 13, 12, 10]),
+    ]
+
+    /// 解析用户输入的飞轮齿数序列文本（支持逗号、空格、短横线或斜杠分隔，自动规范化并校验 8~13 速、9~60T、无重复）。
+    static func parseCustomCassetteText(_ rawText: String) -> [Int]? {
+        let separators = CharacterSet(charactersIn: ",，、;；/| \t\n-")
+        let tokens = rawText
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return nil }
+        var parsed: [Int] = []
+        parsed.reserveCapacity(tokens.count)
+        for token in tokens {
+            guard let value = Int(token) else { return nil }
+            parsed.append(value)
+        }
+        return sanitizeCustomCassetteCogs(parsed)
     }
 
     /// 校验并规范化自定义飞轮齿数组（长度 8~13 速，齿数 9~60T，严格单调递减，支持自动降序归一化）。
@@ -1112,6 +1466,18 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
             hasCompletedHistoricalHeartRateCalibration,
             forKey: .hasCompletedHistoricalHeartRateCalibration
         )
+    }
+
+    /// 当前已绑定且处于启用状态的踏频传感器（停用时返回 `nil`，确保骑行与非骑行态零 BLE 唤醒）。
+    var activeCadenceSensor: CadenceSensorBinding? {
+        guard let sensor = pairedCadenceSensor, sensor.isEnabled else { return nil }
+        return sensor
+    }
+
+    /// 当前已绑定且处于启用状态的电子变速设备（停用时返回 `nil`，确保骑行与非骑行态零 BLE 唤醒）。
+    var activeDi2Device: Di2DeviceBinding? {
+        guard let device = pairedDi2Device, device.isEnabled else { return nil }
+        return device
     }
 
     /// 声音提示统一状态文案（语音模式下展示人声，如 `语音 · 女声` / `语音 · 男声`，供设置页与快捷面板共用）。

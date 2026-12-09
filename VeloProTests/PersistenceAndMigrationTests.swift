@@ -375,6 +375,23 @@ struct PersistenceAndMigrationTests {
         #expect(decodedSettings.di2ActionMap == .default && decodedSettings.di2DrivetrainConfig == .default1x52)
         #expect(decodedSettings.voiceCueSpeakerStyle == .female && decodedSettings.di2SpeedAnnouncementMode == .averageSpeed)
 
+        // 2B. 旧版 pairedCadenceSensor / pairedDi2Device JSON 缺 alias 与 isEnabled 时无损解码为 alias == nil、isEnabled == true
+        let legacyBindingsJSON = #"{"pairedCadenceSensor":{"peripheralUUID":"CAD-LEGACY-1","name":"XOSS_CAD","lastBatteryLevel":88},"pairedDi2Device":{"peripheralUUID":"DI2-LEGACY-1","name":"RD-R7150","lastBatteryLevel":70}}"#
+        let decodedLegacyBindings = try JSONDecoder().decode(RideSettings.self, from: Data(legacyBindingsJSON.utf8))
+        #expect(decodedLegacyBindings.pairedCadenceSensor?.alias == nil && decodedLegacyBindings.pairedCadenceSensor?.isEnabled == true)
+        #expect(decodedLegacyBindings.pairedDi2Device?.alias == nil && decodedLegacyBindings.pairedDi2Device?.isEnabled == true)
+        #expect(decodedLegacyBindings.activeCadenceSensor != nil && decodedLegacyBindings.activeDi2Device != nil)
+
+        var disabledCustomSettings = decodedLegacyBindings
+        disabledCustomSettings.pairedCadenceSensor?.alias = "主力公路车踏频"
+        disabledCustomSettings.pairedCadenceSensor?.isEnabled = false
+        disabledCustomSettings.pairedDi2Device?.alias = "105 Di2"
+        disabledCustomSettings.pairedDi2Device?.isEnabled = false
+        let roundTrippedBindings = try JSONDecoder().decode(RideSettings.self, from: try JSONEncoder().encode(disabledCustomSettings))
+        #expect(roundTrippedBindings.pairedCadenceSensor?.displayName == "主力公路车踏频" && roundTrippedBindings.pairedCadenceSensor?.isEnabled == false)
+        #expect(roundTrippedBindings.pairedDi2Device?.displayName == "105 Di2" && roundTrippedBindings.pairedDi2Device?.isEnabled == false)
+        #expect(roundTrippedBindings.activeCadenceSensor == nil && roundTrippedBindings.activeDi2Device == nil)
+
         // 未知 voiceCueSpeakerStyle 枚举值平滑回退 .female
         let unknownVoice = try JSONDecoder().decode(RideSettings.self, from: Data(#"{"voiceCueSpeakerStyle":"future_v9"}"#.utf8))
         #expect(unknownVoice.voiceCueSpeakerStyle == .female)

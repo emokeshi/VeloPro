@@ -628,8 +628,12 @@ struct CloudSyncAndIdentityTests {
         var sBatteryOnly = s0
         sBatteryOnly.pairedCadenceSensor?.lastBatteryLevel = 62
         sBatteryOnly.pairedCadenceSensor?.lastBatteryUpdatedAt = t0.addingTimeInterval(3600)
+        sBatteryOnly.pairedCadenceSensor?.alias = "冬季车踏频"
+        sBatteryOnly.pairedCadenceSensor?.isEnabled = false
         sBatteryOnly.pairedDi2Device?.lastBatteryLevel = 45
         sBatteryOnly.pairedDi2Device?.lastBatteryUpdatedAt = t0.addingTimeInterval(3600)
+        sBatteryOnly.pairedDi2Device?.alias = "主车电变"
+        sBatteryOnly.pairedDi2Device?.isEnabled = false
         #expect(s0.hasSameSyncedProfile(as: sBatteryOnly))
 
         let store = RideSettingsStore(userDefaults: defaults)

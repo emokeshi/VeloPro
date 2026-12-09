@@ -37,8 +37,14 @@ nonisolated enum BLEDeviceConnectionGuard: Sendable {
     /// 二级长周期探测阈值与间隔（秒，失败 13 次及以上）。
     static let extendedLowFrequencyAttemptThreshold: Int = 12
     static let extendedLowFrequencyReconnectIntervalSeconds: TimeInterval = 60.0
+    /// 扫描配对弹窗自动停止扫描超时时长（秒），防止持续空扫耗电并确保「重新扫描」可点击。
+    static let userScanTimeoutSeconds: TimeInterval = 15.0
+    /// 详情页首次验证连接等待硬件唤醒超时时长（秒）。
+    static let verificationWakeupTimeoutSeconds: TimeInterval = 8.0
+    /// 扫描选中候选设备后协议握手验证超时时长（秒）。
+    static let pairingHandshakeTimeoutSeconds: TimeInterval = 10.0
 
-    /// 外设读电与平滑/落盘冷却策略配置表（唯一数据源，区分 CR2032 纽扣电池与主锂电池）。
+    /// 外设读电、低电告警与平滑/落盘冷却策略配置表（唯一数据源，区分 CR2032 纽扣电池与主锂电池）。
     struct BatteryReadPolicy: Sendable, Equatable {
         /// 建连后延后首次主动读取时长（秒），避开 GATT 握手与 Bonding 射频峰值压降。
         let initialReadDelaySeconds: TimeInterval
@@ -52,6 +58,8 @@ nonisolated enum BLEDeviceConnectionGuard: Sendable {
         let replacementJumpThreshold: Int
         /// 换新电池快速放行最低电量门槛（%）。
         let replacementMinimumLevel: Int
+        /// 低电量红字/提醒阈值（%）。
+        let lowBatteryWarningThresholdPercent: Int
 
         /// 踏频传感器 CR2032 纽扣电池策略：延后避峰 + 5 点滑动中位数平滑抗低温电压抖动。
         static let coinCellSmoothed = BatteryReadPolicy(
@@ -60,7 +68,8 @@ nonisolated enum BLEDeviceConnectionGuard: Sendable {
             persistenceCooldownSeconds: 60.0,
             smoothingWindowSize: 5,
             replacementJumpThreshold: 20,
-            replacementMinimumLevel: 70
+            replacementMinimumLevel: 70,
+            lowBatteryWarningThresholdPercent: 15
         )
 
         /// Di2 电变主锂电池直读策略：延后避峰 + 无平滑实时直读。
@@ -70,7 +79,8 @@ nonisolated enum BLEDeviceConnectionGuard: Sendable {
             persistenceCooldownSeconds: 60.0,
             smoothingWindowSize: 1,
             replacementJumpThreshold: 20,
-            replacementMinimumLevel: 70
+            replacementMinimumLevel: 70,
+            lowBatteryWarningThresholdPercent: 20
         )
     }
 
@@ -156,6 +166,28 @@ nonisolated enum BLEDeviceConnectionGuard: Sendable {
     static func parseBatteryLevel(_ data: Data) -> Int? {
         guard let rawByte = data.first, rawByte <= 100 else { return nil }
         return Int(rawByte)
+    }
+
+    /// 按 Bluetooth SIG CSC Feature（0x2A5C）规范解析 16-bit 能力位图（bit 0 = 速度/轮速，bit 1 = 踏频/曲柄）。
+    static func parseCSCFeature(_ data: Data) -> (wheelSupported: Bool, crankSupported: Bool)? {
+        guard data.count >= 2 else { return nil }
+        let b0 = data[data.startIndex]
+        let b1 = data[data.index(after: data.startIndex)]
+        let flags = UInt16(b0) | (UInt16(b1) << 8)
+        return (
+            wheelSupported: (flags & 0x0001) != 0,
+            crankSupported: (flags & 0x0002) != 0
+        )
+    }
+
+    /// 提取外设短识别码（UUID 末 4 位大写十六进制字符），用于扫描弹窗与详情页防重名辨识。
+    static func shortIdentifier(for peripheralUUID: String) -> String {
+        let cleaned = peripheralUUID
+            .replacingOccurrences(of: "-", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        guard !cleaned.isEmpty else { return "----" }
+        return String(cleaned.suffix(4))
     }
 
     // MARK: - 连接事件、作用域与退避守卫

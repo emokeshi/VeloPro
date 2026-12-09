@@ -100,7 +100,7 @@ struct RideDashboardGridView: View {
     }
 
     private var shouldShowCadenceRow: Bool {
-        settings.pairedCadenceSensor != nil || liveState.currentCadence != nil
+        settings.activeCadenceSensor != nil || liveState.currentCadence != nil
     }
 
     var body: some View {
