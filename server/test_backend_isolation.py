@@ -5241,6 +5241,238 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                 self.assertIsNone(scp_summary["downloadURL"])
                 self.assertNotIn("downloadURL", scp_summary["manifestPreview"][0])
 
+    def test_62_sidestore_cos_object_suffix_zip_headers_and_pruning(self) -> None:
+        import http.client
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        dummy_secret_id = "FAKE_COS_SECRET_ID_SUFFIX_TEST"
+        dummy_secret_key = "FAKE_COS_SECRET_KEY_SUFFIX_TEST"
+        cos_env_file = self.data_dir / "cos-zip.env"
+        cos_env_file.write_text(
+            "\n".join(
+                [
+                    f"COS_SECRET_ID={dummy_secret_id}",
+                    f"COS_SECRET_KEY={dummy_secret_key}",
+                    "COS_BUCKET=dummy-bucket-1250000000",
+                    "COS_REGION=ap-shanghai",
+                    "COS_PREFIX=velopro-releases",
+                    "COS_OBJECT_SUFFIX=.zip",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 1. Load COS_OBJECT_SUFFIX=.zip from .env, validate default .ipa & reject invalid suffixes
+        cfg_zip = sidestore_publisher.load_cos_config(cos_env_file, env={})
+        self.assertIsNotNone(cfg_zip)
+        self.assertEqual(cfg_zip.object_suffix, ".zip")
+        self.assertEqual(
+            cfg_zip.object_key_for("VeloPro-3.1.1-b33.ipa"),
+            "velopro-releases/VeloPro-3.1.1-b33.zip",
+        )
+        self.assertEqual(
+            cfg_zip.public_url_for("VeloPro-3.1.1-b33.ipa"),
+            "https://dummy-bucket-1250000000.cos.ap-shanghai.myqcloud.com/velopro-releases/VeloPro-3.1.1-b33.zip",
+        )
+
+        cfg_cdn_zip = sidestore_publisher.load_cos_config(
+            cos_env_file,
+            env={"COS_PUBLIC_BASE_URL": "https://cdn.example.test/"},
+        )
+        self.assertIsNotNone(cfg_cdn_zip)
+        self.assertEqual(
+            cfg_cdn_zip.public_url_for("VeloPro-3.1.1-b33.ipa"),
+            "https://cdn.example.test/velopro-releases/VeloPro-3.1.1-b33.zip",
+        )
+
+        # Invalid suffixes are rejected both via load_cos_config and direct CosConfig construction
+        for bad_suffix in (".exe", ".dmg", "zip", ".ipa.zip"):
+            with self.assertRaises(ValueError):
+                sidestore_publisher.load_cos_config(cos_env_file, env={"COS_OBJECT_SUFFIX": bad_suffix})
+            with self.assertRaises(ValueError):
+                sidestore_publisher.CosConfig(
+                    secret_id=dummy_secret_id,
+                    secret_key=dummy_secret_key,
+                    bucket="dummy-bucket-1250000000",
+                    region="ap-shanghai",
+                    object_suffix=bad_suffix,
+                )
+
+        # 2. PUT headers & upload_file_to_cos include Content-Disposition with .ipa filename and signed .zip path
+        synth_ipa = self.data_dir / "VeloPro-3.1.1-b33.ipa"
+        plist_payload = plistlib.dumps(
+            {
+                "CFBundleShortVersionString": "3.1.1",
+                "CFBundleVersion": "33",
+                "MinimumOSVersion": "26.0",
+            }
+        )
+        with zipfile.ZipFile(synth_ipa, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("Payload/VeloPro.app/Info.plist", plist_payload)
+            zf.writestr("Payload/VeloPro.app/VeloPro", b"fake-binary-bytes")
+
+        captured: dict[str, Any] = {"headers": {}, "body": bytearray()}
+
+        class _FakeResponse:
+            status = 200
+
+            def read(self) -> bytes:
+                return b""
+
+        class _FakeHTTPSConnection:
+            def __init__(self, host: str, timeout: int = 120) -> None:
+                captured["host"] = host
+                captured["timeout"] = timeout
+
+            def putrequest(self, method: str, url: str, skip_host: bool = False) -> None:
+                captured["method"] = method
+                captured["url"] = url
+                captured["skip_host"] = skip_host
+
+            def putheader(self, header: str, value: str) -> None:
+                captured["headers"][header] = value
+
+            def endheaders(self) -> None:
+                captured["headers_ended"] = True
+
+            def send(self, data: bytes) -> None:
+                captured["body"].extend(data)
+
+            def getresponse(self) -> _FakeResponse:
+                return _FakeResponse()
+
+            def close(self) -> None:
+                captured["closed"] = True
+
+        with mock.patch.object(http.client, "HTTPSConnection", _FakeHTTPSConnection):
+            uploaded_url = sidestore_publisher.upload_file_to_cos(
+                cfg_zip,
+                synth_ipa,
+                "VeloPro-3.1.1-b33.ipa",
+            )
+
+        self.assertEqual(
+            uploaded_url,
+            "https://dummy-bucket-1250000000.cos.ap-shanghai.myqcloud.com/velopro-releases/VeloPro-3.1.1-b33.zip",
+        )
+        self.assertEqual(captured["method"], "PUT")
+        self.assertEqual(captured["url"], "/velopro-releases/VeloPro-3.1.1-b33.zip")
+        self.assertEqual(
+            captured["headers"]["Content-Disposition"],
+            'attachment; filename="VeloPro-3.1.1-b33.ipa"',
+        )
+        self.assertEqual(captured["headers"]["Content-Type"], "application/octet-stream")
+        self.assertEqual(captured["headers"]["Content-Length"], str(synth_ipa.stat().st_size))
+        self.assertEqual(bytes(captured["body"]), synth_ipa.read_bytes())
+        auth_parts = dict(item.split("=", 1) for item in captured["headers"]["Authorization"].split("&"))
+        self.assertIn("content-disposition", auth_parts["q-header-list"].split(";"))
+
+        # 3. Pruning strictly uses actual downloadURL under COS_PREFIX (.ipa or .zip), cleans stale same-version .ipa
+        base = "https://dummy-bucket-1250000000.cos.ap-shanghai.myqcloud.com"
+        self.assertEqual(
+            sidestore_publisher.cos_object_key_from_download_url(
+                cfg_zip, f"{base}/velopro-releases/VeloPro-3.1.0-b32.ipa"
+            ),
+            "velopro-releases/VeloPro-3.1.0-b32.ipa",
+        )
+        self.assertEqual(
+            sidestore_publisher.cos_object_key_from_download_url(
+                cfg_zip, f"{base}/velopro-releases/VeloPro-3.1.1-b33.zip"
+            ),
+            "velopro-releases/VeloPro-3.1.1-b33.zip",
+        )
+        for unsafe_url in (
+            f"{base}/other-prefix/VeloPro-3.1.0-b32.zip",
+            f"{base}/velopro-releases/VeloPro-3.1.0-b32.exe",
+            f"{base}/velopro-releases/nested/VeloPro-3.1.0-b32.zip",
+            f"{base}/velopro-releases/../other/VeloPro-3.1.0-b32.zip",
+            "https://your-bucket.cos.ap-region.myqcloud.com/velopro-releases/VeloPro-3.1.0-b32.zip",
+        ):
+            self.assertIsNone(sidestore_publisher.cos_object_key_from_download_url(cfg_zip, unsafe_url))
+
+        existing_releases = [
+            {
+                "version": "3.1.1",
+                "buildVersion": "33",
+                "date": "2026-12-10T01:00:00Z",
+                "filename": "VeloPro-3.1.1-b33.ipa",
+                "downloadURL": f"{base}/velopro-releases/VeloPro-3.1.1-b33.ipa",
+            },
+            {
+                "version": "3.1.0",
+                "buildVersion": "32",
+                "date": "2026-12-09T01:00:00Z",
+                "filename": "VeloPro-3.1.0-b32.ipa",
+                "downloadURL": f"{base}/velopro-releases/VeloPro-3.1.0-b32.zip",
+            },
+            {
+                "version": "3.0.9",
+                "buildVersion": "31",
+                "date": "2026-12-08T01:00:00Z",
+                "filename": "VeloPro-3.0.9-b31.ipa",
+                "downloadURL": f"{base}/other-dir/VeloPro-3.0.9-b31.ipa",
+            },
+        ]
+        new_entry = {
+            "version": "3.1.1",
+            "buildVersion": "33",
+            "date": "2026-12-10T02:00:00Z",
+            "filename": "VeloPro-3.1.1-b33.ipa",
+            "downloadURL": f"{base}/velopro-releases/VeloPro-3.1.1-b33.zip",
+        }
+        kept_releases, pruned_filenames = sidestore_publisher.merge_release_manifest(
+            existing_releases,
+            new_entry,
+            keep=1,
+        )
+        self.assertEqual(len(kept_releases), 1)
+        self.assertEqual(kept_releases[0]["downloadURL"], f"{base}/velopro-releases/VeloPro-3.1.1-b33.zip")
+        self.assertEqual(pruned_filenames, ["VeloPro-3.0.9-b31.ipa", "VeloPro-3.1.0-b32.ipa"])
+
+        prunable_cos_keys = sidestore_publisher.collect_prunable_cos_object_keys(
+            cfg_zip,
+            existing_releases,
+            kept_releases,
+        )
+        # Must delete stale same-version .ipa AND pruned old .zip, while ignoring other-dir/
+        self.assertEqual(
+            prunable_cos_keys,
+            [
+                "velopro-releases/VeloPro-3.1.1-b33.ipa",
+                "velopro-releases/VeloPro-3.1.0-b32.zip",
+            ],
+        )
+
+        # 4. Dry-run with COS_OBJECT_SUFFIX=.zip outputs .zip downloadURL while keeping .ipa filename
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("COS_")}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with mock.patch.object(
+                sidestore_publisher,
+                "verify_ipa_healthkit_entitlement",
+                return_value={sidestore_publisher.REQUIRED_HEALTHKIT_ENTITLEMENT: True},
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = sidestore_publisher.main(
+                        [
+                            "--ipa",
+                            str(synth_ipa),
+                            "--cos-env",
+                            str(cos_env_file),
+                            "--dry-run",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                summary = json.loads(buf.getvalue())
+                expected_zip_url = f"{base}/velopro-releases/VeloPro-3.1.1-b33.zip"
+                self.assertEqual(summary["downloadURL"], expected_zip_url)
+                self.assertEqual(summary["remoteTarget"], expected_zip_url)
+                self.assertEqual(summary["release"]["filename"], "VeloPro-3.1.1-b33.ipa")
+                self.assertEqual(summary["manifestPreview"][0]["downloadURL"], expected_zip_url)
+
 
 if __name__ == "__main__":
     unittest.main()

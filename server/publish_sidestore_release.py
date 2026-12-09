@@ -38,6 +38,8 @@ DEFAULT_KEEP = 5
 DEFAULT_RELEASE_NOTES = "常规体验优化与问题修复。"
 DEFAULT_COS_ENV = "~/.config/velopro/cos.env"
 DEFAULT_COS_PREFIX = "velopro-releases"
+DEFAULT_COS_OBJECT_SUFFIX = ".ipa"
+ALLOWED_COS_OBJECT_SUFFIXES = (".ipa", ".zip")
 COS_IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 COS_UPLOAD_CHUNK_SIZE = 1024 * 1024
 
@@ -45,6 +47,7 @@ IPA_INFO_PLIST_MEMBER = "Payload/VeloPro.app/Info.plist"
 IPA_EXECUTABLE_MEMBER = "Payload/VeloPro.app/VeloPro"
 REQUIRED_HEALTHKIT_ENTITLEMENT = "com.apple.developer.healthkit"
 SAFE_IPA_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.ipa$")
+SAFE_COS_OBJECT_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:ipa|zip)$")
 
 
 @dataclass(frozen=True)
@@ -55,15 +58,29 @@ class CosConfig:
     region: str
     prefix: str = DEFAULT_COS_PREFIX
     public_base_url: str | None = None
+    object_suffix: str = DEFAULT_COS_OBJECT_SUFFIX
+
+    def __post_init__(self) -> None:
+        if self.object_suffix not in ALLOWED_COS_OBJECT_SUFFIXES:
+            raise ValueError(
+                f"Invalid COS_OBJECT_SUFFIX {self.object_suffix!r}; "
+                f"allowed values: {', '.join(ALLOWED_COS_OBJECT_SUFFIXES)}"
+            )
 
     @property
     def endpoint_host(self) -> str:
         return f"{self.bucket}.cos.{self.region}.myqcloud.com"
 
-    def object_key_for(self, filename: str) -> str:
+    def object_filename_for(self, filename: str) -> str:
         if not SAFE_IPA_FILENAME_RE.fullmatch(filename) or ".." in filename:
             raise ValueError(f"Unsafe release filename for COS object key: {filename!r}")
-        return f"{self.prefix}/{filename}" if self.prefix else filename
+        if self.object_suffix == ".ipa":
+            return filename
+        return f"{filename[:-4]}{self.object_suffix}"
+
+    def object_key_for(self, filename: str) -> str:
+        object_name = self.object_filename_for(filename)
+        return f"{self.prefix}/{object_name}" if self.prefix else object_name
 
     def public_url_for(self, filename: str) -> str:
         object_key = self.object_key_for(filename)
@@ -125,6 +142,7 @@ def load_cos_config(
     region = _get("COS_REGION")
     raw_prefix = _get("COS_PREFIX")
     raw_public_base = _get("COS_PUBLIC_BASE_URL")
+    raw_object_suffix = _get("COS_OBJECT_SUFFIX")
 
     required_fields = {
         "COS_SECRET_ID": secret_id,
@@ -143,6 +161,13 @@ def load_cos_config(
     if ".." in prefix.split("/"):
         raise ValueError("Invalid COS_PREFIX: path traversal segment '..' is not allowed")
 
+    object_suffix = raw_object_suffix.lower() if raw_object_suffix else DEFAULT_COS_OBJECT_SUFFIX
+    if object_suffix not in ALLOWED_COS_OBJECT_SUFFIXES:
+        raise ValueError(
+            f"Invalid COS_OBJECT_SUFFIX {raw_object_suffix!r}; "
+            f"allowed values: {', '.join(ALLOWED_COS_OBJECT_SUFFIXES)}"
+        )
+
     public_base_url: str | None = None
     if raw_public_base:
         candidate = raw_public_base.rstrip("/")
@@ -158,6 +183,7 @@ def load_cos_config(
         region=region,
         prefix=prefix,
         public_base_url=public_base_url,
+        object_suffix=object_suffix,
     )
 
 
@@ -229,7 +255,7 @@ def build_cos_v5_authorization(
 
 
 def cos_object_key_from_download_url(config: CosConfig, download_url: str | None) -> str | None:
-    """Return the COS object key if download_url belongs to this config's bucket & prefix."""
+    """Return the exact COS object key if download_url belongs to this config's bucket & prefix."""
     if not download_url or not isinstance(download_url, str):
         return None
     candidate = download_url.strip()
@@ -245,10 +271,57 @@ def cos_object_key_from_download_url(config: CosConfig, download_url: str | None
         if not candidate.startswith(expected_prefix):
             continue
         remainder = urllib.parse.unquote(candidate[len(expected_prefix):])
-        if "/" in remainder or not SAFE_IPA_FILENAME_RE.fullmatch(remainder) or ".." in remainder:
+        if "/" in remainder or not SAFE_COS_OBJECT_FILENAME_RE.fullmatch(remainder) or ".." in remainder:
             return None
-        return config.object_key_for(remainder)
+        return f"{config.prefix}/{remainder}" if config.prefix else remainder
     return None
+
+
+def collect_prunable_cos_object_keys(
+    config: CosConfig,
+    existing_releases: list[dict[str, Any]],
+    kept_releases: list[dict[str, Any]],
+) -> list[str]:
+    """Collect COS object keys under config's prefix that are no longer referenced by kept_releases.
+
+    Covers both releases pruned beyond --keep and stale same-version objects left behind when
+    switching COS_OBJECT_SUFFIX (e.g. .ipa -> .zip).
+    """
+    kept_keys: set[str] = set()
+    for item in kept_releases:
+        if not isinstance(item, dict):
+            continue
+        key = cos_object_key_from_download_url(config, item.get("downloadURL"))
+        if key is not None:
+            kept_keys.add(key)
+
+    prunable: list[str] = []
+    seen: set[str] = set()
+    for item in existing_releases:
+        if not isinstance(item, dict):
+            continue
+        old_key = cos_object_key_from_download_url(config, item.get("downloadURL"))
+        if old_key is not None and old_key not in kept_keys and old_key not in seen:
+            seen.add(old_key)
+            prunable.append(old_key)
+    return prunable
+
+
+def build_cos_put_headers(
+    config: CosConfig,
+    filename: str,
+    file_size: int,
+) -> dict[str, str]:
+    """Build signed PUT headers for uploading a release archive to COS."""
+    if not SAFE_IPA_FILENAME_RE.fullmatch(filename) or ".." in filename:
+        raise ValueError(f"Unsafe release filename for COS upload: {filename!r}")
+    return {
+        "Host": config.endpoint_host,
+        "Content-Length": str(file_size),
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Cache-Control": COS_IMMUTABLE_CACHE_CONTROL,
+    }
 
 
 def upload_file_to_cos(
@@ -264,12 +337,7 @@ def upload_file_to_cos(
     object_key = config.object_key_for(filename)
     request_path = "/" + "/".join(urllib.parse.quote(seg, safe=".-_") for seg in object_key.split("/"))
 
-    signed_headers = {
-        "Host": config.endpoint_host,
-        "Content-Length": str(file_size),
-        "Content-Type": "application/octet-stream",
-        "Cache-Control": COS_IMMUTABLE_CACHE_CONTROL,
-    }
+    signed_headers = build_cos_put_headers(config, filename, file_size)
     auth_header = build_cos_v5_authorization(
         config.secret_id,
         config.secret_key,
@@ -698,28 +766,19 @@ def publish_release(args: argparse.Namespace) -> int:
         if mv_manifest.returncode != 0:
             raise RuntimeError(f"Failed to finalize remote releases.json: {mv_manifest.stderr.strip()}")
 
-    # 6. Prune old IPA files beyond --keep (both COS objects in current bucket/prefix and legacy local files)
-    existing_url_by_filename: dict[str, str] = {}
-    for item in existing_releases:
-        if not isinstance(item, dict):
-            continue
-        fname = str(item.get("filename", "")).strip()
-        durl = item.get("downloadURL")
-        if fname and isinstance(durl, str) and durl.strip():
-            existing_url_by_filename[fname] = durl.strip()
-
+    # 6. Prune old COS objects (both beyond --keep and stale same-version suffix leftovers) & legacy local files
     pruned_cos_objects: list[str] = []
+    if cos_config is not None:
+        for cos_key in collect_prunable_cos_object_keys(cos_config, existing_releases, kept_releases):
+            try:
+                delete_object_from_cos(cos_config, cos_key)
+                pruned_cos_objects.append(cos_key)
+            except Exception as exc:
+                print(f"Warning: failed to remove old COS object {cos_key}: {exc}", file=sys.stderr)
+
     for old_name in pruned_filenames:
         if not SAFE_IPA_FILENAME_RE.fullmatch(old_name) or ".." in old_name:
             continue
-        if cos_config is not None:
-            cos_key = cos_object_key_from_download_url(cos_config, existing_url_by_filename.get(old_name))
-            if cos_key is not None:
-                try:
-                    delete_object_from_cos(cos_config, cos_key)
-                    pruned_cos_objects.append(cos_key)
-                except Exception as exc:
-                    print(f"Warning: failed to remove old COS object {cos_key}: {exc}", file=sys.stderr)
         rm_proc = _run_ssh(
             args.host,
             key_path,
