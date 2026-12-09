@@ -56,6 +56,7 @@ struct RideDashboardGridView: View {
     let isScreenLocked: Bool
     let onCollapseToMap: () -> Void
     let onLockScreen: () -> Void
+    let onOpenSettings: () -> Void
 
     @State private var speedDisplayMode: RideSpeedDisplayMode = .defaultMode
 
@@ -64,13 +65,15 @@ struct RideDashboardGridView: View {
         settings: RideSettings,
         isScreenLocked: Bool = false,
         onCollapseToMap: @escaping () -> Void = {},
-        onLockScreen: @escaping () -> Void = {}
+        onLockScreen: @escaping () -> Void = {},
+        onOpenSettings: @escaping () -> Void = {}
     ) {
         self.liveState = liveState
         self.settings = settings
         self.isScreenLocked = isScreenLocked
         self.onCollapseToMap = onCollapseToMap
         self.onLockScreen = onLockScreen
+        self.onOpenSettings = onOpenSettings
     }
 
     private var currentHeartRateZone: HeartRateZone? {
@@ -191,8 +194,23 @@ struct RideDashboardGridView: View {
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     if liveState.state.isActiveSession {
+                        if !isScreenLocked {
+                            Button {
+                                HapticFeedback.light()
+                                onOpenSettings()
+                            } label: {
+                                Image(systemName: "gearshape")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(Color.secondary)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.veloTactilePress)
+                            .accessibilityLabel("打开设置")
+                        }
+
                         Button {
                             guard !isScreenLocked else { return }
                             onLockScreen()
@@ -200,7 +218,7 @@ struct RideDashboardGridView: View {
                             Image(systemName: isScreenLocked ? "lock.fill" : "lock.open")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(isScreenLocked ? VeloPalette.cyclingOrange : Color.secondary)
-                                .frame(width: 36, height: 36)
+                                .frame(width: 34, height: 34)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.veloTactilePress)
@@ -215,7 +233,7 @@ struct RideDashboardGridView: View {
                     } label: {
                         DiagonalResizeGlyph(mode: .collapse, size: 18)
                             .foregroundStyle(isScreenLocked ? Color.secondary.opacity(0.45) : Color.primary)
-                            .frame(width: 38, height: 38)
+                            .frame(width: 36, height: 36)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.veloTactilePress)

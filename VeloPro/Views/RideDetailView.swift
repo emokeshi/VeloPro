@@ -1266,8 +1266,9 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
         let playDiameter: CGFloat = 46.0
         let rightStackBottomY = topBarY + buttonDiameter + 12.0 + buttonDiameter + 10.0 + buttonDiameter
         let rawPlayTopY = effectiveSheetY - 16.0 - playDiameter
-        let playTopY = max(rightStackBottomY + 12.0, rawPlayTopY)
-        let playOpacity = rawPlayTopY < rightStackBottomY ? 0.0 : chromeOpacity
+        let minSafePlayTopY = rightStackBottomY + 12.0
+        let playTopY = max(minSafePlayTopY, rawPlayTopY)
+        let playOpacity = rawPlayTopY < minSafePlayTopY ? 0.0 : chromeOpacity
 
         return ZStack(alignment: .topLeading) {
             HStack(alignment: .center, spacing: 10) {
@@ -1451,13 +1452,6 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                 }
             } else {
                 Menu {
-                    Button {
-                        dismissKeyboardAndTitleEdit()
-                        onRequestSharePoster()
-                    } label: {
-                        Label("分享海报", systemImage: "photo.on.rectangle.angled")
-                    }
-
                     Button {
                         onRequestExportGPX()
                     } label: {

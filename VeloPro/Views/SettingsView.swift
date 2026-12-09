@@ -226,13 +226,13 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $isAudioCueSheetPresented) {
                 audioCueActionSheet
-                    .presentationDetents([.height(274)])
+                    .presentationDetents([.medium])
                     .presentationDragIndicator(.visible)
                     .presentationBackground(VeloPalette.canvas)
             }
             .sheet(isPresented: $isCloudSyncSheetPresented) {
                 cloudSyncActionSheet
-                    .presentationDetents([.height(412)])
+                    .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
                     .presentationBackground(VeloPalette.canvas)
             }
@@ -354,6 +354,7 @@ struct SettingsView: View {
                     Text("提示模式")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(VeloPalette.primaryText)
+                        .layoutPriority(1)
 
                     Spacer(minLength: 8)
 
@@ -374,7 +375,7 @@ struct SettingsView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 186)
+                    .frame(maxWidth: 196)
                 }
                 .padding(.horizontal, 16)
                 .frame(minHeight: 54)
@@ -386,6 +387,7 @@ struct SettingsView: View {
                     Text("播报人声")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(VeloPalette.primaryText)
+                        .layoutPriority(1)
 
                     Spacer(minLength: 8)
 
@@ -404,7 +406,7 @@ struct SettingsView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 156)
+                    .frame(maxWidth: 164)
                 }
                 .padding(.horizontal, 16)
                 .frame(minHeight: 54)
@@ -416,6 +418,7 @@ struct SettingsView: View {
                     Text("播报速度")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(VeloPalette.primaryText)
+                        .layoutPriority(1)
 
                     Spacer(minLength: 8)
 
@@ -436,7 +439,7 @@ struct SettingsView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 176)
+                    .frame(maxWidth: 184)
                 }
                 .padding(.horizontal, 16)
                 .frame(minHeight: 54)
@@ -805,7 +808,7 @@ struct SettingsView: View {
                 prepareImportedSyncUserIDSwitch()
             }
         } message: {
-            Text("输入 u_ 开头的同步 ID。")
+            Text("输入 u_ 开头的同步 ID")
         }
         .alert("确认切换账号", isPresented: $isSwitchUserIDConfirmAlertPresented) {
             Button("取消", role: .cancel) {
@@ -815,7 +818,7 @@ struct SettingsView: View {
                 applyImportedSyncUserID()
             }
         } message: {
-            Text("将清除本地记录并从云端拉取 \(pendingSwitchUserID) 的数据。")
+            Text("切换至 \(pendingSwitchUserID) 并覆盖本地记录")
         }
         .alert("清空云端数据", isPresented: $isClearRemoteDataAlertPresented) {
             Button("取消", role: .cancel) {}
@@ -823,7 +826,7 @@ struct SettingsView: View {
                 performClearRemoteUserData()
             }
         } message: {
-            Text("仅清空云端备份，本地记录保留。")
+            Text("仅清空云端，保留本地记录")
         }
     }
 
@@ -1815,7 +1818,7 @@ private struct DrivetrainCassetteEditorSheet: View {
 
                     // 2. 自定义 8~13 速齿数序列
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("自定义齿数序列（8–13 速）")
+                        Text("自定义齿数")
                             .font(.system(size: 13, weight: .semibold))
                             .tracking(0.6)
                             .foregroundStyle(VeloPalette.secondaryText)
@@ -1823,7 +1826,7 @@ private struct DrivetrainCassetteEditorSheet: View {
 
                         VStack(alignment: .leading, spacing: 0) {
                             TextField(
-                                "例如：34, 30, 27, 24, 21, 19, 17, 15, 14, 13, 12, 11",
+                                "34, 30, 27, 24, 21, 19, 17, 15, 14, 13, 12, 11",
                                 text: $customCogsInput,
                                 axis: .vertical
                             )
@@ -1846,7 +1849,7 @@ private struct DrivetrainCassetteEditorSheet: View {
                                         .monospacedDigit()
                                         .foregroundStyle(VeloPalette.secondaryText)
                                 } else {
-                                    Text("请输入 8 至 13 个不重复齿数（9–60T）")
+                                    Text("需 8–13 个不重复齿数，范围 9–60T")
                                         .font(.system(size: 13, weight: .medium))
                                         .foregroundStyle(VeloPalette.statusAmber)
                                 }

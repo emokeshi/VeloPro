@@ -343,8 +343,8 @@ nonisolated enum ExternalSensorKind: String, Codable, CaseIterable, Identifiable
 
     var wakeupGuidanceText: String {
         switch self {
-        case .cadence: "转动曲柄 2 至 3 圈以唤醒传感器"
-        case .electronicShifting: "轻按变速键以唤醒电子变速"
+        case .cadence: "转动曲柄唤醒"
+        case .electronicShifting: "轻按变速唤醒"
         }
     }
 

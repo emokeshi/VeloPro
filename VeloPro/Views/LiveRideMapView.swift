@@ -1054,6 +1054,7 @@ struct LiveRideMapView: View {
     let isScreenLocked: Bool
     let bottomInset: CGFloat
     let onLockScreen: () -> Void
+    let onOpenSettings: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
@@ -1082,7 +1083,8 @@ struct LiveRideMapView: View {
         trackingMode: Binding<MapTrackingMode> = .constant(.followLocation),
         isScreenLocked: Bool = false,
         bottomInset: CGFloat = 0,
-        onLockScreen: @escaping () -> Void = {}
+        onLockScreen: @escaping () -> Void = {},
+        onOpenSettings: @escaping () -> Void = {}
     ) {
         self.liveState = liveState
         self.headingTracker = headingTracker
@@ -1093,8 +1095,11 @@ struct LiveRideMapView: View {
         self.isScreenLocked = isScreenLocked
         self.bottomInset = bottomInset
         self.onLockScreen = onLockScreen
+        self.onOpenSettings = onOpenSettings
 
-        let cachedSnapshot = standbyTracker.latestSnapshot ?? standbyTracker.cachedRecentLocation()
+        let shouldDeferStandby = InitialPermissionCoordinator.shared.shouldDeferStandbyLocation
+        let cachedSnapshot = standbyTracker.latestSnapshot
+            ?? (shouldDeferStandby ? nil : standbyTracker.cachedRecentLocation())
         let cachedDisplayCoord = cachedSnapshot.map {
             LiveMapCameraController.displayCoordinate(fromWgs84: $0.coordinate)
         }
@@ -1157,7 +1162,8 @@ struct LiveRideMapView: View {
                 liveState: liveState,
                 standbyHorizontalAccuracy: standbyHorizontalAccuracy,
                 isScreenLocked: isScreenLocked,
-                onLockScreen: onLockScreen
+                onLockScreen: onLockScreen,
+                onOpenSettings: onOpenSettings
             )
 
             // 右侧边缘竖排 3 枚精致圆形按钮（标准/卫星图层、3D、定位三态），悬浮于底部面板上方
@@ -1178,7 +1184,9 @@ struct LiveRideMapView: View {
             installSimulatorHeadingListenerIfNeeded()
             #endif
             if scenePhase == .active {
-                headingTracker.start()
+                if !InitialPermissionCoordinator.shared.shouldDeferStandbyLocation {
+                    headingTracker.start()
+                }
                 if routeBuffer.processedSourceCount != liveState.trackPoints.count {
                     routeBuffer.update(with: liveState.trackPoints)
                     routeRenderVersion &+= 1
@@ -1188,6 +1196,13 @@ struct LiveRideMapView: View {
             if trackingMode != .free {
                 recenterToCurrentLocation(animated: false, forceDefaultZoom: !hasCenteredInitially)
             }
+        }
+        .onChange(of: InitialPermissionCoordinator.shared.flowCompletionToken) { _, _ in
+            guard scenePhase == .active else { return }
+            if !InitialPermissionCoordinator.shared.shouldDeferStandbyLocation {
+                headingTracker.start()
+            }
+            syncStandbyLocationTracking()
         }
         .onDisappear {
             #if !canImport(MAMapKit)
@@ -1199,7 +1214,9 @@ struct LiveRideMapView: View {
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
-                headingTracker.start()
+                if !InitialPermissionCoordinator.shared.shouldDeferStandbyLocation {
+                    headingTracker.start()
+                }
                 syncStandbyLocationTracking()
                 // 从锁屏或后台回到前台时一次性补齐后台累计轨迹并触发单次 GPU 折线刷新
                 routeBuffer.update(with: liveState.trackPoints)
@@ -1586,7 +1603,9 @@ struct LiveRideMapView: View {
     }
 
     private func syncStandbyLocationTracking() {
-        let shouldTrackStandby = (scenePhase == .active && liveState.state == .idle)
+        let shouldTrackStandby = scenePhase == .active
+            && liveState.state == .idle
+            && !InitialPermissionCoordinator.shared.shouldDeferStandbyLocation
         if shouldTrackStandby {
             if standbyDisplayCoordinate == nil,
                let cached = standbyTracker.latestSnapshot ?? standbyTracker.cachedRecentLocation() {
@@ -1644,6 +1663,7 @@ private struct TopLeftLiveMapOverlayView: View {
     let standbyHorizontalAccuracy: Double?
     let isScreenLocked: Bool
     let onLockScreen: () -> Void
+    let onOpenSettings: () -> Void
 
     private var isGpsReady: Bool {
         let effectiveAccuracy = liveState.gpsHorizontalAccuracy ?? standbyHorizontalAccuracy
@@ -1652,9 +1672,13 @@ private struct TopLeftLiveMapOverlayView: View {
 
     var body: some View {
         VStack {
-            HStack {
+            HStack(spacing: 10) {
                 if liveState.state.isActiveSession {
                     topLeftLockButton
+                    if !isScreenLocked {
+                        topLeftSettingsButton
+                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    }
                 } else if !isGpsReady {
                     standbyGpsPill
                         .transition(.opacity)
@@ -1662,11 +1686,32 @@ private struct TopLeftLiveMapOverlayView: View {
                 Spacer()
             }
             .animation(.easeInOut(duration: 0.22), value: isGpsReady)
+            .animation(.easeInOut(duration: 0.2), value: isScreenLocked)
             .padding(.leading, 16)
             .padding(.top, 8)
 
             Spacer()
         }
+    }
+
+    private var topLeftSettingsButton: some View {
+        Button {
+            HapticFeedback.light()
+            onOpenSettings()
+        } label: {
+            Image(systemName: "gearshape")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color.primary)
+                .frame(width: 40, height: 40)
+                .background(VeloPalette.mapControlFill, in: Circle())
+                .overlay {
+                    Circle()
+                        .strokeBorder(VeloPalette.mapControlHighlightBorder, lineWidth: 0.5)
+                }
+                .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
+        }
+        .buttonStyle(.veloTactilePress)
+        .accessibilityLabel("打开设置")
     }
 
     private var topLeftLockButton: some View {

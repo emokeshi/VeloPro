@@ -188,6 +188,28 @@ nonisolated struct HealthKitBodyProfile: Sendable, Equatable {
     }
 }
 
+/// HealthKit 授权请求结果分类（区分已授权、签名缺能力、用户已拒绝需去设置、设备不支持与系统失败）。
+nonisolated enum HealthKitAuthorizationOutcome: Sendable, Equatable {
+    case authorized
+    case missingEntitlement
+    case deniedOrNeedsSettings
+    case unavailable
+    case failed(String)
+
+    static func isMissingEntitlementError(_ error: Error) -> Bool {
+        let description = error.localizedDescription.lowercased()
+        if description.contains("entitlement") || description.contains("com.apple.developer.healthkit") {
+            return true
+        }
+        let nsError = error as NSError
+        if let reason = nsError.localizedFailureReason?.lowercased(),
+           reason.contains("entitlement") || reason.contains("com.apple.developer.healthkit") {
+            return true
+        }
+        return false
+    }
+}
+
 /// HealthKit 体能训练服务错误类型。
 nonisolated enum HealthKitWorkoutError: Error, Sendable, Equatable {
     case healthDataUnavailable
@@ -984,18 +1006,20 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         )
     }
 
-    /// 请求 HealthKit 读写授权；设备不支持或用户拒绝时优雅返回 `false`，绝不崩溃。
-    func requestAuthorization() async throws -> Bool {
+    /// 请求 HealthKit 读写授权并返回结构化结果（不吞错，供设置页与首次启动流程精准分流）。
+    func requestAuthorizationOutcome() async -> HealthKitAuthorizationOutcome {
         guard isHealthDataAvailable else {
-            return false
+            return .unavailable
         }
 
         if let override = authorizationStatusOverride {
             return override(HKWorkoutType.workoutType()) == .sharingAuthorized
+                ? .authorized
+                : .deniedOrNeedsSettings
         }
 
         guard let store = ensureHealthStore() else {
-            return false
+            return .unavailable
         }
 
         let readTypes = HealthKitAuthorizationTypes.readTypes(includeBodyMass: includeBodyMassRead)
@@ -1003,18 +1027,45 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
 
         do {
             try await store.requestAuthorization(toShare: shareTypes, read: readTypes)
-        } catch let hkError as HKError {
-            switch hkError.code {
-            case .errorHealthDataUnavailable,
-                 .errorAuthorizationDenied,
-                 .errorAuthorizationNotDetermined:
-                return false
-            default:
-                throw hkError
+        } catch {
+            if HealthKitAuthorizationOutcome.isMissingEntitlementError(error) {
+                Self.logger.error("HealthKit authorization failed due to missing entitlement: \(error.localizedDescription, privacy: .public)")
+                return .missingEntitlement
             }
+            if let hkError = error as? HKError {
+                switch hkError.code {
+                case .errorHealthDataUnavailable:
+                    return .unavailable
+                case .errorAuthorizationDenied,
+                     .errorAuthorizationNotDetermined:
+                    return .deniedOrNeedsSettings
+                default:
+                    Self.logger.error("HealthKit authorization error: \(hkError.localizedDescription, privacy: .public)")
+                    return .failed(hkError.localizedDescription)
+                }
+            }
+            Self.logger.error("HealthKit authorization unexpected error: \(error.localizedDescription, privacy: .public)")
+            return .failed(error.localizedDescription)
         }
 
         return store.authorizationStatus(for: HKWorkoutType.workoutType()) == .sharingAuthorized
+            ? .authorized
+            : .deniedOrNeedsSettings
+    }
+
+    /// 请求 HealthKit 读写授权；设备不支持或用户拒绝时优雅返回 `false`，绝不崩溃。
+    func requestAuthorization() async throws -> Bool {
+        let outcome = await requestAuthorizationOutcome()
+        switch outcome {
+        case .authorized:
+            return true
+        case .unavailable, .deniedOrNeedsSettings:
+            return false
+        case .missingEntitlement:
+            throw HealthKitWorkoutError.authorizationDenied
+        case .failed(let message):
+            throw HealthKitWorkoutError.workoutSaveFailed(message)
+        }
     }
 
     /// 启动 iPhone 端室外骑行 `HKWorkoutSession` 与 `HKLiveWorkoutBuilder`，并并行挂载 `startDate - 5s` 的 `HKAnchoredObjectQuery` 双通道采集心率。

@@ -12,6 +12,7 @@
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
 
 // MARK: - 统一传感器状态徽标、入口副标题与配对握手验证纯逻辑
 
@@ -189,13 +190,13 @@ nonisolated enum ExternalSensorPairingResult: Equatable, Sendable {
         case .verified:
             nil
         case .wrongModeSpeedOnly:
-            "检测到速度模式，请切换为踏频模式后重试"
+            "请切至踏频模式"
         case .bluetoothUnavailable:
-            "请在系统设置中开启蓝牙"
+            "请开启蓝牙"
         case .timedOut:
-            "连接验证超时，请唤醒设备后重试"
+            "连接超时"
         case .failed:
-            "无法完成设备协议握手，请靠近设备重试"
+            "连接校验失败"
         }
     }
 }
@@ -775,6 +776,7 @@ final class ExternalSensorDetailSessionController {
 // MARK: - 一级页面：「外接设备」总览页
 
 struct ExternalDevicesSettingsView: View {
+    @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @Environment(RideSettingsStore.self) private var settingsStore
     @Environment(CyclingSessionManager.self) private var sessionManager
@@ -793,6 +795,8 @@ struct ExternalDevicesSettingsView: View {
 
     @State private var isHeartRateAuthorized = false
     @State private var isRequestingHealthAuth = false
+    @State private var healthAuthAlertMessage: String?
+    @State private var healthAuthAlertShowsSettingsAction = false
     @State private var activeScanner: ScannerPresentation?
     @State private var detailNavigationKindAfterPairing: ExternalSensorKind?
 
@@ -836,7 +840,7 @@ struct ExternalDevicesSettingsView: View {
             VStack(alignment: .leading, spacing: 22) {
                 heartRateChannelSection
                 mySensorsSection
-                if !unconfiguredKinds.isEmpty {
+                if pairedKinds.isEmpty {
                     addSensorsSection
                 }
             }
@@ -896,6 +900,34 @@ struct ExternalDevicesSettingsView: View {
                 .presentationDragIndicator(.visible)
                 .presentationBackground(VeloPalette.canvas)
         }
+        .alert(
+            "Apple 健康",
+            isPresented: Binding(
+                get: { healthAuthAlertMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        healthAuthAlertMessage = nil
+                        healthAuthAlertShowsSettingsAction = false
+                    }
+                }
+            )
+        ) {
+            if healthAuthAlertShowsSettingsAction {
+                Button("前往设置") {
+                    healthAuthAlertMessage = nil
+                    healthAuthAlertShowsSettingsAction = false
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        openURL(url)
+                    }
+                }
+            }
+            Button("好", role: .cancel) {
+                healthAuthAlertMessage = nil
+                healthAuthAlertShowsSettingsAction = false
+            }
+        } message: {
+            Text(healthAuthAlertMessage ?? "")
+        }
     }
 
     // MARK: - 1. 心率系统通道（克制状态行 + 一键授权，绝不伪装假硬件详情页）
@@ -930,10 +962,6 @@ struct ExternalDevicesSettingsView: View {
                             Text("实时心率 \(liveBpm) bpm")
                                 .font(.system(size: 13, weight: .medium))
                                 .monospacedDigit()
-                                .foregroundStyle(VeloPalette.secondaryText)
-                        } else {
-                            Text("系统心率实时通道")
-                                .font(.system(size: 13, weight: .regular))
                                 .foregroundStyle(VeloPalette.secondaryText)
                         }
                     }
@@ -1026,23 +1054,6 @@ struct ExternalDevicesSettingsView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.92))
-
-            HairlineDivider(axis: .horizontal).padding(.leading, 52)
-
-            HStack(spacing: 12) {
-                Text(info.isEnabled ? "骑行时自动连接" : "已停用")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(VeloPalette.secondaryText)
-                Spacer(minLength: 8)
-                Toggle(
-                    "",
-                    isOn: sensorEnabledBinding(for: kind)
-                )
-                .labelsHidden()
-                .tint(VeloPalette.cyclingOrange)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 46)
         }
         .veloCardChrome(cornerRadius: 20)
     }
@@ -1168,29 +1179,6 @@ struct ExternalDevicesSettingsView: View {
         }
     }
 
-    private func sensorEnabledBinding(for kind: ExternalSensorKind) -> Binding<Bool> {
-        Binding(
-            get: {
-                switch kind {
-                case .cadence:
-                    return settingsStore.settings.pairedCadenceSensor?.isEnabled ?? false
-                case .electronicShifting:
-                    return settingsStore.settings.pairedDi2Device?.isEnabled ?? false
-                }
-            },
-            set: { newValue in
-                HapticFeedback.selection()
-                switch kind {
-                case .cadence:
-                    settingsStore.settings.pairedCadenceSensor?.isEnabled = newValue
-                case .electronicShifting:
-                    settingsStore.settings.pairedDi2Device?.isEnabled = newValue
-                }
-                sessionManager.syncPreferences(settingsStore.settings)
-            }
-        )
-    }
-
     private func requestHealthAuthorization() {
         guard !isRequestingHealthAuth else { return }
         HapticFeedback.light()
@@ -1198,13 +1186,29 @@ struct ExternalDevicesSettingsView: View {
         let service = healthKitService
         Task { @MainActor in
             defer { isRequestingHealthAuth = false }
-            let granted = (try? await service.requestAuthorization()) ?? false
-            let authorized = granted ? true : await service.isWorkoutAuthorized()
-            isHeartRateAuthorized = authorized
-            if authorized {
+            let outcome = await service.requestAuthorizationOutcome()
+            switch outcome {
+            case .authorized:
+                isHeartRateAuthorized = true
                 let profile = await service.fetchBodyProfile()
                 settingsStore.applyHealthKitBodyProfile(profile)
                 await service.prewarmAndCleanupOrphanedSessions()
+            case .missingEntitlement:
+                isHeartRateAuthorized = false
+                healthAuthAlertShowsSettingsAction = false
+                healthAuthAlertMessage = "当前签名未启用 Apple 健康权限"
+            case .deniedOrNeedsSettings:
+                isHeartRateAuthorized = false
+                healthAuthAlertShowsSettingsAction = true
+                healthAuthAlertMessage = "请前往「健康 → 共享 → App → VeloPro」开启权限"
+            case .unavailable:
+                isHeartRateAuthorized = false
+                healthAuthAlertShowsSettingsAction = false
+                healthAuthAlertMessage = "当前设备不支持 Apple 健康"
+            case .failed:
+                isHeartRateAuthorized = false
+                healthAuthAlertShowsSettingsAction = false
+                healthAuthAlertMessage = "健康授权失败"
             }
         }
     }
@@ -1516,22 +1520,18 @@ private struct ExternalSensorDetailView: View {
                 .presentationBackground(VeloPalette.canvas)
         }
         .alert("设备别名", isPresented: $isAliasAlertPresented) {
-            TextField(currentSensorInfo?.hardwareName ?? "输入别名", text: $aliasDraft)
+            TextField("默认名称", text: $aliasDraft)
                 .autocorrectionDisabled()
             Button("取消", role: .cancel) {}
             Button("保存") {
                 commitAliasUpdate()
             }
-        } message: {
-            Text("留空将恢复为硬件默认名称。")
         }
         .alert("移除\(kind.displayName)", isPresented: $isRemoveAlertPresented) {
             Button("取消", role: .cancel) {}
             Button("移除", role: .destructive) {
                 removeCurrentSensor()
             }
-        } message: {
-            Text("移除后需重新扫描配对。")
         }
     }
 
@@ -1575,25 +1575,19 @@ private struct ExternalSensorDetailView: View {
             if badgeState == .wrongModeSpeedOnly {
                 DeviceInlineWarningRow(
                     icon: "exclamationmark.triangle",
-                    message: "当前为速度模式，请切换为踏频模式",
+                    message: "请切至踏频模式",
                     tint: VeloPalette.statusAmber
                 )
             } else if badgeState == .bluetoothUnavailable {
                 DeviceInlineWarningRow(
                     icon: "exclamationmark.circle",
-                    message: "请在系统设置中开启蓝牙",
-                    tint: VeloPalette.secondaryText
-                )
-            } else if badgeState == .disabled {
-                DeviceInlineWarningRow(
-                    icon: "pause.circle",
-                    message: "已停用，骑行与待机态均不会发起蓝牙连接",
+                    message: "请开启蓝牙",
                     tint: VeloPalette.secondaryText
                 )
             } else if badgeState == .awaitingWakeup {
                 DeviceInlineWarningRow(
                     icon: "hand.tap",
-                    message: "设备可能处于休眠状态，请\(kind.wakeupGuidanceText)后点击「连接」",
+                    message: "\(kind.wakeupGuidanceText)后点击连接",
                     tint: VeloPalette.secondaryText
                 )
             }
@@ -1620,23 +1614,24 @@ private struct ExternalSensorDetailView: View {
             if !displayedSecondaryBatteryLevels.isEmpty {
                 HairlineDivider(axis: .horizontal).padding(.leading, 16)
 
-                HStack(spacing: 16) {
-                    ForEach(Array(displayedSecondaryBatteryLevels.enumerated()), id: \.offset) { index, level in
-                        HStack(spacing: 6) {
-                            Text(displayedSecondaryBatteryLevels.count == 1 ? "手柄电池" : "手柄电池 \(index + 1)")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(VeloPalette.secondaryText)
-                            Text("\(level)%")
-                                .font(.system(size: 14, weight: .bold))
-                                .fontWidth(.condensed)
-                                .monospacedDigit()
-                                .foregroundStyle(batteryTint(for: level, threshold: kind.lowBatteryWarningThreshold))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 16) {
+                        ForEach(Array(displayedSecondaryBatteryLevels.enumerated()), id: \.offset) { index, level in
+                            HStack(spacing: 6) {
+                                Text(displayedSecondaryBatteryLevels.count == 1 ? "手柄电池" : "手柄电池 \(index + 1)")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(VeloPalette.secondaryText)
+                                Text("\(level)%")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .fontWidth(.condensed)
+                                    .monospacedDigit()
+                                    .foregroundStyle(batteryTint(for: level, threshold: kind.lowBatteryWarningThreshold))
+                            }
                         }
                     }
-                    Spacer(minLength: 0)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
             }
         }
         .veloCardChrome(cornerRadius: 20)
@@ -1799,15 +1794,15 @@ private struct ExternalSensorDetailView: View {
                         .frame(width: 7, height: 7)
 
                     if let triggered = controller.highlightedButtonEvent {
-                        Text("已检测：\(triggered.channel.displayName) · \(triggered.pressType.displayName)")
+                        Text("\(triggered.channel.displayName) · \(triggered.pressType.displayName)")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(VeloPalette.cyclingOrange)
                     } else if badgeState == .connected {
-                        Text("按下任意握把按键可实时检测对应通道")
+                        Text("按下手变检测通道")
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(VeloPalette.secondaryText)
                     } else {
-                        Text("连接电变后可现场按键检测通道")
+                        Text("连接后可实按检测")
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(VeloPalette.secondaryText)
                     }
@@ -1819,11 +1814,11 @@ private struct ExternalSensorDetailView: View {
 
                 HairlineDivider(axis: .horizontal).padding(.leading, 16)
 
-                // 全通道选择器（ch1...ch4，无“左握把”硬锁）
+                // 全通道选择器（紧凑短标 1~4 + 指示点，防窄屏截断）
                 Picker("按键通道", selection: $selectedDi2Channel) {
                     ForEach(Di2Channel.allCases) { channel in
                         let hasBinding = actionMap.hasActiveAction(on: channel)
-                        Text(hasBinding ? "\(channel.displayName)·" : channel.displayName)
+                        Text(hasBinding ? "\(channel.rawValue)·" : "\(channel.rawValue)")
                             .tag(channel)
                     }
                 }
@@ -1892,8 +1887,8 @@ private struct ExternalSensorDetailView: View {
 
             Text(
                 activeSlots.isEmpty
-                    ? "当前未绑定按键动作"
-                    : "已绑定实时播报：" + activeSlots.map(\.displayLabel).joined(separator: " · ")
+                    ? "未设置"
+                    : activeSlots.map(\.displayLabel).joined(separator: " · ")
             )
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(VeloPalette.secondaryText)
@@ -2272,11 +2267,11 @@ private struct BLEDeviceScannerSheet: View {
                                 Image(systemName: "exclamationmark.circle")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(VeloPalette.statusAmber)
-                                Text("请在系统设置中开启蓝牙")
+                                Text("请开启蓝牙")
                                     .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(VeloPalette.secondaryText)
                             } else {
-                                Text(isScanning ? "正在搜索附近设备…" : "未发现附近设备")
+                                Text(isScanning ? "搜索中…" : "未发现设备")
                                     .font(.system(size: 14, weight: .regular))
                                     .foregroundStyle(VeloPalette.secondaryText)
                             }
@@ -2329,7 +2324,7 @@ private struct BLEDeviceScannerSheet: View {
             }
             .scrollIndicators(.hidden)
 
-            Text("若未发现设备，请\(kind.wakeupGuidanceText)。")
+            Text(kind.wakeupGuidanceText)
                 .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(VeloPalette.secondaryText)
                 .padding(.horizontal, 4)
@@ -2391,7 +2386,7 @@ private struct BLEDeviceScannerSheet: View {
                 HapticFeedback.light()
                 onVerifiedSelect(item, batteryLevel)
             default:
-                verificationErrorMessage = result.errorMessage ?? "验证失败，请重试"
+                verificationErrorMessage = result.errorMessage ?? "连接校验失败"
             }
         }
     }

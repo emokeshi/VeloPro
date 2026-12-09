@@ -58,7 +58,7 @@ struct RideScreenView: View {
             if let errorMessage = sessionManager.lastErrorMessage {
                 floatingErrorBanner(message: errorMessage)
                     .padding(.horizontal, 16)
-                    .padding(.top, 8)
+                    .padding(.top, 56)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
@@ -116,7 +116,8 @@ struct RideScreenView: View {
                 trackingMode: $mapTrackingMode,
                 isScreenLocked: isScreenLocked,
                 bottomInset: bottomPanelHeight,
-                onLockScreen: lockScreenAction
+                onLockScreen: lockScreenAction,
+                onOpenSettings: openSettingsAction
             )
 
             VStack(spacing: 12) {
@@ -165,7 +166,8 @@ struct RideScreenView: View {
                         displayMode = .map
                     }
                 },
-                onLockScreen: lockScreenAction
+                onLockScreen: lockScreenAction,
+                onOpenSettings: openSettingsAction
             )
 
             if liveState.state.isActiveSession {
@@ -667,6 +669,12 @@ struct RideScreenView: View {
         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
             isQuickPanelExpanded = expanded
         }
+    }
+
+    private func openSettingsAction() {
+        guard !isScreenLocked else { return }
+        isQuickPanelExpanded = false
+        isSettingsSheetPresented = true
     }
 
     private func lockScreenAction() {
