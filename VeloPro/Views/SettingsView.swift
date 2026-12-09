@@ -830,10 +830,19 @@ struct SettingsView: View {
     nonisolated static func formattedAppVersion(bundle: Bundle = .main) -> String {
         let info = bundle.infoDictionary ?? [:]
         let shortVersion = (info["CFBundleShortVersionString"] as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "3.0"
+            .flatMap { $0.isEmpty ? nil : $0 }
         let buildNumber = (info["CFBundleVersion"] as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "30"
-        return "VeloPro \(shortVersion) (\(buildNumber))"
+            .flatMap { $0.isEmpty ? nil : $0 }
+        switch (shortVersion, buildNumber) {
+        case let (version?, build?):
+            return "VeloPro \(version) (\(build))"
+        case let (version?, nil):
+            return "VeloPro \(version)"
+        case let (nil, build?):
+            return "VeloPro (\(build))"
+        case (nil, nil):
+            return "VeloPro"
+        }
     }
 
     // MARK: - 业务动作
