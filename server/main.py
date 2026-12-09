@@ -10792,6 +10792,18 @@ def _load_sidestore_releases() -> list[dict[str, Any]]:
     return []
 
 
+def _resolve_sidestore_download_url(entry: dict[str, Any], token_prefix: str, filename: str) -> str:
+    """Use validated release-level https:// downloadURL if present, else fall back to local /releases/{filename}."""
+    raw_url = entry.get("downloadURL")
+    if isinstance(raw_url, str):
+        candidate = raw_url.strip()
+        if candidate.startswith("https://") and not any(ch.isspace() for ch in candidate):
+            parsed = urllib.parse.urlsplit(candidate)
+            if parsed.scheme == "https" and parsed.netloc:
+                return candidate
+    return f"{token_prefix}/releases/{urllib.parse.quote(filename, safe='.-_')}"
+
+
 @app.api_route("/sidestore/{token}/source.json", methods=["GET", "HEAD"], include_in_schema=False)
 def serve_sidestore_source_manifest(token: str, request: Request) -> JSONResponse:
     verified_token = _verify_sidestore_token(token)
@@ -10821,7 +10833,7 @@ def serve_sidestore_source_manifest(token: str, request: Request) -> JSONRespons
             "buildVersion": build_version,
             "date": str(entry.get("date") or utc_now_iso()),
             "localizedDescription": str(entry.get("localizedDescription") or ""),
-            "downloadURL": f"{token_prefix}/releases/{urllib.parse.quote(filename, safe='.-_')}",
+            "downloadURL": _resolve_sidestore_download_url(entry, token_prefix, filename),
             "size": size_bytes,
             "minOSVersion": str(entry.get("minOSVersion") or "26.0"),
             "sha256": str(entry.get("sha256") or ""),

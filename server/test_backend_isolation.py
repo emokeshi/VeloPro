@@ -4986,6 +4986,261 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertIsNotNone(picked)
         self.assertEqual(picked.name, "large.png")
 
+    def test_60_sidestore_external_https_download_url_and_protocol_guard(self) -> None:
+        token = "unit-test-sidestore-cos-token"
+        os.environ["SIDESTORE_TOKEN"] = token
+        os.environ["SIDESTORE_PUBLIC_BASE_URL"] = "https://source.example.test/sidestore"
+
+        sidestore_dir = self.data_dir / "sidestore"
+        sidestore_dir.mkdir(parents=True, exist_ok=True)
+        external_cos_url = "https://dummy-bucket-1250000000.cos.ap-shanghai.myqcloud.com/velopro-releases/VeloPro-3.2-b35.ipa"
+        (sidestore_dir / "releases.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "version": "3.2",
+                        "buildVersion": "35",
+                        "date": "2026-12-10T03:00:00Z",
+                        "localizedDescription": "高速下载测试版本",
+                        "filename": "VeloPro-3.2-b35.ipa",
+                        "downloadURL": external_cos_url,
+                        "size": 45000000,
+                        "minOSVersion": "26.0",
+                        "sha256": "b" * 64,
+                    },
+                    {
+                        "version": "3.1.2",
+                        "buildVersion": "34",
+                        "date": "2026-12-10T02:00:00Z",
+                        "localizedDescription": "非 HTTPS 链接回退测试",
+                        "filename": "VeloPro-3.1.2-b34.ipa",
+                        "downloadURL": "http://insecure.example.test/VeloPro-3.1.2-b34.ipa",
+                        "size": 1024,
+                        "minOSVersion": "26.0",
+                        "sha256": "c" * 64,
+                    },
+                    {
+                        "version": "3.1.1",
+                        "buildVersion": "33",
+                        "date": "2026-12-10T01:30:00Z",
+                        "localizedDescription": "非法协议注入拦截测试",
+                        "filename": "VeloPro-3.1.1-b33.ipa",
+                        "downloadURL": "javascript:alert(1)",
+                        "size": 1024,
+                        "minOSVersion": "26.0",
+                        "sha256": "d" * 64,
+                    },
+                    {
+                        "version": "3.1",
+                        "buildVersion": "32",
+                        "date": "2026-12-10T01:00:00Z",
+                        "localizedDescription": "旧清单无外部链接兼容测试",
+                        "filename": "VeloPro-3.1-b32.ipa",
+                        "size": 1024,
+                        "minOSVersion": "26.0",
+                        "sha256": "e" * 64,
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        res = self.client.get(f"/sidestore/{token}/source.json")
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        app_entry = body["apps"][0]
+        versions = app_entry["versions"]
+        self.assertEqual(len(versions), 4)
+
+        # Latest entry uses validated external HTTPS downloadURL and mirrors to apps[0].downloadURL
+        self.assertEqual(versions[0]["downloadURL"], external_cos_url)
+        self.assertEqual(app_entry["downloadURL"], external_cos_url)
+
+        # Non-https, javascript:, and missing downloadURL all safely fall back to local /releases/{filename}
+        expected_prefix = f"https://source.example.test/sidestore/{token}/releases"
+        self.assertEqual(versions[1]["downloadURL"], f"{expected_prefix}/VeloPro-3.1.2-b34.ipa")
+        self.assertEqual(versions[2]["downloadURL"], f"{expected_prefix}/VeloPro-3.1.1-b33.ipa")
+        self.assertEqual(versions[3]["downloadURL"], f"{expected_prefix}/VeloPro-3.1-b32.ipa")
+
+    def test_61_sidestore_cos_env_v5_signature_url_and_dry_run(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        dummy_secret_id = "FAKE_COS_SECRET_ID_UNIT_TEST"
+        dummy_secret_key = "FAKE_COS_SECRET_KEY_UNIT_TEST"
+        cos_env_file = self.data_dir / "cos.env"
+        cos_env_file.write_text(
+            "\n".join(
+                [
+                    "# Dummy COS config for unit testing only",
+                    f'export COS_SECRET_ID="{dummy_secret_id}"',
+                    f"COS_SECRET_KEY='{dummy_secret_key}'",
+                    "COS_BUCKET=dummy-bucket-1250000000",
+                    "COS_REGION=ap-shanghai",
+                    "COS_PREFIX=/custom-prefix/",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 1. Parse .env file and verify default & custom public base URL formatting
+        cfg = sidestore_publisher.load_cos_config(cos_env_file, env={})
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg.bucket, "dummy-bucket-1250000000")
+        self.assertEqual(cfg.region, "ap-shanghai")
+        self.assertEqual(cfg.prefix, "custom-prefix")
+        self.assertEqual(cfg.endpoint_host, "dummy-bucket-1250000000.cos.ap-shanghai.myqcloud.com")
+        self.assertEqual(
+            cfg.public_url_for("VeloPro-3.2-b35.ipa"),
+            "https://dummy-bucket-1250000000.cos.ap-shanghai.myqcloud.com/custom-prefix/VeloPro-3.2-b35.ipa",
+        )
+        # Repr must never leak credentials
+        self.assertNotIn(dummy_secret_id, repr(cfg))
+        self.assertNotIn(dummy_secret_key, repr(cfg))
+
+        # Process env overrides file values (including optional COS_PUBLIC_BASE_URL)
+        cfg_custom = sidestore_publisher.load_cos_config(
+            cos_env_file,
+            env={"COS_PUBLIC_BASE_URL": "https://cdn.example.test/"},
+        )
+        self.assertIsNotNone(cfg_custom)
+        self.assertEqual(
+            cfg_custom.public_url_for("VeloPro-3.2-b35.ipa"),
+            "https://cdn.example.test/custom-prefix/VeloPro-3.2-b35.ipa",
+        )
+
+        # Empty config returns None (SCP fallback); partial config raises ValueError without leaking secrets
+        self.assertIsNone(sidestore_publisher.load_cos_config(self.data_dir / "missing.env", env={}))
+        with self.assertRaises(ValueError) as partial_ctx:
+            sidestore_publisher.load_cos_config(
+                self.data_dir / "missing.env",
+                env={"COS_SECRET_ID": dummy_secret_id, "COS_BUCKET": "dummy-bucket"},
+            )
+        self.assertNotIn(dummy_secret_id, str(partial_ctx.exception))
+        self.assertIn("COS_SECRET_KEY", str(partial_ctx.exception))
+
+        # 2. COS object key extraction for pruning (only matches own bucket/custom domain + prefix)
+        self.assertEqual(
+            sidestore_publisher.cos_object_key_from_download_url(
+                cfg_custom,
+                "https://cdn.example.test/custom-prefix/VeloPro-3.1-b32.ipa",
+            ),
+            "custom-prefix/VeloPro-3.1-b32.ipa",
+        )
+        self.assertIsNone(
+            sidestore_publisher.cos_object_key_from_download_url(
+                cfg_custom,
+                "https://other-host.example.test/custom-prefix/VeloPro-3.1-b32.ipa",
+            )
+        )
+        self.assertIsNone(
+            sidestore_publisher.cos_object_key_from_download_url(
+                cfg_custom,
+                "https://cdn.example.test/other-prefix/VeloPro-3.1-b32.ipa",
+            )
+        )
+
+        # 3. COS V5 Authorization header format and deterministic SHA-1 HMAC calculation
+        fixed_now = 1700000000
+        req_headers = {
+            "Host": "dummy-bucket-1250000000.cos.ap-shanghai.myqcloud.com",
+            "Content-Length": "1234",
+            "Content-Type": "application/octet-stream",
+            "Cache-Control": "public, max-age=31536000, immutable",
+        }
+        auth = sidestore_publisher.build_cos_v5_authorization(
+            dummy_secret_id,
+            dummy_secret_key,
+            "PUT",
+            "/custom-prefix/VeloPro-3.2-b35.ipa",
+            req_headers,
+            now=fixed_now,
+            expire_seconds=600,
+        )
+        self.assertTrue(auth.startswith("q-sign-algorithm=sha1&"))
+        parts = dict(item.split("=", 1) for item in auth.split("&"))
+        self.assertEqual(parts["q-ak"], dummy_secret_id)
+        self.assertEqual(parts["q-sign-time"], f"{fixed_now - 60};{fixed_now + 600}")
+        self.assertEqual(parts["q-key-time"], f"{fixed_now - 60};{fixed_now + 600}")
+        self.assertEqual(parts["q-header-list"], "cache-control;content-length;content-type;host")
+        self.assertEqual(parts["q-url-param-list"], "")
+        self.assertEqual(len(parts["q-signature"]), 40)
+        # Verify deterministic repeatability
+        auth_again = sidestore_publisher.build_cos_v5_authorization(
+            dummy_secret_id,
+            dummy_secret_key,
+            "PUT",
+            "/custom-prefix/VeloPro-3.2-b35.ipa",
+            req_headers,
+            now=fixed_now,
+            expire_seconds=600,
+        )
+        self.assertEqual(auth, auth_again)
+
+        # 4. Dry-run mode with COS config vs SCP fallback (no network, no secret leakage)
+        synth_ipa = self.data_dir / "VeloPro-dryrun.ipa"
+        plist_payload = plistlib.dumps(
+            {
+                "CFBundleShortVersionString": "3.2",
+                "CFBundleVersion": "35",
+                "MinimumOSVersion": "26.0",
+            }
+        )
+        with zipfile.ZipFile(synth_ipa, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("Payload/VeloPro.app/Info.plist", plist_payload)
+            zf.writestr("Payload/VeloPro.app/VeloPro", b"fake-binary")
+
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("COS_")}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with mock.patch.object(
+                sidestore_publisher,
+                "verify_ipa_healthkit_entitlement",
+                return_value={sidestore_publisher.REQUIRED_HEALTHKIT_ENTITLEMENT: True},
+            ):
+                cos_buf = io.StringIO()
+                with redirect_stdout(cos_buf):
+                    rc = sidestore_publisher.main(
+                        [
+                            "--ipa",
+                            str(synth_ipa),
+                            "--notes",
+                            "优化同步速度。",
+                            "--cos-env",
+                            str(cos_env_file),
+                            "--dry-run",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                cos_out = cos_buf.getvalue()
+                self.assertNotIn(dummy_secret_id, cos_out)
+                self.assertNotIn(dummy_secret_key, cos_out)
+                cos_summary = json.loads(cos_out)
+                self.assertEqual(cos_summary["distributionMode"], "cos")
+                self.assertTrue(cos_summary["cosEnabled"])
+                expected_url = "https://dummy-bucket-1250000000.cos.ap-shanghai.myqcloud.com/custom-prefix/VeloPro-3.2-b35.ipa"
+                self.assertEqual(cos_summary["downloadURL"], expected_url)
+                self.assertEqual(cos_summary["manifestPreview"][0]["downloadURL"], expected_url)
+
+                scp_buf = io.StringIO()
+                with redirect_stdout(scp_buf):
+                    rc_scp = sidestore_publisher.main(
+                        [
+                            "--ipa",
+                            str(synth_ipa),
+                            "--cos-env",
+                            str(self.data_dir / "nonexistent-cos.env"),
+                            "--dry-run",
+                        ]
+                    )
+                self.assertEqual(rc_scp, 0)
+                scp_summary = json.loads(scp_buf.getvalue())
+                self.assertEqual(scp_summary["distributionMode"], "scp")
+                self.assertFalse(scp_summary["cosEnabled"])
+                self.assertIsNone(scp_summary["downloadURL"])
+                self.assertNotIn("downloadURL", scp_summary["manifestPreview"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
