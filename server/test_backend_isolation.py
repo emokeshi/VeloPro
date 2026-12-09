@@ -4,12 +4,15 @@ import gzip
 import importlib
 import json
 import os
+import plistlib
 import sqlite3
+import struct
 import sys
 import tempfile
 import unittest
 import uuid
 import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +24,7 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 import main as server_main  # noqa: E402
+import publish_sidestore_release as sidestore_publisher  # noqa: E402
 
 
 def _iso(dt: datetime) -> str:
@@ -182,6 +186,8 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                 "LLM_REQUEST_TIMEOUT_SECONDS",
                 "LLM_MAX_TOKENS",
                 "LLM_THINKING_MODE",
+                "SIDESTORE_TOKEN",
+                "SIDESTORE_PUBLIC_BASE_URL",
             )
         }
         os.environ["VELOPRO_DATA_DIR"] = str(self.data_dir)
@@ -197,6 +203,8 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             "LLM_REQUEST_TIMEOUT_SECONDS",
             "LLM_MAX_TOKENS",
             "LLM_THINKING_MODE",
+            "SIDESTORE_TOKEN",
+            "SIDESTORE_PUBLIC_BASE_URL",
         ):
             os.environ.pop(k, None)
 
@@ -4730,6 +4738,211 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                 json=bad_patch,
             )
             self.assertEqual(r_bad.status_code, 400, f"Expected 400 for {bad_patch}, got {r_bad.status_code}: {r_bad.text}")
+
+    def test_57_sidestore_fail_closed_auth_and_source_manifest(self) -> None:
+        sidestore_dir = self.data_dir / "sidestore"
+        releases_dir = sidestore_dir / "releases"
+        releases_dir.mkdir(parents=True, exist_ok=True)
+        (sidestore_dir / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        (releases_dir / "VeloPro-3.1-b32.ipa").write_bytes(b"PK\x03\x04fake-ipa-bytes")
+        (sidestore_dir / "releases.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "version": "3.1",
+                        "buildVersion": "32",
+                        "date": "2026-12-10T01:00:00Z",
+                        "localizedDescription": "修复权限竞态与补签校验",
+                        "filename": "VeloPro-3.1-b32.ipa",
+                        "size": 18,
+                        "minOSVersion": "26.0",
+                        "sha256": "a" * 64,
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Fail-closed 404 when SIDESTORE_TOKEN is unset or blank
+        for unset_val in (None, "", "   "):
+            if unset_val is None:
+                os.environ.pop("SIDESTORE_TOKEN", None)
+            else:
+                os.environ["SIDESTORE_TOKEN"] = unset_val
+            for path in (
+                "/sidestore/any-token/source.json",
+                "/sidestore/any-token/icon.png",
+                "/sidestore/any-token/releases/VeloPro-3.1-b32.ipa",
+            ):
+                res = self.client.get(path)
+                self.assertEqual(res.status_code, 404, f"Expected 404 for {path} with token={unset_val!r}")
+
+        # 2. Wrong token returns 404
+        os.environ["SIDESTORE_TOKEN"] = "unit-test-sidestore-secret-token"
+        for path in (
+            "/sidestore/wrong-token/source.json",
+            "/sidestore/wrong-token/icon.png",
+            "/sidestore/wrong-token/releases/VeloPro-3.1-b32.ipa",
+        ):
+            res = self.client.get(path)
+            self.assertEqual(res.status_code, 404, f"Expected 404 for wrong token on {path}")
+
+        # 3. Valid token with SIDESTORE_PUBLIC_BASE_URL configured
+        os.environ["SIDESTORE_PUBLIC_BASE_URL"] = "https://source.example.test/velopro-source/"
+        res_src = self.client.get("/sidestore/unit-test-sidestore-secret-token/source.json")
+        self.assertEqual(res_src.status_code, 200, res_src.text)
+        self.assertEqual(res_src.headers.get("cache-control"), "no-cache, max-age=0")
+        body = res_src.json()
+        self.assertEqual(body["name"], "VeloPro")
+        self.assertEqual(body["identifier"], "com.aaron.velopro.source")
+        self.assertEqual(body["tintColor"], "#FC4C02")
+        self.assertEqual(
+            body["sourceURL"],
+            "https://source.example.test/velopro-source/unit-test-sidestore-secret-token/source.json",
+        )
+        self.assertEqual(
+            body["iconURL"],
+            "https://source.example.test/velopro-source/unit-test-sidestore-secret-token/icon.png",
+        )
+        self.assertEqual(len(body["apps"]), 1)
+        app_entry = body["apps"][0]
+        self.assertEqual(app_entry["bundleIdentifier"], "com.aaron.VeloPro")
+        self.assertIn("com.apple.developer.healthkit", app_entry["appPermissions"]["entitlements"])
+        self.assertEqual(len(app_entry["versions"]), 1)
+        ver = app_entry["versions"][0]
+        self.assertEqual(ver["version"], "3.1")
+        self.assertEqual(ver["buildVersion"], "32")
+        self.assertEqual(ver["date"], "2026-12-10T01:00:00Z")
+        self.assertEqual(ver["localizedDescription"], "修复权限竞态与补签校验")
+        self.assertEqual(ver["size"], 18)
+        self.assertEqual(ver["minOSVersion"], "26.0")
+        self.assertEqual(ver["sha256"], "a" * 64)
+        self.assertEqual(
+            ver["downloadURL"],
+            "https://source.example.test/velopro-source/unit-test-sidestore-secret-token/releases/VeloPro-3.1-b32.ipa",
+        )
+
+        # 4. Fallback to X-Forwarded-Proto + Host + /sidestore when SIDESTORE_PUBLIC_BASE_URL is unset
+        os.environ.pop("SIDESTORE_PUBLIC_BASE_URL", None)
+        res_fallback = self.client.get(
+            "/sidestore/unit-test-sidestore-secret-token/source.json",
+            headers={"X-Forwarded-Proto": "https", "Host": "proxy.example.test"},
+        )
+        self.assertEqual(res_fallback.status_code, 200, res_fallback.text)
+        fb = res_fallback.json()
+        self.assertEqual(
+            fb["sourceURL"],
+            "https://proxy.example.test/sidestore/unit-test-sidestore-secret-token/source.json",
+        )
+        self.assertEqual(
+            fb["apps"][0]["versions"][0]["downloadURL"],
+            "https://proxy.example.test/sidestore/unit-test-sidestore-secret-token/releases/VeloPro-3.1-b32.ipa",
+        )
+
+    def test_58_sidestore_icon_ipa_download_and_path_traversal_guard(self) -> None:
+        token = "unit-test-sidestore-dl-token"
+        os.environ["SIDESTORE_TOKEN"] = token
+        sidestore_dir = self.data_dir / "sidestore"
+        releases_dir = sidestore_dir / "releases"
+        releases_dir.mkdir(parents=True, exist_ok=True)
+
+        # Missing icon & missing release return 404
+        self.assertEqual(self.client.get(f"/sidestore/{token}/icon.png").status_code, 404)
+        self.assertEqual(self.client.get(f"/sidestore/{token}/releases/VeloPro-9.9-b99.ipa").status_code, 404)
+
+        # Present icon & release succeed with expected media types
+        icon_bytes = b"\x89PNG\r\n\x1a\n" + b"\x11" * 24
+        ipa_bytes = b"PK\x03\x04velopro-test-archive-payload"
+        (sidestore_dir / "icon.png").write_bytes(icon_bytes)
+        (releases_dir / "VeloPro-3.1-b32.ipa").write_bytes(ipa_bytes)
+
+        r_icon = self.client.get(f"/sidestore/{token}/icon.png")
+        self.assertEqual(r_icon.status_code, 200)
+        self.assertEqual(r_icon.headers.get("content-type"), "image/png")
+        self.assertEqual(r_icon.content, icon_bytes)
+
+        r_ipa = self.client.get(f"/sidestore/{token}/releases/VeloPro-3.1-b32.ipa")
+        self.assertEqual(r_ipa.status_code, 200)
+        self.assertEqual(r_ipa.headers.get("content-type"), "application/octet-stream")
+        self.assertEqual(r_ipa.content, ipa_bytes)
+
+        # Path traversal, non-.ipa, double-dot, and symlink escape must all be blocked
+        outside_secret = sidestore_dir / "secret.ipa"
+        outside_secret.write_bytes(b"SECRET")
+        escape_link = releases_dir / "escape.ipa"
+        escape_link.symlink_to(outside_secret)
+
+        for bad_path in (
+            f"/sidestore/{token}/releases/releases.json",
+            f"/sidestore/{token}/releases/..%2Fsecret.ipa",
+            f"/sidestore/{token}/releases/a..b.ipa",
+            f"/sidestore/{token}/releases/escape.ipa",
+            f"/sidestore/{token}/releases/../secret.ipa",
+            f"/sidestore/{token}/releases/../releases.json",
+        ):
+            r_bad = self.client.get(bad_path)
+            self.assertIn(r_bad.status_code, (400, 404), f"Expected 400/404 for {bad_path}, got {r_bad.status_code}")
+
+        # Direct handler call also rejects raw '../' traversal strings
+        with self.assertRaises(server_main.HTTPException) as ctx:
+            server_main.serve_sidestore_release_ipa(token, "../secret.ipa")
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_59_sidestore_publisher_ipa_metadata_icon_and_manifest_merge(self) -> None:
+        # 1. Synthetic IPA metadata parsing (Info.plist + size + sha256)
+        synth_ipa = self.data_dir / "VeloPro-test.ipa"
+        plist_payload = plistlib.dumps(
+            {
+                "CFBundleShortVersionString": "3.2",
+                "CFBundleVersion": "35",
+                "MinimumOSVersion": "26.0",
+            }
+        )
+        with zipfile.ZipFile(synth_ipa, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("Payload/VeloPro.app/Info.plist", plist_payload)
+            zf.writestr("Payload/VeloPro.app/VeloPro", b"fake-binary")
+
+        meta = sidestore_publisher.extract_ipa_metadata(
+            synth_ipa,
+            notes="新增 SideStore 私有源分发",
+            release_date="2026-12-10T02:00:00Z",
+        )
+        self.assertEqual(meta["version"], "3.2")
+        self.assertEqual(meta["buildVersion"], "35")
+        self.assertEqual(meta["minOSVersion"], "26.0")
+        self.assertEqual(meta["filename"], "VeloPro-3.2-b35.ipa")
+        self.assertEqual(meta["size"], synth_ipa.stat().st_size)
+        self.assertEqual(len(meta["sha256"]), 64)
+        self.assertEqual(meta["localizedDescription"], "新增 SideStore 私有源分发")
+
+        # Missing Info.plist raises ValueError
+        bad_ipa = self.data_dir / "bad.ipa"
+        with zipfile.ZipFile(bad_ipa, "w") as zf:
+            zf.writestr("Payload/Other.app/Info.plist", plist_payload)
+        with self.assertRaises(ValueError):
+            sidestore_publisher.extract_ipa_metadata(bad_ipa)
+
+        # 2. Manifest merge: dedupe by (version, buildVersion), sort newest-first, prune beyond keep
+        existing = [
+            {"version": "3.0", "buildVersion": "30", "date": "2026-12-01T00:00:00Z", "filename": "VeloPro-3.0-b30.ipa"},
+            {"version": "3.1", "buildVersion": "31", "date": "2026-12-05T00:00:00Z", "filename": "VeloPro-3.1-b31.ipa"},
+            {"version": "3.1", "buildVersion": "32", "date": "2026-12-08T00:00:00Z", "filename": "VeloPro-3.1-b32.ipa"},
+            {"version": "3.2", "buildVersion": "35", "date": "2026-12-09T00:00:00Z", "filename": "VeloPro-3.2-b35.ipa", "localizedDescription": "旧说明"},
+        ]
+        kept, pruned = sidestore_publisher.merge_release_manifest(existing, meta, keep=3)
+        self.assertEqual([(r["version"], r["buildVersion"]) for r in kept], [("3.2", "35"), ("3.1", "32"), ("3.1", "31")])
+        self.assertEqual(kept[0]["localizedDescription"], "新增 SideStore 私有源分发")
+        self.assertEqual(pruned, ["VeloPro-3.0-b30.ipa"])
+
+        # 3. Largest PNG icon selector
+        icon_dir = self.data_dir / "icons"
+        icon_dir.mkdir(parents=True, exist_ok=True)
+        for name, w, h in (("small.png", 120, 120), ("large.png", 1024, 1024), ("mid.png", 512, 512)):
+            ihdr = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x0dIHDR" + struct.pack(">II", w, h)
+            (icon_dir / name).write_bytes(ihdr)
+        picked = sidestore_publisher.find_largest_app_icon(icon_dir)
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked.name, "large.png")
 
 
 if __name__ == "__main__":

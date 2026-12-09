@@ -30,7 +30,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 try:
@@ -160,6 +160,10 @@ def get_users_dir() -> Path:
 
 def get_tts_cache_dir() -> Path:
     return get_data_dir() / "tts_cache"
+
+
+def get_sidestore_dir() -> Path:
+    return get_data_dir() / "sidestore"
 
 
 def validate_user_id(raw_user_id: str | None) -> str:
@@ -10735,4 +10739,177 @@ def serve_admin_index() -> FileResponse:
 @app.get("/admin/{asset_path:path}", include_in_schema=False)
 def serve_admin_asset(asset_path: str) -> FileResponse:
     return _serve_admin_static_file(asset_path)
+
+
+# MARK: - SideStore / AltStore Private Source Distribution (/sidestore)
+
+SIDESTORE_IPA_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.ipa$")
+SIDESTORE_SOURCE_NAME = "VeloPro"
+SIDESTORE_SOURCE_IDENTIFIER = "com.aaron.velopro.source"
+SIDESTORE_APP_BUNDLE_ID = "com.aaron.VeloPro"
+SIDESTORE_TINT_COLOR = "#FC4C02"
+
+
+def _verify_sidestore_token(token: str) -> str:
+    """Fail-closed constant-time verification for SIDESTORE_TOKEN."""
+    expected = os.environ.get("SIDESTORE_TOKEN", "").strip()
+    if not expected or not token:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    return expected
+
+
+def _resolve_sidestore_public_base_url(request: Request) -> str:
+    """Resolve public URL prefix before /{token}/... without hardcoding any domain."""
+    configured = os.environ.get("SIDESTORE_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if configured:
+        return configured
+
+    raw_proto = request.headers.get("x-forwarded-proto", "")
+    proto = raw_proto.split(",")[0].strip().lower() if raw_proto else ""
+    if proto not in ("http", "https"):
+        proto = request.url.scheme if request.url.scheme in ("http", "https") else "http"
+
+    raw_host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    host = raw_host.split(",")[0].strip()
+    return f"{proto}://{host}/sidestore"
+
+
+def _load_sidestore_releases() -> list[dict[str, Any]]:
+    releases_file = get_sidestore_dir() / "releases.json"
+    if not releases_file.exists() or not releases_file.is_file():
+        return []
+    try:
+        raw = json.loads(releases_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to parse SideStore releases.json: %s", exc)
+        return []
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    if isinstance(raw, dict) and isinstance(raw.get("versions"), list):
+        return [item for item in raw["versions"] if isinstance(item, dict)]
+    return []
+
+
+@app.get("/sidestore/{token}/source.json", include_in_schema=False)
+def serve_sidestore_source_manifest(token: str, request: Request) -> JSONResponse:
+    verified_token = _verify_sidestore_token(token)
+    base_url = _resolve_sidestore_public_base_url(request)
+    token_prefix = f"{base_url}/{urllib.parse.quote(verified_token, safe='')}"
+    icon_url = f"{token_prefix}/icon.png"
+    source_url = f"{token_prefix}/source.json"
+
+    versions: list[dict[str, Any]] = []
+    for entry in _load_sidestore_releases():
+        filename = str(entry.get("filename", "")).strip()
+        version = str(entry.get("version", "")).strip()
+        build_version = str(entry.get("buildVersion", "")).strip()
+        if not version or not build_version:
+            continue
+        if not SIDESTORE_IPA_FILENAME_RE.fullmatch(filename) or ".." in filename:
+            continue
+
+        raw_size = entry.get("size", 0)
+        try:
+            size_bytes = max(0, int(raw_size))
+        except (TypeError, ValueError):
+            size_bytes = 0
+
+        version_item: dict[str, Any] = {
+            "version": version,
+            "buildVersion": build_version,
+            "date": str(entry.get("date") or utc_now_iso()),
+            "localizedDescription": str(entry.get("localizedDescription") or ""),
+            "downloadURL": f"{token_prefix}/releases/{urllib.parse.quote(filename, safe='.-_')}",
+            "size": size_bytes,
+            "minOSVersion": str(entry.get("minOSVersion") or "26.0"),
+            "sha256": str(entry.get("sha256") or ""),
+        }
+        versions.append(version_item)
+
+    payload: dict[str, Any] = {
+        "name": SIDESTORE_SOURCE_NAME,
+        "identifier": SIDESTORE_SOURCE_IDENTIFIER,
+        "subtitle": "VeloPro 个人高精度骑行码表私有源",
+        "description": "VeloPro 个人专用高精度骑行码表 iOS 私有分发源。",
+        "iconURL": icon_url,
+        "sourceURL": source_url,
+        "tintColor": SIDESTORE_TINT_COLOR,
+        "apps": [
+            {
+                "name": SIDESTORE_SOURCE_NAME,
+                "bundleIdentifier": SIDESTORE_APP_BUNDLE_ID,
+                "developerName": "Aaron",
+                "subtitle": "个人高精度骑行码表",
+                "localizedDescription": "个人专用高精度骑行码表，支持实时定位遥测、外接传感器、Apple 健康互通与云端骑行分析。",
+                "iconURL": icon_url,
+                "tintColor": SIDESTORE_TINT_COLOR,
+                "category": "lifestyle",
+                "versions": versions,
+                "appPermissions": {
+                    "entitlements": [
+                        "com.apple.developer.healthkit",
+                    ],
+                    "privacy": {
+                        "NSLocationWhenInUseUsageDescription": "用于实时记录骑行轨迹、速度与距离。",
+                        "NSLocationAlwaysAndWhenInUseUsageDescription": "用于锁屏或后台持续记录骑行轨迹与里程。",
+                        "NSMotionUsageDescription": "用于读取气压计海拔变化与坡度。",
+                        "NSHealthShareUsageDescription": "用于读取心率基准与体能训练记录。",
+                        "NSHealthUpdateUsageDescription": "用于将骑行体能训练与轨迹写入 Apple 健康。",
+                        "NSBluetoothAlwaysUsageDescription": "用于连接外接踏频传感器与电子变速设备。",
+                    },
+                },
+            }
+        ],
+        "news": [],
+    }
+    return JSONResponse(
+        content=payload,
+        headers={
+            "Cache-Control": "no-cache, max-age=0",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/sidestore/{token}/icon.png", include_in_schema=False)
+def serve_sidestore_icon(token: str) -> FileResponse:
+    _verify_sidestore_token(token)
+    sidestore_root = get_sidestore_dir().resolve()
+    icon_path = (sidestore_root / "icon.png").resolve()
+    if icon_path.parent != sidestore_root or not icon_path.exists() or not icon_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Icon not found")
+    return FileResponse(
+        path=icon_path,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/sidestore/{token}/releases/{filename}", include_in_schema=False)
+def serve_sidestore_release_ipa(token: str, filename: str) -> FileResponse:
+    _verify_sidestore_token(token)
+    if not SIDESTORE_IPA_FILENAME_RE.fullmatch(filename) or ".." in filename:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid release filename")
+
+    releases_root = (get_sidestore_dir() / "releases").resolve()
+    target = (releases_root / filename).resolve()
+    if target.parent != releases_root:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid release path")
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Release not found")
+
+    return FileResponse(
+        path=target,
+        media_type="application/octet-stream",
+        filename=filename,
+        headers={
+            "Cache-Control": "no-cache, max-age=0",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
