@@ -29,6 +29,7 @@ DEFAULT_HOST = "user@YOUR_SERVER_IP"
 DEFAULT_KEY = "~/.ssh/YOUR_SSH_KEY.pem"
 DEFAULT_REMOTE_DIR = "/opt/velopro-server/data/sidestore"
 DEFAULT_KEEP = 5
+DEFAULT_RELEASE_NOTES = "常规体验优化与问题修复。"
 
 IPA_INFO_PLIST_MEMBER = "Payload/VeloPro.app/Info.plist"
 IPA_EXECUTABLE_MEMBER = "Payload/VeloPro.app/VeloPro"
@@ -66,7 +67,7 @@ def _version_sort_key(raw: str) -> tuple[tuple[int, int, str], ...]:
 def extract_ipa_metadata(
     ipa_path: Path,
     *,
-    notes: str = "",
+    notes: str = DEFAULT_RELEASE_NOTES,
     release_date: str | None = None,
 ) -> dict[str, Any]:
     """Read Info.plist, byte size, and SHA-256 directly from the .ipa archive."""
@@ -97,11 +98,13 @@ def extract_ipa_metadata(
     if not SAFE_IPA_FILENAME_RE.fullmatch(filename) or ".." in filename:
         raise ValueError(f"Derived unsafe release filename: {filename!r}")
 
+    cleaned_notes = notes.strip() or DEFAULT_RELEASE_NOTES
+
     return {
         "version": version,
         "buildVersion": build_version,
         "date": release_date or _utc_now_iso(),
-        "localizedDescription": notes.strip(),
+        "localizedDescription": cleaned_notes,
         "filename": filename,
         "size": resolved.stat().st_size,
         "minOSVersion": min_os_version,
@@ -415,7 +418,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--notes",
-        default="",
+        default=DEFAULT_RELEASE_NOTES,
         help="Release notes written to localizedDescription",
     )
     parser.add_argument(

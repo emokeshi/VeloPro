@@ -4795,6 +4795,10 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         body = res_src.json()
         self.assertEqual(body["name"], "VeloPro")
         self.assertEqual(body["identifier"], "com.aaron.velopro.source")
+        self.assertIsInstance(body.get("subtitle"), str)
+        self.assertTrue(body["subtitle"].strip())
+        self.assertIsInstance(body.get("description"), str)
+        self.assertTrue(body["description"].strip())
         self.assertEqual(body["tintColor"], "#FC4C02")
         self.assertEqual(
             body["sourceURL"],
@@ -4807,7 +4811,17 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(len(body["apps"]), 1)
         app_entry = body["apps"][0]
         self.assertEqual(app_entry["bundleIdentifier"], "com.aaron.VeloPro")
+        self.assertIsInstance(app_entry.get("subtitle"), str)
+        self.assertTrue(app_entry["subtitle"].strip())
+        self.assertIsInstance(app_entry.get("localizedDescription"), str)
+        self.assertTrue(app_entry["localizedDescription"].strip())
         self.assertIn("com.apple.developer.healthkit", app_entry["appPermissions"]["entitlements"])
+        privacy_map = app_entry["appPermissions"]["privacy"]
+        self.assertIsInstance(privacy_map, dict)
+        self.assertGreaterEqual(len(privacy_map), 1)
+        for priv_key, priv_desc in privacy_map.items():
+            self.assertIsInstance(priv_desc, str)
+            self.assertTrue(priv_desc.strip(), f"Empty privacy description for {priv_key}")
         self.assertEqual(len(app_entry["versions"]), 1)
         ver = app_entry["versions"][0]
         self.assertEqual(ver["version"], "3.1")
@@ -4914,6 +4928,10 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(meta["size"], synth_ipa.stat().st_size)
         self.assertEqual(len(meta["sha256"]), 64)
         self.assertEqual(meta["localizedDescription"], "新增 SideStore 私有源分发")
+
+        default_meta = sidestore_publisher.extract_ipa_metadata(synth_ipa, notes="   ")
+        self.assertIsInstance(default_meta["localizedDescription"], str)
+        self.assertTrue(default_meta["localizedDescription"].strip())
 
         # Missing Info.plist raises ValueError
         bad_ipa = self.data_dir / "bad.ipa"
