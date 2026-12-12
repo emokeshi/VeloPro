@@ -32,15 +32,6 @@ enum RideAccountSwitchCoordinator {
         let didApplyRemoteProfile: Bool
     }
 
-    static func applyRemoteProfile(
-        _ remoteProfile: RemoteUserProfile,
-        to settings: inout RideSettings
-    ) -> Bool {
-        let merged = RideUserProfileMerger.applyRemoteProfile(remoteProfile, to: settings)
-        settings = merged.settings
-        return merged.didChange
-    }
-
     static func switchAccount(
         to targetUserID: String,
         modelContext: ModelContext,
@@ -105,13 +96,6 @@ enum RideAccountSwitchCoordinator {
         var didSyncRemotely = false
         var didApplyRemoteProfile = false
         if settingsStore.settings.hasConfiguredServer {
-            if let remoteProfile = await syncService.fetchUserProfile(settings: settingsStore.settings) {
-                var updatedSettings = settingsStore.settings
-                if applyRemoteProfile(remoteProfile, to: &updatedSettings) {
-                    settingsStore.applySynchronizedProfile(updatedSettings)
-                    didApplyRemoteProfile = true
-                }
-            }
             _ = try await syncService.syncAll(
                 modelContext: modelContext,
                 settings: settingsStore.settings,
@@ -140,7 +124,6 @@ struct SettingsView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(RideSettingsStore.self) private var settingsStore
     @Environment(CyclingSessionManager.self) private var sessionManager
-    @Query private var rides: [RideRecord]
 
     private let syncService: any RideSyncServiceProtocol
     private let healthKitService: HealthKitWorkoutService
@@ -148,6 +131,7 @@ struct SettingsView: View {
     private let voiceService: any VoiceAnnouncementServiceProtocol
 
     @State private var isHeartRateAuthorized = false
+    @State private var pendingUploadCount = 0
     @State private var isAudioCueSheetPresented = false
     @State private var isCloudSyncSheetPresented = false
     @State private var isSyncingNow = false
@@ -184,8 +168,15 @@ struct SettingsView: View {
         GridItem(.flexible(), spacing: 14),
     ]
 
-    private var pendingUploadCount: Int {
-        rides.filter { $0.syncStatus == .pendingUpload || $0.syncStatus == .failed }.count
+    private func refreshPendingUploadCount() {
+        let pendingRaw = RideSyncStatus.pendingUpload.rawValue
+        let failedRaw = RideSyncStatus.failed.rawValue
+        let descriptor = FetchDescriptor<RideRecord>(
+            predicate: #Predicate<RideRecord> { record in
+                record.syncStatusRaw == pendingRaw || record.syncStatusRaw == failedRaw
+            }
+        )
+        pendingUploadCount = (try? modelContext.fetchCount(descriptor)) ?? 0
     }
 
     var body: some View {
@@ -222,6 +213,7 @@ struct SettingsView: View {
             .background(VeloPalette.canvas.ignoresSafeArea())
             .toolbarVisibility(.hidden, for: .navigationBar)
             .task {
+                refreshPendingUploadCount()
                 await refreshHealthKitStatusAndProfile()
             }
             .sheet(isPresented: $isAudioCueSheetPresented) {
@@ -586,6 +578,7 @@ struct SettingsView: View {
             isStatusHighlighted: status.highlighted,
             action: {
                 triggerLightHaptic()
+                refreshPendingUploadCount()
                 cloudSyncSheetStatusMessage = nil
                 cloudSyncSheetStatusTone = nil
                 hasCopiedSyncUserID = false
@@ -910,6 +903,7 @@ struct SettingsView: View {
                 cloudSyncSheetStatusTone = .error
                 cloudSyncSheetStatusMessage = "同步失败"
             }
+            refreshPendingUploadCount()
             isSyncingNow = false
         }
     }
@@ -934,12 +928,14 @@ struct SettingsView: View {
                 modelContext: modelContext,
                 settings: currentSettings,
                 ignoreCooldown: true,
+                forceFullRepairScan: true,
                 triggerBackgroundSync: currentSettings.enableAutoSync && currentSettings.hasConfiguredServer,
                 onSettingsCalibrated: { updated in
                     settingsStore.settings = updated
                 }
             )
 
+            refreshPendingUploadCount()
             if importedCount > 0 {
                 syncTransientIsHighlighted = true
                 syncTransientStatus = currentSettings.hasConfiguredServer ? "已导入 \(importedCount) 条" : "待同步 \(importedCount) 条"
@@ -1016,7 +1012,10 @@ struct SettingsView: View {
         let isRideActive = sessionManager.liveState.state.isActiveSession
 
         Task { @MainActor in
-            defer { isSyncingNow = false }
+            defer {
+                refreshPendingUploadCount()
+                isSyncingNow = false
+            }
             do {
                 let result = try await RideAccountSwitchCoordinator.switchAccount(
                     to: normalizedTarget,
@@ -1071,6 +1070,7 @@ struct SettingsView: View {
                 cloudSyncSheetStatusTone = .error
                 cloudSyncSheetStatusMessage = "清空失败"
             }
+            refreshPendingUploadCount()
             isClearingRemoteData = false
         }
     }
@@ -1383,7 +1383,9 @@ private struct BodyAndBikeSettingsView: View {
             settingsStore.applyHealthKitBodyProfile(profile)
         }
         .sheet(isPresented: $isChainringSheetPresented) {
-            DrivetrainChainringEditorSheet()
+            DrivetrainChainringEditorSheet(
+                initialChainring: settingsStore.settings.di2DrivetrainConfig.chainring
+            )
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
                 .presentationBackground(VeloPalette.canvas)
@@ -1455,10 +1457,27 @@ private struct DrivetrainChainringEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(RideSettingsStore.self) private var settingsStore
 
-    @State private var mode: Mode = .single1x
-    @State private var singleTeeth: Int = 52
-    @State private var doubleSmallTeeth: Int = 36
-    @State private var doubleLargeTeeth: Int = 52
+    @State private var mode: Mode
+    @State private var singleTeeth: Int
+    @State private var doubleSmallTeeth: Int
+    @State private var doubleLargeTeeth: Int
+
+    init(initialChainring: Di2ChainringConfig) {
+        switch initialChainring {
+        case .single1x(let teeth):
+            _mode = State(initialValue: .single1x)
+            _singleTeeth = State(initialValue: Di2ChainringConfig.clampedSingleTeeth(teeth))
+            _doubleSmallTeeth = State(initialValue: 36)
+            _doubleLargeTeeth = State(initialValue: 52)
+        case .double2x(let small, let large):
+            let clamped = Di2ChainringConfig.clampedDoubleTeeth(small: small, large: large)
+            let safeLarge = max(clamped.small + 1, clamped.large)
+            _mode = State(initialValue: .double2x)
+            _doubleSmallTeeth = State(initialValue: clamped.small)
+            _doubleLargeTeeth = State(initialValue: safeLarge)
+            _singleTeeth = State(initialValue: safeLarge)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -1477,16 +1496,23 @@ private struct DrivetrainChainringEditorSheet: View {
             }
             .padding(.horizontal, 4)
 
-            Picker("牙盘类型", selection: $mode) {
+            Picker(
+                "牙盘类型",
+                selection: Binding(
+                    get: { mode },
+                    set: { newMode in
+                        guard newMode != mode else { return }
+                        mode = newMode
+                        HapticFeedback.selection()
+                        commitCurrentSelection(for: newMode)
+                    }
+                )
+            ) {
                 ForEach(Mode.allCases) { item in
                     Text(item.title).tag(item)
                 }
             }
             .pickerStyle(.segmented)
-            .onChange(of: mode) { _, newMode in
-                HapticFeedback.selection()
-                commitCurrentSelection(for: newMode)
-            }
 
             if mode == .single1x {
                 singleChainringEditor
@@ -1500,9 +1526,6 @@ private struct DrivetrainChainringEditorSheet: View {
         .padding(.top, 22)
         .padding(.bottom, 16)
         .background(VeloPalette.canvas.ignoresSafeArea())
-        .onAppear {
-            loadInitialState()
-        }
     }
 
     private var singleChainringEditor: some View {
@@ -1695,22 +1718,6 @@ private struct DrivetrainChainringEditorSheet: View {
                     }
                 }
             }
-        }
-    }
-
-    private func loadInitialState() {
-        switch settingsStore.settings.di2DrivetrainConfig.chainring {
-        case .single1x(let teeth):
-            mode = .single1x
-            singleTeeth = Di2ChainringConfig.clampedSingleTeeth(teeth)
-            doubleSmallTeeth = 36
-            doubleLargeTeeth = 52
-        case .double2x(let small, let large):
-            mode = .double2x
-            let clamped = Di2ChainringConfig.clampedDoubleTeeth(small: small, large: large)
-            doubleSmallTeeth = clamped.small
-            doubleLargeTeeth = max(clamped.small + 1, clamped.large)
-            singleTeeth = clamped.large
         }
     }
 

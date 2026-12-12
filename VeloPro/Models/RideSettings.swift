@@ -1571,7 +1571,11 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
     }
 
     /// 计算基于 Karvonen 储备心率法（60%/70%/80%/90% HRR）的 Z2~Z5 起始整点心率边界（bpm）。
-    func heartRateZoneBoundaries() -> (z2Lower: Int, z3Lower: Int, z4Lower: Int, z5Lower: Int) {
+    /// 静态零分配 Karvonen HRR 整点区间边界（SSOT：供 `HeartRateMetricsProcessor` 与 `RouteColorizer` 复用，避免逐点构造 `RideSettings`）。
+    static func heartRateZoneBoundaries(
+        maxHeartRate: Int,
+        restingHeartRate: Int
+    ) -> (z2Lower: Int, z3Lower: Int, z4Lower: Int, z5Lower: Int) {
         let canonical = PhysiologyBounds.canonicalHeartRateBounds(
             maxHeartRate: maxHeartRate,
             restingHeartRate: restingHeartRate
@@ -1587,21 +1591,35 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         return (z2Lower, z3Lower, z4Lower, z5Lower)
     }
 
-    /// 根据当前最大心率与静息心率，直接基于 `heartRateZoneBoundaries()` 整点边界（SSOT）归类所属区间，
-    /// 彻底消除界面边界展示与算法浮点截断分裂。
-    func heartRateZone(for heartRate: Int) -> HeartRateZone {
-        let bounds = heartRateZoneBoundaries()
+    /// 根据预计算整点边界零分配归类心率所属区间（SSOT）。
+    static func heartRateZone(
+        for heartRate: Int,
+        boundaries: (z2Lower: Int, z3Lower: Int, z4Lower: Int, z5Lower: Int)
+    ) -> HeartRateZone {
         switch heartRate {
-        case ..<bounds.z2Lower:
+        case ..<boundaries.z2Lower:
             return .z1
-        case bounds.z2Lower..<bounds.z3Lower:
+        case boundaries.z2Lower..<boundaries.z3Lower:
             return .z2
-        case bounds.z3Lower..<bounds.z4Lower:
+        case boundaries.z3Lower..<boundaries.z4Lower:
             return .z3
-        case bounds.z4Lower..<bounds.z5Lower:
+        case boundaries.z4Lower..<boundaries.z5Lower:
             return .z4
         default:
             return .z5
         }
+    }
+
+    func heartRateZoneBoundaries() -> (z2Lower: Int, z3Lower: Int, z4Lower: Int, z5Lower: Int) {
+        Self.heartRateZoneBoundaries(
+            maxHeartRate: maxHeartRate,
+            restingHeartRate: restingHeartRate
+        )
+    }
+
+    /// 根据当前最大心率与静息心率，直接基于 `heartRateZoneBoundaries()` 整点边界（SSOT）归类所属区间，
+    /// 彻底消除界面边界展示与算法浮点截断分裂。
+    func heartRateZone(for heartRate: Int) -> HeartRateZone {
+        Self.heartRateZone(for: heartRate, boundaries: heartRateZoneBoundaries())
     }
 }

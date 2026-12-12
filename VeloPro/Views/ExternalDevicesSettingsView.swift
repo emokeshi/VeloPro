@@ -40,10 +40,6 @@ nonisolated enum ExternalSensorBadgeState: Equatable, Sendable {
         }
     }
 
-    var showsSpinner: Bool {
-        self == .connecting || self == .scanning
-    }
-
     static func resolve(
         isEnabled: Bool,
         connectionState: ExternalSensorConnectionState,
@@ -514,11 +510,13 @@ final class ExternalSensorDetailSessionController {
             case .cadence:
                 if stopScan { await cadenceSvc.stopScanning() }
                 if !keepSessionAlive {
+                    await cadenceSvc.setBatteryLevelHandler(nil)
                     await cadenceSvc.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
                 }
             case .electronicShifting:
                 if stopScan { await di2Svc.stopScanning() }
                 if !keepSessionAlive {
+                    await di2Svc.setBatteryLevelHandler(nil)
                     await di2Svc.disconnectSettingsVerification(sessionToken: tokenToDisconnect)
                 }
             }
@@ -549,22 +547,6 @@ final class ExternalSensorDetailSessionController {
                 self?.wakeupTimeoutTask?.cancel(); self?.wakeupTimeoutTask = nil
             }
             guard let self, !Task.isCancelled else { return }
-
-            await service.setBatteryLevelHandler { level, updatedAt in
-                let clamped = min(100, max(0, level))
-                Task { @MainActor in
-                    guard var current = settingsStore.settings.pairedCadenceSensor,
-                          current.peripheralUUID == expectedUUID else {
-                        return
-                    }
-                    if current.lastBatteryLevel != clamped || current.lastBatteryUpdatedAt != updatedAt {
-                        current.lastBatteryLevel = clamped
-                        current.lastBatteryUpdatedAt = updatedAt
-                        settingsStore.settings.pairedCadenceSensor = current
-                    }
-                }
-            }
-            guard !Task.isCancelled else { return }
 
             do {
                 let stream = try await service.connect(to: sensor, sessionToken: sessionToken)
@@ -662,22 +644,6 @@ final class ExternalSensorDetailSessionController {
                 self?.wakeupTimeoutTask?.cancel(); self?.wakeupTimeoutTask = nil
             }
             guard let self, !Task.isCancelled else { return }
-
-            await service.setBatteryLevelHandler { level, updatedAt in
-                let clamped = min(100, max(0, level))
-                Task { @MainActor in
-                    guard var current = settingsStore.settings.pairedDi2Device,
-                          current.peripheralUUID == expectedUUID else {
-                        return
-                    }
-                    if current.lastBatteryLevel != clamped || current.lastBatteryUpdatedAt != updatedAt {
-                        current.lastBatteryLevel = clamped
-                        current.lastBatteryUpdatedAt = updatedAt
-                        settingsStore.settings.pairedDi2Device = current
-                    }
-                }
-            }
-            guard !Task.isCancelled else { return }
 
             do {
                 let stream = try await service.connect(to: device, sessionToken: sessionToken)

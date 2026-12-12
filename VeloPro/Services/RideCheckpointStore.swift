@@ -104,11 +104,6 @@ nonisolated struct RideCheckpointSettingsSnapshot: Codable, Sendable, Equatable 
         resolved.di2DrivetrainConfig = di2DrivetrainConfig
         return resolved
     }
-
-    /// 导出无凭据、无外设绑定的标准 `RideSettings` 副本。
-    func toRideSettings() -> RideSettings {
-        applying(to: .default)
-    }
 }
 
 /// 断点轻量元数据与状态机累计器快照（落盘于 `ActiveRideCheckpoint.json`，保持约 1–2 KB 原子写入，不内嵌全量轨迹点）。
@@ -133,11 +128,6 @@ nonisolated struct RideCheckpointMetadata: Codable, Sendable, Equatable {
     let cadenceStats: CadenceCheckpointStats?
     let lastDi2Gear: Di2GearState?
     let settingsSnapshot: RideCheckpointSettingsSnapshot
-
-    /// 便捷视图：将最小设置快照投影为无凭据 `RideSettings`。
-    var settings: RideSettings {
-        settingsSnapshot.toRideSettings()
-    }
 
     private enum CodingKeys: String, CodingKey {
         case formatVersion
@@ -315,11 +305,6 @@ nonisolated struct RideCheckpoint: Codable, Sendable, Equatable {
     let cadenceStats: CadenceCheckpointStats?
     let lastDi2Gear: Di2GearState?
     let settingsSnapshot: RideCheckpointSettingsSnapshot
-
-    /// 便捷视图：将最小设置快照投影为无凭据 `RideSettings`。
-    var settings: RideSettings {
-        settingsSnapshot.toRideSettings()
-    }
 
     private enum CodingKeys: String, CodingKey {
         case rideID

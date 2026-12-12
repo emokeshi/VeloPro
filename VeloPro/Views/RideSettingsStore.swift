@@ -15,6 +15,7 @@ final class RideSettingsStore {
     var settings: RideSettings {
         didSet {
             guard !isApplyingInternalMutation else { return }
+            guard settings != oldValue else { return }
             let didChangeSyncedProfile = !oldValue.hasSameSyncedProfile(as: settings)
             if didChangeSyncedProfile {
                 let stampedNow = nowProvider()

@@ -172,7 +172,10 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         trackPoints: [TrackPoint],
         fallbackDrivetrain: Di2DrivetrainConfig? = nil
     ) -> RideGearUsageSummary? {
-        guard !trackPoints.isEmpty else { return nil }
+        guard !trackPoints.isEmpty,
+              trackPoints.contains(where: { $0.rearGearIndex != nil || $0.rearGearTeeth != nil }) else {
+            return nil
+        }
 
         let orderedPoints: [TrackPoint] = isNonDecreasingTimestamps(trackPoints)
             ? trackPoints

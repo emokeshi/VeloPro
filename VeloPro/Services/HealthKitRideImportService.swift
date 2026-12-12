@@ -41,6 +41,8 @@ final class HealthKitRideImportService {
     static let shared = HealthKitRideImportService()
     /// 解除 100 条硬上限：`nil` 对应 `HKObjectQueryNoLimit`，支持拉取全量外部健康骑行记录。
     nonisolated static let defaultWorkoutFetchLimit: Int? = nil
+    /// 自动静默补查缺失 GPS/心率样本的时间回溯上限（48 小时；超出后仅由设置页手动全量重导触发）。
+    nonisolated static let autoBackfillLookbackSeconds: TimeInterval = 48.0 * 3600.0
 
     private let trackStore: any TrackFileStoreProtocol
     private let syncService: any RideSyncServiceProtocol
@@ -88,6 +90,7 @@ final class HealthKitRideImportService {
         modelContext: ModelContext,
         settings: RideSettings,
         ignoreCooldown: Bool = false,
+        forceFullRepairScan: Bool = false,
         triggerBackgroundSync: Bool = true,
         onSettingsCalibrated: ((RideSettings) -> Void)? = nil
     ) async -> Int {
@@ -175,13 +178,7 @@ final class HealthKitRideImportService {
             }
 
             if let existingRecord = existingByWorkoutUUID[snapshot.workoutUUID] {
-                var existingTrackPoints: [TrackPoint]?
-                if existingRecord.trackPointCount > 0 {
-                    existingTrackPoints = try? await trackStore.loadTrackPoints(
-                        relativePath: existingRecord.trackFileRelativePath
-                    )
-                }
-
+                // 1. 优先基于持久化元数据不变量与算法版本判定：已完成 v3 导入且元数据自洽的记录免去全盘读轨迹与 JSON 解码
                 var shouldRepair = Self.needsRepair(
                     totalDistance: existingRecord.totalDistance,
                     averageMovingSpeed: existingRecord.averageMovingSpeed,
@@ -194,11 +191,39 @@ final class HealthKitRideImportService {
                     movingTime: existingRecord.movingTime,
                     elapsedTime: existingRecord.elapsedTime,
                     importAlgorithmVersion: existingRecord.importAlgorithmVersion,
-                    trackPoints: existingTrackPoints
+                    trackPoints: nil
                 )
 
+                var existingTrackPoints: [TrackPoint]?
+                if !shouldRepair && forceFullRepairScan && existingRecord.trackPointCount > 0 {
+                    existingTrackPoints = try? await trackStore.loadTrackPoints(
+                        relativePath: existingRecord.trackFileRelativePath
+                    )
+                    shouldRepair = Self.needsRepair(
+                        totalDistance: existingRecord.totalDistance,
+                        averageMovingSpeed: existingRecord.averageMovingSpeed,
+                        maxSpeed: existingRecord.maxSpeed,
+                        averagePower: existingRecord.averagePower,
+                        maxPower: existingRecord.maxPower,
+                        normalizedPowerWatts: existingRecord.normalizedPowerWatts,
+                        averageHeartRate: existingRecord.averageHeartRate,
+                        maxHeartRate: existingRecord.maxHeartRate,
+                        movingTime: existingRecord.movingTime,
+                        elapsedTime: existingRecord.elapsedTime,
+                        importAlgorithmVersion: existingRecord.importAlgorithmVersion,
+                        trackPoints: existingTrackPoints
+                    )
+                }
+
+                // 2. 缺失 GPS 或心率的自动补查仅针对近 48 小时内骑行（设置页手动「重新导入健康记录」通过 forceFullRepairScan 强制穿透）
+                let isWithinAutoBackfillWindow = forceFullRepairScan
+                    || now.timeIntervalSince(snapshot.endDate) <= Self.autoBackfillLookbackSeconds
+
                 var prefetchedLocations: [CLLocation]?
-                if !shouldRepair && (existingTrackPoints?.isEmpty ?? true) {
+                let isMissingTrackPoints = forceFullRepairScan
+                    ? (existingTrackPoints?.isEmpty ?? true)
+                    : (existingRecord.trackPointCount <= 0)
+                if !shouldRepair && isMissingTrackPoints && isWithinAutoBackfillWindow {
                     let routeLocations = await bundle.loadLocations()
                     prefetchedLocations = routeLocations
                     if !routeLocations.isEmpty {
@@ -207,7 +232,7 @@ final class HealthKitRideImportService {
                 }
 
                 var prefetchedHeartRates: [(Date, Double)]?
-                if !shouldRepair {
+                if !shouldRepair && isWithinAutoBackfillWindow {
                     let existingZoneTotal = HeartRateZoneAnalyzer.totalDuration(
                         of: existingRecord.heartRateZoneSeconds
                     )

@@ -5,6 +5,7 @@
 
 import Foundation
 import SwiftData
+import Synchronization
 
 /// 单次骑行记录的云端同步状态。
 nonisolated enum RideSyncStatus: String, Codable, CaseIterable, Sendable {
@@ -367,36 +368,226 @@ nonisolated protocol TrackFileStoreProtocol: Sendable {
     func deleteTrackFile(relativePath: String) async throws
 }
 
-/// 轨迹点切片 JSON 日期编解码策略（输出保留小数秒的 ISO-8601，解码向下兼容旧版整秒与多精度小数秒 ISO-8601）。
+/// 轨迹点切片 JSON 日期编解码策略（输出保留小数秒的 ISO-8601，解码采用零堆分配纯 Swift UTF-8 快速路径并向下兼容罕见变体）。
 nonisolated enum TrackDateCoding: Sendable {
+    private static let encodingFormatStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+
+    private struct FallbackFormatterBox: @unchecked Sendable {
+        let fractional: ISO8601DateFormatter
+        let whole: ISO8601DateFormatter
+
+        init() {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.fractional = f
+
+            let w = ISO8601DateFormatter()
+            w.formatOptions = [.withInternetDateTime]
+            self.whole = w
+        }
+    }
+
+    private static let fallbackFormatters = Mutex<FallbackFormatterBox>(FallbackFormatterBox())
+
+    private enum FastUTF8ParseOutcome: Sendable {
+        case parsed(Date)
+        case invalidCalendarDate
+        case unrecognizedFormat
+    }
+
     static func parseISO8601Date(_ rawString: String) -> Date? {
+        switch parseISO8601FastUTF8(rawString) {
+        case .parsed(let fastDate):
+            return fastDate
+        case .invalidCalendarDate:
+            return nil
+        case .unrecognizedFormat:
+            break
+        }
+
         let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        let fractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
-        if let date = try? fractionalStyle.parse(trimmed) {
-            return date
+        // 兜底兼容罕见非标准 ISO-8601 变体（复用单一静态缓存格式器）
+        return fallbackFormatters.withLock { box in
+            if let date = box.fractional.date(from: trimmed) {
+                return date
+            }
+            return box.whole.date(from: trimmed)
+        }
+    }
+
+    /// 零堆分配、零抛异常的纯 Swift UTF-8 ISO-8601 解析器：
+    /// 精确覆盖 `YYYY-MM-DD[T|t| ]HH:MM:SS[.fff...][Z|z|±HH:MM|±HHMM|±HH]`（含任意位数小数秒与完整闰年/月天数校验）。
+    private static func parseISO8601FastUTF8(_ rawString: String) -> FastUTF8ParseOutcome {
+        let utf8 = rawString.utf8
+        var start = utf8.startIndex
+        var end = utf8.endIndex
+
+        while start < end && utf8[start] <= 0x20 {
+            utf8.formIndex(after: &start)
+        }
+        while end > start {
+            let prev = utf8.index(before: end)
+            if utf8[prev] <= 0x20 {
+                end = prev
+            } else {
+                break
+            }
         }
 
-        let legacyStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
-        if let date = try? legacyStyle.parse(trimmed) {
-            return date
+        // 最短合法形式如 `2026-01-01T00:00:00Z` 共 20 字节
+        let count = utf8.distance(from: start, to: end)
+        guard count >= 20 else { return .unrecognizedFormat }
+
+        var idx = start
+
+        @inline(__always)
+        func readDigit() -> Int? {
+            guard idx < end else { return nil }
+            let byte = utf8[idx]
+            guard byte >= 0x30 && byte <= 0x39 else { return nil }
+            utf8.formIndex(after: &idx)
+            return Int(byte - 0x30)
         }
 
-        // 兜底兼容任意位数小数秒与显式时区偏移（如服务端或外部工具生成的微秒 ISO-8601）
-        let fallbackFormatter = ISO8601DateFormatter()
-        fallbackFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fallbackFormatter.date(from: trimmed) {
-            return date
+        @inline(__always)
+        func readTwoDigits() -> Int? {
+            guard let d1 = readDigit(), let d2 = readDigit() else { return nil }
+            return d1 * 10 + d2
         }
-        fallbackFormatter.formatOptions = [.withInternetDateTime]
-        return fallbackFormatter.date(from: trimmed)
+
+        @inline(__always)
+        func readFourDigits() -> Int? {
+            guard let hi = readTwoDigits(), let lo = readTwoDigits() else { return nil }
+            return hi * 100 + lo
+        }
+
+        @inline(__always)
+        func consume(_ expected: UInt8) -> Bool {
+            guard idx < end, utf8[idx] == expected else { return false }
+            utf8.formIndex(after: &idx)
+            return true
+        }
+
+        guard let year = readFourDigits(),
+              consume(0x2D), // '-'
+              let month = readTwoDigits(),
+              consume(0x2D), // '-'
+              let day = readTwoDigits() else {
+            return .unrecognizedFormat
+        }
+
+        guard idx < end else { return .unrecognizedFormat }
+        let sep = utf8[idx]
+        guard sep == 0x54 || sep == 0x74 || sep == 0x20 else { return .unrecognizedFormat } // 'T', 't', ' '
+        utf8.formIndex(after: &idx)
+
+        guard let hour = readTwoDigits(),
+              consume(0x3A), // ':'
+              let minute = readTwoDigits(),
+              consume(0x3A), // ':'
+              let second = readTwoDigits() else {
+            return .unrecognizedFormat
+        }
+
+        // 已精确匹配标准 `YYYY-MM-DDTHH:MM:SS` 语法结构，此处日历/时钟越界直接拒绝，不回落宽松格式器自动进位
+        guard month >= 1 && month <= 12 else { return .invalidCalendarDate }
+        let maxDay = daysInMonth(year: year, month: month)
+        guard day >= 1 && day <= maxDay else { return .invalidCalendarDate }
+        guard hour >= 0 && hour <= 23,
+              minute >= 0 && minute <= 59,
+              second >= 0 && second <= 59 else {
+            return .invalidCalendarDate
+        }
+
+        // 可选小数秒（任意位数，兼容 `.` 或 `,`）
+        var fractionalSeconds: Double = 0
+        if idx < end && (utf8[idx] == 0x2E || utf8[idx] == 0x2C) {
+            utf8.formIndex(after: &idx)
+            var scale = 0.1
+            var fracDigits = 0
+            while idx < end {
+                let byte = utf8[idx]
+                if byte >= 0x30 && byte <= 0x39 {
+                    if fracDigits < 15 {
+                        fractionalSeconds += Double(byte - 0x30) * scale
+                        scale *= 0.1
+                    }
+                    fracDigits += 1
+                    utf8.formIndex(after: &idx)
+                } else {
+                    break
+                }
+            }
+            guard fracDigits > 0 else { return .invalidCalendarDate }
+        }
+
+        // 时区：`Z`/`z` 或 `±HH:MM` / `±HHMM` / `±HH`
+        guard idx < end else { return .unrecognizedFormat }
+        let tzByte = utf8[idx]
+        let tzOffsetSeconds: Int
+        if tzByte == 0x5A || tzByte == 0x7A { // 'Z' or 'z'
+            utf8.formIndex(after: &idx)
+            guard idx == end else { return .unrecognizedFormat }
+            tzOffsetSeconds = 0
+        } else if tzByte == 0x2B || tzByte == 0x2D { // '+' or '-'
+            let sign = tzByte == 0x2B ? 1 : -1
+            utf8.formIndex(after: &idx)
+            guard let tzHour = readTwoDigits(), tzHour <= 23 else { return .invalidCalendarDate }
+            let tzMinute: Int
+            if idx == end {
+                tzMinute = 0
+            } else {
+                if utf8[idx] == 0x3A { // ':'
+                    utf8.formIndex(after: &idx)
+                }
+                guard let parsedMin = readTwoDigits(), parsedMin <= 59, idx == end else {
+                    return .invalidCalendarDate
+                }
+                tzMinute = parsedMin
+            }
+            tzOffsetSeconds = sign * (tzHour * 3600 + tzMinute * 60)
+        } else {
+            return .unrecognizedFormat
+        }
+
+        let days = daysFromCivil(year: year, month: month, day: day)
+        let wholeSeconds = days * 86_400
+            + Int64(hour * 3600 + minute * 60 + second)
+            - Int64(tzOffsetSeconds)
+        return .parsed(Date(timeIntervalSince1970: Double(wholeSeconds) + fractionalSeconds))
+    }
+
+    private static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12:
+            return 31
+        case 4, 6, 9, 11:
+            return 30
+        case 2:
+            let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            return isLeap ? 29 : 28
+        default:
+            return 0
+        }
+    }
+
+    /// Howard Hinnant civil-to-days 算法：返回相对 1970-01-01 的精确天数。
+    private static func daysFromCivil(year yInput: Int, month m: Int, day d: Int) -> Int64 {
+        let y = Int64(yInput) - (m <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let mAdj = Int64(m + (m > 2 ? -3 : 9))
+        let doy = (153 * mAdj + 2) / 5 + Int64(d) - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
     }
 
     static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
+        let style = encodingFormatStyle
         encoder.dateEncodingStrategy = .custom { date, encoder in
-            let style = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
             var container = encoder.singleValueContainer()
             try container.encode(style.format(date))
         }

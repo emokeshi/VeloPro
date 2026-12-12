@@ -153,6 +153,7 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
     }
 
     private(set) var configuration: HeartRateMetricsConfiguration
+    private var cachedZoneBoundaries: (z2Lower: Int, z3Lower: Int, z4Lower: Int, z5Lower: Int)
 
     private(set) var lastReceivedHeartRate: Int?
     private(set) var lastHeartRateTimestamp: Date?
@@ -195,6 +196,10 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
 
     init(configuration: HeartRateMetricsConfiguration = .default) {
         self.configuration = configuration
+        self.cachedZoneBoundaries = RideSettings.heartRateZoneBoundaries(
+            maxHeartRate: configuration.maxHeartRate,
+            restingHeartRate: configuration.restingHeartRate
+        )
     }
 
     init(
@@ -202,10 +207,15 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
         signalTimeoutSeconds: TimeInterval = PhysiologyBounds.liveHeartRateSignalTimeoutSeconds,
         maxAccumulationIntervalSeconds: TimeInterval? = nil
     ) {
-        self.configuration = HeartRateMetricsConfiguration(
+        let resolvedConfig = HeartRateMetricsConfiguration(
             settings: settings,
             signalTimeoutSeconds: signalTimeoutSeconds,
             maxAccumulationIntervalSeconds: maxAccumulationIntervalSeconds
+        )
+        self.configuration = resolvedConfig
+        self.cachedZoneBoundaries = RideSettings.heartRateZoneBoundaries(
+            maxHeartRate: resolvedConfig.maxHeartRate,
+            restingHeartRate: resolvedConfig.restingHeartRate
         )
     }
 
@@ -217,6 +227,10 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
         )
         configuration.maxHeartRate = canonical.maxHeartRate
         configuration.restingHeartRate = canonical.restingHeartRate
+        cachedZoneBoundaries = RideSettings.heartRateZoneBoundaries(
+            maxHeartRate: canonical.maxHeartRate,
+            restingHeartRate: canonical.restingHeartRate
+        )
     }
 
     /// 重置全部心率统计与断流状态。
@@ -767,6 +781,10 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
     /// 从本地断点恢复心率累计统计（恢复后默认将信号置为非活跃直到新样本到来）。
     mutating func restore(from stats: HeartRateCheckpointStats, settings: RideSettings) {
         configuration = HeartRateMetricsConfiguration(settings: settings)
+        cachedZoneBoundaries = RideSettings.heartRateZoneBoundaries(
+            maxHeartRate: configuration.maxHeartRate,
+            restingHeartRate: configuration.restingHeartRate
+        )
         lastReceivedHeartRate = stats.lastReceivedHeartRate
         lastHeartRateTimestamp = stats.lastHeartRateTimestamp
         signalStatus = stats.lastHeartRateTimestamp == nil ? .noSignal : .stale
@@ -787,13 +805,9 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
         pendingSpikeCandidate = nil
     }
 
-    /// 计算指定心率对应的 Z1~Z5 训练区间（与 `RideSettings.heartRateZone(for:)` 规则一致）。
+    /// 计算指定心率对应的 Z1~Z5 训练区间（与 `RideSettings.heartRateZone(for:)` 规则完全一致，零临时对象分配）。
     func heartRateZone(for heartRate: Int) -> HeartRateZone {
-        let settings = RideSettings(
-            maxHeartRate: configuration.maxHeartRate,
-            restingHeartRate: configuration.restingHeartRate
-        )
-        return settings.heartRateZone(for: heartRate)
+        RideSettings.heartRateZone(for: heartRate, boundaries: cachedZoneBoundaries)
     }
 
     // MARK: - 内部加权与结算

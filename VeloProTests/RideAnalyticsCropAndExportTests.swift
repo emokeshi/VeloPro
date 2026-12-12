@@ -351,6 +351,99 @@ struct RideAnalyticsCropAndExportTests {
         )
         #expect(emptySnapMetrics.maxSpeed == 11.0 && emptySnapMetrics.maxHeartRate == 162 && emptySnapMetrics.maxPower == 280)
     }
+
+    @Test("TrackPoint.updating 与裁剪/清洗/心率回填全链路保留 .meter 功率来源不退化")
+    func trackPointUpdatingAndPipelinesPreserveMeterPowerSource() throws {
+        let base = Date(timeIntervalSince1970: 1_766_300_000)
+
+        // 1. TrackPoint.updating 默认完整透传 powerSource 与全部未修改字段，且支持通过显式可选变量置空可选字段
+        let original = TrackPoint(
+            timestamp: base,
+            latitude: 31.23,
+            longitude: 121.47,
+            altitude: 15.0,
+            horizontalAccuracy: 4.0,
+            speed: 9.2,
+            heartRate: 152,
+            estimatedPower: 265,
+            powerSource: .meter,
+            grade: 1.5,
+            distanceFromStart: 120,
+            cadence: 90,
+            frontGearIndex: 2,
+            rearGearIndex: 7,
+            frontGearTeeth: 52,
+            rearGearTeeth: 17
+        )
+        let updatedSpeed = original.updating(speed: 10.1, distanceFromStart: 130)
+        #expect(updatedSpeed.powerSource == .meter)
+        #expect(updatedSpeed.heartRate == 152 && updatedSpeed.cadence == 90)
+        #expect(updatedSpeed.frontGearIndex == 2 && updatedSpeed.rearGearIndex == 7 && updatedSpeed.rearGearTeeth == 17)
+
+        let clearedHR: Int? = nil
+        let updatedClearedHR = original.updating(heartRate: clearedHR)
+        #expect(updatedClearedHR.powerSource == .meter && updatedClearedHR.heartRate == nil)
+
+        // 2. 构造含单点速度/海拔/心率毛刺与非单调距离的 .meter 轨迹，校验分析快照清洗/降采样全链路保留 .meter
+        let meterPoints: [TrackPoint] = (0..<12).map { idx in
+            let isSpike = idx == 5
+            return TrackPoint(
+                timestamp: base.addingTimeInterval(Double(idx)),
+                latitude: 31.23 + Double(idx) * 0.0001,
+                longitude: 121.47 + Double(idx) * 0.0001,
+                altitude: isSpike ? 140.0 : (15.0 + Double(idx) * 0.2),
+                horizontalAccuracy: 4.0,
+                speed: isSpike ? 29.0 : 9.0,
+                heartRate: isSpike ? 205 : 148,
+                estimatedPower: isSpike ? 1400 : 250,
+                powerSource: .meter,
+                grade: 0.5,
+                distanceFromStart: idx == 6 ? 40.0 : Double(idx) * 9.0,
+                cadence: 88,
+                rearGearIndex: 7,
+                frontGearTeeth: 52,
+                rearGearTeeth: 17
+            )
+        }
+
+        let analytics = RideAnalyticsSnapshot.build(from: meterPoints)
+        #expect(!analytics.trackPoints.isEmpty)
+        #expect(analytics.trackPoints.allSatisfy { $0.powerSource == .meter })
+        #expect(analytics.hasHeartRateData && analytics.hasPowerData)
+        #expect(analytics.preparedChart(for: .speed) != nil)
+        #expect(analytics.preparedChart(for: .power) != nil)
+        for metric in [RideChartMetric.speed, .power, .heartRate, .cadence, .altitude] {
+            let series = analytics.chartPoints(for: metric)
+            #expect(series.allSatisfy { $0.powerSource == .meter })
+        }
+
+        // 3. 裁剪流程保留 .meter 功率来源
+        let cropResult = try RideCropProcessor.crop(
+            trackPoints: analytics.trackPoints,
+            startIndex: 2,
+            endIndex: 9,
+            settings: .default
+        )
+        #expect(cropResult.trackPoints.count == 8)
+        #expect(cropResult.trackPoints.allSatisfy { $0.powerSource == .meter })
+
+        // 4. HealthKit 心率回填保留 .meter 功率来源
+        let hrlessMeterPoints = meterPoints.map { $0.updating(heartRate: clearedHR) }
+        let backfillSamples = [
+            HeartRateRawSample(uuid: UUID(), timestamp: base, bpm: 144),
+            HeartRateRawSample(uuid: UUID(), timestamp: base.addingTimeInterval(5), bpm: 152),
+            HeartRateRawSample(uuid: UUID(), timestamp: base.addingTimeInterval(11), bpm: 158),
+        ]
+        let backfill = RideHeartRateBackfillProcessor.applyBackfill(
+            trackPoints: hrlessMeterPoints,
+            rawSamples: backfillSamples,
+            startDate: base,
+            endDate: base.addingTimeInterval(11),
+            settings: .default
+        )
+        #expect(backfill.didBackfill)
+        #expect(backfill.trackPoints.allSatisfy { $0.powerSource == .meter })
+    }
 }
 
 // MARK: - 轻量 GPX XML 校验器

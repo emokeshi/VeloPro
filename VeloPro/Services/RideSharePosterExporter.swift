@@ -93,6 +93,51 @@ enum RideSharePosterExporter {
         )
     }
 
+    /// 异步离屏渲染海报：仅在 `@MainActor` 抓取 `CGImage`，将耗时 `@3x` PNG 编码卸载至后台 `Task.detached`，避免主线程卡死。
+    @MainActor
+    static func renderPosterAsync(
+        payload: RideSharePosterPayload,
+        configuration: RideSharePosterConfiguration,
+        mapImage: UIImage? = nil,
+        userPhoto: UIImage? = nil
+    ) async throws -> RideSharePosterExportResult {
+        let canvasSize = configuration.aspectRatio.canvasSize
+        let exportScale = configuration.aspectRatio.exportScale
+
+        let content = RideSharePosterCanvasView(
+            payload: payload,
+            configuration: configuration,
+            mapImage: mapImage,
+            userPhoto: userPhoto
+        )
+
+        let renderer = ImageRenderer(content: content)
+        renderer.scale = exportScale
+        renderer.isOpaque = true
+        renderer.proposedSize = ProposedViewSize(canvasSize)
+
+        guard let cgImage = renderer.cgImage else {
+            throw RideSharePosterExportError.renderFailed
+        }
+
+        let image = UIImage(cgImage: cgImage, scale: exportScale, orientation: .up)
+        let width = cgImage.width
+        let height = cgImage.height
+        let pngData = try await Task.detached(priority: .userInitiated) {
+            guard let data = image.pngData(), !data.isEmpty else {
+                throw RideSharePosterExportError.pngEncodingFailed
+            }
+            return data
+        }.value
+
+        return RideSharePosterExportResult(
+            image: image,
+            pngData: pngData,
+            pixelWidth: width,
+            pixelHeight: height
+        )
+    }
+
     /// 生成规范的无冲突海报导出文件名（如 `VeloPro_20261201_0732.png`）。
     nonisolated static func suggestedFilename(
         for date: Date = Date(),

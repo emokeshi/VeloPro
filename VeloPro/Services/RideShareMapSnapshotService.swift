@@ -116,7 +116,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
 
     init(
         notificationCenter: NotificationCenter = .default,
-        maxMemoryEntries: Int = 16,
+        maxMemoryEntries: Int = 6,
         renderer: @escaping SnapshotRenderer = RideShareMapSnapshotService.renderMapSnapshot
     ) {
         let cache = PosterSnapshotMemoryCache(maxEntries: maxMemoryEntries)

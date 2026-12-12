@@ -289,12 +289,28 @@ nonisolated struct PeakSpeedTracker: Sendable, Equatable {
         let effectiveSpeeds = despike
             ? despikeSpeedSeries(rawSpeeds, timestamps: timestamps, gapThresholdSeconds: safeGap)
             : rawSpeeds
+        return computeSustainedPeak(
+            speeds: effectiveSpeeds,
+            timestamps: timestamps,
+            gapThresholdSeconds: safeGap
+        )
+    }
+
+    /// 基于已清洗速度序列与时间戳计算 3 秒持续峰值极速（m/s），支持跨模块复用去毛刺数组避免重复计算。
+    static func computeSustainedPeak(
+        speeds effectiveSpeeds: [Double],
+        timestamps: [Date],
+        gapThresholdSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds
+    ) -> Double {
+        let count = min(effectiveSpeeds.count, timestamps.count)
+        guard count > 0 else { return 0 }
+        let safeGap = max(3.0, gapThresholdSeconds)
 
         var tracker = PeakSpeedTracker(windowDuration: 3.0)
         var maxPointSpeed: Double = 0
         var previousIndex: Int?
 
-        for idx in points.indices {
+        for idx in 0..<count {
             let speed = effectiveSpeeds[idx]
             guard speed.isFinite, speed >= 0 else { continue }
             let timestamp = timestamps[idx]

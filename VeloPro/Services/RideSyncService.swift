@@ -132,7 +132,13 @@ nonisolated enum RideUserProfileMerger: Sendable {
             }
         }
 
-        // 远端无 updatedAt（兼容旧版服务端）：若缺核心字段或本地需要同步则推送
+        // 远端无 updatedAt（兼容旧版服务端）：若本地同样无 profileUpdatedAt（如切号复位或换新机）且远端已持久化档案字段，优先拉取合并；否则若缺核心字段或本地需要同步则推送
+        if local.profileUpdatedAt == nil {
+            let merged = applyRemoteProfile(remote, to: local)
+            if merged.didChange {
+                return .pullRemote(merged.settings)
+            }
+        }
         if remote.isMissingCoreVehicleOrWeightFields || localNeedsSync {
             return .pushLocal
         }
@@ -444,9 +450,10 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             try? await trackStore.deleteTrackFile(relativePath: canonicalPath)
         }
         await RideRouteSnapshotStore.shared.removeSnapshots(for: rideID)
-        await analysisCacheStore.delete(for: rideID, userID: activeUserID)
         if analysisCacheStore === RideAnalysisCacheStore.shared {
             await RideAnalysisService.shared.deleteCachedReport(for: rideID)
+        } else {
+            await analysisCacheStore.delete(for: rideID, userID: activeUserID)
         }
     }
 
@@ -906,26 +913,27 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         }
 
         if forceFullSync {
-            await analysisCacheStore.clearUser(activeUserID)
             if analysisCacheStore === RideAnalysisCacheStore.shared {
                 await RideAnalysisService.shared.clearCachedReports(forUserID: activeUserID)
+            } else {
+                await analysisCacheStore.clearUser(activeUserID)
             }
         } else {
             for rideID in metricUpdatedRideIDs {
-                await analysisCacheStore.delete(for: rideID, userID: activeUserID)
                 if analysisCacheStore === RideAnalysisCacheStore.shared {
                     await RideAnalysisService.shared.deleteCachedReport(for: rideID)
+                } else {
+                    await analysisCacheStore.delete(for: rideID, userID: activeUserID)
                 }
             }
             for item in metadataOnlyRebinds {
-                if let cached = await analysisCacheStore.load(for: item.rideID, userID: activeUserID) {
-                    try? await analysisCacheStore.save(cached.withRideUpdatedAt(item.updatedAt), for: activeUserID)
-                }
                 if analysisCacheStore === RideAnalysisCacheStore.shared {
                     await RideAnalysisService.shared.rebindCachedReportUpdatedAt(
                         for: item.rideID,
                         to: item.updatedAt
                     )
+                } else if let cached = await analysisCacheStore.load(for: item.rideID, userID: activeUserID) {
+                    try? await analysisCacheStore.save(cached.withRideUpdatedAt(item.updatedAt), for: activeUserID)
                 }
             }
         }

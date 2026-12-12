@@ -184,7 +184,6 @@ nonisolated enum LocalSpeechUtteranceFormatter: Sendable {
 /// 实时数据播报与外设低电量提示短句格式化器（纯逻辑，便于确定性单元测试）。
 nonisolated enum RideMetricsSpeechFormatter: Sendable {
     static let defaultDi2PrimaryBatteryLabel = "电变主电池"
-    static let lowDi2BatteryPhrase = "电变主电池电量偏低"
 
     static func liveRideMetricsText(
         distanceMeters: Double,
@@ -361,13 +360,14 @@ actor VoiceTTSCacheStore {
         return size.intValue > 0
     }
 
-    func loadAudio(for text: String, style: VoiceCueSpeakerStyle) -> Data? {
+    func cachedAudioURL(for text: String, style: VoiceCueSpeakerStyle) -> URL? {
         cleanupLegacyNamespacesIfNeeded()
         guard let url = try? fileURL(for: text, style: style) else { return nil }
         let path = url.path(percentEncoded: false)
         guard FileManager.default.fileExists(atPath: path),
-              let data = try? Data(contentsOf: url),
-              !data.isEmpty else {
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attrs[.size] as? NSNumber,
+              size.intValue > 0 else {
             return nil
         }
 
@@ -377,6 +377,15 @@ actor VoiceTTSCacheStore {
                 [.modificationDate: Date()],
                 ofItemAtPath: path
             )
+        }
+        return url
+    }
+
+    func loadAudio(for text: String, style: VoiceCueSpeakerStyle) -> Data? {
+        guard let url = cachedAudioURL(for: text, style: style),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
+            return nil
         }
         return data
     }
@@ -648,6 +657,8 @@ protocol SpeechAudioDriverProtocol: AnyObject, Sendable {
     func playSoundEffect(_ spec: SoundEffectCueSpec)
     func playAudioData(_ data: Data) -> Bool
     func playAudioDataWithOutcome(_ data: Data) -> AudioPlaybackOutcome
+    /// 直接从持久化缓存文件 URL 播放音频，零整段内存读入与临时文件重写。
+    func playAudioFileWithOutcome(at fileURL: URL) -> AudioPlaybackOutcome
     /// 写盘缓存前的音频解码有效性校验（拦截 HTML 错误页、截断字节流等坏载荷，严禁污染 `TTSCache`）。
     func isValidAudioData(_ data: Data) -> Bool
     func speak(_ text: String, languageCode: String)
@@ -660,6 +671,13 @@ extension SpeechAudioDriverProtocol {
 
     func playAudioDataWithOutcome(_ data: Data) -> AudioPlaybackOutcome {
         playAudioData(data) ? .played : .decodeFailed
+    }
+
+    func playAudioFileWithOutcome(at fileURL: URL) -> AudioPlaybackOutcome {
+        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
+            return .decodeFailed
+        }
+        return playAudioDataWithOutcome(data)
     }
 
     func isValidAudioData(_ data: Data) -> Bool {
@@ -682,7 +700,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     static let duckingSettleDelaySeconds: TimeInterval = 0.04
     static let mp3BoostGainDecibels: Float = 6.0
 
-    private let synthesizer: AVSpeechSynthesizer
+    private var synthesizerStorage: AVSpeechSynthesizer?
     private let audioSessionController: any AudioSessionControlling
     private var audioPlayer: AVAudioPlayer?
     private var audioEngine: AVAudioEngine?
@@ -705,28 +723,42 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         }
     }
 
+    /// 后台校验本地缓存音频文件头可解码且包含有效帧，避免损坏缓存命中时才在主线程报错。
+    nonisolated static func isDecodableAudioFile(at fileURL: URL) -> Bool {
+        do {
+            let audioFile = try AVAudioFile(forReading: fileURL)
+            return audioFile.length > 0 && audioFile.processingFormat.sampleRate > 0
+        } catch {
+            return false
+        }
+    }
+
     func isValidAudioData(_ data: Data) -> Bool {
         Self.isDecodableAudioData(data)
     }
 
     init(
-        synthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer(),
+        synthesizer: AVSpeechSynthesizer? = nil,
         audioSession: AVAudioSession = .sharedInstance()
     ) {
-        self.synthesizer = synthesizer
+        self.synthesizerStorage = synthesizer
         self.audioSessionController = SystemAudioSessionController(audioSession: audioSession)
         super.init()
-        configureSynthesizer()
+        if let synthesizer {
+            configureSynthesizer(synthesizer)
+        }
     }
 
     init(
-        synthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer(),
+        synthesizer: AVSpeechSynthesizer? = nil,
         audioSessionController: any AudioSessionControlling
     ) {
-        self.synthesizer = synthesizer
+        self.synthesizerStorage = synthesizer
         self.audioSessionController = audioSessionController
         super.init()
-        configureSynthesizer()
+        if let synthesizer {
+            configureSynthesizer(synthesizer)
+        }
     }
 
     deinit {
@@ -735,9 +767,29 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         }
     }
 
-    private func configureSynthesizer() {
+    private func ensureSynthesizer() -> AVSpeechSynthesizer {
+        if let synthesizerStorage {
+            return synthesizerStorage
+        }
+        let created = AVSpeechSynthesizer()
+        configureSynthesizer(created)
+        synthesizerStorage = created
+        return created
+    }
+
+    private func configureSynthesizer(_ synthesizer: AVSpeechSynthesizer) {
         synthesizer.delegate = self
         synthesizer.usesApplicationAudioSession = true
+    }
+
+    private var isSynthesizerSpeaking: Bool {
+        synthesizerStorage?.isSpeaking == true
+    }
+
+    private func stopSynthesizerIfSpeaking() {
+        if let synthesizerStorage, synthesizerStorage.isSpeaking {
+            synthesizerStorage.stopSpeaking(at: .immediate)
+        }
     }
 
     private func registerInterruptionObserverIfNeeded() {
@@ -781,6 +833,60 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         playAudioDataWithOutcome(data) == .played
     }
 
+    func playAudioFileWithOutcome(at fileURL: URL) -> AudioPlaybackOutcome {
+        let probeFile: AVAudioFile
+        do {
+            probeFile = try AVAudioFile(forReading: fileURL)
+            guard probeFile.length > 0, probeFile.processingFormat.sampleRate > 0 else {
+                return .decodeFailed
+            }
+        } catch {
+            Self.logger.warning("Failed to open cached TTS audio file: \(error.localizedDescription, privacy: .public)")
+            return .decodeFailed
+        }
+
+        let estimatedDuration = Double(probeFile.length) / probeFile.processingFormat.sampleRate
+        let needsDuckingSettle = !isAudioSessionActive
+        let settleDelay = needsDuckingSettle ? Self.duckingSettleDelaySeconds : 0
+
+        activePlaybackToken &+= 1
+        let playbackToken = activePlaybackToken
+        cancelDeactivationWatchdog()
+        stopCurrentAudioPlayerWithoutDeactivating()
+        activeUtteranceID = nil
+        stopSynthesizerIfSpeaking()
+
+        _ = activateDuckingSessionWithFallback()
+
+        // 直接将缓存文件交给 AVAudioEngine + EQ(+6dB) + PeakLimiter，零内存整段读入与零临时文件重写
+        if startGainBoostedEnginePlayback(
+            audioFile: probeFile,
+            tempFileURL: nil,
+            token: playbackToken,
+            settleDelay: settleDelay
+        ) {
+            let watchdogSeconds = max(8.0, min(30.0, estimatedDuration + 4.0))
+            schedulePlaybackCompletionWatchdog(token: playbackToken, timeoutSeconds: watchdogSeconds)
+            return .played
+        }
+
+        // 平滑回退 AVAudioPlayer(contentsOf:)
+        let fallbackPlayer: AVAudioPlayer
+        do {
+            fallbackPlayer = try AVAudioPlayer(contentsOf: fileURL)
+        } catch {
+            Self.logger.warning("Failed to decode cached TTS file with AVAudioPlayer: \(error.localizedDescription, privacy: .public)")
+            deactivateDuckingSession()
+            return .decodeFailed
+        }
+
+        return startFallbackAudioPlayer(
+            fallbackPlayer,
+            token: playbackToken,
+            settleDelay: settleDelay
+        )
+    }
+
     func playAudioDataWithOutcome(_ data: Data) -> AudioPlaybackOutcome {
         guard !data.isEmpty else { return .decodeFailed }
 
@@ -800,9 +906,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         cancelDeactivationWatchdog()
         stopCurrentAudioPlayerWithoutDeactivating()
         activeUtteranceID = nil
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
+        stopSynthesizerIfSpeaking()
 
         _ = activateDuckingSessionWithFallback()
 
@@ -817,7 +921,18 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
             return .played
         }
 
-        // 平滑回退 AVAudioPlayer(volume: 1.0)
+        return startFallbackAudioPlayer(
+            fallbackPlayer,
+            token: playbackToken,
+            settleDelay: settleDelay
+        )
+    }
+
+    private func startFallbackAudioPlayer(
+        _ fallbackPlayer: AVAudioPlayer,
+        token playbackToken: UInt64,
+        settleDelay: TimeInterval
+    ) -> AudioPlaybackOutcome {
         fallbackPlayer.delegate = self
         fallbackPlayer.volume = 1.0
         fallbackPlayer.prepareToPlay()
@@ -858,6 +973,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         stopCurrentAudioPlayerWithoutDeactivating()
         activeUtteranceID = nil
 
+        let synthesizer = ensureSynthesizer()
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -888,9 +1004,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         cancelDeactivationWatchdog()
         stopCurrentAudioPlayerWithoutDeactivating()
         activeUtteranceID = nil
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
+        stopSynthesizerIfSpeaking()
         deactivateDuckingSession()
         removeInterruptionObserver()
     }
@@ -951,6 +1065,32 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
                 try? FileManager.default.removeItem(at: tempURL)
                 return false
             }
+            return startGainBoostedEnginePlayback(
+                audioFile: audioFile,
+                tempFileURL: tempURL,
+                token: token,
+                settleDelay: settleDelay
+            )
+        } catch {
+            Self.logger.warning("AVAudioEngine boosted playback unavailable; falling back to AVAudioPlayer: \(error.localizedDescription, privacy: .public)")
+            try? FileManager.default.removeItem(at: tempURL)
+            return false
+        }
+    }
+
+    private func startGainBoostedEnginePlayback(
+        audioFile: AVAudioFile,
+        tempFileURL: URL?,
+        token: UInt64,
+        settleDelay: TimeInterval
+    ) -> Bool {
+        do {
+            guard audioFile.length > 0 else {
+                if let tempFileURL {
+                    try? FileManager.default.removeItem(at: tempFileURL)
+                }
+                return false
+            }
 
             let engine = AVAudioEngine()
             let playerNode = AVAudioPlayerNode()
@@ -995,11 +1135,13 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 
             audioEngine = engine
             audioPlayerNode = playerNode
-            audioTempFileURL = tempURL
+            audioTempFileURL = tempFileURL
             return true
         } catch {
             Self.logger.warning("AVAudioEngine boosted playback unavailable; falling back to AVAudioPlayer: \(error.localizedDescription, privacy: .public)")
-            try? FileManager.default.removeItem(at: tempURL)
+            if let tempFileURL {
+                try? FileManager.default.removeItem(at: tempFileURL)
+            }
             return false
         }
     }
@@ -1007,7 +1149,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     private func handleBoostedPlaybackCompleted(token: UInt64) {
         guard activePlaybackToken == token else { return }
         stopBoostedAudioEngineWithoutDeactivating()
-        if audioPlayer == nil, activeUtteranceID == nil, !synthesizer.isSpeaking {
+        if audioPlayer == nil, activeUtteranceID == nil, !isSynthesizerSpeaking {
             cancelDeactivationWatchdog()
             deactivateDuckingSession()
         }
@@ -1074,9 +1216,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
             Self.logger.warning("Voice playback completion watchdog fired after \(timeoutSeconds, format: .fixed(precision: 1))s; cleaning up stuck audio session")
             self.stopCurrentAudioPlayerWithoutDeactivating()
             self.activeUtteranceID = nil
-            if self.synthesizer.isSpeaking {
-                self.synthesizer.stopSpeaking(at: .immediate)
-            }
+            self.stopSynthesizerIfSpeaking()
             self.deactivateDuckingSession()
         }
     }
@@ -1092,9 +1232,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         cancelDeactivationWatchdog()
         stopCurrentAudioPlayerWithoutDeactivating()
         activeUtteranceID = nil
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
+        stopSynthesizerIfSpeaking()
         isAudioSessionActive = false
         removeInterruptionObserver()
     }
@@ -1109,7 +1247,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         }
         currentPlayer.delegate = nil
         audioPlayer = nil
-        if activeUtteranceID == nil, audioEngine == nil, !synthesizer.isSpeaking {
+        if activeUtteranceID == nil, audioEngine == nil, !isSynthesizerSpeaking {
             cancelDeactivationWatchdog()
             deactivateDuckingSession()
         }
@@ -1118,7 +1256,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     private func handleUtteranceCompleted(utteranceID: ObjectIdentifier) {
         guard activeUtteranceID == utteranceID else { return }
         activeUtteranceID = nil
-        guard audioPlayer == nil, audioEngine == nil, !synthesizer.isSpeaking else { return }
+        guard audioPlayer == nil, audioEngine == nil, !isSynthesizerSpeaking else { return }
         cancelDeactivationWatchdog()
         deactivateDuckingSession()
     }
@@ -1152,6 +1290,7 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
     private let defaultServerSettings: RideSettings?
     private let onlineTimeoutSeconds: TimeInterval
     private let prewarmTimeoutSeconds: TimeInterval
+    private let usesSystemDriver: Bool
     private let driverFactory: @MainActor @Sendable () -> any SpeechAudioDriverProtocol
     private var driver: (any SpeechAudioDriverProtocol)?
 
@@ -1166,9 +1305,7 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         defaultServerSettings: RideSettings? = nil,
         onlineTimeoutSeconds: TimeInterval = VoiceCueService.defaultOnlineTimeoutSeconds,
         prewarmTimeoutSeconds: TimeInterval = VoiceCueService.defaultPrewarmTimeoutSeconds,
-        driverFactory: @escaping @MainActor @Sendable () -> any SpeechAudioDriverProtocol = {
-            SystemSpeechAudioDriver()
-        }
+        driverFactory: (@MainActor @Sendable () -> any SpeechAudioDriverProtocol)? = nil
     ) {
         self.languageCode = languageCode
         self.cacheStore = cacheStore
@@ -1176,7 +1313,8 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         self.defaultServerSettings = defaultServerSettings
         self.onlineTimeoutSeconds = max(0.05, onlineTimeoutSeconds)
         self.prewarmTimeoutSeconds = max(0.2, prewarmTimeoutSeconds)
-        self.driverFactory = driverFactory
+        self.usesSystemDriver = (driverFactory == nil)
+        self.driverFactory = driverFactory ?? { SystemSpeechAudioDriver() }
     }
 
     func announce(_ cue: VoiceCue, mode: AudioCueMode) async {
@@ -1388,11 +1526,21 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         inFlightSynthesisTask?.cancel()
         inFlightSynthesisTask = nil
 
-        // Step A：0ms 命中本地持久化缓存（固定短句永久离线可用 + 动态近期短句复用）
+        // Step A：0ms 命中本地持久化缓存（直接将缓存文件 URL 交给 AVAudioFile，零主线程整段读盘与临时文件重写）
         var shouldSkipOnlineSynthesis = false
-        if let cachedMP3 = await cacheStore.loadAudio(for: speechText, style: speakerStyle) {
+        if let cachedURL = await cacheStore.cachedAudioURL(for: speechText, style: speakerStyle) {
             guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
-            switch await playMP3OnDriverWithOutcome(cachedMP3) {
+            let outcome: AudioPlaybackOutcome
+            if usesSystemDriver {
+                let isDecodable = await Task.detached(priority: .userInitiated) {
+                    SystemSpeechAudioDriver.isDecodableAudioFile(at: cachedURL)
+                }.value
+                guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
+                outcome = isDecodable ? await playMP3FileOnDriverWithOutcome(cachedURL) : .decodeFailed
+            } else {
+                outcome = await playMP3FileOnDriverWithOutcome(cachedURL)
+            }
+            switch outcome {
             case .played:
                 return
             case .decodeFailed:
@@ -1444,7 +1592,12 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
                     style: speakerStyle
                 )
                 guard generation == activeSpeechGeneration, !Task.isCancelled else { return }
-                let outcome = await playMP3OnDriverWithOutcome(fetchedAudio)
+                let outcome: AudioPlaybackOutcome
+                if let savedURL = await cacheStore.cachedAudioURL(for: speechText, style: speakerStyle) {
+                    outcome = await playMP3FileOnDriverWithOutcome(savedURL)
+                } else {
+                    outcome = await playMP3OnDriverWithOutcome(fetchedAudio)
+                }
                 if outcome == .played {
                     return
                 }
@@ -1464,9 +1617,22 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
     }
 
     private func validateAudioOnDriver(_ data: Data) async -> Bool {
+        if usesSystemDriver {
+            // 系统默认驱动的解码探针彻底移出 @MainActor，且预热阶段零实例化 AVSpeechSynthesizer
+            return await Task.detached(priority: .utility) {
+                SystemSpeechAudioDriver.isDecodableAudioData(data)
+            }.value
+        }
         let activeDriver = await ensureDriver()
         return await MainActor.run {
             activeDriver.isValidAudioData(data)
+        }
+    }
+
+    private func playMP3FileOnDriverWithOutcome(_ fileURL: URL) async -> AudioPlaybackOutcome {
+        let activeDriver = await ensureDriver()
+        return await MainActor.run {
+            activeDriver.playAudioFileWithOutcome(at: fileURL)
         }
     }
 

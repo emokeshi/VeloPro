@@ -33,30 +33,6 @@ struct RideAnalysisChartView: View {
         settings: RideSettings = .default,
         postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil,
         isLoading: Bool,
-        selectedPoint: Binding<TrackPoint?>
-    ) {
-        self.ride = ride
-        self.analytics = analytics
-        self.analyticsVersion = analyticsVersion
-        self.precomputedDisplayMetrics = precomputedDisplayMetrics
-        self.heartRateZoneSeconds = heartRateZoneSeconds
-        self.settings = settings
-        self.postWorkoutRecovery = postWorkoutRecovery
-        self.isLoading = isLoading
-        self.onSelectPoint = { point in
-            selectedPoint.wrappedValue = point
-        }
-    }
-
-    init(
-        ride: RideRecord,
-        analytics: RideAnalyticsSnapshot,
-        analyticsVersion: Int = 0,
-        precomputedDisplayMetrics: RideDisplayMetrics? = nil,
-        heartRateZoneSeconds: [String: TimeInterval],
-        settings: RideSettings = .default,
-        postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil,
-        isLoading: Bool,
         onSelectPoint: @escaping @MainActor (TrackPoint?) -> Void
     ) {
         self.ride = ride
@@ -186,12 +162,12 @@ struct RideAnalysisChartView: View {
 
                     if isLoading {
                         chartLoadingPlaceholder
-                    } else if analytics.hasHeartRateData {
+                    } else if analytics.hasHeartRateData,
+                              let preparedModel = analytics.preparedChart(for: .heartRate) {
                         StravaSolidAreaChart(
                             metric: .heartRate,
                             dataVersion: analyticsVersion,
-                            chartPoints: analytics.chartPoints(for: .heartRate),
-                            fullTrackPoints: analytics.trackPoints,
+                            preparedModel: preparedModel,
                             fillColor: VeloPalette.semanticHeartRate,
                             showElevationSilhouette: analytics.hasMeaningfulElevation,
                             chartHeight: 176,
@@ -247,12 +223,11 @@ struct RideAnalysisChartView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if isLoading {
                         chartLoadingPlaceholder
-                    } else if analytics.chartPoints(for: .speed).count >= 2 {
+                    } else if let preparedModel = analytics.preparedChart(for: .speed) {
                         StravaSolidAreaChart(
                             metric: .speed,
                             dataVersion: analyticsVersion,
-                            chartPoints: analytics.chartPoints(for: .speed),
-                            fullTrackPoints: analytics.trackPoints,
+                            preparedModel: preparedModel,
                             fillColor: VeloPalette.semanticSpeed,
                             showElevationSilhouette: analytics.hasMeaningfulElevation,
                             onSelectPoint: onSelectPoint
@@ -297,12 +272,12 @@ struct RideAnalysisChartView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if isLoading {
                         chartLoadingPlaceholder
-                    } else if analytics.hasPowerData && analytics.chartPoints(for: .power).count >= 2 {
+                    } else if analytics.hasPowerData,
+                              let preparedModel = analytics.preparedChart(for: .power) {
                         StravaSolidAreaChart(
                             metric: .power,
                             dataVersion: analyticsVersion,
-                            chartPoints: analytics.chartPoints(for: .power),
-                            fullTrackPoints: analytics.trackPoints,
+                            preparedModel: preparedModel,
                             fillColor: VeloPalette.stravaPowerFill,
                             showElevationSilhouette: analytics.hasMeaningfulElevation,
                             onSelectPoint: onSelectPoint
@@ -350,12 +325,12 @@ struct RideAnalysisChartView: View {
                     let showsCadenceChart = isLoading || (analytics.hasCadenceData && analytics.chartPoints(for: .cadence).count >= 2)
                     if isLoading {
                         chartLoadingPlaceholder
-                    } else if analytics.hasCadenceData && analytics.chartPoints(for: .cadence).count >= 2 {
+                    } else if analytics.hasCadenceData,
+                              let preparedModel = analytics.preparedChart(for: .cadence) {
                         StravaSolidAreaChart(
                             metric: .cadence,
                             dataVersion: analyticsVersion,
-                            chartPoints: analytics.chartPoints(for: .cadence),
-                            fullTrackPoints: analytics.trackPoints,
+                            preparedModel: preparedModel,
                             fillColor: VeloPalette.semanticCadence,
                             showElevationSilhouette: analytics.hasMeaningfulElevation,
                             onSelectPoint: onSelectPoint
@@ -400,12 +375,11 @@ struct RideAnalysisChartView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if isLoading {
                         chartLoadingPlaceholder
-                    } else if analytics.chartPoints(for: .altitude).count >= 2 {
+                    } else if let preparedModel = analytics.preparedChart(for: .altitude) {
                         StravaSolidAreaChart(
                             metric: .altitude,
                             dataVersion: analyticsVersion,
-                            chartPoints: analytics.chartPoints(for: .altitude),
-                            fullTrackPoints: analytics.trackPoints,
+                            preparedModel: preparedModel,
                             fillColor: VeloPalette.stravaElevationFill,
                             showElevationSilhouette: false,
                             onSelectPoint: onSelectPoint
@@ -465,155 +439,7 @@ struct RideAnalysisChartView: View {
     }
 }
 
-// MARK: - 独立实心面积图渲染器（预计算缓存序列，支持全图按住拖动查看数值与地图游标联动）
-
-private struct PreparedMetricSample {
-    let offset: Int
-    let distanceKm: Double
-    let value: Double
-}
-
-private struct PreparedElevationSample {
-    let offset: Int
-    let distanceKm: Double
-    let mappedAlt: Double
-}
-
-private struct PreparedSolidAreaChartModel {
-    let maxDistanceKm: Double
-    let domain: ClosedRange<Double>
-    let hasMeaningfulElevation: Bool
-    let xTickStep: Double
-    let allXTicks: [Double]
-    let allYTicks: [Double]
-    let validMetricSeries: [PreparedMetricSample]
-    let elevationSilhouetteSeries: [PreparedElevationSample]
-    let scrubSourcePoints: [TrackPoint]
-
-    static func build(
-        metric: RideChartMetric,
-        chartPoints: [TrackPoint],
-        fullTrackPoints: [TrackPoint],
-        showElevationSilhouette: Bool
-    ) -> PreparedSolidAreaChartModel {
-        let maxMeters = chartPoints.reduce(0.0) { partial, point in
-            let d = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart) : 0
-            return max(partial, d)
-        }
-        let maxKm = max(0.01, maxMeters / 1000.0)
-
-        let scale = ChartElevationScale(
-            points: chartPoints,
-            metric: metric,
-            elevationBandRatio: 0.94
-        )
-        let domain = scale.metricDomain
-        let xTickInfo = ChartAxisTicks.distanceTicks(maxDistanceKm: maxKm)
-        let allXTicks = [0.0] + xTickInfo.labeledTicks + [maxKm]
-        let interiorYTicks = ChartAxisTicks.yAxisTicks(
-            domain: domain,
-            desiredCount: metric == .altitude ? 5 : 4
-        )
-        let allYTicks = [domain.lowerBound] + interiorYTicks + [domain.upperBound]
-
-        let validMetricSeries = buildStrictMonotonicMetricSeries(
-            points: chartPoints,
-            metric: metric,
-            domain: domain
-        )
-        let elevationSilhouetteSeries = (showElevationSilhouette && scale.hasMeaningfulElevation)
-            ? buildStrictMonotonicElevationSeries(points: chartPoints, scale: scale, domain: domain)
-            : []
-
-        let base = chartPoints.count >= 2 ? chartPoints : (fullTrackPoints.isEmpty ? chartPoints : fullTrackPoints)
-        let scrubSourcePoints: [TrackPoint]
-        if metric == .heartRate {
-            let validHR = base.filter { point in
-                guard let hr = point.heartRate else { return false }
-                return PhysiologyBounds.isValidHeartRateSample(hr)
-            }
-            scrubSourcePoints = validHR.isEmpty ? base : validHR
-        } else if metric == .cadence {
-            let validCadence = base.filter { $0.cadence != nil }
-            scrubSourcePoints = validCadence.isEmpty ? base : validCadence
-        } else {
-            scrubSourcePoints = base
-        }
-
-        return PreparedSolidAreaChartModel(
-            maxDistanceKm: maxKm,
-            domain: domain,
-            hasMeaningfulElevation: scale.hasMeaningfulElevation,
-            xTickStep: xTickInfo.step,
-            allXTicks: allXTicks,
-            allYTicks: allYTicks,
-            validMetricSeries: validMetricSeries,
-            elevationSilhouetteSeries: elevationSilhouetteSeries,
-            scrubSourcePoints: scrubSourcePoints
-        )
-    }
-
-    private static func buildStrictMonotonicMetricSeries(
-        points: [TrackPoint],
-        metric: RideChartMetric,
-        domain: ClosedRange<Double>
-    ) -> [PreparedMetricSample] {
-        var result: [PreparedMetricSample] = []
-        result.reserveCapacity(points.count)
-        for (index, point) in points.enumerated() {
-            guard let rawValue = metric.value(from: point), rawValue.isFinite else {
-                continue
-            }
-            let distanceKm = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart / 1000.0) : 0
-            let clampedValue = min(max(rawValue, domain.lowerBound), domain.upperBound)
-            if let last = result.last, distanceKm <= last.distanceKm + 1e-5 {
-                result[result.count - 1] = PreparedMetricSample(
-                    offset: last.offset,
-                    distanceKm: last.distanceKm,
-                    value: (last.value + clampedValue) * 0.5
-                )
-            } else {
-                result.append(
-                    PreparedMetricSample(
-                        offset: index,
-                        distanceKm: distanceKm,
-                        value: clampedValue
-                    )
-                )
-            }
-        }
-        return result
-    }
-
-    private static func buildStrictMonotonicElevationSeries(
-        points: [TrackPoint],
-        scale: ChartElevationScale,
-        domain: ClosedRange<Double>
-    ) -> [PreparedElevationSample] {
-        var result: [PreparedElevationSample] = []
-        result.reserveCapacity(points.count)
-        for (index, point) in points.enumerated() {
-            let distanceKm = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart / 1000.0) : 0
-            let mappedAlt = min(max(scale.mappedAltitude(point.altitude), domain.lowerBound), domain.upperBound)
-            if let last = result.last, distanceKm <= last.distanceKm + 1e-5 {
-                result[result.count - 1] = PreparedElevationSample(
-                    offset: last.offset,
-                    distanceKm: last.distanceKm,
-                    mappedAlt: (last.mappedAlt + mappedAlt) * 0.5
-                )
-            } else {
-                result.append(
-                    PreparedElevationSample(
-                        offset: index,
-                        distanceKm: distanceKm,
-                        mappedAlt: mappedAlt
-                    )
-                )
-            }
-        }
-        return result
-    }
-}
+// MARK: - 独立实心面积图渲染器（消费快照后台预计算模型，主线程零构建开销，支持拖动十字准星与地图游标联动）
 
 /// 图表拖动悬浮读数气泡边缘钳位纯逻辑（支持确定性单元测试）。
 nonisolated enum ChartScrubCalloutLayout {
@@ -669,49 +495,15 @@ nonisolated enum ChartScrubCalloutLayout {
 private struct StravaSolidAreaChart: View {
     let metric: RideChartMetric
     let dataVersion: Int
-    let chartPoints: [TrackPoint]
-    let fullTrackPoints: [TrackPoint]
+    let preparedModel: PreparedSolidAreaChartModel
     let fillColor: Color
     let showElevationSilhouette: Bool
     var chartHeight: CGFloat = 195
     let onSelectPoint: @MainActor (TrackPoint?) -> Void
 
-    @State private var preparedModel: PreparedSolidAreaChartModel
     @State private var scrubbedDistanceKm: Double?
     @State private var lastHapticKilometer: Int?
     @State private var calloutWidth: CGFloat = 136
-
-    init(
-        metric: RideChartMetric,
-        dataVersion: Int,
-        chartPoints: [TrackPoint],
-        fullTrackPoints: [TrackPoint],
-        fillColor: Color,
-        showElevationSilhouette: Bool,
-        chartHeight: CGFloat = 195,
-        onSelectPoint: @escaping @MainActor (TrackPoint?) -> Void
-    ) {
-        self.metric = metric
-        self.dataVersion = dataVersion
-        self.chartPoints = chartPoints
-        self.fullTrackPoints = fullTrackPoints
-        self.fillColor = fillColor
-        self.showElevationSilhouette = showElevationSilhouette
-        self.chartHeight = chartHeight
-        self.onSelectPoint = onSelectPoint
-        _preparedModel = State(
-            initialValue: PreparedSolidAreaChartModel.build(
-                metric: metric,
-                chartPoints: chartPoints,
-                fullTrackPoints: fullTrackPoints,
-                showElevationSilhouette: showElevationSilhouette
-            )
-        )
-    }
-
-    private var rebuildKey: String {
-        "\(metric.rawValue)-\(dataVersion)-\(chartPoints.count)-\(showElevationSilhouette)"
-    }
 
     private var activeScrubPoint: TrackPoint? {
         guard let km = scrubbedDistanceKm else { return nil }
@@ -862,13 +654,7 @@ private struct StravaSolidAreaChart: View {
         .frame(maxWidth: .infinity)
         .frame(height: chartHeight)
         .contentShape(Rectangle())
-        .onChange(of: rebuildKey) { _, _ in
-            preparedModel = PreparedSolidAreaChartModel.build(
-                metric: metric,
-                chartPoints: chartPoints,
-                fullTrackPoints: fullTrackPoints,
-                showElevationSilhouette: showElevationSilhouette
-            )
+        .onChange(of: dataVersion) { _, _ in
             scrubbedDistanceKm = nil
             lastHapticKilometer = nil
         }
@@ -931,8 +717,6 @@ private struct StravaSolidAreaChart: View {
             return "--"
         case .altitude:
             return "\(RideMetricsFormatter.altitudeMeters(point.altitude)) m"
-        case .grade:
-            return "\(RideMetricsFormatter.gradePercent(point.grade))%"
         }
     }
 
@@ -942,9 +726,6 @@ private struct StravaSolidAreaChart: View {
             return String(format: "%.1f", value)
         case .heartRate, .power, .cadence, .altitude:
             return String(Int(value.rounded()))
-        case .grade:
-            let rounded = Int(value.rounded())
-            return rounded > 0 ? "+\(rounded)" : "\(rounded)"
         }
     }
 }

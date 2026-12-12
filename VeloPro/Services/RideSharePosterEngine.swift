@@ -274,16 +274,6 @@ nonisolated enum RideShareMetricKind: String, CaseIterable, Identifiable, Sendab
         case .totalShifts: "次"
         }
     }
-
-    /// 踏频、心率与 Di2 传动指标属于硬件/条件指标，仅在本次骑行有有效读数时开放。
-    var isConditionalSensorMetric: Bool {
-        switch self {
-        case .averageCadence, .averageHeartRate, .dominantGear, .totalShifts:
-            true
-        case .distance, .averageSpeed, .movingTime, .elevationGain, .averagePower, .calories:
-            false
-        }
-    }
 }
 
 /// 海报底图风格（用于地图快照服务与模板联动）。

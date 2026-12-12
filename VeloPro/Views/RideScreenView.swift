@@ -46,11 +46,14 @@ struct RideScreenView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
+            // 地图与全屏码表切换期间保持底层 MAMapView 实例常驻不销毁（隐藏态同步冻结高德 GPU 渲染），彻底消除切回闪烁重建
+            mapStage
+                .opacity(displayMode == .map ? 1 : 0)
+                .allowsHitTesting(displayMode == .map)
+                .accessibilityHidden(displayMode != .map)
+
             if displayMode == .dashboard {
                 fullScreenDashboardStage
-                    .transition(.opacity)
-            } else {
-                mapStage
                     .transition(.opacity)
             }
         }
@@ -115,6 +118,7 @@ struct RideScreenView: View {
                 is3DEnabled: $is3DMapEnabled,
                 trackingMode: $mapTrackingMode,
                 isScreenLocked: isScreenLocked,
+                isVisible: displayMode == .map,
                 bottomInset: bottomPanelHeight,
                 onLockScreen: lockScreenAction,
                 onOpenSettings: openSettingsAction

@@ -268,22 +268,19 @@ nonisolated struct HealthKitImportedRidePayload: Sendable, Equatable {
 
 // MARK: - 纯逻辑外部骑行转换器
 
-/// 基于轨迹段计算的移动时长、移动距离、静止/停顿总时长与精确移动时段列表摘要。
+/// 基于轨迹段计算的移动时长、静止/停顿总时长与精确移动时段列表摘要。
 nonisolated struct TrackMovingTimeSummary: Sendable, Equatable {
     let movingTime: TimeInterval
     let stationaryOrPausedTime: TimeInterval
-    let movingDistance: Double
     let movingIntervals: [DateInterval]
 
     init(
         movingTime: TimeInterval,
         stationaryOrPausedTime: TimeInterval,
-        movingDistance: Double = 0,
         movingIntervals: [DateInterval] = []
     ) {
         self.movingTime = movingTime
         self.stationaryOrPausedTime = stationaryOrPausedTime
-        self.movingDistance = movingDistance
         self.movingIntervals = movingIntervals
     }
 }
@@ -587,24 +584,7 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
                 if pointHasValidAltitude[index] {
                     break
                 }
-                let old = trackPoints[index]
-                trackPoints[index] = TrackPoint(
-                    timestamp: old.timestamp,
-                    latitude: old.latitude,
-                    longitude: old.longitude,
-                    altitude: firstValidAltitude,
-                    horizontalAccuracy: old.horizontalAccuracy,
-                    speed: old.speed,
-                    heartRate: old.heartRate,
-                    estimatedPower: old.estimatedPower,
-                    grade: old.grade,
-                    distanceFromStart: old.distanceFromStart,
-                    cadence: old.cadence,
-                    frontGearIndex: old.frontGearIndex,
-                    rearGearIndex: old.rearGearIndex,
-                    frontGearTeeth: old.frontGearTeeth,
-                    rearGearTeeth: old.rearGearTeeth
-                )
+                trackPoints[index] = trackPoints[index].updating(altitude: firstValidAltitude)
             }
         }
 
@@ -617,24 +597,7 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
             gapThresholdSeconds: effectiveGapThreshold
         )
         for index in trackPoints.indices where abs(sanitizedPowers[index] - trackPoints[index].estimatedPower) > 1e-6 {
-            let old = trackPoints[index]
-            trackPoints[index] = TrackPoint(
-                timestamp: old.timestamp,
-                latitude: old.latitude,
-                longitude: old.longitude,
-                altitude: old.altitude,
-                horizontalAccuracy: old.horizontalAccuracy,
-                speed: old.speed,
-                heartRate: old.heartRate,
-                estimatedPower: sanitizedPowers[index],
-                grade: old.grade,
-                distanceFromStart: old.distanceFromStart,
-                cadence: old.cadence,
-                frontGearIndex: old.frontGearIndex,
-                rearGearIndex: old.rearGearIndex,
-                frontGearTeeth: old.frontGearTeeth,
-                rearGearTeeth: old.rearGearTeeth
-            )
+            trackPoints[index] = trackPoints[index].updating(estimatedPower: sanitizedPowers[index])
         }
 
         let trackTiming = analyzeTrackMovingAndStationaryDuration(
@@ -808,7 +771,6 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
             return TrackMovingTimeSummary(
                 movingTime: 0,
                 stationaryOrPausedTime: 0,
-                movingDistance: 0,
                 movingIntervals: []
             )
         }
@@ -817,7 +779,6 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
         let mergedPauses = mergePauseIntervals(pausedIntervals)
         var moving: TimeInterval = 0
         var stopped: TimeInterval = 0
-        var movingDistance: Double = 0
         var movingIntervals: [DateInterval] = []
 
         for index in 1..<trackPoints.count {
@@ -850,7 +811,6 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
             if distanceSpeed >= movingSpeedThresholdMetersPerSecond
                 && reconstructedSpeed >= movingSpeedThresholdMetersPerSecond {
                 moving += activeDt
-                movingDistance += segmentDistance * (activeDt / dt)
 
                 let unpausedSegments = subtractPauses(
                     from: DateInterval(start: prev.timestamp, end: curr.timestamp),
@@ -874,7 +834,6 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
         return TrackMovingTimeSummary(
             movingTime: moving,
             stationaryOrPausedTime: stopped,
-            movingDistance: movingDistance,
             movingIntervals: movingIntervals
         )
     }
@@ -1026,7 +985,6 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
 
     private struct PreparedLocations: Sendable {
         let locations: [CLLocation]
-        let wasTimestampRemapped: Bool
         let effectiveGapThreshold: TimeInterval
     }
 
@@ -1238,7 +1196,6 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
         guard valid.count > 1 else {
             return PreparedLocations(
                 locations: valid,
-                wasTimestampRemapped: false,
                 effectiveGapThreshold: pauseGapThresholdSeconds
             )
         }
@@ -1434,7 +1391,6 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
 
         return PreparedLocations(
             locations: merged,
-            wasTimestampRemapped: isSquashed,
             effectiveGapThreshold: effectiveGapThreshold
         )
     }

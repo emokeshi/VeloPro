@@ -264,6 +264,8 @@ nonisolated struct IncrementalDisplayRouteBuffer: Sendable {
     private(set) var processedSourceCount: Int = 0
     private(set) var rawDisplayCoordinates: [CLLocationCoordinate2D] = []
     private(set) var smoothedCoordinates: [CLLocationCoordinate2D] = []
+    /// 结构变更代际号（重置或长途抽稀压缩时递增，用于通知地图覆盖层决定增量更新尾段还是重建分片）。
+    private(set) var layoutGeneration: UInt64 = 0
 
     init(maxRenderedPoints: Int = 3_000) {
         self.maxRenderedPoints = max(4, maxRenderedPoints)
@@ -273,9 +275,10 @@ nonisolated struct IncrementalDisplayRouteBuffer: Sendable {
         processedSourceCount = 0
         rawDisplayCoordinates.removeAll(keepingCapacity: false)
         smoothedCoordinates.removeAll(keepingCapacity: false)
+        layoutGeneration &+= 1
     }
 
-    /// 增量更新显示坐标序列，返回可直接用于矢量折线的平滑坐标数组。
+    /// 增量更新显示坐标序列，返回可直接用于矢量折线的去重平滑坐标数组。
     @discardableResult
     mutating func update(with points: [TrackPoint]) -> [CLLocationCoordinate2D] {
         guard !points.isEmpty else {
@@ -306,6 +309,19 @@ nonisolated struct IncrementalDisplayRouteBuffer: Sendable {
     }
 
     private mutating func appendConvertedCoordinate(_ coord: CLLocationCoordinate2D) {
+        guard coord.latitude.isFinite,
+              coord.longitude.isFinite,
+              abs(coord.latitude) <= 90.0,
+              abs(coord.longitude) <= 180.0 else {
+            return
+        }
+        // 写入时直接相邻去重，消除高德地图每秒对全量 3,000 点重复扫描去重
+        if let last = rawDisplayCoordinates.last,
+           abs(last.latitude - coord.latitude) < 1e-8,
+           abs(last.longitude - coord.longitude) < 1e-8 {
+            return
+        }
+
         rawDisplayCoordinates.append(coord)
         smoothedCoordinates.append(coord)
 
@@ -333,11 +349,18 @@ nonisolated struct IncrementalDisplayRouteBuffer: Sendable {
         for i in 0..<targetCount {
             let sourceIndex = Int((Double(i) * Double(lastIndex) / Double(targetCount - 1)).rounded())
             let clamped = min(max(sourceIndex, 0), lastIndex)
-            compacted.append(rawDisplayCoordinates[clamped])
+            let candidate = rawDisplayCoordinates[clamped]
+            if let last = compacted.last,
+               abs(last.latitude - candidate.latitude) < 1e-8,
+               abs(last.longitude - candidate.longitude) < 1e-8 {
+                continue
+            }
+            compacted.append(candidate)
         }
 
         rawDisplayCoordinates = compacted
         smoothedCoordinates = RouteSmoothing.smooth(compacted)
+        layoutGeneration &+= 1
     }
 }
 
@@ -508,6 +531,7 @@ private struct LiveMapCameraCommand: Equatable {
 private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
     let routeCoordinates: [CLLocationCoordinate2D]
     let routeVersion: Int
+    let routeLayoutGeneration: UInt64
     let userDisplayCoordinate: CLLocationCoordinate2D?
     let headingTracker: CompassHeadingTracker
     let colorScheme: ColorScheme
@@ -515,7 +539,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
     let is3DEnabled: Bool
     let trackingMode: MapTrackingMode
     let isScreenLocked: Bool
-    let isBackgrounded: Bool
+    let isRenderingPaused: Bool
     let viewportHeight: CGFloat
     let bottomInset: CGFloat
     let cameraCommand: LiveMapCameraCommand?
@@ -579,14 +603,19 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         context.coordinator.syncRouteOverlay(
             on: mapView,
             coordinates: routeCoordinates,
-            version: routeVersion
+            version: routeVersion,
+            layoutGeneration: routeLayoutGeneration
         )
+        mapView.renderringDisabled = isRenderingPaused
         return mapView
     }
 
     func updateUIView(_ mapView: MAMapView, context: Context) {
-        // 退后台/锁屏期间彻底跳过高德 GPU 折线、标注与相机刷新，待回到前台时一次性补齐
-        guard !isBackgrounded else { return }
+        if mapView.renderringDisabled != isRenderingPaused {
+            mapView.renderringDisabled = isRenderingPaused
+        }
+        // 退后台/锁屏或切至全屏码表隐藏期间彻底暂停高德 GPU 绘制与折线/相机刷新，回可见态时一次性补齐
+        guard !isRenderingPaused else { return }
 
         let coordinator = context.coordinator
         coordinator.onUserDidInteract = onUserDidInteract
@@ -624,7 +653,8 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         coordinator.syncRouteOverlay(
             on: mapView,
             coordinates: routeCoordinates,
-            version: routeVersion
+            version: routeVersion,
+            layoutGeneration: routeLayoutGeneration
         )
 
         if let coord = userDisplayCoordinate {
@@ -706,12 +736,14 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         coordinator.mapView = nil
         coordinator.userAnnotationView = nil
         coordinator.userAnnotation = nil
-        coordinator.routePolyline = nil
+        coordinator.clearRouteOverlays(on: uiView)
         AmapMapStyleHelper.teardown(mapView: uiView)
     }
 
     @MainActor
     final class Coordinator: NSObject, MAMapViewDelegate {
+        private static let frozenChunkSegmentSize = 240
+
         weak var mapView: MAMapView?
         var onUserDidInteract: () -> Void
         var trackingMode: MapTrackingMode = .followLocation
@@ -725,8 +757,11 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
 
         var userAnnotation: VeloAmapPointAnnotation?
         weak var userAnnotationView: VeloUserRadarAnnotationView?
-        var routePolyline: VeloStyledPolyline?
+        private var frozenRoutePolylines: [VeloStyledPolyline] = []
+        private var activeTailPolyline: VeloStyledPolyline?
+        private var frozenPointStartIndex: Int = 0
         private var lastRenderedRouteVersion: Int = -1
+        private var lastRenderedLayoutGeneration: UInt64 = .max
         private var lastAppliedAnchorY: CGFloat = 0.5
         private var programmaticDeadline: Date?
         private weak var headingTracker: CompassHeadingTracker?
@@ -850,31 +885,75 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             radarView.updateHeading(relativeDegrees: relative, animated: animated)
         }
 
+        func clearRouteOverlays(on mapView: MAMapView) {
+            if !frozenRoutePolylines.isEmpty {
+                mapView.removeOverlays(frozenRoutePolylines)
+                frozenRoutePolylines.removeAll(keepingCapacity: false)
+            }
+            if let existingTail = activeTailPolyline {
+                mapView.remove(existingTail)
+                activeTailPolyline = nil
+            }
+            frozenPointStartIndex = 0
+        }
+
         func syncRouteOverlay(
             on mapView: MAMapView,
             coordinates: [CLLocationCoordinate2D],
-            version: Int
+            version: Int,
+            layoutGeneration: UInt64
         ) {
-            guard version != lastRenderedRouteVersion else { return }
+            guard version != lastRenderedRouteVersion || layoutGeneration != lastRenderedLayoutGeneration else {
+                return
+            }
+            let needsFullRebuild = layoutGeneration != lastRenderedLayoutGeneration
+                || coordinates.count < frozenPointStartIndex + 2
             lastRenderedRouteVersion = version
+            lastRenderedLayoutGeneration = layoutGeneration
 
-            var deduped = AmapMapConfiguration.deduplicateConsecutiveCoordinates(coordinates)
-            guard deduped.count >= 2 else {
-                if let existing = routePolyline {
-                    mapView.remove(existing)
-                    routePolyline = nil
+            guard coordinates.count >= 2 else {
+                clearRouteOverlays(on: mapView)
+                return
+            }
+
+            if needsFullRebuild {
+                clearRouteOverlays(on: mapView)
+            }
+
+            // 历史轨迹按 240 点一片静态冻结（相邻片重叠 1 个衔接点，且避开最后一个尚待平滑的末端点），
+            // 每 1 秒仅向 GPU 重传尾部活跃小折线，彻底告别长途 3,000 点全量重传。
+            let immutableUpperBound = coordinates.count - 1
+            while immutableUpperBound - frozenPointStartIndex >= Self.frozenChunkSegmentSize + 1 {
+                let chunkEnd = frozenPointStartIndex + Self.frozenChunkSegmentSize
+                let chunkCoords = Array(coordinates[frozenPointStartIndex...chunkEnd])
+                if let frozen = VeloStyledPolyline.make(
+                    coordinates: chunkCoords,
+                    strokeColor: VeloAmapMarkerImages.cyclingOrangeUI,
+                    lineWidth: 3.8
+                ) {
+                    frozenRoutePolylines.append(frozen)
+                    mapView.add(frozen, level: .aboveLabels)
+                }
+                frozenPointStartIndex = chunkEnd
+            }
+
+            var tailCoords = Array(coordinates[frozenPointStartIndex..<coordinates.count])
+            guard tailCoords.count >= 2 else {
+                if let existingTail = activeTailPolyline {
+                    mapView.remove(existingTail)
+                    activeTailPolyline = nil
                 }
                 return
             }
 
-            if let existing = routePolyline {
-                existing.setPolylineWithCoordinates(&deduped, count: deduped.count)
+            if let existingTail = activeTailPolyline {
+                existingTail.setPolylineWithCoordinates(&tailCoords, count: tailCoords.count)
             } else if let created = VeloStyledPolyline.make(
-                coordinates: deduped,
+                coordinates: tailCoords,
                 strokeColor: VeloAmapMarkerImages.cyclingOrangeUI,
                 lineWidth: 3.8
             ) {
-                routePolyline = created
+                activeTailPolyline = created
                 mapView.add(created, level: .aboveLabels)
             }
         }
@@ -1052,6 +1131,7 @@ struct LiveRideMapView: View {
     @Binding var is3DEnabled: Bool
     @Binding var trackingMode: MapTrackingMode
     let isScreenLocked: Bool
+    let isVisible: Bool
     let bottomInset: CGFloat
     let onLockScreen: () -> Void
     let onOpenSettings: () -> Void
@@ -1082,6 +1162,7 @@ struct LiveRideMapView: View {
         is3DEnabled: Binding<Bool> = .constant(false),
         trackingMode: Binding<MapTrackingMode> = .constant(.followLocation),
         isScreenLocked: Bool = false,
+        isVisible: Bool = true,
         bottomInset: CGFloat = 0,
         onLockScreen: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {}
@@ -1093,6 +1174,7 @@ struct LiveRideMapView: View {
         self._is3DEnabled = is3DEnabled
         self._trackingMode = trackingMode
         self.isScreenLocked = isScreenLocked
+        self.isVisible = isVisible
         self.bottomInset = bottomInset
         self.onLockScreen = onLockScreen
         self.onOpenSettings = onOpenSettings
@@ -1183,7 +1265,7 @@ struct LiveRideMapView: View {
             #if !canImport(MAMapKit)
             installSimulatorHeadingListenerIfNeeded()
             #endif
-            if scenePhase == .active {
+            if scenePhase == .active, isVisible {
                 if !InitialPermissionCoordinator.shared.shouldDeferStandbyLocation {
                     headingTracker.start()
                 }
@@ -1193,12 +1275,12 @@ struct LiveRideMapView: View {
                 }
             }
             syncStandbyLocationTracking()
-            if trackingMode != .free {
+            if isVisible, trackingMode != .free {
                 recenterToCurrentLocation(animated: false, forceDefaultZoom: !hasCenteredInitially)
             }
         }
         .onChange(of: InitialPermissionCoordinator.shared.flowCompletionToken) { _, _ in
-            guard scenePhase == .active else { return }
+            guard scenePhase == .active, isVisible else { return }
             if !InitialPermissionCoordinator.shared.shouldDeferStandbyLocation {
                 headingTracker.start()
             }
@@ -1209,11 +1291,31 @@ struct LiveRideMapView: View {
             removeSimulatorHeadingListener()
             #endif
             headingTracker.stop()
-            standbyTracker.onLocationUpdate = nil
             standbyTracker.stop()
+        }
+        .onChange(of: isVisible) { _, visible in
+            if visible {
+                guard scenePhase == .active else { return }
+                if !InitialPermissionCoordinator.shared.shouldDeferStandbyLocation {
+                    headingTracker.start()
+                }
+                syncStandbyLocationTracking()
+                if routeBuffer.processedSourceCount != liveState.trackPoints.count {
+                    routeBuffer.update(with: liveState.trackPoints)
+                    routeRenderVersion &+= 1
+                }
+                if trackingMode != .free {
+                    recenterToCurrentLocation(animated: false, forceDefaultZoom: !hasCenteredInitially)
+                }
+            } else {
+                // 全屏码表覆盖隐藏地图期间暂停罗盘与前台待命定位，同步冻结高德 GPU 渲染
+                headingTracker.stop()
+                standbyTracker.stop()
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
+                guard isVisible else { return }
                 if !InitialPermissionCoordinator.shared.shouldDeferStandbyLocation {
                     headingTracker.start()
                 }
@@ -1227,7 +1329,6 @@ struct LiveRideMapView: View {
             } else {
                 // 退后台或非活跃时立即停止指南针与前台待命定位，保证后台 0 耗电
                 headingTracker.stop()
-                standbyTracker.onLocationUpdate = nil
                 standbyTracker.stop()
             }
         }
@@ -1239,21 +1340,36 @@ struct LiveRideMapView: View {
             syncStandbyLocationTracking()
         }
         .onChange(of: liveState.state.isActiveSession) { _, isActive in
-            if isActive && trackingMode != .free {
+            if isActive, isVisible, trackingMode != .free {
                 recenterToCurrentLocation(animated: true, forceDefaultZoom: false)
             }
         }
         .onChange(of: liveState.trackPoints.count, initial: true) { _, _ in
-            // 后台/锁屏态彻底跳过增量轨迹平滑与 GPU 折线版本号递增，避免锁屏 1Hz 刷爆高德 GPU
-            guard scenePhase == .active else {
+            // 后台/锁屏或全屏码表隐藏态彻底跳过增量轨迹平滑与 GPU 折线版本号递增
+            guard scenePhase == .active, isVisible else {
                 return
             }
             routeBuffer.update(with: liveState.trackPoints)
             routeRenderVersion &+= 1
-            guard trackingMode != .free, latestDisplayCoordinate != nil else {
+            guard trackingMode != .free, let targetCoord = latestDisplayCoordinate else {
                 return
             }
-            recenterToCurrentLocation(animated: true, forceDefaultZoom: !hasCenteredInitially)
+            if !hasCenteredInitially {
+                recenterToCurrentLocation(animated: true, forceDefaultZoom: true)
+                return
+            }
+            #if !canImport(MAMapKit)
+            if LiveMapCameraController.shouldForceSnapRecenter(
+                trackingMode: trackingMode,
+                cameraCenter: cameraHeadingModel.lastCamera?.centerCoordinate,
+                targetDisplayCoordinate: targetCoord,
+                driftThresholdMeters: LiveMapCameraController.realtimeFollowThresholdMeters
+            ) {
+                recenterToCurrentLocation(animated: true, forceDefaultZoom: false)
+            }
+            #else
+            _ = targetCoord
+            #endif
         }
     }
 
@@ -1266,6 +1382,7 @@ struct LiveRideMapView: View {
             AmapLiveRideMapRepresentable(
                 routeCoordinates: routeCoordinates,
                 routeVersion: routeRenderVersion,
+                routeLayoutGeneration: routeBuffer.layoutGeneration,
                 userDisplayCoordinate: latestDisplayCoordinate,
                 headingTracker: headingTracker,
                 colorScheme: colorScheme,
@@ -1273,7 +1390,7 @@ struct LiveRideMapView: View {
                 is3DEnabled: is3DEnabled,
                 trackingMode: trackingMode,
                 isScreenLocked: isScreenLocked,
-                isBackgrounded: scenePhase == .background,
+                isRenderingPaused: scenePhase != .active || !isVisible,
                 viewportHeight: proxy.size.height,
                 bottomInset: bottomInset,
                 cameraCommand: cameraCommand,
@@ -1604,6 +1721,7 @@ struct LiveRideMapView: View {
 
     private func syncStandbyLocationTracking() {
         let shouldTrackStandby = scenePhase == .active
+            && isVisible
             && liveState.state == .idle
             && !InitialPermissionCoordinator.shared.shouldDeferStandbyLocation
         if shouldTrackStandby {
@@ -1613,7 +1731,6 @@ struct LiveRideMapView: View {
             }
             standbyTracker.start()
         } else {
-            standbyTracker.onLocationUpdate = nil
             standbyTracker.stop()
             if liveState.state != .idle {
                 standbyHorizontalAccuracy = nil

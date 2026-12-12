@@ -227,54 +227,65 @@ nonisolated enum RouteColorizer: Sendable {
         }
     }
 
+    /// 预计算的心率归一化锚点（循环外一次性构建，彻底消除逐点构造 `RideSettings` 与锚点数组分配）。
+    private struct HeartRateNormalizationAnchors: Sendable {
+        let b0: Double
+        let b1: Double
+        let b2: Double
+        let b3: Double
+        let b4: Double
+        let b5: Double
+
+        init(maxHeartRate: Int, restingHeartRate: Int) {
+            let canonical = PhysiologyBounds.canonicalHeartRateBounds(
+                maxHeartRate: maxHeartRate,
+                restingHeartRate: restingHeartRate
+            )
+            let bounds = RideSettings.heartRateZoneBoundaries(
+                maxHeartRate: canonical.maxHeartRate,
+                restingHeartRate: canonical.restingHeartRate
+            )
+            let z1Floor = Double(canonical.restingHeartRate)
+                + 0.50 * Double(max(1, canonical.maxHeartRate - canonical.restingHeartRate))
+            let z2 = Double(bounds.z2Lower)
+            self.b0 = min(z1Floor, z2 - 1.0)
+            self.b1 = z2
+            self.b2 = Double(bounds.z3Lower)
+            self.b3 = Double(bounds.z4Lower)
+            self.b4 = Double(bounds.z5Lower)
+            self.b5 = Double(max(bounds.z5Lower + 1, canonical.maxHeartRate))
+        }
+
+        func normalize(_ heartRate: Double) -> Double {
+            let safeHR = heartRate.isFinite ? max(0, heartRate) : 0
+            if safeHR <= b0 { return 0.0 }
+            if safeHR >= b5 { return 1.0 }
+            if safeHR <= b1 {
+                return 0.00 + 0.25 * ((safeHR - b0) / max(1e-6, b1 - b0))
+            }
+            if safeHR <= b2 {
+                return 0.25 + 0.25 * ((safeHR - b1) / max(1e-6, b2 - b1))
+            }
+            if safeHR <= b3 {
+                return 0.50 + 0.25 * ((safeHR - b2) / max(1e-6, b3 - b2))
+            }
+            if safeHR <= b4 {
+                return 0.75 + 0.17 * ((safeHR - b3) / max(1e-6, b4 - b3))
+            }
+            return 0.92 + 0.08 * ((safeHR - b4) / max(1e-6, b5 - b4))
+        }
+    }
+
     /// 基于 Karvonen 储备心率法（HRR）与 `RideSettings.heartRateZoneBoundaries()` 唯一整点边界（60%/70%/80%/90% HRR）将心率值平滑归一化至 `0.0...1.0`。
     static func normalizeHeartRate(
         _ heartRate: Double,
         maxHeartRate: Int,
         restingHeartRate: Int = RideSettings.default.restingHeartRate
     ) -> Double {
-        let canonical = PhysiologyBounds.canonicalHeartRateBounds(
+        HeartRateNormalizationAnchors(
             maxHeartRate: maxHeartRate,
             restingHeartRate: restingHeartRate
-        )
-        let refSettings = RideSettings(
-            maxHeartRate: canonical.maxHeartRate,
-            restingHeartRate: canonical.restingHeartRate
-        )
-        let bounds = refSettings.heartRateZoneBoundaries()
-        let safeHR = heartRate.isFinite ? max(0, heartRate) : 0
-        let z1Floor = Double(canonical.restingHeartRate) + 0.50 * Double(max(1, canonical.maxHeartRate - canonical.restingHeartRate))
-        let z2 = Double(bounds.z2Lower)
-        let z3 = Double(bounds.z3Lower)
-        let z4 = Double(bounds.z4Lower)
-        let z5 = Double(bounds.z5Lower)
-        let maxBound = Double(max(bounds.z5Lower + 1, canonical.maxHeartRate))
-
-        let anchors: [(bpm: Double, normalized: Double)] = [
-            (min(z1Floor, z2 - 1.0), 0.00),
-            (z2, 0.25),
-            (z3, 0.50),
-            (z4, 0.75),
-            (z5, 0.92),
-            (maxBound, 1.00),
-        ]
-
-        if safeHR <= anchors[0].bpm {
-            return 0.0
-        }
-        if safeHR >= anchors[anchors.count - 1].bpm {
-            return 1.0
-        }
-
-        for index in 1..<anchors.count {
-            let prev = anchors[index - 1]
-            let next = anchors[index]
-            if safeHR <= next.bpm {
-                let localT = (safeHR - prev.bpm) / max(1e-6, next.bpm - prev.bpm)
-                return prev.normalized + (next.normalized - prev.normalized) * localT
-            }
-        }
-        return 1.0
+        ).normalize(heartRate)
     }
 
     /// 经典单色骑行橙（`#FC4C02`）。
@@ -341,9 +352,11 @@ nonisolated enum RouteColorizer: Sendable {
             rawNormalized = normalizeSpeeds(sampledPoints.map(\.speed))
         case .heartRate:
             let interpolatedHR = fillMissingHeartRates(in: sampledPoints)
-            rawNormalized = interpolatedHR.map {
-                normalizeHeartRate($0, maxHeartRate: maxHeartRate, restingHeartRate: restingHeartRate)
-            }
+            let anchors = HeartRateNormalizationAnchors(
+                maxHeartRate: maxHeartRate,
+                restingHeartRate: restingHeartRate
+            )
+            rawNormalized = interpolatedHR.map { anchors.normalize($0) }
         case .classicOrange:
             rawNormalized = Array(repeating: 0.5, count: sampledPoints.count)
         }

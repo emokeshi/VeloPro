@@ -560,11 +560,6 @@ final class CyclingSessionManager {
                 liveState.trackPoints = finalTrackPoints
                 liveState.averageHeartRate = resolvedAverageHR
                 liveState.maxHeartRate = resolvedMaxHR
-                var backfilledZones = HeartRateZone.zeroDistribution
-                for zone in HeartRateZone.allCases {
-                    backfilledZones[zone] = resolvedZoneSeconds[zone.rawValue] ?? 0
-                }
-                liveState.heartRateZoneSeconds = backfilledZones
             }
         }
 
@@ -728,7 +723,6 @@ final class CyclingSessionManager {
             isDi2MonitoringActive = false
             liveState.di2ConnectionState = .disconnected
             liveState.di2SecondaryBatteryLevels = []
-            liveState.lastDi2ButtonEvent = nil
             liveState.currentDi2Gear = nil
             enqueueDi2Effect { [di2Service] in
                 await di2Service.setBatteryLevelHandler(nil)
@@ -1360,7 +1354,6 @@ final class CyclingSessionManager {
         isDi2MonitoringActive = false
         liveState.di2ConnectionState = .disconnected
         liveState.di2SecondaryBatteryLevels = []
-        liveState.lastDi2ButtonEvent = nil
         liveState.currentDi2Gear = nil
     }
 
@@ -1392,7 +1385,6 @@ final class CyclingSessionManager {
 
     private func handleDi2ButtonEvent(_ event: Di2ButtonEvent) {
         guard liveState.state.isActiveSession else { return }
-        liveState.lastDi2ButtonEvent = event
         let action = currentSettings.di2ActionMap.action(
             for: event.channel,
             pressType: event.pressType
@@ -1862,7 +1854,6 @@ final class CyclingSessionManager {
         liveState.currentHeartRate = snapshot.currentHeartRate
         liveState.averageHeartRate = snapshot.averageHeartRate
         liveState.maxHeartRate = snapshot.maxHeartRate
-        liveState.heartRateZoneSeconds = snapshot.zoneSeconds
         liveState.heartRateSignalStatus = snapshot.signalStatus
     }
 
@@ -2164,25 +2155,7 @@ final class CyclingSessionManager {
             if safePointDistance == point.distanceFromStart {
                 sanitizedPoints.append(point)
             } else {
-                sanitizedPoints.append(
-                    TrackPoint(
-                        timestamp: point.timestamp,
-                        latitude: point.latitude,
-                        longitude: point.longitude,
-                        altitude: point.altitude,
-                        horizontalAccuracy: point.horizontalAccuracy,
-                        speed: point.speed,
-                        heartRate: point.heartRate,
-                        estimatedPower: point.estimatedPower,
-                        grade: point.grade,
-                        distanceFromStart: safePointDistance,
-                        cadence: point.cadence,
-                        frontGearIndex: point.frontGearIndex,
-                        rearGearIndex: point.rearGearIndex,
-                        frontGearTeeth: point.frontGearTeeth,
-                        rearGearTeeth: point.rearGearTeeth
-                    )
-                )
+                sanitizedPoints.append(point.updating(distanceFromStart: safePointDistance))
             }
         }
 

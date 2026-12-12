@@ -457,4 +457,68 @@ struct PersistenceAndMigrationTests {
         #expect(decodedCP.cadenceStats?.maxCadence == 104)
         #expect(decodedCP.lastDi2Gear?.rearGearIndex == 7)
     }
+
+    @Test("TrackDateCoding 纯 UTF-8 快速解析精确覆盖全 ISO-8601 变体并与系统格式器等价")
+    func trackDateCodingFastUTF8ParserEquivalence() throws {
+        let fractionalRef = ISO8601DateFormatter()
+        fractionalRef.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let wholeRef = ISO8601DateFormatter()
+        wholeRef.formatOptions = [.withInternetDateTime]
+
+        let validCases: [String] = [
+            "2026-12-10T08:15:30Z",
+            "2026-12-10T08:15:30z",
+            "2026-12-10T08:15:30.5Z",
+            "2026-12-10T08:15:30.125Z",
+            "2026-12-10T08:15:30.123456Z",
+            "2026-12-10T08:15:30.123456789Z",
+            "2026-12-10T16:15:30+08:00",
+            "2026-12-10T16:15:30.250+08:00",
+            "2026-12-10T02:45:30-05:30",
+            "2026-12-10T02:45:30.75-05:30",
+            "2024-02-29T23:59:59.999Z",
+            "2000-02-29T12:00:00Z",
+            "1970-01-01T00:00:00Z",
+            "  2026-12-10T08:15:30.125Z \n",
+        ]
+
+        for raw in validCases {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expected = try #require(
+                fractionalRef.date(from: trimmed) ?? wholeRef.date(from: trimmed)
+            )
+            let parsed = try #require(TrackDateCoding.parseISO8601Date(raw))
+            #expect(abs(parsed.timeIntervalSince1970 - expected.timeIntervalSince1970) < 1e-3)
+        }
+
+        // 额外验证微秒小数秒精确保留与紧凑时区偏移（+0800）
+        let microParsed = try #require(TrackDateCoding.parseISO8601Date("2026-12-10T08:15:30.123456Z"))
+        let baseParsed = try #require(TrackDateCoding.parseISO8601Date("2026-12-10T08:15:30Z"))
+        #expect(abs(microParsed.timeIntervalSince(baseParsed) - 0.123456) < 1e-6)
+
+        let compactOffset = try #require(TrackDateCoding.parseISO8601Date("2026-12-10T16:15:30+0800"))
+        #expect(abs(compactOffset.timeIntervalSince(baseParsed)) < 1e-6)
+
+        // 编码器 / 解码器完整小数秒往返
+        let probeDate = Date(timeIntervalSince1970: 1_766_012_345.375)
+        let encoded = try TrackDateCoding.makeEncoder().encode([probeDate])
+        let decoded = try TrackDateCoding.makeDecoder().decode([Date].self, from: encoded)
+        #expect(decoded.count == 1 && abs(decoded[0].timeIntervalSince(probeDate)) < 1e-3)
+
+        // 非法日期严格拒绝返回 nil
+        let invalidCases = [
+            "",
+            "   ",
+            "2023-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:00.",
+            "not-a-date",
+        ]
+        for bad in invalidCases {
+            #expect(TrackDateCoding.parseISO8601Date(bad) == nil)
+        }
+    }
 }

@@ -18,8 +18,6 @@ nonisolated enum RideCropError: Error, Sendable, Equatable {
     case insufficientPoints
     /// 起止索引范围非法（需满足 `0 <= startIndex < endIndex < count`）。
     case invalidIndexRange
-    /// 裁剪后保留点数不足 2 个。
-    case tooFewRemainingPoints
 }
 
 /// 裁剪滑块 O(1) 实时预览指标快照。
@@ -133,10 +131,6 @@ nonisolated enum RideCropProcessor: Sendable {
         }
 
         let rawSlice = Array(trackPoints[startIndex...endIndex])
-        guard rawSlice.count >= 2 else {
-            throw RideCropError.tooFewRemainingPoints
-        }
-
         let rebasedPoints = rebaseDistances(in: rawSlice)
 
         let startDate = rebasedPoints[0].timestamp
@@ -481,23 +475,6 @@ nonisolated enum RideCropProcessor: Sendable {
 
 private extension TrackPoint {
     nonisolated func withDistanceFromStart(_ newDistance: Double) -> TrackPoint {
-        TrackPoint(
-            timestamp: timestamp,
-            latitude: latitude,
-            longitude: longitude,
-            altitude: altitude,
-            horizontalAccuracy: horizontalAccuracy,
-            speed: speed,
-            heartRate: heartRate,
-            estimatedPower: estimatedPower,
-            powerSource: powerSource,
-            grade: grade,
-            distanceFromStart: newDistance,
-            cadence: cadence,
-            frontGearIndex: frontGearIndex,
-            rearGearIndex: rearGearIndex,
-            frontGearTeeth: frontGearTeeth,
-            rearGearTeeth: rearGearTeeth
-        )
+        updating(distanceFromStart: newDistance)
     }
 }

@@ -460,6 +460,7 @@ nonisolated struct RideDetailTitleEditGuard: Equatable, Sendable {
 @MainActor
 private final class RideDetailInteractionGuardBox {
     private var titleEditGuard = RideDetailTitleEditGuard()
+    var isEditingTitle: Bool = false
 
     func markDragBegan() {
         titleEditGuard.dragBegan()
@@ -1648,6 +1649,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
     }
 
     private func dismissKeyboardAndTitleEdit() {
+        guard interactionGuard.isEditingTitle else { return }
         onCancelTitleEdit()
         UIApplication.shared.sendAction(
             #selector(UIResponder.resignFirstResponder),
@@ -2057,15 +2059,20 @@ private struct RideDetailTitleRowView: View {
                 cancelTitleEdit()
             }
         }
+        .onDisappear {
+            interactionGuard.isEditingTitle = false
+        }
     }
 
     private func beginTitleEdit() {
         draftTitle = ride.title
+        interactionGuard.isEditingTitle = true
         isEditingTitle = true
         isTitleFieldFocused = true
     }
 
     private func cancelTitleEdit() {
+        interactionGuard.isEditingTitle = false
         isTitleFieldFocused = false
         isEditingTitle = false
     }
@@ -2115,6 +2122,7 @@ private struct RideDetailTitleRowView: View {
                 }
             }
         }
+        interactionGuard.isEditingTitle = false
         isTitleFieldFocused = false
         isEditingTitle = false
     }

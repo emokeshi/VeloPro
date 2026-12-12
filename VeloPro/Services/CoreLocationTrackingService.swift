@@ -106,8 +106,6 @@ final class ForegroundStandbyLocationTracker: NSObject, CLLocationManagerDelegat
     @ObservationIgnored private var isActiveRequested = false
     @ObservationIgnored private(set) var isUpdating = false
 
-    @ObservationIgnored var onLocationUpdate: ((Snapshot) -> Void)?
-
     /// 诊断与单测用：确认惰性构造在未触发定位访问前不会分配底层 `CLLocationManager`。
     var hasInitializedLocationManager: Bool {
         managerStorage != nil
@@ -211,7 +209,6 @@ final class ForegroundStandbyLocationTracker: NSObject, CLLocationManagerDelegat
         if authorized, isActiveRequested {
             if let cached = cachedRecentLocation() {
                 latestSnapshot = cached
-                onLocationUpdate?(cached)
             }
             if !isUpdating {
                 let manager = ensureManager()
@@ -232,7 +229,6 @@ final class ForegroundStandbyLocationTracker: NSObject, CLLocationManagerDelegat
             return
         }
         latestSnapshot = snapshot
-        onLocationUpdate?(snapshot)
     }
 }
 

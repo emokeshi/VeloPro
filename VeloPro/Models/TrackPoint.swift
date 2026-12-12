@@ -112,6 +112,45 @@ nonisolated struct TrackPoint: Codable, Sendable, Equatable, Hashable, Identifia
         self.rearGearTeeth = rearGearTeeth
     }
 
+    /// 不可变字段更新拷贝（默认完整透传全部字段包括 `powerSource` 与电变档位，杜绝新增字段或功率来源静默丢失）。
+    func updating(
+        timestamp: Date? = nil,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        altitude: Double? = nil,
+        horizontalAccuracy: Double? = nil,
+        speed: Double? = nil,
+        heartRate: Int?? = nil,
+        estimatedPower: Double? = nil,
+        powerSource: TrackPowerSource? = nil,
+        grade: Double? = nil,
+        distanceFromStart: Double? = nil,
+        cadence: Int?? = nil,
+        frontGearIndex: Int?? = nil,
+        rearGearIndex: Int?? = nil,
+        frontGearTeeth: Int?? = nil,
+        rearGearTeeth: Int?? = nil
+    ) -> TrackPoint {
+        TrackPoint(
+            timestamp: timestamp ?? self.timestamp,
+            latitude: latitude ?? self.latitude,
+            longitude: longitude ?? self.longitude,
+            altitude: altitude ?? self.altitude,
+            horizontalAccuracy: horizontalAccuracy ?? self.horizontalAccuracy,
+            speed: speed ?? self.speed,
+            heartRate: heartRate ?? self.heartRate,
+            estimatedPower: estimatedPower ?? self.estimatedPower,
+            powerSource: powerSource ?? self.powerSource,
+            grade: grade ?? self.grade,
+            distanceFromStart: distanceFromStart ?? self.distanceFromStart,
+            cadence: cadence ?? self.cadence,
+            frontGearIndex: frontGearIndex ?? self.frontGearIndex,
+            rearGearIndex: rearGearIndex ?? self.rearGearIndex,
+            frontGearTeeth: frontGearTeeth ?? self.frontGearTeeth,
+            rearGearTeeth: rearGearTeeth ?? self.rearGearTeeth
+        )
+    }
+
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.timestamp = try container.decode(Date.self, forKey: .timestamp)

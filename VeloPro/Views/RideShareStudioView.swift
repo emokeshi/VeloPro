@@ -11,11 +11,6 @@ import UIKit
 
 /// 骑行海报工坊交互页（建议以 `.fullScreenCover` 呈现，避免与照片构图下拉手势冲突）。
 struct RideShareStudioView: View {
-    private struct MapSlotKey: Hashable, Sendable {
-        let template: RideSharePosterTemplate
-        let aspectRatio: RideShareAspectRatio
-    }
-
     private struct PosterShareSheetItem: Identifiable {
         let id = UUID()
         let fileURL: URL
@@ -44,20 +39,15 @@ struct RideShareStudioView: View {
     @State private var configuration: RideSharePosterConfiguration
     @State private var preferredSurfaceTone: RideShareSurfaceTone = .paperLight
 
-    // 地图快照缓存与加载态
-    @State private var mapSnapshots: [MapSlotKey: UIImage] = [:]
-    @State private var loadingMapSlots: Set<MapSlotKey> = []
+    // 当前画幅的地图快照缓存与加载态（切画幅与退出时及时释放旧画幅高分图，避免双份内存驻留）
+    @State private var mapSnapshots: [RideSharePosterTemplate: UIImage] = [:]
+    @State private var loadingMapTemplates: Set<RideSharePosterTemplate> = []
 
-    // 照片选择与构图手势状态
+    // 照片选择状态（拖拽/缩放瞬态手势完全隔离在 RideShareInteractivePosterStageView 内部）
     @State private var selectedPhotoPickerItem: PhotosPickerItem?
     @State private var selectedPhoto: UIImage?
     @State private var isLoadingPhoto = false
-    @State private var posterPreviewSize: CGSize = RideShareAspectRatio.portrait4x5.canvasSize
-    @State private var gestureBaseTransform: RideSharePhotoTransform?
-    @State private var activeDragTranslation: CGSize = .zero
-    @State private var activeMagnification: CGFloat = 1.0
-    @State private var isDraggingPhoto = false
-    @State private var isMagnifyingPhoto = false
+    @State private var photoGestureResetToken = 0
 
     // 轻定制弹窗与导出反馈状态
     @State private var isPresentingMetricsSheet = false
@@ -112,29 +102,14 @@ struct RideShareStudioView: View {
             || abs(configuration.safePhotoOffset.height) > 0.5
     }
 
-    private var currentMapSlotKey: MapSlotKey {
-        MapSlotKey(template: configuration.template, aspectRatio: configuration.aspectRatio)
-    }
-
     private var currentMapImage: UIImage? {
-        mapSnapshots[currentMapSlotKey]
+        mapSnapshots[configuration.template]
     }
 
     private var isLoadingCurrentMapSnapshot: Bool {
         guard configuration.template.requiredMapSnapshotStyle != nil else { return false }
         guard currentMapImage == nil else { return false }
-        return isLoadingTrack || loadingMapSlots.contains(currentMapSlotKey)
-    }
-
-    private var mapSnapshotsForCurrentAspectRatio: [RideSharePosterTemplate: UIImage] {
-        var result: [RideSharePosterTemplate: UIImage] = [:]
-        for template in RideSharePosterTemplate.allCases where template.requiredMapSnapshotStyle != nil {
-            let key = MapSlotKey(template: template, aspectRatio: configuration.aspectRatio)
-            if let image = mapSnapshots[key] {
-                result[template] = image
-            }
-        }
-        return result
+        return isLoadingTrack || loadingMapTemplates.contains(configuration.template)
     }
 
     private var mapLoadTaskID: String {
@@ -161,10 +136,11 @@ struct RideShareStudioView: View {
                     preferredSurfaceTone: preferredSurfaceTone,
                     selectedMetrics: configuration.selectedMetrics,
                     showsWatermark: configuration.showsWatermark,
-                    mapSnapshots: mapSnapshotsForCurrentAspectRatio,
+                    mapSnapshots: mapSnapshots,
                     userPhoto: selectedPhoto,
                     onSelect: selectTemplate
                 )
+                .equatable()
 
                 customizationToolbar
                     .padding(.horizontal, 16)
@@ -192,6 +168,8 @@ struct RideShareStudioView: View {
         .onDisappear {
             savedBannerResetTask?.cancel()
             savedBannerResetTask = nil
+            mapSnapshots.removeAll(keepingCapacity: false)
+            loadingMapTemplates.removeAll(keepingCapacity: false)
             cleanupPendingShareFile()
         }
         .sheet(isPresented: $isPresentingMetricsSheet) {
@@ -318,111 +296,15 @@ struct RideShareStudioView: View {
     // MARK: - 2. 主预览舞台
 
     private var posterStageSection: some View {
-        ZStack {
-            RideSharePosterScaledPreview(
-                payload: payload,
-                configuration: configuration,
-                mapImage: currentMapImage,
-                userPhoto: selectedPhoto
-            )
-            .onGeometryChange(for: CGSize.self) { proxy in
-                proxy.size
-            } action: { newSize in
-                if newSize.width > 10, newSize.height > 10 {
-                    posterPreviewSize = newSize
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        colorScheme == .dark
-                            ? Color.white.opacity(0.10)
-                            : Color.black.opacity(0.07),
-                        lineWidth: 0.5
-                    )
-            }
-            .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.55 : 0.16),
-                radius: 22,
-                x: 0,
-                y: 10
-            )
-            .overlay(alignment: .bottom) {
-                if isLoadingCurrentMapSnapshot {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(.white)
-                        Text("加载底图")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.9))
-                    }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.58), in: Capsule())
-                    .padding(.bottom, 14)
-                    .transition(.opacity)
-                    .allowsHitTesting(false)
-                }
-            }
-            .contentShape(Rectangle())
-            .simultaneousGesture(photoDragGesture)
-            .simultaneousGesture(photoMagnifyGesture)
-            .onTapGesture(count: 2) {
-                guard isPhotoFramingEnabled else { return }
-                resetPhotoFramingWithAnimation()
-            }
-            .accessibilityLabel("海报预览，\(configuration.template.displayName)，\(configuration.aspectRatio.displayName)")
-        }
-    }
-
-    private var photoDragGesture: some Gesture {
-        DragGesture(minimumDistance: 2)
-            .onChanged { value in
-                guard isPhotoFramingEnabled else { return }
-                if !isDraggingPhoto {
-                    isDraggingPhoto = true
-                    if gestureBaseTransform == nil {
-                        gestureBaseTransform = RideSharePhotoTransform(
-                            scale: configuration.photoScale,
-                            offset: configuration.photoOffset
-                        )
-                    }
-                }
-                activeDragTranslation = value.translation
-                applyLivePhotoFraming()
-            }
-            .onEnded { _ in
-                guard isDraggingPhoto else { return }
-                isDraggingPhoto = false
-                activeDragTranslation = .zero
-                commitOrRebasePhotoGesture()
-            }
-    }
-
-    private var photoMagnifyGesture: some Gesture {
-        MagnifyGesture()
-            .onChanged { value in
-                guard isPhotoFramingEnabled else { return }
-                if !isMagnifyingPhoto {
-                    isMagnifyingPhoto = true
-                    if gestureBaseTransform == nil {
-                        gestureBaseTransform = RideSharePhotoTransform(
-                            scale: configuration.photoScale,
-                            offset: configuration.photoOffset
-                        )
-                    }
-                }
-                activeMagnification = value.magnification
-                applyLivePhotoFraming()
-            }
-            .onEnded { _ in
-                guard isMagnifyingPhoto else { return }
-                isMagnifyingPhoto = false
-                activeMagnification = 1.0
-                commitOrRebasePhotoGesture()
-            }
+        RideShareInteractivePosterStageView(
+            payload: payload,
+            configuration: $configuration,
+            mapImage: currentMapImage,
+            userPhoto: selectedPhoto,
+            isLoadingMapSnapshot: isLoadingCurrentMapSnapshot,
+            colorScheme: colorScheme,
+            resetGestureToken: photoGestureResetToken
+        )
     }
 
     // MARK: - 3. 轻量定制栏
@@ -670,49 +552,16 @@ struct RideShareStudioView: View {
     private func clearSelectedPhoto() {
         HapticFeedback.light()
         selectedPhotoPickerItem = nil
-        gestureBaseTransform = nil
-        activeDragTranslation = .zero
-        activeMagnification = 1.0
-        isDraggingPhoto = false
-        isMagnifyingPhoto = false
+        photoGestureResetToken &+= 1
         withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
             selectedPhoto = nil
             configuration.resetPhotoFraming()
         }
     }
 
-    private func applyLivePhotoFraming() {
-        guard let base = gestureBaseTransform else { return }
-        let next = RideSharePhotoFraming.applyingInteraction(
-            base: base,
-            previewTranslation: activeDragTranslation,
-            magnification: activeMagnification,
-            previewSize: posterPreviewSize,
-            photoSize: selectedPhoto?.size,
-            canvasSize: configuration.aspectRatio.canvasSize
-        )
-        configuration.photoScale = next.scale
-        configuration.photoOffset = next.offset
-    }
-
-    private func commitOrRebasePhotoGesture() {
-        if isDraggingPhoto || isMagnifyingPhoto {
-            gestureBaseTransform = RideSharePhotoTransform(
-                scale: configuration.photoScale,
-                offset: configuration.photoOffset
-            )
-        } else {
-            gestureBaseTransform = nil
-        }
-    }
-
     private func resetPhotoFramingWithAnimation() {
         HapticFeedback.light()
-        gestureBaseTransform = nil
-        activeDragTranslation = .zero
-        activeMagnification = 1.0
-        isDraggingPhoto = false
-        isMagnifyingPhoto = false
+        photoGestureResetToken &+= 1
         withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
             configuration.resetPhotoFraming()
         }
@@ -771,14 +620,11 @@ struct RideShareStudioView: View {
     private func preloadMapSnapshots(for aspectRatio: RideShareAspectRatio) async {
         let mapTemplates = RideSharePosterTemplate.allCases.filter { $0.requiredMapSnapshotStyle != nil }
 
-        // 先同步命中已缓存位图，切换画幅零等待
+        // 切画幅时清空旧画幅的 View 层引用，仅保留当前画幅的同步缓存命中结果，避免双份高分图常驻内存
+        var currentRatioSnapshots: [RideSharePosterTemplate: UIImage] = [:]
         var missingTemplates: [RideSharePosterTemplate] = []
         for template in mapTemplates {
             guard let style = template.requiredMapSnapshotStyle else { continue }
-            let slotKey = MapSlotKey(template: template, aspectRatio: aspectRatio)
-            if mapSnapshots[slotKey] != nil {
-                continue
-            }
             let targetSize = template.mapSnapshotSize(for: aspectRatio)
             if let cached = mapSnapshotService.cachedSnapshot(
                 rideID: ride.id,
@@ -789,20 +635,22 @@ struct RideShareStudioView: View {
                 targetSize: targetSize,
                 scale: aspectRatio.exportScale
             ) {
-                mapSnapshots[slotKey] = cached
+                currentRatioSnapshots[template] = cached
             } else {
                 missingTemplates.append(template)
             }
         }
+        mapSnapshots = currentRatioSnapshots
 
-        guard !missingTemplates.isEmpty, trackPoints.count >= 2 else { return }
-
-        for template in missingTemplates {
-            loadingMapSlots.insert(MapSlotKey(template: template, aspectRatio: aspectRatio))
+        guard !missingTemplates.isEmpty, trackPoints.count >= 2 else {
+            loadingMapTemplates.removeAll(keepingCapacity: false)
+            return
         }
+
+        loadingMapTemplates = Set(missingTemplates)
         defer {
             for template in missingTemplates {
-                loadingMapSlots.remove(MapSlotKey(template: template, aspectRatio: aspectRatio))
+                loadingMapTemplates.remove(template)
             }
         }
 
@@ -834,11 +682,14 @@ struct RideShareStudioView: View {
             }
 
             for await (template, image) in group {
-                let slotKey = MapSlotKey(template: template, aspectRatio: aspectRatio)
-                loadingMapSlots.remove(slotKey)
-                guard !Task.isCancelled, let image else { continue }
+                loadingMapTemplates.remove(template)
+                guard !Task.isCancelled,
+                      configuration.aspectRatio == aspectRatio,
+                      let image else {
+                    continue
+                }
                 withAnimation(.easeInOut(duration: 0.24)) {
-                    mapSnapshots[slotKey] = image
+                    mapSnapshots[template] = image
                 }
             }
         }
@@ -869,11 +720,7 @@ struct RideShareStudioView: View {
                 return
             }
 
-            gestureBaseTransform = nil
-            activeDragTranslation = .zero
-            activeMagnification = 1.0
-            isDraggingPhoto = false
-            isMagnifyingPhoto = false
+            photoGestureResetToken &+= 1
 
             HapticFeedback.light()
             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
@@ -912,7 +759,7 @@ struct RideShareStudioView: View {
             scale: configuration.aspectRatio.exportScale
         )
         if let rendered {
-            mapSnapshots[currentMapSlotKey] = rendered
+            mapSnapshots[configuration.template] = rendered
         }
         return rendered
     }
@@ -924,7 +771,7 @@ struct RideShareStudioView: View {
 
         do {
             let mapImage = await resolveMapImageForExport()
-            let exportResult = try RideSharePosterExporter.renderPoster(
+            let exportResult = try await RideSharePosterExporter.renderPosterAsync(
                 payload: payload,
                 configuration: configuration,
                 mapImage: mapImage,
@@ -965,7 +812,7 @@ struct RideShareStudioView: View {
 
         do {
             let mapImage = await resolveMapImageForExport()
-            let exportResult = try RideSharePosterExporter.renderPoster(
+            let exportResult = try await RideSharePosterExporter.renderPosterAsync(
                 payload: payload,
                 configuration: configuration,
                 mapImage: mapImage,
@@ -1002,9 +849,193 @@ struct RideShareStudioView: View {
     }
 }
 
-// MARK: - 独立 6 套所见即所得模板横向选择器（隔离照片拖拽重绘）
+// MARK: - 独立照片手势隔离舞台（120Hz 拖拽/缩放仅重绘当前预览画布，绝不穿透重建外层与模板条）
 
-private struct RideShareTemplateStripView: View {
+private struct RideShareInteractivePosterStageView: View {
+    let payload: RideSharePosterPayload
+    @Binding var configuration: RideSharePosterConfiguration
+    let mapImage: UIImage?
+    let userPhoto: UIImage?
+    let isLoadingMapSnapshot: Bool
+    let colorScheme: ColorScheme
+    let resetGestureToken: Int
+
+    @State private var posterPreviewSize: CGSize = RideShareAspectRatio.portrait4x5.canvasSize
+    @State private var gestureBaseTransform: RideSharePhotoTransform?
+    @State private var activeDragTranslation: CGSize = .zero
+    @State private var activeMagnification: CGFloat = 1.0
+    @State private var isDraggingPhoto = false
+    @State private var isMagnifyingPhoto = false
+    @State private var livePhotoTransform: RideSharePhotoTransform?
+
+    private var isPhotoFramingEnabled: Bool {
+        configuration.template == .photoStory && userPhoto != nil
+    }
+
+    private var renderedConfiguration: RideSharePosterConfiguration {
+        guard let livePhotoTransform else { return configuration }
+        var copy = configuration
+        copy.photoScale = livePhotoTransform.scale
+        copy.photoOffset = livePhotoTransform.offset
+        return copy
+    }
+
+    var body: some View {
+        ZStack {
+            RideSharePosterScaledPreview(
+                payload: payload,
+                configuration: renderedConfiguration,
+                mapImage: mapImage,
+                userPhoto: userPhoto
+            )
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { newSize in
+                if newSize.width > 10, newSize.height > 10 {
+                    posterPreviewSize = newSize
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        colorScheme == .dark
+                            ? Color.white.opacity(0.10)
+                            : Color.black.opacity(0.07),
+                        lineWidth: 0.5
+                    )
+            }
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.55 : 0.16),
+                radius: 22,
+                x: 0,
+                y: 10
+            )
+            .overlay(alignment: .bottom) {
+                if isLoadingMapSnapshot {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                        Text("加载底图")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.9))
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.58), in: Capsule())
+                    .padding(.bottom, 14)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                }
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(photoDragGesture)
+            .simultaneousGesture(photoMagnifyGesture)
+            .onTapGesture(count: 2) {
+                guard isPhotoFramingEnabled else { return }
+                HapticFeedback.light()
+                resetTransientState()
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                    configuration.resetPhotoFraming()
+                }
+            }
+            .onChange(of: resetGestureToken) { _, _ in
+                resetTransientState()
+            }
+            .accessibilityLabel("海报预览，\(configuration.template.displayName)，\(configuration.aspectRatio.displayName)")
+        }
+    }
+
+    private var photoDragGesture: some Gesture {
+        DragGesture(minimumDistance: 2)
+            .onChanged { value in
+                guard isPhotoFramingEnabled else { return }
+                if !isDraggingPhoto {
+                    isDraggingPhoto = true
+                    if gestureBaseTransform == nil {
+                        let current = livePhotoTransform ?? RideSharePhotoTransform(
+                            scale: configuration.photoScale,
+                            offset: configuration.photoOffset
+                        )
+                        gestureBaseTransform = current
+                    }
+                }
+                activeDragTranslation = value.translation
+                updateLiveTransform()
+            }
+            .onEnded { _ in
+                guard isDraggingPhoto else { return }
+                isDraggingPhoto = false
+                activeDragTranslation = .zero
+                commitOrRebaseGesture()
+            }
+    }
+
+    private var photoMagnifyGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                guard isPhotoFramingEnabled else { return }
+                if !isMagnifyingPhoto {
+                    isMagnifyingPhoto = true
+                    if gestureBaseTransform == nil {
+                        let current = livePhotoTransform ?? RideSharePhotoTransform(
+                            scale: configuration.photoScale,
+                            offset: configuration.photoOffset
+                        )
+                        gestureBaseTransform = current
+                    }
+                }
+                activeMagnification = value.magnification
+                updateLiveTransform()
+            }
+            .onEnded { _ in
+                guard isMagnifyingPhoto else { return }
+                isMagnifyingPhoto = false
+                activeMagnification = 1.0
+                commitOrRebaseGesture()
+            }
+    }
+
+    private func updateLiveTransform() {
+        guard let base = gestureBaseTransform else { return }
+        livePhotoTransform = RideSharePhotoFraming.applyingInteraction(
+            base: base,
+            previewTranslation: activeDragTranslation,
+            magnification: activeMagnification,
+            previewSize: posterPreviewSize,
+            photoSize: userPhoto?.size,
+            canvasSize: configuration.aspectRatio.canvasSize
+        )
+    }
+
+    private func commitOrRebaseGesture() {
+        if isDraggingPhoto || isMagnifyingPhoto {
+            if let livePhotoTransform {
+                gestureBaseTransform = livePhotoTransform
+            }
+        } else {
+            if let finalTransform = livePhotoTransform {
+                configuration.photoScale = finalTransform.scale
+                configuration.photoOffset = finalTransform.offset
+            }
+            resetTransientState()
+        }
+    }
+
+    private func resetTransientState() {
+        gestureBaseTransform = nil
+        activeDragTranslation = .zero
+        activeMagnification = 1.0
+        isDraggingPhoto = false
+        isMagnifyingPhoto = false
+        livePhotoTransform = nil
+    }
+}
+
+// MARK: - 独立 6 套所见即所得模板横向选择器（Equatable 精确拦截无效重绘 + 轻量栅格化缩略图）
+
+private struct RideShareTemplateStripView: View, Equatable {
     let payload: RideSharePosterPayload
     let selectedTemplate: RideSharePosterTemplate
     let aspectRatio: RideShareAspectRatio
@@ -1014,6 +1045,23 @@ private struct RideShareTemplateStripView: View {
     let mapSnapshots: [RideSharePosterTemplate: UIImage]
     let userPhoto: UIImage?
     let onSelect: (RideSharePosterTemplate) -> Void
+
+    static func == (lhs: RideShareTemplateStripView, rhs: RideShareTemplateStripView) -> Bool {
+        guard lhs.payload == rhs.payload,
+              lhs.selectedTemplate == rhs.selectedTemplate,
+              lhs.aspectRatio == rhs.aspectRatio,
+              lhs.preferredSurfaceTone == rhs.preferredSurfaceTone,
+              lhs.selectedMetrics == rhs.selectedMetrics,
+              lhs.showsWatermark == rhs.showsWatermark,
+              lhs.userPhoto === rhs.userPhoto,
+              lhs.mapSnapshots.count == rhs.mapSnapshots.count else {
+            return false
+        }
+        for (key, lhsImage) in lhs.mapSnapshots {
+            guard rhs.mapSnapshots[key] === lhsImage else { return false }
+        }
+        return true
+    }
 
     private let thumbnailHeight: CGFloat = 72
 
@@ -1050,6 +1098,7 @@ private struct RideShareTemplateStripView: View {
                                     userPhoto: template == .photoStory ? userPhoto : nil
                                 )
                                 .frame(width: thumbnailWidth, height: thumbnailHeight)
+                                .drawingGroup(opaque: true)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 .overlay {
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)

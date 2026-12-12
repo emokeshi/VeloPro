@@ -53,7 +53,7 @@
       "kind": "group",
       "name": "Vendor",
       "children": [
-        { "path": "Vendor/AMap/AMap.bundle", "target-membership": [ "VeloPro/resources" ] },
+        { "path": "Vendor/AMap/MAMapKit.xcframework/ios-arm64/MAMapKit.framework/AMap.bundle", "target-membership": [ "VeloPro/resources" ] },
       ],
     }, {
       "kind": "group",

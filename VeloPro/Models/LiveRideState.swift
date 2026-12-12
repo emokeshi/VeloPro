@@ -77,7 +77,6 @@ final class LiveRideState {
     var currentHeartRate: Int?
     var averageHeartRate: Int?
     var maxHeartRate: Int?
-    var heartRateZoneSeconds: [HeartRateZone: TimeInterval] = HeartRateZone.zeroDistribution
     var heartRateSignalStatus: HeartRateSignalStatus = .noSignal
     var heartRateSessionStatus: HeartRateSessionStatus = .idle
 
@@ -94,7 +93,6 @@ final class LiveRideState {
     var di2ConnectionState: Di2ConnectionState = .disconnected
     var di2BatteryLevel: Int?
     var di2SecondaryBatteryLevels: [Int] = []
-    var lastDi2ButtonEvent: Di2ButtonEvent?
     var currentDi2Gear: Di2GearState?
 
     var activeCalories: Double = 0
@@ -119,7 +117,6 @@ final class LiveRideState {
         currentHeartRate = nil
         averageHeartRate = nil
         maxHeartRate = nil
-        heartRateZoneSeconds = HeartRateZone.zeroDistribution
         heartRateSignalStatus = .noSignal
         heartRateSessionStatus = .idle
         currentPower = 0
@@ -133,7 +130,6 @@ final class LiveRideState {
         di2ConnectionState = .disconnected
         di2BatteryLevel = nil
         di2SecondaryBatteryLevels = []
-        lastDi2ButtonEvent = nil
         currentDi2Gear = nil
         activeCalories = 0
         gpsHorizontalAccuracy = nil

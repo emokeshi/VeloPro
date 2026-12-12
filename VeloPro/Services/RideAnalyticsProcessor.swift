@@ -20,7 +20,6 @@ nonisolated enum RideChartMetric: String, CaseIterable, Identifiable, Sendable, 
     case heartRate
     case power
     case cadence
-    case grade
     case altitude
 
     var id: String { rawValue }
@@ -31,7 +30,6 @@ nonisolated enum RideChartMetric: String, CaseIterable, Identifiable, Sendable, 
         case .heartRate: "心率"
         case .power: "功率"
         case .cadence: "踏频"
-        case .grade: "坡度"
         case .altitude: "海拔"
         }
     }
@@ -42,7 +40,6 @@ nonisolated enum RideChartMetric: String, CaseIterable, Identifiable, Sendable, 
         case .heartRate: "bpm"
         case .power: "W"
         case .cadence: "RPM"
-        case .grade: "%"
         case .altitude: "m"
         }
     }
@@ -67,8 +64,6 @@ nonisolated enum RideChartMetric: String, CaseIterable, Identifiable, Sendable, 
                 return nil
             }
             return Double(rpm)
-        case .grade:
-            return point.grade.isFinite ? point.grade : 0
         case .altitude:
             return point.altitude.isFinite ? point.altitude : nil
         }
@@ -229,35 +224,6 @@ nonisolated enum ChartDownsampler: Sendable {
         let diffUpper = abs(upper.distanceFromStart - targetMeters)
         return diffLower <= diffUpper ? lower : upper
     }
-
-    /// 为地图折线渲染生成轻量抽稀后的坐标数组（始终保留首尾点）。
-    static func downsampleCoordinates(
-        _ points: [TrackPoint],
-        maxPoints: Int = 2_400
-    ) -> [CLLocationCoordinate2D] {
-        guard points.count >= 2, maxPoints >= 2 else {
-            return points.map(\.coordinate)
-        }
-        if points.count <= maxPoints {
-            return points.map(\.coordinate)
-        }
-
-        let step = max(1, points.count / maxPoints)
-        var coords: [CLLocationCoordinate2D] = []
-        coords.reserveCapacity(maxPoints + 2)
-        var index = 0
-        while index < points.count {
-            coords.append(points[index].coordinate)
-            index += step
-        }
-        if let last = points.last {
-            let lastCoord = last.coordinate
-            if coords.last?.latitude != lastCoord.latitude || coords.last?.longitude != lastCoord.longitude {
-                coords.append(lastCoord)
-            }
-        }
-        return coords
-    }
 }
 
 // MARK: - 海拔剖面双轴归一化映射
@@ -321,7 +287,6 @@ nonisolated struct ChartElevationScale: Sendable, Equatable {
             case .heartRate: return 60...190
             case .power: return 0...300
             case .cadence: return 0...120
-            case .grade: return -10...10
             case .altitude: return 0...20
             }
         }
@@ -360,12 +325,6 @@ nonisolated struct ChartElevationScale: Sendable, Equatable {
             let upperPad = span < 30.0 ? max(span * 0.45, 10.0) : max(span * 0.28, 12.0)
             let lower = min(minVal - 0.5, (minVal - lowerPad).rounded(.down))
             let upper = max(maxVal + 2.5, (maxVal + upperPad).rounded(.up))
-            return lower...upper
-
-        case .grade:
-            let padding = max(span * 0.15, 1.5)
-            let lower = min(minVal, (minVal - padding).rounded(.down))
-            let upper = max(maxVal, max(lower + 3.0, (maxVal + padding).rounded(.up)))
             return lower...upper
         }
     }
@@ -495,26 +454,22 @@ nonisolated enum RideSplitCalculator: Sendable {
             return []
         }
 
-        // 计算轨迹中位采样步长：常规连续记录（中位步长 <= 10s）严格剔除 dt > 10s 的暂停断档；
+        // 零排序 O(N) 判定中位采样步长是否超过 pauseGapThresholdSeconds（数学上与 sorted[count/2] > threshold 严格等价）：
+        // 常规连续记录（中位步长 <= 10s）严格剔除 dt > 10s 的暂停断档；
         // 极度抽稀的稀疏轨迹（中位步长 > 10s）仅按速度阈值剔除红灯/停车静止段。
-        var positiveDts: [TimeInterval] = []
-        positiveDts.reserveCapacity(points.count - 1)
+        var positiveCount = 0
+        var aboveThresholdCount = 0
         for idx in 1..<points.count {
             let dt = points[idx].timestamp.timeIntervalSince(points[idx - 1].timestamp)
             if dt.isFinite && dt > 0 {
-                positiveDts.append(dt)
+                positiveCount += 1
+                if dt > pauseGapThresholdSeconds {
+                    aboveThresholdCount += 1
+                }
             }
         }
-        positiveDts.sort()
-        let medianPositiveDt: TimeInterval? = positiveDts.isEmpty
-            ? nil
-            : positiveDts[positiveDts.count / 2]
-        let effectiveGapThreshold: TimeInterval = {
-            if let median = medianPositiveDt, median > pauseGapThresholdSeconds {
-                return .infinity
-            }
-            return pauseGapThresholdSeconds
-        }()
+        let isSparseMedian = positiveCount > 0 && aboveThresholdCount >= (positiveCount - positiveCount / 2)
+        let effectiveGapThreshold: TimeInterval = isSparseMedian ? .infinity : pauseGapThresholdSeconds
 
         let baseDistance = points[0].distanceFromStart
         var splits: [RideSplit] = []
@@ -944,10 +899,56 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 preferMovingSpeed: false,
                 preserveAltitudeExtrema: true
             )
-        case .grade:
-            let downsampled = ChartDownsampler.downsample(sanitizedPoints, metric: .grade, maxPoints: maxPoints)
-            return collapseDuplicateDistances(downsampled, preferMovingSpeed: false)
         }
+    }
+
+    /// 供 `RideAnalyticsSnapshot.build` 复用已清洗共享序列构建速度/功率曲线（避免重复剔除尾点、合并重复距离及去毛刺）。
+    static func prepareMovingSeries(
+        fromDeduped deduped: [TrackPoint],
+        metric: RideChartMetric,
+        precomputedDespikedValues: [Double]? = nil,
+        maxPoints: Int = ChartDownsampler.defaultMaxPoints
+    ) -> [TrackPoint] {
+        guard deduped.count >= 3 else { return deduped }
+        let targetBins = min(maxPoints, defaultSpeedPowerBins)
+
+        let despiked = applyDespike(
+            to: deduped,
+            metric: metric,
+            precomputedDespikedValues: precomputedDespikedValues
+        )
+        let sustained = applyThreeSecondSustainedWindow(to: despiked, metric: metric)
+
+        let startDist = sustained[0].distanceFromStart
+        let endDist = sustained[sustained.count - 1].distanceFromStart
+        let totalSpan = endDist - startDist
+
+        let binned: [TrackPoint]
+        if totalSpan > 10.0 && sustained.count > targetBins {
+            binned = downsampleByDistanceBins(
+                sustained,
+                metric: metric,
+                startDistance: startDist,
+                endDistance: endDist,
+                binCount: max(20, targetBins)
+            )
+        } else {
+            binned = sustained
+        }
+
+        return applyThreePointSmoothing(to: binned, metric: metric)
+    }
+
+    /// 供 `RideAnalyticsSnapshot.build` 复用已去毛刺心率轨迹构建心率曲线（避免重复执行 `despikeHeartRatePoints`）。
+    static func prepareHeartRateSeries(
+        fromDespiked despiked: [TrackPoint],
+        maxPoints: Int = ChartDownsampler.defaultMaxPoints
+    ) -> [TrackPoint] {
+        guard despiked.count >= 2 else { return despiked }
+        let deStaircased = HeartRateChartSmoother.deStaircase(despiked)
+        let downsampled = ChartDownsampler.downsample(deStaircased, metric: .heartRate, maxPoints: maxPoints)
+        let deduped = collapseDuplicateDistances(downsampled, preferMovingSpeed: false)
+        return HeartRateChartSmoother.smoothThreePoint(deduped, preserveGlobalPeak: true)
     }
 
     /// 对轨迹点中的光学心率孤立单点跳变执行与统计层同源的清洗，返回清洗后的轨迹点副本。
@@ -967,24 +968,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         for (pos, originalIdx) in validIndices.enumerated() {
             let cleanedHR = Int(cleanedSamples[pos].bpm.rounded())
             if cleanedHR != result[originalIdx].heartRate {
-                let old = result[originalIdx]
-                result[originalIdx] = TrackPoint(
-                    timestamp: old.timestamp,
-                    latitude: old.latitude,
-                    longitude: old.longitude,
-                    altitude: old.altitude,
-                    horizontalAccuracy: old.horizontalAccuracy,
-                    speed: old.speed,
-                    heartRate: cleanedHR,
-                    estimatedPower: old.estimatedPower,
-                    grade: old.grade,
-                    distanceFromStart: old.distanceFromStart,
-                    cadence: old.cadence,
-                    frontGearIndex: old.frontGearIndex,
-                    rearGearIndex: old.rearGearIndex,
-                    frontGearTeeth: old.frontGearTeeth,
-                    rearGearTeeth: old.rearGearTeeth
-                )
+                result[originalIdx] = result[originalIdx].updating(heartRate: cleanedHR)
             }
         }
         return result
@@ -1000,24 +984,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         )
         var result = points
         for idx in points.indices where abs(cleanedAlts[idx] - points[idx].altitude) > 1e-6 {
-            let old = points[idx]
-            result[idx] = TrackPoint(
-                timestamp: old.timestamp,
-                latitude: old.latitude,
-                longitude: old.longitude,
-                altitude: cleanedAlts[idx],
-                horizontalAccuracy: old.horizontalAccuracy,
-                speed: old.speed,
-                heartRate: old.heartRate,
-                estimatedPower: old.estimatedPower,
-                grade: old.grade,
-                distanceFromStart: old.distanceFromStart,
-                cadence: old.cadence,
-                frontGearIndex: old.frontGearIndex,
-                rearGearIndex: old.rearGearIndex,
-                frontGearTeeth: old.frontGearTeeth,
-                rearGearTeeth: old.rearGearTeeth
-            )
+            result[idx] = points[idx].updating(altitude: cleanedAlts[idx])
         }
         return result
     }
@@ -1183,17 +1150,12 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
 
         let gearSource = slice.last(where: { $0.rearGearIndex != nil || $0.rearGearTeeth != nil }) ?? base
 
-        return TrackPoint(
-            timestamp: base.timestamp,
-            latitude: base.latitude,
-            longitude: base.longitude,
+        return base.updating(
             altitude: resolvedAltitude,
-            horizontalAccuracy: base.horizontalAccuracy,
             speed: avgSpeed,
             heartRate: avgHR,
             estimatedPower: avgPower,
             grade: avgGrade,
-            distanceFromStart: base.distanceFromStart,
             cadence: avgCadence,
             frontGearIndex: gearSource.frontGearIndex,
             rearGearIndex: gearSource.rearGearIndex,
@@ -1204,30 +1166,38 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
 
     private static func applyDespike(
         to points: [TrackPoint],
-        metric: RideChartMetric
+        metric: RideChartMetric,
+        precomputedDespikedValues: [Double]? = nil
     ) -> [TrackPoint] {
         guard points.count >= 3 else { return points }
-        let timestamps = points.map(\.timestamp)
-        let despikedSpeeds: [Double]? = metric == .speed
-            ? PeakSpeedTracker.despikeSpeedSeries(
-                points.map(\.speed),
-                timestamps: timestamps,
-                gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
-            )
-            : nil
-        let despikedPowers: [Double]? = {
-            guard metric == .power else { return nil }
-            let gated = points.map(effectivePower(for:))
-            var despiked = PeakPowerTracker.despikePowerSeries(
-                gated,
-                timestamps: timestamps,
-                gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
-            )
-            for idx in points.indices where points[idx].cadence == 0 {
-                despiked[idx] = 0
-            }
-            return despiked
-        }()
+        let despikedSpeeds: [Double]?
+        let despikedPowers: [Double]?
+        if let precomputedDespikedValues, precomputedDespikedValues.count == points.count {
+            despikedSpeeds = metric == .speed ? precomputedDespikedValues : nil
+            despikedPowers = metric == .power ? precomputedDespikedValues : nil
+        } else {
+            let timestamps = points.map(\.timestamp)
+            despikedSpeeds = metric == .speed
+                ? PeakSpeedTracker.despikeSpeedSeries(
+                    points.map(\.speed),
+                    timestamps: timestamps,
+                    gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
+                )
+                : nil
+            despikedPowers = {
+                guard metric == .power else { return nil }
+                let gated = points.map(effectivePower(for:))
+                var despiked = PeakPowerTracker.despikePowerSeries(
+                    gated,
+                    timestamps: timestamps,
+                    gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
+                )
+                for idx in points.indices where points[idx].cadence == 0 {
+                    despiked[idx] = 0
+                }
+                return despiked
+            }()
+        }
 
         var result = points
         for idx in points.indices {
@@ -1235,22 +1205,9 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             let newSpeed = despikedSpeeds?[idx] ?? old.speed
             let newPower = despikedPowers?[idx] ?? old.estimatedPower
             if abs(newSpeed - old.speed) > 1e-6 || abs(newPower - old.estimatedPower) > 1e-6 {
-                result[idx] = TrackPoint(
-                    timestamp: old.timestamp,
-                    latitude: old.latitude,
-                    longitude: old.longitude,
-                    altitude: old.altitude,
-                    horizontalAccuracy: old.horizontalAccuracy,
+                result[idx] = old.updating(
                     speed: newSpeed,
-                    heartRate: old.heartRate,
-                    estimatedPower: newPower,
-                    grade: old.grade,
-                    distanceFromStart: old.distanceFromStart,
-                    cadence: old.cadence,
-                    frontGearIndex: old.frontGearIndex,
-                    rearGearIndex: old.rearGearIndex,
-                    frontGearTeeth: old.frontGearTeeth,
-                    rearGearTeeth: old.rearGearTeeth
+                    estimatedPower: newPower
                 )
             }
         }
@@ -1289,23 +1246,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             let old = points[idx]
             if metric == .power && old.cadence == 0 {
                 if old.estimatedPower != 0 {
-                    result[idx] = TrackPoint(
-                        timestamp: old.timestamp,
-                        latitude: old.latitude,
-                        longitude: old.longitude,
-                        altitude: old.altitude,
-                        horizontalAccuracy: old.horizontalAccuracy,
-                        speed: old.speed,
-                        heartRate: old.heartRate,
-                        estimatedPower: 0,
-                        grade: old.grade,
-                        distanceFromStart: old.distanceFromStart,
-                        cadence: old.cadence,
-                        frontGearIndex: old.frontGearIndex,
-                        rearGearIndex: old.rearGearIndex,
-                        frontGearTeeth: old.frontGearTeeth,
-                        rearGearTeeth: old.rearGearTeeth
-                    )
+                    result[idx] = old.updating(estimatedPower: 0)
                 }
                 continue
             }
@@ -1315,22 +1256,9 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 sum += (metric == .speed) ? max(0, points[j].speed) : effectivePower(for: points[j])
             }
             let avg = sum / Double(windowCount)
-            result[idx] = TrackPoint(
-                timestamp: old.timestamp,
-                latitude: old.latitude,
-                longitude: old.longitude,
-                altitude: old.altitude,
-                horizontalAccuracy: old.horizontalAccuracy,
+            result[idx] = old.updating(
                 speed: metric == .speed ? avg : old.speed,
-                heartRate: old.heartRate,
-                estimatedPower: metric == .power ? avg : old.estimatedPower,
-                grade: old.grade,
-                distanceFromStart: old.distanceFromStart,
-                cadence: old.cadence,
-                frontGearIndex: old.frontGearIndex,
-                rearGearIndex: old.rearGearIndex,
-                frontGearTeeth: old.frontGearTeeth,
-                rearGearTeeth: old.rearGearTeeth
+                estimatedPower: metric == .power ? avg : old.estimatedPower
             )
         }
         return result
@@ -1420,23 +1348,15 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 ? effectivePower(for: anchor)
                 : (anchor.cadence == 0 ? 0 : meanPower)
 
+            let resolvedHR: Int? = hrCount > 0 ? Int((sumHR / Double(hrCount)).rounded()) : anchor.heartRate
             output.append(
-                TrackPoint(
-                    timestamp: anchor.timestamp,
-                    latitude: anchor.latitude,
-                    longitude: anchor.longitude,
+                anchor.updating(
                     altitude: sumAlt / Double(count),
-                    horizontalAccuracy: anchor.horizontalAccuracy,
                     speed: resolvedSpeed,
-                    heartRate: hrCount > 0 ? Int((sumHR / Double(hrCount)).rounded()) : anchor.heartRate,
+                    heartRate: resolvedHR,
                     estimatedPower: resolvedPower,
                     grade: sumGrade / Double(count),
-                    distanceFromStart: safeDist,
-                    cadence: anchor.cadence,
-                    frontGearIndex: anchor.frontGearIndex,
-                    rearGearIndex: anchor.rearGearIndex,
-                    frontGearTeeth: anchor.frontGearTeeth,
-                    rearGearTeeth: anchor.rearGearTeeth
+                    distanceFromStart: safeDist
                 )
             )
         }
@@ -1491,22 +1411,9 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 ? (prevVal * 0.25 + currVal * 0.50 + nextVal * 0.25)
                 : effectivePower(for: curr)
 
-            result[idx] = TrackPoint(
-                timestamp: curr.timestamp,
-                latitude: curr.latitude,
-                longitude: curr.longitude,
-                altitude: curr.altitude,
-                horizontalAccuracy: curr.horizontalAccuracy,
+            result[idx] = curr.updating(
                 speed: max(0, smoothedSpeed),
-                heartRate: curr.heartRate,
-                estimatedPower: max(0, smoothedPower),
-                grade: curr.grade,
-                distanceFromStart: curr.distanceFromStart,
-                cadence: curr.cadence,
-                frontGearIndex: curr.frontGearIndex,
-                rearGearIndex: curr.rearGearIndex,
-                frontGearTeeth: curr.frontGearTeeth,
-                rearGearTeeth: curr.rearGearTeeth
+                estimatedPower: max(0, smoothedPower)
             )
         }
         return result
@@ -1638,23 +1545,16 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 resolvedCadence = nil
             }
 
+            let resolvedHR: Int? = hrCount > 0 ? Int((sumHR / Double(hrCount)).rounded()) : anchor.heartRate
             output.append(
-                TrackPoint(
-                    timestamp: anchor.timestamp,
-                    latitude: anchor.latitude,
-                    longitude: anchor.longitude,
+                anchor.updating(
                     altitude: sumAlt / Double(count),
-                    horizontalAccuracy: anchor.horizontalAccuracy,
                     speed: sumSpeed / Double(count),
-                    heartRate: hrCount > 0 ? Int((sumHR / Double(hrCount)).rounded()) : anchor.heartRate,
+                    heartRate: resolvedHR,
                     estimatedPower: sumPower / Double(count),
                     grade: sumGrade / Double(count),
                     distanceFromStart: safeDist,
-                    cadence: resolvedCadence,
-                    frontGearIndex: anchor.frontGearIndex,
-                    rearGearIndex: anchor.rearGearIndex,
-                    frontGearTeeth: anchor.frontGearTeeth,
-                    rearGearTeeth: anchor.rearGearTeeth
+                    cadence: resolvedCadence
                 )
             )
         }
@@ -1708,23 +1608,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
 
             let smoothed = Int((Double(prevCad) * 0.25 + Double(currCad) * 0.50 + Double(nextCad) * 0.25).rounded())
             if smoothed != currCad {
-                result[idx] = TrackPoint(
-                    timestamp: curr.timestamp,
-                    latitude: curr.latitude,
-                    longitude: curr.longitude,
-                    altitude: curr.altitude,
-                    horizontalAccuracy: curr.horizontalAccuracy,
-                    speed: curr.speed,
-                    heartRate: curr.heartRate,
-                    estimatedPower: curr.estimatedPower,
-                    grade: curr.grade,
-                    distanceFromStart: curr.distanceFromStart,
-                    cadence: max(0, smoothed),
-                    frontGearIndex: curr.frontGearIndex,
-                    rearGearIndex: curr.rearGearIndex,
-                    frontGearTeeth: curr.frontGearTeeth,
-                    rearGearTeeth: curr.rearGearTeeth
-                )
+                result[idx] = curr.updating(cadence: max(0, smoothed))
             }
         }
         return result
@@ -1819,23 +1703,7 @@ nonisolated enum HeartRateChartSmoother: Sendable {
 
             let smoothedHR = Int((Double(prevHR) * 0.25 + Double(currHR) * 0.50 + Double(nextHR) * 0.25).rounded())
             if smoothedHR != currHR {
-                result[index] = TrackPoint(
-                    timestamp: curr.timestamp,
-                    latitude: curr.latitude,
-                    longitude: curr.longitude,
-                    altitude: curr.altitude,
-                    horizontalAccuracy: curr.horizontalAccuracy,
-                    speed: curr.speed,
-                    heartRate: smoothedHR,
-                    estimatedPower: curr.estimatedPower,
-                    grade: curr.grade,
-                    distanceFromStart: curr.distanceFromStart,
-                    cadence: curr.cadence,
-                    frontGearIndex: curr.frontGearIndex,
-                    rearGearIndex: curr.rearGearIndex,
-                    frontGearTeeth: curr.frontGearTeeth,
-                    rearGearTeeth: curr.rearGearTeeth
-                )
+                result[index] = curr.updating(heartRate: smoothedHR)
             }
         }
         return result
@@ -1922,23 +1790,7 @@ nonisolated enum HeartRateChartSmoother: Sendable {
 
             let roundedHR = Int(interpolatedBpm.rounded())
             if roundedHR != point.heartRate {
-                target[idx] = TrackPoint(
-                    timestamp: point.timestamp,
-                    latitude: point.latitude,
-                    longitude: point.longitude,
-                    altitude: point.altitude,
-                    horizontalAccuracy: point.horizontalAccuracy,
-                    speed: point.speed,
-                    heartRate: roundedHR,
-                    estimatedPower: point.estimatedPower,
-                    grade: point.grade,
-                    distanceFromStart: point.distanceFromStart,
-                    cadence: point.cadence,
-                    frontGearIndex: point.frontGearIndex,
-                    rearGearIndex: point.rearGearIndex,
-                    frontGearTeeth: point.frontGearTeeth,
-                    rearGearTeeth: point.rearGearTeeth
-                )
+                target[idx] = point.updating(heartRate: roundedHR)
             }
         }
     }
@@ -1962,14 +1814,177 @@ nonisolated struct RideDisplayMetrics: Sendable, Equatable {
     let maxCadence: Int?
 }
 
+// MARK: - 预计算实心面积图模型（随快照在后台线程一次性构建，彻底脱离 @MainActor init 热路径）
+
+nonisolated struct PreparedMetricSample: Sendable {
+    let offset: Int
+    let distanceKm: Double
+    let value: Double
+}
+
+nonisolated struct PreparedElevationSample: Sendable {
+    let offset: Int
+    let distanceKm: Double
+    let mappedAlt: Double
+}
+
+nonisolated struct PreparedSolidAreaChartModel: Sendable {
+    let maxDistanceKm: Double
+    let domain: ClosedRange<Double>
+    let hasMeaningfulElevation: Bool
+    let xTickStep: Double
+    let allXTicks: [Double]
+    let allYTicks: [Double]
+    let validMetricSeries: [PreparedMetricSample]
+    let elevationSilhouetteSeries: [PreparedElevationSample]
+    let scrubSourcePoints: [TrackPoint]
+
+    static func empty(for metric: RideChartMetric) -> PreparedSolidAreaChartModel {
+        build(
+            metric: metric,
+            chartPoints: [],
+            fullTrackPoints: [],
+            showElevationSilhouette: false
+        )
+    }
+
+    static func build(
+        metric: RideChartMetric,
+        chartPoints: [TrackPoint],
+        fullTrackPoints: [TrackPoint],
+        showElevationSilhouette: Bool
+    ) -> PreparedSolidAreaChartModel {
+        let maxMeters = chartPoints.reduce(0.0) { partial, point in
+            let d = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart) : 0
+            return max(partial, d)
+        }
+        let maxKm = max(0.01, maxMeters / 1000.0)
+
+        let scale = ChartElevationScale(
+            points: chartPoints,
+            metric: metric,
+            elevationBandRatio: 0.94
+        )
+        let domain = scale.metricDomain
+        let xTickInfo = ChartAxisTicks.distanceTicks(maxDistanceKm: maxKm)
+        let allXTicks = [0.0] + xTickInfo.labeledTicks + [maxKm]
+        let interiorYTicks = ChartAxisTicks.yAxisTicks(
+            domain: domain,
+            desiredCount: metric == .altitude ? 5 : 4
+        )
+        let allYTicks = [domain.lowerBound] + interiorYTicks + [domain.upperBound]
+
+        let validMetricSeries = buildStrictMonotonicMetricSeries(
+            points: chartPoints,
+            metric: metric,
+            domain: domain
+        )
+        let elevationSilhouetteSeries = (showElevationSilhouette && scale.hasMeaningfulElevation)
+            ? buildStrictMonotonicElevationSeries(points: chartPoints, scale: scale, domain: domain)
+            : []
+
+        let base = chartPoints.count >= 2 ? chartPoints : (fullTrackPoints.isEmpty ? chartPoints : fullTrackPoints)
+        let scrubSourcePoints: [TrackPoint]
+        if metric == .heartRate {
+            let validHR = base.filter { point in
+                guard let hr = point.heartRate else { return false }
+                return PhysiologyBounds.isValidHeartRateSample(hr)
+            }
+            scrubSourcePoints = validHR.isEmpty ? base : validHR
+        } else if metric == .cadence {
+            let validCadence = base.filter { $0.cadence != nil }
+            scrubSourcePoints = validCadence.isEmpty ? base : validCadence
+        } else {
+            scrubSourcePoints = base
+        }
+
+        return PreparedSolidAreaChartModel(
+            maxDistanceKm: maxKm,
+            domain: domain,
+            hasMeaningfulElevation: scale.hasMeaningfulElevation,
+            xTickStep: xTickInfo.step,
+            allXTicks: allXTicks,
+            allYTicks: allYTicks,
+            validMetricSeries: validMetricSeries,
+            elevationSilhouetteSeries: elevationSilhouetteSeries,
+            scrubSourcePoints: scrubSourcePoints
+        )
+    }
+
+    private static func buildStrictMonotonicMetricSeries(
+        points: [TrackPoint],
+        metric: RideChartMetric,
+        domain: ClosedRange<Double>
+    ) -> [PreparedMetricSample] {
+        var result: [PreparedMetricSample] = []
+        result.reserveCapacity(points.count)
+        for (index, point) in points.enumerated() {
+            guard let rawValue = metric.value(from: point), rawValue.isFinite else {
+                continue
+            }
+            let distanceKm = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart / 1000.0) : 0
+            let clampedValue = min(max(rawValue, domain.lowerBound), domain.upperBound)
+            if let last = result.last, distanceKm <= last.distanceKm + 1e-5 {
+                result[result.count - 1] = PreparedMetricSample(
+                    offset: last.offset,
+                    distanceKm: last.distanceKm,
+                    value: (last.value + clampedValue) * 0.5
+                )
+            } else {
+                result.append(
+                    PreparedMetricSample(
+                        offset: index,
+                        distanceKm: distanceKm,
+                        value: clampedValue
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    private static func buildStrictMonotonicElevationSeries(
+        points: [TrackPoint],
+        scale: ChartElevationScale,
+        domain: ClosedRange<Double>
+    ) -> [PreparedElevationSample] {
+        var result: [PreparedElevationSample] = []
+        result.reserveCapacity(points.count)
+        for (index, point) in points.enumerated() {
+            let distanceKm = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart / 1000.0) : 0
+            let mappedAlt = min(max(scale.mappedAltitude(point.altitude), domain.lowerBound), domain.upperBound)
+            if let last = result.last, distanceKm <= last.distanceKm + 1e-5 {
+                result[result.count - 1] = PreparedElevationSample(
+                    offset: last.offset,
+                    distanceKm: last.distanceKm,
+                    mappedAlt: (last.mappedAlt + mappedAlt) * 0.5
+                )
+            } else {
+                result.append(
+                    PreparedElevationSample(
+                        offset: index,
+                        distanceKm: distanceKm,
+                        mappedAlt: mappedAlt
+                    )
+                )
+            }
+        }
+        return result
+    }
+}
+
 // MARK: - 详情页预计算数据包
 
-/// 在后台线程一次性完成降采样、地图坐标抽稀、去毛刺稳健极值统计与每公里分段计算的不可变快照。
+/// 在后台线程一次性完成降采样、预计算图表模型、去毛刺稳健极值统计与每公里分段计算的不可变快照。
 nonisolated struct RideAnalyticsSnapshot: Sendable {
     let trackPoints: [TrackPoint]
-    let routeCoordinates: [CLLocationCoordinate2D]
     let downsampledSeries: [RideChartMetric: [TrackPoint]]
+    let preparedCharts: [RideChartMetric: PreparedSolidAreaChartModel]
     let splits: [RideSplit]
+    /// 轨迹是否包含有效心率样本（构建时预存，杜绝 SwiftUI `body` 每次刷新全量扫轨迹）。
+    let hasHeartRateData: Bool
+    /// 轨迹是否包含有效功率样本（构建时预存，严格遵循 `cadence == 0 -> 0 W` 门控）。
+    let hasPowerData: Bool
     /// 清洗后轨迹有效海拔最小值（米，与海拔面积图完全同源）；无有效海拔点时为 `nil`。
     let minAltitude: Double?
     /// 清洗后轨迹有效海拔最大值（米，与海拔面积图完全同源）；无有效海拔点时为 `nil`。
@@ -1993,9 +2008,11 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
 
     static let empty = RideAnalyticsSnapshot(
         trackPoints: [],
-        routeCoordinates: [],
         downsampledSeries: [:],
+        preparedCharts: [:],
         splits: [],
+        hasHeartRateData: false,
+        hasPowerData: false,
         minAltitude: nil,
         maxAltitude: nil,
         sustainedMaxSpeed: nil,
@@ -2023,22 +2040,6 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
     var hasMeaningfulElevation: Bool {
         guard let span = altitudeSpan else { return false }
         return span.isFinite && span >= 1.0
-    }
-
-    /// 轨迹是否包含有效心率样本。
-    var hasHeartRateData: Bool {
-        trackPoints.contains { point in
-            guard let hr = point.heartRate else { return false }
-            return PhysiologyBounds.isValidHeartRateSample(hr)
-        }
-    }
-
-    /// 轨迹是否包含有效功率样本（严格遵循 `cadence == 0 -> 0 W` 门控）。
-    var hasPowerData: Bool {
-        trackPoints.contains { point in
-            guard point.cadence != 0 else { return false }
-            return point.estimatedPower.isFinite && point.estimatedPower > 0
-        }
     }
 
     /// 轨迹是否包含有效踏频样本（存在非零有效踩踏点）。
@@ -2277,52 +2278,50 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         let sanitizedPoints = sanitizeTrackPoints(trackPoints)
         guard !sanitizedPoints.isEmpty else { return .empty }
 
-        let routeCoordinates = ChartDownsampler.downsampleCoordinates(sanitizedPoints)
-        var series: [RideChartMetric: [TrackPoint]] = [:]
-        for metric in RideChartMetric.allCases {
-            series[metric] = RideChartSeriesBuilder.prepareSeries(
-                from: sanitizedPoints,
-                metric: metric
-            )
-        }
-        let splits = RideSplitCalculator.calculateSplits(from: sanitizedPoints)
+        // 1. 单次扫描抽取时间戳、速度/功率原始数组及心率/功率存在性标志（避免重复遍历与去毛刺）
+        let pointCount = sanitizedPoints.count
+        var timestamps: [Date] = []
+        var rawSpeeds: [Double] = []
+        var gatedRawPowers: [Double] = []
+        timestamps.reserveCapacity(pointCount)
+        rawSpeeds.reserveCapacity(pointCount)
+        gatedRawPowers.reserveCapacity(pointCount)
 
-        // 海拔极值：与海拔面积图使用完全同源的去毛刺海拔序列
-        let minAltitude: Double?
-        let maxAltitude: Double?
-        if hasRawValidAltitude {
-            let chartAlts = (series[.altitude] ?? []).map(\.altitude).filter(\.isFinite)
-            if !chartAlts.isEmpty {
-                minAltitude = chartAlts.min()
-                maxAltitude = chartAlts.max()
+        var hasHeartRateData = false
+        var hasPowerData = false
+
+        for point in sanitizedPoints {
+            timestamps.append(point.timestamp)
+            rawSpeeds.append((point.speed.isFinite && point.speed >= 0) ? point.speed : 0.0)
+            let p: Double = if point.cadence == 0 {
+                0.0
             } else {
-                let despikedAlts = AltitudeGradeProcessor.despikeAltitudes(
-                    sanitizedPoints.map(\.altitude),
-                    distances: sanitizedPoints.map(\.distanceFromStart),
-                    timestamps: sanitizedPoints.map(\.timestamp)
-                ).filter(\.isFinite)
-                minAltitude = despikedAlts.min()
-                maxAltitude = despikedAlts.max()
+                (point.estimatedPower.isFinite && point.estimatedPower > 0) ? point.estimatedPower : 0.0
             }
-        } else {
-            minAltitude = nil
-            maxAltitude = nil
+            gatedRawPowers.append(p)
+            if p > 0 {
+                hasPowerData = true
+            }
+            if !hasHeartRateData,
+               let hr = point.heartRate,
+               PhysiologyBounds.isValidHeartRateSample(hr) {
+                hasHeartRateData = true
+            }
         }
 
-        // 速度稳健 3 秒持续峰值
+        // 2. 速度与功率一次性去毛刺（复用于 3 秒持续峰值、均功/NP 与图表序列）
+        let despikedSpeeds = PeakSpeedTracker.despikeSpeedSeries(
+            rawSpeeds,
+            timestamps: timestamps,
+            gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
+        )
         let sustainedSpeedVal = PeakSpeedTracker.computeSustainedPeak(
-            from: sanitizedPoints,
-            gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds,
-            despike: true
+            speeds: despikedSpeeds,
+            timestamps: timestamps,
+            gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
         )
         let sustainedMaxSpeed: Double? = sustainedSpeedVal > 0 ? sustainedSpeedVal : nil
 
-        // 功率去毛刺前后统一执行 `cadence == 0 -> 0 W` 门控，再计算均功、3 秒持续峰值与标准化功率
-        let timestamps = sanitizedPoints.map(\.timestamp)
-        let gatedRawPowers = sanitizedPoints.map { point -> Double in
-            guard point.cadence != 0 else { return 0 }
-            return point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
-        }
         var despikedPowers = PeakPowerTracker.despikePowerSeries(
             gatedRawPowers,
             timestamps: timestamps,
@@ -2331,6 +2330,7 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         for idx in sanitizedPoints.indices where sanitizedPoints[idx].cadence == 0 {
             despikedPowers[idx] = 0
         }
+
         let positivePowers = despikedPowers.filter { $0.isFinite && $0 > 0 }
         let robustAveragePower: Double?
         let sustainedMaxPower: Double?
@@ -2339,9 +2339,9 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             var weightedWork = 0.0
             var activeDuration: TimeInterval = 0
             var expandedPowers: [Double] = []
-            expandedPowers.reserveCapacity(sanitizedPoints.count)
+            expandedPowers.reserveCapacity(pointCount)
 
-            for idx in 1..<sanitizedPoints.count {
+            for idx in 1..<pointCount {
                 let dt = timestamps[idx].timeIntervalSince(timestamps[idx - 1])
                 guard dt.isFinite, dt > 0, dt <= PhysiologyBounds.offlinePowerIntegrationMaxGapSeconds else { continue }
                 let p = despikedPowers[idx]
@@ -2381,8 +2381,10 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             sustainedMaxPower = nil
         }
 
-        // 心率去毛刺后统一计算均值与峰值
-        let despikedHRPoints = RideChartSeriesBuilder.despikeHeartRatePoints(sanitizedPoints)
+        // 3. 心率一次性去毛刺（同时服务均值/峰值统计与心率面积图）
+        let despikedHRPoints = hasHeartRateData
+            ? RideChartSeriesBuilder.despikeHeartRatePoints(sanitizedPoints)
+            : []
         let validHRValues = despikedHRPoints.compactMap { point -> Int? in
             guard let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) else { return nil }
             return hr
@@ -2399,14 +2401,116 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             robustMaxHeartRate = nil
         }
 
+        // 4. 图表序列构建：速度与功率共享去尾点/去重距离结果，无冗余去毛刺与死 `.grade` 计算
+        let movingCleaned = RideChartSeriesBuilder.stripEmbeddedStationaryTails(sanitizedPoints)
+        let movingDeduped = RideChartSeriesBuilder.collapseDuplicateDistances(movingCleaned, preferMovingSpeed: true)
+        let canReuseFullDespiked = movingDeduped.count == sanitizedPoints.count
+
+        var series: [RideChartMetric: [TrackPoint]] = [:]
+        series[.speed] = RideChartSeriesBuilder.prepareMovingSeries(
+            fromDeduped: movingDeduped,
+            metric: .speed,
+            precomputedDespikedValues: canReuseFullDespiked ? despikedSpeeds : nil
+        )
+        series[.power] = hasPowerData
+            ? RideChartSeriesBuilder.prepareMovingSeries(
+                fromDeduped: movingDeduped,
+                metric: .power,
+                precomputedDespikedValues: canReuseFullDespiked ? despikedPowers : nil
+            )
+            : []
+        series[.heartRate] = hasHeartRateData
+            ? RideChartSeriesBuilder.prepareHeartRateSeries(fromDespiked: despikedHRPoints)
+            : []
+        series[.cadence] = RideChartSeriesBuilder.prepareSeries(from: sanitizedPoints, metric: .cadence)
+        series[.altitude] = RideChartSeriesBuilder.prepareSeries(from: sanitizedPoints, metric: .altitude)
+
+        let splits = RideSplitCalculator.calculateSplits(from: sanitizedPoints)
+
+        // 海拔极值：与海拔面积图使用完全同源的去毛刺海拔序列
+        let minAltitude: Double?
+        let maxAltitude: Double?
+        if hasRawValidAltitude {
+            let chartAlts = (series[.altitude] ?? []).map(\.altitude).filter(\.isFinite)
+            if !chartAlts.isEmpty {
+                minAltitude = chartAlts.min()
+                maxAltitude = chartAlts.max()
+            } else {
+                let despikedAlts = AltitudeGradeProcessor.despikeAltitudes(
+                    sanitizedPoints.map(\.altitude),
+                    distances: sanitizedPoints.map(\.distanceFromStart),
+                    timestamps: timestamps
+                ).filter(\.isFinite)
+                minAltitude = despikedAlts.min()
+                maxAltitude = despikedAlts.max()
+            }
+        } else {
+            minAltitude = nil
+            maxAltitude = nil
+        }
+
         // 踏频：沿用与实时引擎和裁剪完全同源的非零踩踏时间加权均值与有效峰值
         let cadenceSummary = CadenceMetricsProcessor.summarize(trackPoints: sanitizedPoints)
 
+        // 5. 在后台线程同步预计算全部活跃指标的实心面积图模型，消除主线程首帧与拖拽重建卡顿
+        let hasMeaningfulElevation: Bool = if let minAltitude, let maxAltitude {
+            (maxAltitude - minAltitude).isFinite && (maxAltitude - minAltitude) >= 1.0
+        } else {
+            false
+        }
+        var preparedCharts: [RideChartMetric: PreparedSolidAreaChartModel] = [:]
+        let speedChartPoints = series[.speed] ?? []
+        if speedChartPoints.count >= 2 {
+            preparedCharts[.speed] = PreparedSolidAreaChartModel.build(
+                metric: .speed,
+                chartPoints: speedChartPoints,
+                fullTrackPoints: sanitizedPoints,
+                showElevationSilhouette: hasMeaningfulElevation
+            )
+        }
+        if hasHeartRateData {
+            preparedCharts[.heartRate] = PreparedSolidAreaChartModel.build(
+                metric: .heartRate,
+                chartPoints: series[.heartRate] ?? [],
+                fullTrackPoints: sanitizedPoints,
+                showElevationSilhouette: hasMeaningfulElevation
+            )
+        }
+        let powerChartPoints = series[.power] ?? []
+        if hasPowerData && powerChartPoints.count >= 2 {
+            preparedCharts[.power] = PreparedSolidAreaChartModel.build(
+                metric: .power,
+                chartPoints: powerChartPoints,
+                fullTrackPoints: sanitizedPoints,
+                showElevationSilhouette: hasMeaningfulElevation
+            )
+        }
+        let cadenceChartPoints = series[.cadence] ?? []
+        if (cadenceSummary.averageCadence != nil || cadenceSummary.maxCadence != nil) && cadenceChartPoints.count >= 2 {
+            preparedCharts[.cadence] = PreparedSolidAreaChartModel.build(
+                metric: .cadence,
+                chartPoints: cadenceChartPoints,
+                fullTrackPoints: sanitizedPoints,
+                showElevationSilhouette: hasMeaningfulElevation
+            )
+        }
+        let altitudeChartPoints = series[.altitude] ?? []
+        if minAltitude != nil && maxAltitude != nil && altitudeChartPoints.count >= 2 {
+            preparedCharts[.altitude] = PreparedSolidAreaChartModel.build(
+                metric: .altitude,
+                chartPoints: altitudeChartPoints,
+                fullTrackPoints: sanitizedPoints,
+                showElevationSilhouette: false
+            )
+        }
+
         return RideAnalyticsSnapshot(
             trackPoints: sanitizedPoints,
-            routeCoordinates: routeCoordinates,
             downsampledSeries: series,
+            preparedCharts: preparedCharts,
             splits: splits,
+            hasHeartRateData: hasHeartRateData,
+            hasPowerData: hasPowerData,
             minAltitude: minAltitude,
             maxAltitude: maxAltitude,
             sustainedMaxSpeed: sustainedMaxSpeed,
@@ -2471,72 +2575,62 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
                 hasInvalidDistance = true
             }
 
-            cleaned.append(
-                TrackPoint(
-                    timestamp: point.timestamp,
-                    latitude: point.latitude,
-                    longitude: point.longitude,
-                    altitude: safeAltitude,
-                    horizontalAccuracy: safeAccuracy,
-                    speed: safeSpeed,
-                    heartRate: point.heartRate,
-                    estimatedPower: safePower,
-                    grade: safeGrade,
-                    distanceFromStart: safeDistance,
-                    cadence: safeCadence,
-                    frontGearIndex: point.frontGearIndex,
-                    rearGearIndex: point.rearGearIndex,
-                    frontGearTeeth: point.frontGearTeeth,
-                    rearGearTeeth: point.rearGearTeeth
+            if safeAltitude == point.altitude
+                && safeAccuracy == point.horizontalAccuracy
+                && safeSpeed == point.speed
+                && safePower == point.estimatedPower
+                && safeGrade == point.grade
+                && safeDistance == point.distanceFromStart
+                && safeCadence == point.cadence {
+                cleaned.append(point)
+            } else {
+                cleaned.append(
+                    point.updating(
+                        altitude: safeAltitude,
+                        horizontalAccuracy: safeAccuracy,
+                        speed: safeSpeed,
+                        estimatedPower: safePower,
+                        grade: safeGrade,
+                        distanceFromStart: safeDistance,
+                        cadence: safeCadence
+                    )
                 )
-            )
+            }
         }
 
         guard !cleaned.isEmpty else { return [] }
 
-        // 检查 distanceFromStart 是否非单调或全 0 坍缩
+        // 先做零分配 `distanceFromStart` 单调性与跨度快检；通过即彻底跳过数万个 `CLLocation` 分配与测地线测距
         if cleaned.count >= 2 {
             var isNonMonotonic = false
-            var coordCumulativeDistances = [Double](repeating: 0, count: cleaned.count)
-            var totalCoordDistance = 0.0
-            var prevLocation = CLLocation(latitude: cleaned[0].latitude, longitude: cleaned[0].longitude)
-
             for idx in 1..<cleaned.count {
                 if cleaned[idx].distanceFromStart + 1e-3 < cleaned[idx - 1].distanceFromStart {
                     isNonMonotonic = true
+                    break
                 }
-                let currLocation = CLLocation(latitude: cleaned[idx].latitude, longitude: cleaned[idx].longitude)
-                let delta = prevLocation.distance(from: currLocation)
-                if delta.isFinite && delta > 0 {
-                    totalCoordDistance += delta
-                }
-                coordCumulativeDistances[idx] = totalCoordDistance
-                prevLocation = currLocation
             }
-
             let recordedSpan = cleaned[cleaned.count - 1].distanceFromStart - cleaned[0].distanceFromStart
-            let isCollapsed = recordedSpan <= 1.0 && totalCoordDistance > 10.0
 
-            if hasInvalidDistance || isNonMonotonic || isCollapsed {
-                for idx in cleaned.indices {
-                    let old = cleaned[idx]
-                    cleaned[idx] = TrackPoint(
-                        timestamp: old.timestamp,
-                        latitude: old.latitude,
-                        longitude: old.longitude,
-                        altitude: old.altitude,
-                        horizontalAccuracy: old.horizontalAccuracy,
-                        speed: old.speed,
-                        heartRate: old.heartRate,
-                        estimatedPower: old.estimatedPower,
-                        grade: old.grade,
-                        distanceFromStart: coordCumulativeDistances[idx],
-                        cadence: old.cadence,
-                        frontGearIndex: old.frontGearIndex,
-                        rearGearIndex: old.rearGearIndex,
-                        frontGearTeeth: old.frontGearTeeth,
-                        rearGearTeeth: old.rearGearTeeth
-                    )
+            if hasInvalidDistance || isNonMonotonic || recordedSpan <= 1.0 {
+                var coordCumulativeDistances = [Double](repeating: 0, count: cleaned.count)
+                var totalCoordDistance = 0.0
+                var prevLocation = CLLocation(latitude: cleaned[0].latitude, longitude: cleaned[0].longitude)
+
+                for idx in 1..<cleaned.count {
+                    let currLocation = CLLocation(latitude: cleaned[idx].latitude, longitude: cleaned[idx].longitude)
+                    let delta = prevLocation.distance(from: currLocation)
+                    if delta.isFinite && delta > 0 {
+                        totalCoordDistance += delta
+                    }
+                    coordCumulativeDistances[idx] = totalCoordDistance
+                    prevLocation = currLocation
+                }
+
+                let isCollapsed = recordedSpan <= 1.0 && totalCoordDistance > 10.0
+                if hasInvalidDistance || isNonMonotonic || isCollapsed {
+                    for idx in cleaned.indices {
+                        cleaned[idx] = cleaned[idx].updating(distanceFromStart: coordCumulativeDistances[idx])
+                    }
                 }
             }
 
@@ -2558,24 +2652,7 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
                     derivedSpeeds[0] = derivedSpeeds[1]
                 }
                 for idx in cleaned.indices {
-                    let old = cleaned[idx]
-                    cleaned[idx] = TrackPoint(
-                        timestamp: old.timestamp,
-                        latitude: old.latitude,
-                        longitude: old.longitude,
-                        altitude: old.altitude,
-                        horizontalAccuracy: old.horizontalAccuracy,
-                        speed: derivedSpeeds[idx],
-                        heartRate: old.heartRate,
-                        estimatedPower: old.estimatedPower,
-                        grade: old.grade,
-                        distanceFromStart: old.distanceFromStart,
-                        cadence: old.cadence,
-                        frontGearIndex: old.frontGearIndex,
-                        rearGearIndex: old.rearGearIndex,
-                        frontGearTeeth: old.frontGearTeeth,
-                        rearGearTeeth: old.rearGearTeeth
-                    )
+                    cleaned[idx] = cleaned[idx].updating(speed: derivedSpeeds[idx])
                 }
             }
         }
@@ -2585,5 +2662,9 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
 
     func chartPoints(for metric: RideChartMetric) -> [TrackPoint] {
         downsampledSeries[metric] ?? []
+    }
+
+    func preparedChart(for metric: RideChartMetric) -> PreparedSolidAreaChartModel? {
+        preparedCharts[metric]
     }
 }

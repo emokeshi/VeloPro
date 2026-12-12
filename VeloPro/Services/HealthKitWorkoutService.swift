@@ -357,9 +357,6 @@ nonisolated struct HeartRateDualChannelDeduplicator: Sendable {
     private(set) var lastEmittedTimestamp: Date?
     private(set) var lastEmittedBPM: Int?
     private(set) var lastEmittedChannel: Channel?
-    private(set) var emittedCount: Int = 0
-    private(set) var builderAcceptedCount: Int = 0
-    private(set) var anchoredQueryAcceptedCount: Int = 0
 
     init(
         sessionStartDate: Date,
@@ -417,13 +414,6 @@ nonisolated struct HeartRateDualChannelDeduplicator: Sendable {
         lastEmittedTimestamp = timestamp
         lastEmittedBPM = roundedBPM
         lastEmittedChannel = channel
-        emittedCount += 1
-        switch channel {
-        case .liveWorkoutBuilder:
-            builderAcceptedCount += 1
-        case .anchoredObjectQuery:
-            anchoredQueryAcceptedCount += 1
-        }
 
         return WorkoutMetricsSample(
             timestamp: timestamp,
@@ -631,25 +621,7 @@ nonisolated enum RideHeartRateBackfillProcessor: Sendable {
             if matchedHR != nil {
                 filledCount += 1
             }
-            filledPoints.append(
-                TrackPoint(
-                    timestamp: point.timestamp,
-                    latitude: point.latitude,
-                    longitude: point.longitude,
-                    altitude: point.altitude,
-                    horizontalAccuracy: point.horizontalAccuracy,
-                    speed: point.speed,
-                    heartRate: matchedHR,
-                    estimatedPower: point.estimatedPower,
-                    grade: point.grade,
-                    distanceFromStart: point.distanceFromStart,
-                    cadence: point.cadence,
-                    frontGearIndex: point.frontGearIndex,
-                    rearGearIndex: point.rearGearIndex,
-                    frontGearTeeth: point.frontGearTeeth,
-                    rearGearTeeth: point.rearGearTeeth
-                )
-            )
+            filledPoints.append(point.updating(heartRate: matchedHR))
         }
 
         // 4. 基于实际轨迹移动段计算统计指标（均心率、最大心率、Karvonen HRR Z1~Z5 区间）
