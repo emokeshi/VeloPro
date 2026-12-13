@@ -223,10 +223,27 @@ enum VeloSimulatorMapStyleHelper {
 
 @MainActor
 enum VeloAmapMarkerImages {
-    static let cyclingOrangeUI = UIColor(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0, alpha: 1.0)
-    static let stravaBlueUI = UIColor(red: 10.0 / 255.0, green: 102.0 / 255.0, blue: 1.0, alpha: 1.0)
+    /// Apple Maps 经典蓝（浅色 `#007AFF` / 深色 `#0A84FF`）。
+    static let mapRouteBlueUI = UIColor { traitCollection in
+        traitCollection.userInterfaceStyle == .dark
+            ? UIColor(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 0.0, green: 122.0 / 255.0, blue: 1.0, alpha: 1.0)
+    }
     static let startGreenUI = UIColor(red: 0.25, green: 0.78, blue: 0.22, alpha: 1.0)
     static let destructiveRedUI = UIColor.systemRed
+
+    static func mapRouteBlueUIColor(for colorScheme: ColorScheme) -> UIColor {
+        colorScheme == .dark
+            ? UIColor(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 0.0, green: 122.0 / 255.0, blue: 1.0, alpha: 1.0)
+    }
+
+    static func mapRouteCasingUIColor(for colorScheme: ColorScheme, isSatellite: Bool = false) -> UIColor {
+        if colorScheme == .dark || isSatellite {
+            return UIColor(white: 0.05, alpha: 0.62)
+        }
+        return UIColor.white.withAlphaComponent(0.84)
+    }
 
     static let startDot: UIImage = renderEndpointDot(
         canvasSize: 22,
@@ -253,7 +270,7 @@ enum VeloAmapMarkerImages {
         canvasSize: 20,
         outerDiameter: 15,
         innerDiameter: 10,
-        fillColor: cyclingOrangeUI
+        fillColor: mapRouteBlueUI
     )
 
     static let finishFlag: UIImage = renderCheckeredFinishBadge()
@@ -264,7 +281,7 @@ enum VeloAmapMarkerImages {
         haloAlpha: 0.24,
         outerDiameter: 19,
         innerDiameter: 12,
-        fillColor: cyclingOrangeUI
+        fillColor: mapRouteBlueUI
     )
 
     static let scrubCursorDot: UIImage = renderHaloDot(
@@ -273,14 +290,14 @@ enum VeloAmapMarkerImages {
         haloAlpha: 0.22,
         outerDiameter: 15,
         innerDiameter: 10,
-        fillColor: cyclingOrangeUI
+        fillColor: mapRouteBlueUI
     )
 
     static let userCenterDot: UIImage = renderEndpointDot(
         canvasSize: 26,
         outerDiameter: 18,
         innerDiameter: 12,
-        fillColor: stravaBlueUI
+        fillColor: mapRouteBlueUI
     )
 
     static let radarHeadingCone: UIImage = renderRadarHeadingCone(radius: 46, spreadDegrees: 65)
@@ -380,9 +397,9 @@ enum VeloAmapMarkerImages {
             cg.clip()
 
             let colors = [
-                stravaBlueUI.withAlphaComponent(0.56).cgColor,
-                stravaBlueUI.withAlphaComponent(0.30).cgColor,
-                stravaBlueUI.withAlphaComponent(0.0).cgColor,
+                mapRouteBlueUI.withAlphaComponent(0.54).cgColor,
+                mapRouteBlueUI.withAlphaComponent(0.28).cgColor,
+                mapRouteBlueUI.withAlphaComponent(0.0).cgColor,
             ] as CFArray
             let locations: [CGFloat] = [0.0, 0.48, 1.0]
             if let gradient = CGGradient(
@@ -528,7 +545,7 @@ final class VeloUserRadarAnnotationView: MAAnnotationView {
 
 /// 带样式属性的 `MAPolyline` 容器，便于在 `rendererForOverlay` 中精确还原线宽与颜色。
 nonisolated final class VeloStyledPolyline: MAPolyline {
-    var veloStrokeColor: UIColor = UIColor(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0, alpha: 1.0)
+    var veloStrokeColor: UIColor = UIColor(red: 0.0, green: 122.0 / 255.0, blue: 1.0, alpha: 1.0)
     var veloLineWidth: CGFloat = 3.8
 
     @MainActor
@@ -700,7 +717,7 @@ enum AmapMapStyleHelper {
 
         if let polyline = overlay as? MAPolyline {
             let renderer = MAPolylineRenderer(polyline: polyline)
-            renderer?.strokeColor = VeloAmapMarkerImages.cyclingOrangeUI
+            renderer?.strokeColor = VeloAmapMarkerImages.mapRouteBlueUI
             renderer?.lineWidth = 3.8
             renderer?.lineJoinType = kMALineJoinRound
             renderer?.lineCapType = kMALineCapRound
@@ -833,6 +850,7 @@ enum AmapMapStyleHelper {
         coordinates: ArraySlice<CLLocationCoordinate2D>,
         strokeColor: UIColor,
         lineWidth: CGFloat,
+        insertBelow sibling: (any MAOverlay)? = nil,
         on mapView: MAMapView
     ) {
         guard coordinates.count >= 2 else {
@@ -853,7 +871,11 @@ enum AmapMapStyleHelper {
             lineWidth: lineWidth
         ) {
             slot = created
-            mapView.add(created, level: .aboveLabels)
+            if let sibling {
+                mapView.insert(created, below: sibling)
+            } else {
+                mapView.add(created, level: .aboveLabels)
+            }
         }
     }
 

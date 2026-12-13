@@ -187,7 +187,7 @@ struct RideScreenView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(VeloPalette.canvas.ignoresSafeArea())
+        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
     }
 
     // MARK: - 顶部悬浮错误提示条
@@ -200,7 +200,7 @@ struct RideScreenView: View {
 
             Text(message)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.primary)
+                .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(2)
 
             Spacer(minLength: 6)
@@ -211,14 +211,12 @@ struct RideScreenView: View {
                 }
             }
             .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(VeloPalette.cyclingOrange)
+            .foregroundStyle(VeloPalette.accent)
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(VeloPalette.floatingCard)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
+        .veloFloatingGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     // MARK: - 骑行中（非 .idle）简洁低矮底部操控底座（禁用上拉抽屉）
@@ -231,18 +229,7 @@ struct RideScreenView: View {
                 .padding(.bottom, 10)
         }
         .frame(maxWidth: .infinity)
-        .background {
-            UnevenRoundedRectangle(
-                topLeadingRadius: 24,
-                bottomLeadingRadius: 0,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 24,
-                style: .continuous
-            )
-            .fill(VeloPalette.canvas)
-            .shadow(color: Color.black.opacity(0.08), radius: 14, x: 0, y: -4)
-            .ignoresSafeArea(edges: .bottom)
-        }
+        .background { dockBackground }
     }
 
     // MARK: - 骑行中操控按钮组（地图一体化面板与全屏码表无缝共用）
@@ -256,10 +243,10 @@ struct RideScreenView: View {
                     systemImage: "lock.open.fill",
                     duration: 1.0,
                     diameter: 72,
-                    fillColor: VeloPalette.darkActionButton,
-                    iconColor: .white,
-                    ringColor: VeloPalette.cyclingOrange,
-                    labelColor: .primary
+                    fillColor: VeloPalette.accent,
+                    iconColor: VeloPalette.accentForeground,
+                    ringColor: VeloPalette.accent,
+                    labelColor: VeloPalette.primaryText
                 ) {
                     isScreenLocked = false
                 }
@@ -280,13 +267,13 @@ struct RideScreenView: View {
             // 顶部短横条（仅待命态可用，轻点或上下滑动展开/收起 3 行快捷开关）
             dockGrabberArea
 
-            // 主操控按钮区（车型 ｜ 大橙开始 ｜ 设置）
+            // 主操控按钮区（车型 ｜ 开始 ｜ 设置）
             idleControlsRow
                 .padding(.horizontal, 24)
                 .padding(.top, 4)
                 .padding(.bottom, isQuickPanelExpanded ? 18 : 16)
 
-            // 展开后的极简 3 行快捷开关面板
+            // 展开后的极简快捷开关面板
             if isQuickPanelExpanded {
                 quickOptionsPanel
                     .padding(.horizontal, 20)
@@ -295,19 +282,25 @@ struct RideScreenView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .background {
-            UnevenRoundedRectangle(
-                topLeadingRadius: 24,
-                bottomLeadingRadius: 0,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 24,
-                style: .continuous
-            )
-            .fill(VeloPalette.canvas)
-            .shadow(color: Color.black.opacity(0.08), radius: 14, x: 0, y: -4)
-            .ignoresSafeArea(edges: .bottom)
-        }
+        .background { dockBackground }
         .gesture(dockSwipeGesture)
+    }
+
+    private var dockBackground: some View {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 24,
+            bottomLeadingRadius: 0,
+            bottomTrailingRadius: 0,
+            topTrailingRadius: 24,
+            style: .continuous
+        )
+        .fill(.regularMaterial)
+        .overlay(alignment: .top) {
+            HairlineDivider(axis: .horizontal)
+                .opacity(0.45)
+                .padding(.horizontal, 24)
+        }
+        .ignoresSafeArea(edges: .bottom)
     }
 
     private var dockGrabberArea: some View {
@@ -339,7 +332,7 @@ struct RideScreenView: View {
             }
     }
 
-    // MARK: - 未开始（.idle）：左车型按钮 ｜ 中央超大橙色开始 ｜ 右快捷设置圆按钮
+    // MARK: - 未开始（.idle）：左车型按钮 ｜ 中央高反差开始 ｜ 右快捷设置圆按钮
 
     private var idleControlsRow: some View {
         HStack(alignment: .center, spacing: 0) {
@@ -372,25 +365,25 @@ struct RideScreenView: View {
             VStack(spacing: 8) {
                 ZStack(alignment: .topTrailing) {
                     Circle()
-                        .fill(VeloPalette.orangeTintSurface)
+                        .fill(VeloPalette.secondarySurface)
                         .frame(width: 58, height: 58)
                         .overlay {
                             Image(systemName: "bicycle")
                                 .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(VeloPalette.cyclingOrange)
+                                .foregroundStyle(VeloPalette.primaryText)
                         }
 
                     Circle()
-                        .fill(VeloPalette.cyclingOrange)
+                        .fill(VeloPalette.accent)
                         .frame(width: 19, height: 19)
                         .overlay {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(VeloPalette.accentForeground)
                         }
                         .overlay {
                             Circle()
-                                .strokeBorder(VeloPalette.canvas, lineWidth: 1.5)
+                                .strokeBorder(VeloPalette.cardSurface, lineWidth: 1.5)
                         }
                         .offset(x: 2, y: -1)
                 }
@@ -398,7 +391,7 @@ struct RideScreenView: View {
 
                 Text(settingsStore.settings.bikeType.displayName)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(VeloPalette.primaryText)
                     .lineLimit(1)
             }
         }
@@ -412,24 +405,23 @@ struct RideScreenView: View {
         } label: {
             VStack(spacing: 8) {
                 Circle()
-                    .fill(VeloPalette.cyclingOrange)
+                    .fill(VeloPalette.accent)
                     .frame(width: 74, height: 74)
-                    .shadow(color: VeloPalette.cyclingOrange.opacity(0.28), radius: 10, x: 0, y: 4)
                     .overlay {
                         if isStartingRide {
                             ProgressView()
-                                .tint(.white)
+                                .tint(VeloPalette.accentForeground)
                         } else {
                             Image(systemName: "play.fill")
                                 .font(.system(size: 28, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(VeloPalette.accentForeground)
                                 .offset(x: 2)
                         }
                     }
 
                 Text(isStartingRide ? "启动中" : "开始")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(VeloPalette.cyclingOrange)
+                    .foregroundStyle(VeloPalette.primaryText)
                     .lineLimit(1)
             }
         }
@@ -446,18 +438,18 @@ struct RideScreenView: View {
         } label: {
             VStack(spacing: 8) {
                 Circle()
-                    .fill(VeloPalette.secondaryControlFill)
+                    .fill(VeloPalette.secondarySurface)
                     .frame(width: 58, height: 58)
                     .overlay {
                         Image(systemName: "gearshape")
                             .font(.system(size: 21, weight: .medium))
-                            .foregroundStyle(Color.primary)
+                            .foregroundStyle(VeloPalette.primaryText)
                     }
                     .frame(width: 74, height: 74)
 
                 Text("设置")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.primary)
+                    .foregroundStyle(VeloPalette.primaryText)
                     .lineLimit(1)
             }
         }
@@ -465,7 +457,7 @@ struct RideScreenView: View {
         .accessibilityLabel("打开设置")
     }
 
-    // MARK: - 骑行中（.riding / .autoPaused）：中央大橙色暂停圆按钮
+    // MARK: - 骑行中（.riding / .autoPaused）：中央高反差暂停圆按钮
 
     private var ridingPauseControl: some View {
         Button {
@@ -474,26 +466,25 @@ struct RideScreenView: View {
         } label: {
             VStack(spacing: 8) {
                 Circle()
-                    .fill(VeloPalette.cyclingOrange)
+                    .fill(VeloPalette.accent)
                     .frame(width: 72, height: 72)
-                    .shadow(color: VeloPalette.cyclingOrange.opacity(0.28), radius: 10, x: 0, y: 4)
                     .overlay {
                         Image(systemName: "pause.fill")
                             .font(.system(size: 26, weight: .bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(VeloPalette.accentForeground)
                     }
                     .frame(width: 86, height: 86)
 
                 Text("暂停")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(VeloPalette.primaryText)
             }
         }
         .buttonStyle(.veloTactilePress)
         .accessibilityLabel("暂停骑行")
     }
 
-    // MARK: - 暂停中（.manualPaused）：左大橙色继续 ｜ 右深色环形进度长按结束
+    // MARK: - 暂停中（.manualPaused）：左纯黑白高反差继续 ｜ 右系统红环形进度长按结束
 
     private var pausedControlsRow: some View {
         HStack(alignment: .top, spacing: 44) {
@@ -502,23 +493,20 @@ struct RideScreenView: View {
                 sessionManager.manualResume()
             } label: {
                 VStack(spacing: 8) {
-                    ZStack {
-                        Circle()
-                            .fill(VeloPalette.cyclingOrange)
-                            .frame(width: 72, height: 72)
-                            .shadow(color: VeloPalette.cyclingOrange.opacity(0.28), radius: 10, x: 0, y: 4)
-                            .overlay {
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 26, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .offset(x: 2)
-                            }
-                    }
-                    .frame(width: 86, height: 86)
+                    Circle()
+                        .fill(VeloPalette.accent)
+                        .frame(width: 72, height: 72)
+                        .overlay {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 26, weight: .bold))
+                                .foregroundStyle(VeloPalette.accentForeground)
+                                .offset(x: 2)
+                        }
+                        .frame(width: 86, height: 86)
 
                     Text("继续")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(VeloPalette.cyclingOrange)
+                        .foregroundStyle(VeloPalette.primaryText)
                 }
             }
             .buttonStyle(.veloTactilePress)
@@ -529,10 +517,10 @@ struct RideScreenView: View {
                 systemImage: "stop.fill",
                 duration: 1.1,
                 diameter: 72,
-                fillColor: VeloPalette.darkActionButton,
+                fillColor: VeloPalette.destructiveRed,
                 iconColor: .white,
-                ringColor: VeloPalette.cyclingOrange,
-                labelColor: .primary
+                ringColor: VeloPalette.destructiveRed,
+                labelColor: VeloPalette.destructiveRed
             ) {
                 isQuickPanelExpanded = false
                 isFinishSheetPresented = true
@@ -540,7 +528,7 @@ struct RideScreenView: View {
         }
     }
 
-    // MARK: - 上拉快捷开关列表（极简 3 行 Strava 风格：自动暂停 / 声音提示 / 心率传感器）
+    // MARK: - 上拉快捷开关列表（自动暂停 / 声音提示 / 心率传感器）
 
     private var quickOptionsPanel: some View {
         @Bindable var bindableStore = settingsStore
@@ -562,12 +550,12 @@ struct RideScreenView: View {
             } label: {
                 quickStatusRow(
                     icon: "speaker.wave.2",
-                    iconColor: .primary,
+                    iconColor: VeloPalette.primaryText,
                     title: "声音提示",
                     detail: settingsStore.settings.audioCueStatusText,
                     detailColor: settingsStore.settings.audioCueMode.isEnabled
-                        ? VeloPalette.cyclingOrange
-                        : .secondary
+                        ? VeloPalette.primaryText
+                        : VeloPalette.secondaryText
                 )
                 .contentShape(Rectangle())
             }
@@ -597,7 +585,7 @@ struct RideScreenView: View {
                 )
             }
         }
-        .background(VeloPalette.quickPanelSurface)
+        .background(VeloPalette.cardSurface)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
@@ -609,18 +597,17 @@ struct RideScreenView: View {
         HStack(spacing: 12) {
             Image(systemName: icon)
                 .font(.system(size: 17, weight: .regular))
-                .foregroundStyle(.primary)
+                .foregroundStyle(VeloPalette.primaryText)
                 .frame(width: 24)
 
             Text(title)
                 .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
+                .foregroundStyle(VeloPalette.primaryText)
 
             Spacer(minLength: 8)
 
             Toggle("", isOn: isOn)
                 .labelsHidden()
-                .tint(VeloPalette.cyclingOrange)
         }
         .padding(.horizontal, 16)
         .frame(height: 54)
@@ -813,28 +800,35 @@ private struct FloatingRideMetricsCardView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .veloCardChrome(cornerRadius: 20, isFloatingOverMap: true)
+        .veloFloatingGlass(
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous),
+            material: .regularMaterial,
+            shadowRadius: 10,
+            shadowY: 3
+        )
     }
 
     @ViewBuilder
     private var floatingCardHeader: some View {
         switch liveState.state {
         case .autoPaused:
-            Text("自动暂停")
-                .font(.system(size: 14, weight: .bold))
-                .tracking(0.6)
-                .foregroundStyle(VeloPalette.cyclingOrange)
+            pauseStatusBadge("自动暂停")
         case .manualPaused:
-            Text("已暂停")
-                .font(.system(size: 14, weight: .bold))
-                .tracking(0.6)
-                .foregroundStyle(VeloPalette.cyclingOrange)
+            pauseStatusBadge("已暂停")
         case .idle, .riding, .finished:
             Text("骑行")
-                .font(.system(size: 14, weight: .semibold))
-                .tracking(0.6)
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(VeloPalette.secondaryText)
         }
+    }
+
+    private func pauseStatusBadge(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12, weight: .bold))
+            .foregroundStyle(Color.black)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
+            .background(VeloPalette.pausedYellow, in: Capsule())
     }
 
     private func toggleSpeedDisplayMode() {
@@ -930,7 +924,6 @@ private struct LiveCadenceCompactStripView: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text("踏频")
                 .font(.system(size: 12, weight: .medium))
-                .tracking(0.6)
                 .foregroundStyle(VeloPalette.secondaryText)
 
             VeloMetricValueText(
@@ -971,13 +964,13 @@ private struct CadenceQuickStatusRowView: View {
             return ("蓝牙关闭", VeloPalette.statusAmber, VeloPalette.statusAmber)
         case .connected:
             if let rpm = liveState.currentCadence {
-                return ("\(rpm) RPM · 已连接", VeloPalette.cyclingOrange, VeloPalette.statusGreen)
+                return ("\(rpm) RPM · 已连接", VeloPalette.statusGreen, VeloPalette.statusGreen)
             }
-            return ("已连接", VeloPalette.cyclingOrange, VeloPalette.statusGreen)
+            return ("已连接", VeloPalette.statusGreen, VeloPalette.statusGreen)
         case .connecting:
-            return ("连接中", VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
+            return ("连接中", VeloPalette.primaryText, VeloPalette.secondaryText)
         case .scanning:
-            return ("搜索中", VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
+            return ("搜索中", VeloPalette.primaryText, VeloPalette.secondaryText)
         case .disconnected:
             let battery = liveState.cadenceBatteryLevel ?? pairedSensor.lastBatteryLevel
             if let battery {
@@ -1099,9 +1092,9 @@ private struct Di2QuickStatusRowView: View {
         )
         switch formatted.tone {
         case .connected:
-            return (formatted.detailText, VeloPalette.cyclingOrange, VeloPalette.statusGreen)
+            return (formatted.detailText, VeloPalette.statusGreen, VeloPalette.statusGreen)
         case .connecting:
-            return (formatted.detailText, VeloPalette.cyclingOrange, VeloPalette.cyclingOrange)
+            return (formatted.detailText, VeloPalette.primaryText, VeloPalette.secondaryText)
         case .warning:
             return (formatted.detailText, VeloPalette.statusAmber, VeloPalette.statusAmber)
         case .lowBattery:

@@ -105,6 +105,8 @@ enum VeloPalette {
 
     /// 状态警示黄（暂停 / 低电 / 弱信号警示）。
     static let statusAmber = adaptiveRGB(light: (196, 138, 0, 1), dark: (255, 214, 10, 1))
+    /// 高对比暂停亮黄（`#FFD000`，配合纯黑字/条用于暂停态徽标与指示）。
+    static let pausedYellow = Color(red: 1.0, green: 208.0 / 255.0, blue: 0.0)
     /// 原生系统绿（就绪 / 已连接）。
     static let statusGreen = Color(uiColor: .systemGreen)
     /// 原生系统红（删除 / 结束 / 危险状态）。
@@ -1051,4 +1053,9 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+extension VeloAmapMarkerImages {
+    /// Batch 3~4 编译兼容别名，底层已切换为 Apple Maps 经典蓝。
+    static var cyclingOrangeUI: UIColor { mapRouteBlueUI }
 }

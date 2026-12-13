@@ -170,11 +170,10 @@ private nonisolated struct RadarHeadingConeShape: Shape {
     }
 }
 
-/// Strava 同款地图用户位置标记（模拟器回退视图专用）。
+/// 地图用户位置标记（模拟器回退视图专用，Apple Maps 经典蓝 + 65° 雷达光束）。
 private struct UserLocationRadarMarker: View {
     let relativeHeadingDegrees: Double?
 
-    private static let stravaBlue = Color(red: 10.0 / 255.0, green: 102.0 / 255.0, blue: 1.0)
     private static let beamRadius: CGFloat = 46
     private static let beamSpreadDegrees: Double = 65
 
@@ -185,9 +184,9 @@ private struct UserLocationRadarMarker: View {
                     .fill(
                         RadialGradient(
                             stops: [
-                                .init(color: Self.stravaBlue.opacity(0.56), location: 0.0),
-                                .init(color: Self.stravaBlue.opacity(0.30), location: 0.48),
-                                .init(color: Self.stravaBlue.opacity(0.0), location: 1.0),
+                                .init(color: VeloPalette.mapRouteBlue.opacity(0.54), location: 0.0),
+                                .init(color: VeloPalette.mapRouteBlue.opacity(0.28), location: 0.48),
+                                .init(color: VeloPalette.mapRouteBlue.opacity(0.0), location: 1.0),
                             ],
                             center: .center,
                             startRadius: 4,
@@ -205,7 +204,7 @@ private struct UserLocationRadarMarker: View {
                 .shadow(color: Color.black.opacity(0.22), radius: 4, x: 0, y: 1.5)
                 .overlay {
                     Circle()
-                        .fill(Self.stravaBlue)
+                        .fill(VeloPalette.mapRouteBlue)
                         .frame(width: 12, height: 12)
                 }
         }
@@ -666,8 +665,8 @@ private struct LiveMapCameraCommand: Equatable {
 /// 高德原生 3D 矢量引擎实时骑行地图封装（Swift 6.4 严格并发安全）：
 /// - 日夜自适应皮肤（浅色 `standard` / 深色 `standardNight` / 卫星 `satellite`）；
 /// - 3D 俯仰角（50° + 立体楼块）与街道级近景缩放（~16.2）；
-/// - 基于 `screenAnchor` 的精准偏移归中，使蓝点与雷达扇形光束稳落于顶部渐隐与底部悬浮白卡正中央；
-/// - 增量就地更新 `3.8pt` 骑行橙 `#FC4C02` 轨迹折线，杜绝长途骑行闪烁与掉帧。
+/// - 基于 `screenAnchor` 的精准偏移归中，使蓝点与雷达扇形光束稳落于顶部渐隐与底部悬浮面板正中央；
+/// - 增量就地更新 Apple Maps 经典蓝轨迹折线与柔和描边，杜绝长途骑行闪烁与掉帧。
 private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
     let routeCoordinates: [CLLocationCoordinate2D]
     let routeVersion: Int
@@ -749,7 +748,9 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             on: mapView,
             coordinates: routeCoordinates,
             version: routeVersion,
-            layoutGeneration: routeLayoutGeneration
+            layoutGeneration: routeLayoutGeneration,
+            colorScheme: colorScheme,
+            isSatelliteEnabled: isSatelliteEnabled
         )
         mapView.renderringDisabled = isRenderingPaused
         return mapView
@@ -803,7 +804,9 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             on: mapView,
             coordinates: routeCoordinates,
             version: routeVersion,
-            layoutGeneration: routeLayoutGeneration
+            layoutGeneration: routeLayoutGeneration,
+            colorScheme: colorScheme,
+            isSatelliteEnabled: isSatelliteEnabled
         )
 
         if let coord = userDisplayCoordinate {
@@ -912,11 +915,14 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
 
         var userAnnotation: VeloAmapPointAnnotation?
         weak var userAnnotationView: VeloUserRadarAnnotationView?
+        private var frozenCasingPolylines: [VeloStyledPolyline] = []
         private var frozenRoutePolylines: [VeloStyledPolyline] = []
+        private var activeTailCasingPolyline: VeloStyledPolyline?
         private var activeTailPolyline: VeloStyledPolyline?
         private var frozenPointStartIndex: Int = 0
         private var lastRenderedRouteVersion: Int = -1
         private var lastRenderedLayoutGeneration: UInt64 = .max
+        private var lastRenderedAppearanceKey: Int = -1
         private var lastAppliedAnchorY: CGFloat = 0.5
         private weak var headingTracker: CompassHeadingTracker?
         private var headingListenerToken: UUID?
@@ -1048,10 +1054,15 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         }
 
         func clearRouteOverlays(on mapView: MAMapView) {
+            if !frozenCasingPolylines.isEmpty {
+                mapView.removeOverlays(frozenCasingPolylines)
+                frozenCasingPolylines.removeAll(keepingCapacity: false)
+            }
             if !frozenRoutePolylines.isEmpty {
                 mapView.removeOverlays(frozenRoutePolylines)
                 frozenRoutePolylines.removeAll(keepingCapacity: false)
             }
+            AmapMapStyleHelper.removeOverlay(&activeTailCasingPolyline, on: mapView)
             AmapMapStyleHelper.removeOverlay(&activeTailPolyline, on: mapView)
             frozenPointStartIndex = 0
         }
@@ -1060,15 +1071,22 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             on mapView: MAMapView,
             coordinates: [CLLocationCoordinate2D],
             version: Int,
-            layoutGeneration: UInt64
+            layoutGeneration: UInt64,
+            colorScheme: ColorScheme,
+            isSatelliteEnabled: Bool
         ) {
-            guard version != lastRenderedRouteVersion || layoutGeneration != lastRenderedLayoutGeneration else {
+            let appearanceKey = (colorScheme == .dark ? 1 : 0) | (isSatelliteEnabled ? 2 : 0)
+            guard version != lastRenderedRouteVersion
+                || layoutGeneration != lastRenderedLayoutGeneration
+                || appearanceKey != lastRenderedAppearanceKey else {
                 return
             }
             let needsFullRebuild = layoutGeneration != lastRenderedLayoutGeneration
+                || appearanceKey != lastRenderedAppearanceKey
                 || coordinates.count < frozenPointStartIndex + 2
             lastRenderedRouteVersion = version
             lastRenderedLayoutGeneration = layoutGeneration
+            lastRenderedAppearanceKey = appearanceKey
 
             guard coordinates.count >= 2 else {
                 clearRouteOverlays(on: mapView)
@@ -1079,6 +1097,12 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
                 clearRouteOverlays(on: mapView)
             }
 
+            let routeColor = VeloAmapMarkerImages.mapRouteBlueUIColor(for: colorScheme)
+            let casingColor = VeloAmapMarkerImages.mapRouteCasingUIColor(
+                for: colorScheme,
+                isSatellite: isSatelliteEnabled
+            )
+
             // 历史轨迹按 240 点一片静态冻结（相邻片重叠 1 个衔接点，且避开最后一个尚待平滑的末端点），
             // 每 1 秒仅向 GPU 重传尾部活跃小折线，彻底告别长途 3,000 点全量重传。
             let immutableUpperBound = coordinates.count - 1
@@ -1087,11 +1111,20 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
                 let chunkCoords = Array(coordinates[frozenPointStartIndex...chunkEnd])
                 if let frozen = VeloStyledPolyline.make(
                     coordinates: chunkCoords,
-                    strokeColor: VeloAmapMarkerImages.cyclingOrangeUI,
-                    lineWidth: 3.8
+                    strokeColor: routeColor,
+                    lineWidth: 4.0
                 ) {
+                    let insertionSibling = frozenRoutePolylines.first ?? frozen
                     frozenRoutePolylines.append(frozen)
                     mapView.add(frozen, level: .aboveLabels)
+                    if let frozenCasing = VeloStyledPolyline.make(
+                        coordinates: chunkCoords,
+                        strokeColor: casingColor,
+                        lineWidth: 6.2
+                    ) {
+                        frozenCasingPolylines.append(frozenCasing)
+                        mapView.insert(frozenCasing, below: insertionSibling)
+                    }
                 }
                 frozenPointStartIndex = chunkEnd
             }
@@ -1100,8 +1133,17 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             AmapMapStyleHelper.upsertStyledPolyline(
                 &activeTailPolyline,
                 coordinates: tailCoords,
-                strokeColor: VeloAmapMarkerImages.cyclingOrangeUI,
-                lineWidth: 3.8,
+                strokeColor: routeColor,
+                lineWidth: 4.0,
+                on: mapView
+            )
+            let casingSibling: (any MAOverlay)? = frozenRoutePolylines.first ?? activeTailPolyline
+            AmapMapStyleHelper.upsertStyledPolyline(
+                &activeTailCasingPolyline,
+                coordinates: tailCoords,
+                strokeColor: casingColor,
+                lineWidth: 6.2,
+                insertBelow: casingSibling,
                 on: mapView
             )
         }
@@ -1279,10 +1321,10 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
 }
 #endif
 
-/// 默认态：Strava 风格全屏地图优先视图。
+/// 默认态：全屏地图优先视图。
 /// - 真机采用高德官方 3D 矢量引擎（日夜自适应 `standard` / `standardNight` / 卫星 `satellite`，支持 3D 俯仰与楼块）；
-/// - 实时绘制 `3.8pt` 骑行橙（`#FC4C02`）已骑轨迹与当前位置蓝点雷达朝向扇形光束；
-/// - 地图顶部叠加极轻柔防撞车渐隐遮罩，右侧边缘竖排 3 枚精致圆形按钮（标准/卫星图层、`3D`、定位三态）。
+/// - 实时绘制 Apple Maps 经典蓝（`mapRouteBlue`）已骑轨迹与柔和描边，搭配当前位置蓝点雷达朝向扇形光束；
+/// - 地图顶部叠加极轻柔防撞车渐隐遮罩，右侧边缘竖排 3 枚原生通透玻璃圆形按钮（标准/卫星图层、`3D`、定位三态）。
 struct LiveRideMapView: View {
     let liveState: LiveRideState
     let headingTracker: CompassHeadingTracker
@@ -1671,10 +1713,18 @@ struct LiveRideMapView: View {
             }
 
             if routeCoordinates.count >= 2 {
+                let casingColor: Color = (colorScheme == .dark || isSatelliteEnabled)
+                    ? Color(white: 0.05).opacity(0.62)
+                    : Color.white.opacity(0.84)
                 MapPolyline(coordinates: routeCoordinates)
                     .stroke(
-                        VeloPalette.cyclingOrange,
-                        style: StrokeStyle(lineWidth: 3.8, lineCap: .round, lineJoin: .round)
+                        casingColor,
+                        style: StrokeStyle(lineWidth: 6.2, lineCap: .round, lineJoin: .round)
+                    )
+                MapPolyline(coordinates: routeCoordinates)
+                    .stroke(
+                        VeloPalette.mapRouteBlue,
+                        style: StrokeStyle(lineWidth: 4.0, lineCap: .round, lineJoin: .round)
                     )
             }
         }
@@ -1757,7 +1807,7 @@ struct LiveRideMapView: View {
             ) {
                 Image(systemName: "square.2.layers.3d")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isSatelliteEnabled ? VeloPalette.cyclingOrange : Color.primary)
+                    .foregroundStyle(isSatelliteEnabled ? VeloPalette.mapRouteBlue : VeloPalette.primaryText)
             }
 
             floatingCircularMapButton(
@@ -1766,7 +1816,7 @@ struct LiveRideMapView: View {
             ) {
                 Text(is3DEnabled ? "2D" : "3D")
                     .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(is3DEnabled ? VeloPalette.cyclingOrange : Color.primary)
+                    .foregroundStyle(is3DEnabled ? VeloPalette.mapRouteBlue : VeloPalette.primaryText)
             }
 
             floatingCircularMapButton(
@@ -1775,7 +1825,7 @@ struct LiveRideMapView: View {
             ) {
                 Image(systemName: trackingMode.systemImage)
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(trackingMode == .followHeading ? VeloPalette.cyclingOrange : Color.primary)
+                    .foregroundStyle(trackingMode == .free ? VeloPalette.primaryText : VeloPalette.mapRouteBlue)
             }
         }
     }
@@ -1790,7 +1840,7 @@ struct LiveRideMapView: View {
             action()
         } label: {
             label()
-                .veloFloatingMapCircle(diameter: 44)
+                .veloFloatingGlassCircle(diameter: 44)
         }
         .buttonStyle(.veloTactilePress)
         .disabled(isScreenLocked)
@@ -2060,8 +2110,8 @@ private struct TopLeftLiveMapOverlayView: View {
         } label: {
             Image(systemName: "gearshape")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(Color.primary)
-                .veloFloatingMapCircle(diameter: 40)
+                .foregroundStyle(VeloPalette.primaryText)
+                .veloFloatingGlassCircle(diameter: 40)
         }
         .buttonStyle(.veloTactilePress)
         .accessibilityLabel("打开设置")
@@ -2074,8 +2124,8 @@ private struct TopLeftLiveMapOverlayView: View {
         } label: {
             Image(systemName: isScreenLocked ? "lock.fill" : "lock.open")
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(isScreenLocked ? VeloPalette.cyclingOrange : Color.primary)
-                .veloFloatingMapCircle(diameter: 40)
+                .foregroundStyle(isScreenLocked ? VeloPalette.statusAmber : VeloPalette.primaryText)
+                .veloFloatingGlassCircle(diameter: 40)
         }
         .buttonStyle(.veloTactilePress)
         .disabled(isScreenLocked)
@@ -2090,11 +2140,11 @@ private struct TopLeftLiveMapOverlayView: View {
 
             Text("定位中")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.primary)
+                .foregroundStyle(VeloPalette.primaryText)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .veloFloatingMapCapsule()
+        .veloFloatingGlassCapsule()
         .allowsHitTesting(false)
     }
 }

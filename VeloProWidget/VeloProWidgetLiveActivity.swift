@@ -7,10 +7,10 @@ import ActivityKit
 import SwiftUI
 import WidgetKit
 
-/// 灵动岛与锁屏实时活动纯色色板。
+/// 灵动岛与锁屏实时活动纯色色板（纯黑 OLED 高对比白/灰单色仪表 + 暂停亮黄 `#FFD000`）。
 private enum LiveActivityPalette {
-    static let cyclingOrange = Color(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0)
-    static let stravaYellow = Color(red: 1.0, green: 208.0 / 255.0, blue: 0.0)
+    static let activeAccent = Color.white
+    static let pausedYellow = Color(red: 1.0, green: 208.0 / 255.0, blue: 0.0)
     static let pureBlack = Color.black
     static let titleGray = Color(white: 0.72)
     static let labelGray = Color(white: 0.68)
@@ -33,7 +33,7 @@ struct VeloProWidgetLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(spacing: 8) {
                         expandedStatusTitle(for: context.state.status, isStale: context.isStale)
-                        StravaRideMetricsRow(
+                        LiveActivityMetricsRow(
                             state: context.state,
                             isCompactCanvas: true,
                             isStale: context.isStale
@@ -46,11 +46,11 @@ struct VeloProWidgetLiveActivity: Widget {
             } compactLeading: {
                 Group {
                     if context.state.status.isPaused {
-                        StravaPausedBadge(diameter: 18)
+                        LiveActivityPausedBadge(diameter: 18)
                     } else {
                         Image(systemName: "bicycle")
                             .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(LiveActivityPalette.cyclingOrange)
+                            .foregroundStyle(LiveActivityPalette.activeAccent)
                     }
                 }
                 .padding(.leading, 2)
@@ -66,17 +66,17 @@ struct VeloProWidgetLiveActivity: Widget {
                     .padding(.trailing, 2)
             } minimal: {
                 if context.state.status.isPaused {
-                    StravaPausedBadge(diameter: 18)
+                    LiveActivityPausedBadge(diameter: 18)
                 } else {
                     Image(systemName: "bicycle")
                         .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(LiveActivityPalette.cyclingOrange)
+                        .foregroundStyle(LiveActivityPalette.activeAccent)
                 }
             }
             .keylineTint(
                 context.state.status.isPaused
-                    ? LiveActivityPalette.stravaYellow
-                    : LiveActivityPalette.cyclingOrange
+                    ? LiveActivityPalette.pausedYellow
+                    : LiveActivityPalette.activeAccent.opacity(0.85)
             )
         }
     }
@@ -84,11 +84,11 @@ struct VeloProWidgetLiveActivity: Widget {
     @ViewBuilder
     private func expandedTrailingBadge(for status: RideActivityStatus) -> some View {
         if status.isPaused {
-            StravaPausedBadge(diameter: 26)
+            LiveActivityPausedBadge(diameter: 26)
         } else {
             Image(systemName: "bicycle")
                 .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(LiveActivityPalette.cyclingOrange)
+                .foregroundStyle(LiveActivityPalette.activeAccent)
         }
     }
 
@@ -102,7 +102,7 @@ struct VeloProWidgetLiveActivity: Widget {
         } else if status.isPaused {
             Text(status.statusTitle)
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(LiveActivityPalette.stravaYellow)
+                .foregroundStyle(LiveActivityPalette.pausedYellow)
                 .lineLimit(1)
         } else {
             Text(status.statusTitle)
@@ -113,15 +113,15 @@ struct VeloProWidgetLiveActivity: Widget {
     }
 }
 
-// MARK: - Strava 实心亮黄圆形暂停标（#FFD000 圆底 + 黑色粗双竖线）
+// MARK: - 实心亮黄圆形暂停标（#FFD000 圆底 + 黑色粗双竖线）
 
-private struct StravaPausedBadge: View {
+private struct LiveActivityPausedBadge: View {
     let diameter: CGFloat
 
     var body: some View {
         ZStack {
             Circle()
-                .fill(LiveActivityPalette.stravaYellow)
+                .fill(LiveActivityPalette.pausedYellow)
                 .frame(width: diameter, height: diameter)
 
             HStack(spacing: max(1.8, diameter * 0.13)) {
@@ -153,7 +153,7 @@ private struct RideLockScreenBannerView: View {
 
     private var pausedBanner: some View {
         VStack(spacing: 0) {
-            // 顶部通栏 Strava 亮黄顶条（约 40pt）：居中纯黑 Semibold 文案 + 最右侧纯黑极简单车标
+            // 顶部通栏亮黄顶条（约 40pt）：居中纯黑 Semibold 文案 + 最右侧纯黑极简单车标
             ZStack {
                 Text(isStale ? "\(state.status.statusTitle) · 等待同步" : state.status.statusTitle)
                     .font(.system(size: 17, weight: .semibold))
@@ -172,10 +172,10 @@ private struct RideLockScreenBannerView: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: 40)
-            .background(LiveActivityPalette.stravaYellow)
+            .background(LiveActivityPalette.pausedYellow)
 
             // 下半区纯黑底高对比 3 列大字
-            StravaRideMetricsRow(state: state, isCompactCanvas: false, isStale: isStale)
+            LiveActivityMetricsRow(state: state, isCompactCanvas: false, isStale: isStale)
                 .padding(.horizontal, 16)
                 .padding(.top, 16)
                 .padding(.bottom, 18)
@@ -200,12 +200,12 @@ private struct RideLockScreenBannerView: View {
                     Spacer(minLength: 0)
                     Image(systemName: "bicycle")
                         .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(LiveActivityPalette.cyclingOrange)
+                        .foregroundStyle(LiveActivityPalette.activeAccent)
                 }
             }
             .frame(height: 24)
 
-            StravaRideMetricsRow(state: state, isCompactCanvas: false, isStale: isStale)
+            LiveActivityMetricsRow(state: state, isCompactCanvas: false, isStale: isStale)
         }
         .padding(.horizontal, 16)
         .padding(.top, 14)
@@ -217,7 +217,7 @@ private struct RideLockScreenBannerView: View {
 
 // MARK: - 统一核心 3 列指标行（时间 ｜ 平均速度 km/h ｜ 距离 km）
 
-private struct StravaRideMetricsRow: View {
+private struct LiveActivityMetricsRow: View {
     let state: RideActivityAttributes.ContentState
     var isCompactCanvas: Bool = false
     var isStale: Bool = false
@@ -226,7 +226,6 @@ private struct StravaRideMetricsRow: View {
         let sideValueSize: CGFloat = isCompactCanvas ? 24 : 26
         let centerValueSize: CGFloat = isCompactCanvas ? 34 : 38
         let labelSize: CGFloat = isCompactCanvas ? 11 : 12
-        let labelTracking: CGFloat = isCompactCanvas ? 0.3 : 0.6
 
         VStack(spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -247,9 +246,9 @@ private struct StravaRideMetricsRow: View {
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                metricLabelCell("时间", size: labelSize, tracking: labelTracking)
-                metricLabelCell("平均速度 km/h", size: labelSize, tracking: labelTracking)
-                metricLabelCell("距离 km", size: labelSize, tracking: labelTracking)
+                metricLabelCell("时间", size: labelSize)
+                metricLabelCell("平均速度 km/h", size: labelSize)
+                metricLabelCell("距离 km", size: labelSize)
             }
         }
         .frame(maxWidth: .infinity)
@@ -297,12 +296,10 @@ private struct StravaRideMetricsRow: View {
 
     private func metricLabelCell(
         _ label: String,
-        size: CGFloat,
-        tracking: CGFloat
+        size: CGFloat
     ) -> some View {
         Text(label)
             .font(.system(size: size, weight: .regular))
-            .tracking(tracking)
             .foregroundStyle(LiveActivityPalette.labelGray)
             .lineLimit(1)
             .minimumScaleFactor(0.72)

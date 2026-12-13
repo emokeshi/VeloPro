@@ -172,7 +172,7 @@ struct MainTabView: View {
                 .toolbarVisibility(shouldHideActivitiesTabBar ? .hidden : .visible, for: .tabBar)
             }
         }
-        .tint(VeloPalette.cyclingOrange)
+        .tint(VeloPalette.accent)
         .onChange(of: sessionManager.liveState.state) { _, newState in
             if newState != .idle, selectedTab != .ride {
                 selectedTab = .ride

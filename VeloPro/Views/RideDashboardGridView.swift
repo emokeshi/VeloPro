@@ -111,84 +111,113 @@ struct RideDashboardGridView: View {
             let isCompactHeight = proxy.size.height < 560
             let showCadence = shouldShowCadenceRow
             let heroFontSize: CGFloat = if showCadence {
-                isCompactHeight ? 82 : 98
+                isCompactHeight ? 80 : 96
             } else {
-                isCompactHeight ? 96 : 112
+                isCompactHeight ? 94 : 112
             }
             let metricFontSize: CGFloat = if showCadence {
-                isCompactHeight ? 38 : 48
+                isCompactHeight ? 38 : 46
             } else {
                 isCompactHeight ? 44 : 54
             }
-            let rowSpacing: CGFloat = if showCadence {
-                isCompactHeight ? 20 : 32
+            let cellVerticalPadding: CGFloat = if showCadence {
+                isCompactHeight ? 14 : 20
             } else {
-                isCompactHeight ? 30 : 44
+                isCompactHeight ? 18 : 26
             }
 
             VStack(spacing: 0) {
                 topBar
                     .padding(.top, 8)
+                    .padding(.bottom, 6)
 
-                Spacer(minLength: isCompactHeight ? 14 : (showCadence ? 24 : 40))
+                HairlineDivider(axis: .horizontal)
+
+                Spacer(minLength: isCompactHeight ? 8 : (showCadence ? 12 : 24))
 
                 heroSpeedBlock(fontSize: heroFontSize)
 
-                Spacer(minLength: isCompactHeight ? 18 : (showCadence ? 30 : 48))
+                Spacer(minLength: isCompactHeight ? 10 : (showCadence ? 14 : 24))
 
-                VStack(spacing: rowSpacing) {
+                HairlineDivider(axis: .horizontal)
+
+                VStack(spacing: 0) {
                     // 第一行：距离 km ｜ 心率 次/分
-                    HStack(alignment: .top, spacing: 20) {
+                    HStack(spacing: 0) {
                         largeMetricColumn(
                             value: RideMetricsFormatter.distanceKm(liveState.totalDistance),
                             label: "距离 km",
                             fontSize: metricFontSize
                         )
+                        .padding(.vertical, cellVerticalPadding)
+
+                        HairlineDivider(axis: .vertical)
 
                         heartRateMetricColumn(fontSize: metricFontSize)
+                            .padding(.vertical, cellVerticalPadding)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    HairlineDivider(axis: .horizontal)
 
                     // 第二行：估算功率 W ｜ 海拔爬升 m
-                    HStack(alignment: .top, spacing: 20) {
+                    HStack(spacing: 0) {
                         largeMetricColumn(
                             value: RideMetricsFormatter.powerWatts(liveState.currentPower),
                             label: "估算功率 W",
                             fontSize: metricFontSize
                         )
+                        .padding(.vertical, cellVerticalPadding)
+
+                        HairlineDivider(axis: .vertical)
 
                         largeMetricColumn(
                             value: RideMetricsFormatter.elevationMeters(liveState.totalElevationGain),
                             label: "海拔爬升 m",
                             fontSize: metricFontSize
                         )
+                        .padding(.vertical, cellVerticalPadding)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
 
                     // 第三行（仅已绑定踏频传感器或存在踏频读数时展示）：实时踏频 ｜ 平均踏频
                     if showCadence {
-                        HStack(alignment: .top, spacing: 20) {
+                        HairlineDivider(axis: .horizontal)
+
+                        HStack(spacing: 0) {
                             cadenceMetricColumn(fontSize: metricFontSize)
+                                .padding(.vertical, cellVerticalPadding)
+
+                            HairlineDivider(axis: .vertical)
+
                             averageCadenceMetricColumn(fontSize: metricFontSize)
+                                .padding(.vertical, cellVerticalPadding)
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .padding(.horizontal, 24)
 
-                Spacer(minLength: isCompactHeight ? 14 : (showCadence ? 24 : 36))
+                HairlineDivider(axis: .horizontal)
+
+                Spacer(minLength: isCompactHeight ? 8 : 14)
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
-            .background(VeloPalette.canvas)
+            .background(Color(uiColor: .systemBackground))
         }
     }
 
-    // MARK: - 顶部栏：左上角平时留白（暂停态低调橙字）｜ 居中 28pt 00:00:00 ｜ 右上角 ↙↗ 收起与锁屏
+    // MARK: - 顶部栏：左上角平时留白（暂停态亮黄高对比徽标）｜ 居中 28pt 00:00:00 ｜ 右上角设置、锁屏与收起
 
     private var topBar: some View {
         ZStack {
             HStack(spacing: 0) {
                 if let pausedStatusText {
                     Text(pausedStatusText)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(VeloPalette.cyclingOrange)
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(Color.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(VeloPalette.pausedYellow, in: Capsule())
                         .lineLimit(1)
                 }
 
@@ -203,7 +232,7 @@ struct RideDashboardGridView: View {
                             } label: {
                                 Image(systemName: "gearshape")
                                     .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(Color.secondary)
+                                    .foregroundStyle(VeloPalette.primaryText)
                                     .frame(width: 34, height: 34)
                                     .contentShape(Rectangle())
                             }
@@ -217,7 +246,7 @@ struct RideDashboardGridView: View {
                         } label: {
                             Image(systemName: isScreenLocked ? "lock.fill" : "lock.open")
                                 .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(isScreenLocked ? VeloPalette.cyclingOrange : Color.secondary)
+                                .foregroundStyle(isScreenLocked ? VeloPalette.statusAmber : VeloPalette.primaryText)
                                 .frame(width: 34, height: 34)
                                 .contentShape(Rectangle())
                         }
@@ -231,9 +260,9 @@ struct RideDashboardGridView: View {
                         HapticFeedback.light()
                         onCollapseToMap()
                     } label: {
-                        DiagonalResizeGlyph(mode: .collapse, size: 18)
-                            .foregroundStyle(isScreenLocked ? Color.secondary.opacity(0.45) : Color.primary)
-                            .frame(width: 36, height: 36)
+                        DiagonalResizeGlyph(mode: .collapse, size: 17)
+                            .foregroundStyle(isScreenLocked ? VeloPalette.secondaryText.opacity(0.4) : VeloPalette.primaryText)
+                            .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.veloTactilePress)
@@ -274,8 +303,7 @@ struct RideDashboardGridView: View {
                     .minimumScaleFactor(0.75)
 
                 Text(speedDisplayMode.label)
-                    .font(.system(size: 13, weight: .regular))
-                    .tracking(0.6)
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
             }

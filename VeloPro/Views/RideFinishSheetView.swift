@@ -13,7 +13,7 @@ import UIKit
 #if canImport(MAMapKit)
 @preconcurrency import MAMapKit
 
-/// 骑行结束结算页顶部静态高德路线预览封装（日夜自适应 + 3.8pt 骑行橙轨迹 + 起终点标注）。
+/// 骑行结束结算页顶部静态高德路线预览封装（日夜自适应 + Apple Maps 经典蓝轨迹 + 柔和描边 + 起终点标注）。
 private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
     let coordinates: [CLLocationCoordinate2D]
     let colorScheme: ColorScheme
@@ -44,10 +44,10 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
             is3DEnabled: false
         )
 
-        let key = "\(coordinates.count)-\(coordinates.first?.latitude ?? 0)-\(coordinates.last?.longitude ?? 0)"
+        let key = "\(coordinates.count)-\(coordinates.first?.latitude ?? 0)-\(coordinates.last?.longitude ?? 0)-\(colorScheme == .dark)"
         if coordinator.lastRouteKey != key {
             coordinator.lastRouteKey = key
-            coordinator.rebuildContent(on: mapView, coordinates: coordinates)
+            coordinator.rebuildContent(on: mapView, coordinates: coordinates, colorScheme: colorScheme)
             coordinator.fitRoute(on: mapView, coordinates: coordinates)
         } else if coordinator.pendingFit, !coordinates.isEmpty, mapView.bounds.width > 20, mapView.bounds.height > 20 {
             coordinator.fitRoute(on: mapView, coordinates: coordinates)
@@ -55,6 +55,7 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: MAMapView, coordinator: Coordinator) {
+        coordinator.casingPolyline = nil
         coordinator.polyline = nil
         coordinator.startAnnotation = nil
         coordinator.endAnnotation = nil
@@ -65,21 +66,36 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
     final class Coordinator: VeloAmapBaseCoordinator {
         var lastRouteKey: String = ""
         var pendingFit: Bool = false
+        var casingPolyline: VeloStyledPolyline?
         var polyline: VeloStyledPolyline?
         var startAnnotation: VeloAmapPointAnnotation?
         var endAnnotation: VeloAmapPointAnnotation?
 
-        func rebuildContent(on mapView: MAMapView, coordinates: [CLLocationCoordinate2D]) {
+        func rebuildContent(
+            on mapView: MAMapView,
+            coordinates: [CLLocationCoordinate2D],
+            colorScheme: ColorScheme
+        ) {
+            AmapMapStyleHelper.removeOverlay(&casingPolyline, on: mapView)
             AmapMapStyleHelper.removeOverlay(&polyline, on: mapView)
 
-            if coordinates.count >= 2,
-               let line = VeloStyledPolyline.make(
-                   coordinates: coordinates,
-                   strokeColor: VeloAmapMarkerImages.cyclingOrangeUI,
-                   lineWidth: 3.8
-               ) {
-                polyline = line
-                mapView.add(line, level: .aboveLabels)
+            if coordinates.count >= 2 {
+                if let casing = VeloStyledPolyline.make(
+                    coordinates: coordinates,
+                    strokeColor: VeloAmapMarkerImages.mapRouteCasingUIColor(for: colorScheme),
+                    lineWidth: 5.8
+                ) {
+                    casingPolyline = casing
+                    mapView.add(casing, level: .aboveLabels)
+                }
+                if let line = VeloStyledPolyline.make(
+                    coordinates: coordinates,
+                    strokeColor: VeloAmapMarkerImages.mapRouteBlueUIColor(for: colorScheme),
+                    lineWidth: 3.8
+                ) {
+                    polyline = line
+                    mapView.add(line, level: .aboveLabels)
+                }
             }
 
             AmapMapStyleHelper.upsertPointAnnotation(
@@ -270,8 +286,8 @@ nonisolated enum RideFinishExtraMetricsBuilder: Sendable {
     }
 }
 
-/// Strava 风格骑行结束保存结算页：
-/// 顶部高德可视化轨迹预览图 + 标题输入 + 大留白无网格核心成果展示 + 底部通栏骑行橙“保存活动”按钮。
+/// Apple Fitness 质感骑行结束总结页：
+/// 顶部轨迹预览 + 标题编辑 + 纯净成果卡片 + 底部纯黑白高反差“保存骑行”胶囊按钮。
 struct RideFinishSheetView: View {
     @Environment(CyclingSessionManager.self) private var sessionManager
     @Environment(\.modelContext) private var modelContext
@@ -360,7 +376,7 @@ struct RideFinishSheetView: View {
             .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("舍弃") {
+                    Button("丢弃") {
                         isTitleFocused = false
                         isDiscardConfirmPresented = true
                     }
@@ -383,7 +399,7 @@ struct RideFinishSheetView: View {
                         isTitleFocused = false
                     }
                     .fontWeight(.semibold)
-                    .tint(VeloPalette.cyclingOrange)
+                    .tint(VeloPalette.accent)
                 }
             }
             .interactiveDismissDisabled(isSaving || sessionManager.hasPendingFinalizedRide)
@@ -427,16 +443,16 @@ struct RideFinishSheetView: View {
                 hasPreparedExtraMetricRows = true
             }
             .confirmationDialog(
-                "舍弃本次骑行记录？",
+                "丢弃本次骑行记录？",
                 isPresented: $isDiscardConfirmPresented,
                 titleVisibility: .visible
             ) {
-                Button("舍弃", role: .destructive) {
+                Button("丢弃", role: .destructive) {
                     discardRide()
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("舍弃后本次骑行将不会保存。")
+                Text("丢弃后本次骑行将不会保存。")
             }
         }
         .presentationBackground(VeloPalette.canvas)
@@ -460,12 +476,11 @@ struct RideFinishSheetView: View {
                         .foregroundStyle(VeloPalette.secondaryText)
                     Text("暂无轨迹")
                         .font(.system(size: 13, weight: .medium))
-                        .tracking(0.6)
                         .foregroundStyle(VeloPalette.secondaryText)
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 196)
-                .background(VeloPalette.detailCardBackground)
+                .background(VeloPalette.cardSurface)
             } else {
                 #if canImport(MAMapKit)
                 AmapRideFinishMapRepresentable(
@@ -476,9 +491,21 @@ struct RideFinishSheetView: View {
                 #else
                 Map(position: $cameraPosition, interactionModes: []) {
                     if displayCoordinates.count >= 2 {
+                        let casingColor: Color = colorScheme == .dark
+                            ? Color(white: 0.05).opacity(0.62)
+                            : Color.white.opacity(0.84)
                         MapPolyline(coordinates: displayCoordinates)
                             .stroke(
-                                VeloPalette.cyclingOrange,
+                                casingColor,
+                                style: StrokeStyle(
+                                    lineWidth: 5.8,
+                                    lineCap: .round,
+                                    lineJoin: .round
+                                )
+                            )
+                        MapPolyline(coordinates: displayCoordinates)
+                            .stroke(
+                                VeloPalette.mapRouteBlue,
                                 style: StrokeStyle(
                                     lineWidth: 3.8,
                                     lineCap: .round,
@@ -508,15 +535,9 @@ struct RideFinishSheetView: View {
             }
         }
         .clipShape(shape)
-        .overlay {
-            shape.strokeBorder(
-                VeloPalette.cardBorderGradient(for: colorScheme),
-                lineWidth: 0.5
-            )
-        }
         .shadow(
             color: colorScheme == .light ? VeloPalette.cardAmbientShadow : .clear,
-            radius: 10,
+            radius: 8,
             x: 0,
             y: 2
         )
@@ -528,7 +549,6 @@ struct RideFinishSheetView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(formattedStartMetadata)
                 .font(.system(size: 13, weight: .medium))
-                .tracking(0.4)
                 .monospacedDigit()
                 .foregroundStyle(VeloPalette.secondaryText)
 
@@ -704,12 +724,12 @@ struct RideFinishSheetView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    // MARK: - 底部固定通栏大号骑行橙“保存活动”主按钮
+    // MARK: - 底部固定纯黑白高反差“保存骑行”胶囊主按钮
 
     private var stickySaveButtonBar: some View {
         VStack(spacing: 0) {
             HairlineDivider(axis: .horizontal)
-                .opacity(0.75)
+                .opacity(0.6)
 
             Button {
                 saveRide()
@@ -717,18 +737,15 @@ struct RideFinishSheetView: View {
                 HStack(spacing: 8) {
                     if isSaving {
                         ProgressView()
-                            .tint(.white)
+                            .tint(VeloPalette.accentForeground)
                     }
-                    Text(isSaving ? "保存中" : "保存活动")
+                    Text(isSaving ? "保存中" : "保存骑行")
                         .font(.system(size: 17, weight: .bold))
-                        .tracking(0.4)
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(VeloPalette.accentForeground)
                 .frame(maxWidth: .infinity)
                 .frame(height: 54)
-                .background(VeloPalette.cyclingOrange)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .shadow(color: VeloPalette.cyclingOrange.opacity(0.24), radius: 10, x: 0, y: 4)
+                .background(VeloPalette.accent, in: Capsule())
             }
             .buttonStyle(.veloTactilePress)
             .disabled(isSaving || sessionManager.isSaving)
