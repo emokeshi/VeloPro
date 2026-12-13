@@ -149,14 +149,6 @@ export function formatDateRange(startIso, endIso) {
   return `${startText} – ${formatDateTimeLocal(endIso)}`;
 }
 
-export function formatDateShort(isoStr) {
-  if (!isoStr) return "暂无记录";
-  const dt = parseUtcIsoDate(isoStr);
-  if (!dt) return "--";
-  const p = getUtc8Parts(dt);
-  return `${p.y}-${p.m}-${p.d}`;
-}
-
 export function toDatetimeLocalInputValue(isoStr) {
   const dt = parseUtcIsoDate(isoStr);
   if (!dt) return "";

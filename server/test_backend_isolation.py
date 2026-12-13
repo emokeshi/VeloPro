@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import gzip
-import importlib
 import json
 import os
 import sqlite3
@@ -200,21 +199,32 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         ):
             os.environ.pop(k, None)
 
-        # Reset mutable global rate-limit & backup caches between tests
+        # Reset mutable global rate-limit, storage, gear, TTS, audit & backup caches between tests
         server_main._admin_login_failures.clear()
         server_main._last_backup_at_by_user.clear()
+        server_main._backup_user_locks.clear()
+        server_main.invalidate_user_storage_ready_cache()
+        server_main._invalidate_gear_token_cache_for_user()
+        server_main._tts_cache_entry_count = None
+        server_main._tts_cache_tracked_dir = None
+        server_main._admin_audit_line_count = None
+        server_main._admin_audit_tracked_path = None
 
         self._client_cm = TestClient(server_main.app)
         self.client = self._client_cm.__enter__()
 
     def tearDown(self) -> None:
-        self._client_cm.__exit__(None, None, None)
-        for k, v in self._env_backup.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        self._tmpdir.cleanup()
+        try:
+            self._client_cm.__exit__(None, None, None)
+        finally:
+            for k, v in self._env_backup.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            server_main.invalidate_user_storage_ready_cache()
+            server_main._invalidate_gear_token_cache_for_user()
+            self._tmpdir.cleanup()
 
     def _sync_headers(self, user_id: str) -> dict[str, str]:
         return {"X-API-Key": self.API_KEY, "X-User-Id": user_id}
@@ -4730,6 +4740,159 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                 json=bad_patch,
             )
             self.assertEqual(r_bad.status_code, 400, f"Expected 400 for {bad_patch}, got {r_bad.status_code}: {r_bad.text}")
+
+    def test_57_admin_gear_usage_handles_none_weighted_avg_ratio_without_500(self) -> None:
+        base_dt = datetime(2026, 12, 6, 7, 30, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=18, step_seconds=5, speed_mps=8.0)
+        for idx, pt in enumerate(pts):
+            # Only Di2 gear indices without teeth, and user has no drivetrain config -> weighted_avg_ratio is None
+            pt["rearGearIndex"] = 5 if idx < 9 else 7
+            pt["frontGearIndex"] = None
+            pt["frontGearTeeth"] = None
+            pt["rearGearTeeth"] = None
+
+        direct = server_main._build_admin_gear_usage(pts, drivetrain_config=None)
+        self.assertIsNotNone(direct)
+        self.assertIsNone(direct["weightedAverageRatio"])
+        self.assertEqual(direct["totalShifts"], 1)
+        self.assertIsNone(direct["mostUsedGear"]["ratio"])
+
+        payload = _make_ride_payload(title="纯档位索引无齿数详情不崩500", start_dt=base_dt, track_points=pts)
+        ride_id = self._upload_ride(self.USER_A, payload)
+
+        self._login_admin()
+        res_detail = self.client.get(f"/api/admin/users/{self.USER_A}/rides/{ride_id}")
+        self.assertEqual(res_detail.status_code, 200, res_detail.text)
+        body = res_detail.json()
+        self.assertIsNotNone(body["gearUsage"])
+        self.assertIsNone(body["gearUsage"]["weightedAverageRatio"])
+        self.assertEqual(body["gearUsage"]["totalShifts"], 1)
+
+    def test_58_recompute_crop_copy_and_merge_preserve_power_source_meter(self) -> None:
+        base_dt = datetime(2026, 12, 6, 9, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=20, step_seconds=5, speed_mps=8.5, power_watts=230.0)
+        for pt in pts:
+            pt["powerSource"] = "meter"
+            pt["cadence"] = 90
+
+        normalized = server_main._normalize_raw_track_for_recompute(pts)
+        self.assertEqual(len(normalized), 20)
+        self.assertTrue(all(p.get("powerSource") == "meter" for p in normalized))
+
+        ride_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="功率计源头保留测试", start_dt=base_dt, track_points=pts),
+        )
+        self._login_admin()
+
+        # 1. Crop preserves powerSource="meter"
+        res_crop = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/{ride_id}/crop",
+            json={"startIndex": 2, "endIndex": 16},
+        )
+        self.assertEqual(res_crop.status_code, 200, res_crop.text)
+        cropped_tracks = self.client.get(
+            f"/api/rides/{ride_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        ).json()
+        self.assertEqual(len(cropped_tracks), 15)
+        self.assertTrue(all(p.get("powerSource") == "meter" for p in cropped_tracks))
+
+        # 2. Cross-user copy preserves powerSource="meter"
+        res_copy = self.client.post(
+            "/api/admin/rides/copy",
+            json={
+                "sourceUserId": self.USER_A,
+                "sourceRideId": ride_id,
+                "targetUserId": self.USER_B,
+                "clearHeartRate": True,
+            },
+        )
+        self.assertEqual(res_copy.status_code, 200, res_copy.text)
+        copied_id = res_copy.json()["ride"]["id"]
+        copied_tracks = self.client.get(
+            f"/api/rides/{copied_id}/tracks",
+            headers=self._sync_headers(self.USER_B),
+        ).json()
+        self.assertEqual(len(copied_tracks), 15)
+        self.assertTrue(all(p.get("powerSource") == "meter" for p in copied_tracks))
+
+    def test_59_get_ride_tracks_gzip_passthrough_and_identity_fallback(self) -> None:
+        base_dt = datetime(2026, 12, 6, 11, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=30, step_seconds=5, speed_mps=8.2)
+        ride_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="Gzip零解压直通校验", start_dt=base_dt, track_points=pts),
+        )
+
+        # 1. Accept-Encoding: gzip -> Content-Encoding: gzip, valid JSON matching on-disk gzip
+        headers_gz = {**self._sync_headers(self.USER_A), "Accept-Encoding": "gzip"}
+        res_gz = self.client.get(f"/api/rides/{ride_id}/tracks", headers=headers_gz)
+        self.assertEqual(res_gz.status_code, 200)
+        self.assertEqual(res_gz.headers.get("content-encoding"), "gzip")
+        self.assertIn("application/json", res_gz.headers.get("content-type", ""))
+        self.assertIn("Accept-Encoding", res_gz.headers.get("vary", ""))
+        parsed_gz = res_gz.json()
+        self.assertEqual(len(parsed_gz), 30)
+
+        # Verify raw on-disk .json.gz decompresses to the exact same payload (no double-gzip)
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        disk_bytes = server_main.track_file_path(paths, ride_id).read_bytes()
+        disk_parsed = json.loads(gzip.decompress(disk_bytes).decode("utf-8"))
+        self.assertEqual(parsed_gz, disk_parsed)
+
+        # 2. Accept-Encoding: identity -> plain uncompressed JSON matching gzip output
+        headers_plain = {**self._sync_headers(self.USER_A), "Accept-Encoding": "identity"}
+        res_plain = self.client.get(f"/api/rides/{ride_id}/tracks", headers=headers_plain)
+        self.assertEqual(res_plain.status_code, 200)
+        self.assertIsNone(res_plain.headers.get("content-encoding"))
+        self.assertEqual(res_plain.json(), disk_parsed)
+
+    def test_60_storage_ready_cache_invalidates_after_db_delete_and_recreate(self) -> None:
+        # 1. Warm storage cache via normal ride upload
+        base_dt = datetime(2026, 12, 6, 14, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=10, step_seconds=5, speed_mps=7.5)
+        self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="建表缓存校验1", start_dt=base_dt, track_points=pts),
+        )
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        cache_key = str(paths.db_path.resolve())
+        self.assertIn(cache_key, server_main._storage_ready_cache)
+
+        # 2. Delete user via API -> cache entry & backup lock must be invalidated
+        res_clear = self.client.delete("/api/user/data", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(res_clear.status_code, 200)
+        self.assertNotIn(cache_key, server_main._storage_ready_cache)
+        self.assertNotIn(self.USER_A, server_main._backup_user_locks)
+        self.assertFalse(paths.db_path.exists())
+
+        # 3. Recreate user via ensure_user_storage_ready & upload again -> tables recreated cleanly
+        server_main.ensure_user_storage_ready(self.USER_A)
+        self.assertTrue(paths.db_path.exists())
+        new_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="删库重建后写入", start_dt=base_dt, track_points=pts),
+        )
+        res_list = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(res_list.status_code, 200)
+        self.assertEqual([r["id"] for r in res_list.json()], [new_id])
+
+        # 4. Even if DB file is unlinked directly on disk and replaced with an empty file, DDL re-runs
+        paths.db_path.unlink()
+        for wal_suffix in ("-wal", "-shm"):
+            wal_file = Path(f"{paths.db_path}{wal_suffix}")
+            wal_file.unlink(missing_ok=True)
+        paths.db_path.touch()  # 0-byte empty file
+        server_main.ensure_user_storage_ready(self.USER_A)
+        with server_main.get_user_db(paths) as conn:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table';"
+                ).fetchall()
+            }
+        self.assertTrue({"rides", "user_profile", "ride_ai_reports", "deleted_rides"}.issubset(tables))
 
 
 if __name__ == "__main__":

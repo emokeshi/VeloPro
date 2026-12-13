@@ -17,7 +17,7 @@ export class ApiError extends Error {
 }
 
 async function request(path, options = {}) {
-  const { method = "GET", json, body, skipAuthRedirect = false } = options;
+  const { method = "GET", json, body, skipAuthRedirect = false, signal } = options;
   const headers = new Headers(options.headers || {});
   let reqBody = body;
   if (json !== undefined) {
@@ -30,6 +30,7 @@ async function request(path, options = {}) {
     headers,
     body: reqBody,
     credentials: "same-origin",
+    signal,
   });
 
   if (res.status === 401 && !skipAuthRedirect && unauthorizedHandler) {
@@ -106,7 +107,7 @@ export const api = {
     });
   },
 
-  listUserRides(userId, params = {}) {
+  listUserRides(userId, params = {}, requestOptions = {}) {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== null && String(v).trim() !== "") {
@@ -115,13 +116,15 @@ export const api = {
     }
     const queryStr = qs.toString();
     return request(
-      `/api/admin/users/${encodeURIComponent(userId)}/rides${queryStr ? `?${queryStr}` : ""}`
+      `/api/admin/users/${encodeURIComponent(userId)}/rides${queryStr ? `?${queryStr}` : ""}`,
+      requestOptions
     );
   },
 
-  getRideDetail(userId, rideId, maxPoints = 1200) {
+  getRideDetail(userId, rideId, maxPoints = 1200, requestOptions = {}) {
     return request(
-      `/api/admin/users/${encodeURIComponent(userId)}/rides/${encodeURIComponent(rideId)}?max_points=${maxPoints}`
+      `/api/admin/users/${encodeURIComponent(userId)}/rides/${encodeURIComponent(rideId)}?max_points=${maxPoints}`,
+      requestOptions
     );
   },
 

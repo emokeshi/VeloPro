@@ -19,6 +19,9 @@ export class RouteMapCanvas {
 
     this.rawPoints = [];
     this.gcjPoints = [];
+    this.mercator0Points = [];
+    this._trackVersion = 0;
+    this._tileVersion = 0;
     this.centerLat = 31.2304;
     this.centerLon = 121.4737;
     this.zoom = 13;
@@ -30,6 +33,15 @@ export class RouteMapCanvas {
     this.tileCache = new Map();
     this.loadedTileCount = 0;
     this.failedTileCount = 0;
+
+    // 离屏缓存：baseCanvas 缓存底色/网格/带滤镜瓦片，sceneCanvas 额外缓存静态路线供悬停 O(1) 复用
+    this.baseCanvas = document.createElement("canvas");
+    this.baseCtx = this.baseCanvas.getContext("2d");
+    this._baseCacheKey = "";
+    this.sceneCanvas = document.createElement("canvas");
+    this.sceneCtx = this.sceneCanvas.getContext("2d");
+    this._sceneCacheKey = "";
+    this._lastViewport = null;
 
     this.isDragging = false;
     this.dragStartX = 0;
@@ -143,12 +155,23 @@ export class RouteMapCanvas {
 
   setTrackPoints(points) {
     this.rawPoints = Array.isArray(points) ? points : [];
-    this.gcjPoints = this.rawPoints.map((pt) => {
+    this.gcjPoints = new Array(this.rawPoints.length);
+    this.mercator0Points = new Array(this.rawPoints.length);
+    for (let i = 0; i < this.rawPoints.length; i++) {
+      const pt = this.rawPoints[i];
       const lat = Number(pt.latitude);
       const lon = Number(pt.longitude);
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
-      return wgs84ToGcj02(lat, lon);
-    });
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        this.gcjPoints[i] = null;
+        this.mercator0Points[i] = null;
+      } else {
+        const gcj = wgs84ToGcj02(lat, lon);
+        this.gcjPoints[i] = gcj;
+        this.mercator0Points[i] = latLonToWorldPx(gcj.lat, gcj.lon, 0);
+      }
+    }
+    this._trackVersion += 1;
+    this._sceneCacheKey = "";
     this.hoverIndex = null;
     this.cropRange = null;
     this.fitToTrack();
@@ -204,21 +227,34 @@ export class RouteMapCanvas {
   }
 
   fitToTrack() {
-    const valid = this.gcjPoints.filter(Boolean);
-    if (valid.length === 0) {
-      this.scheduleDraw();
-      return;
-    }
-
     let minLat = Infinity;
     let maxLat = -Infinity;
     let minLon = Infinity;
     let maxLon = -Infinity;
-    for (const p of valid) {
+    let minX0 = Infinity;
+    let maxX0 = -Infinity;
+    let minY0 = Infinity;
+    let maxY0 = -Infinity;
+    let validCount = 0;
+
+    for (let i = 0; i < this.gcjPoints.length; i++) {
+      const p = this.gcjPoints[i];
+      const m0 = this.mercator0Points[i];
+      if (!p || !m0) continue;
+      validCount += 1;
       if (p.lat < minLat) minLat = p.lat;
       if (p.lat > maxLat) maxLat = p.lat;
       if (p.lon < minLon) minLon = p.lon;
       if (p.lon > maxLon) maxLon = p.lon;
+      if (m0.x < minX0) minX0 = m0.x;
+      if (m0.x > maxX0) maxX0 = m0.x;
+      if (m0.y < minY0) minY0 = m0.y;
+      if (m0.y > maxY0) maxY0 = m0.y;
+    }
+
+    if (validCount === 0) {
+      this.scheduleDraw();
+      return;
     }
 
     this.centerLat = (minLat + maxLat) / 2;
@@ -228,13 +264,12 @@ export class RouteMapCanvas {
     const w = Math.max(240, rect.width - 72);
     const h = Math.max(180, rect.height - 72);
 
+    const spanX0 = Math.max(1e-9, maxX0 - minX0);
+    const spanY0 = Math.max(1e-9, maxY0 - minY0);
     let bestZoom = 15;
     for (let z = MAX_ZOOM; z >= MIN_ZOOM; z -= 0.25) {
-      const p1 = latLonToWorldPx(maxLat, minLon, z);
-      const p2 = latLonToWorldPx(minLat, maxLon, z);
-      const spanX = Math.abs(p2.x - p1.x);
-      const spanY = Math.abs(p2.y - p1.y);
-      if (spanX <= w && spanY <= h) {
+      const scale = Math.pow(2, z);
+      if (spanX0 * scale <= w && spanY0 * scale <= h) {
         bestZoom = z;
         break;
       }
@@ -279,6 +314,7 @@ export class RouteMapCanvas {
       entry.status = "loaded";
       entry.img = img;
       this.loadedTileCount += 1;
+      this._tileVersion += 1;
       this._emitTileStatus();
       this.scheduleDraw();
     };
@@ -313,72 +349,106 @@ export class RouteMapCanvas {
       this.canvas.height = pxH;
     }
 
-    const ctx = this.ctx;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
     const w = rect.width;
     const h = rect.height;
     const dark = this._isDarkMode();
-
-    // 底色
-    ctx.fillStyle = dark ? "#111115" : "#ECEAE2";
-    ctx.fillRect(0, 0, w, h);
-
-    // 坐标系底网格（纯轨迹模式或瓦片尚未加载完成时可见）
-    this._drawCoordinateGrid(ctx, w, h, dark);
-
-    // 高德路网瓦片层
-    if (this.showRoadTiles) {
-      this._drawRoadTiles(ctx, w, h, dark);
-    }
-
-    if (this.gcjPoints.length === 0) {
-      ctx.fillStyle = dark ? "#94949B" : "#6B6A66";
-      ctx.font = "500 13px -apple-system, BlinkMacSystemFont, PingFang SC, sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText("暂无可绘制的 GPS 轨迹点", w / 2, h / 2);
-      return;
-    }
-
+    const zoomScale = Math.pow(2, this.zoom);
     const centerWorld = latLonToWorldPx(this.centerLat, this.centerLon, this.zoom);
-    const toScreen = (p) => {
-      const wp = latLonToWorldPx(p.lat, p.lon, this.zoom);
-      return { x: wp.x - centerWorld.x + w / 2, y: wp.y - centerWorld.y + h / 2 };
-    };
+    const halfW = w / 2;
+    const halfH = h / 2;
 
-    const screenPts = this.gcjPoints.map((p) => (p ? toScreen(p) : null));
-
-    if (this.cropRange) {
-      const { startIdx, endIdx } = this.cropRange;
-      // 裁掉段（灰线）
-      this._strokeSegment(ctx, screenPts, 0, startIdx, dark ? "rgba(180,180,190,0.38)" : "rgba(110,110,106,0.45)", 3, [5, 5], false);
-      this._strokeSegment(ctx, screenPts, endIdx, screenPts.length - 1, dark ? "rgba(180,180,190,0.38)" : "rgba(110,110,106,0.45)", 3, [5, 5], false);
-      // 保留段（骑行橙实线 + 轻白边）
-      this._strokeSegment(ctx, screenPts, startIdx, endIdx, "#FC4C02", 4.2, [], true, dark);
-
-      const startPt = screenPts[startIdx];
-      const endPt = screenPts[endIdx];
-      if (startPt) this._drawStartMarker(ctx, startPt.x, startPt.y);
-      if (endPt) this._drawFinishMarker(ctx, endPt.x, endPt.y);
-    } else {
-      // 标准模式：骑行橙渐变轨迹 + 柔和描边
-      this._strokeGradientRoute(ctx, screenPts, dark);
-      const firstPt = screenPts.find(Boolean);
-      const lastPt = [...screenPts].reverse().find(Boolean);
-      if (firstPt) this._drawStartMarker(ctx, firstPt.x, firstPt.y);
-      if (lastPt) this._drawFinishMarker(ctx, lastPt.x, lastPt.y);
+    // 1. 离屏底图层（底色 + 坐标网格 + 带 CSS filter 的高德瓦片），仅视口/主题/瓦片变化时重绘
+    const baseKey = `${pxW}|${pxH}|${dpr}|${dark ? 1 : 0}|${this.showRoadTiles ? 1 : 0}|${this.centerLat.toFixed(6)}|${this.centerLon.toFixed(6)}|${this.zoom.toFixed(4)}|${this._tileVersion}`;
+    if (this._baseCacheKey !== baseKey) {
+      if (this.baseCanvas.width !== pxW || this.baseCanvas.height !== pxH) {
+        this.baseCanvas.width = pxW;
+        this.baseCanvas.height = pxH;
+      }
+      const bCtx = this.baseCtx;
+      bCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      bCtx.fillStyle = dark ? "#111115" : "#ECEAE2";
+      bCtx.fillRect(0, 0, w, h);
+      this._drawCoordinateGrid(bCtx, w, h, dark);
+      if (this.showRoadTiles) {
+        this._drawRoadTiles(bCtx, w, h, dark);
+      }
+      this._baseCacheKey = baseKey;
     }
 
-    // 悬停联动高亮游标
-    if (this.hoverIndex !== null && screenPts[this.hoverIndex]) {
-      const hp = screenPts[this.hoverIndex];
+    // 2. 离屏静态场景层（底图 + 路线 + 起终点标），悬停仅变更 hoverIndex 时直接复用
+    const cropKey = this.cropRange ? `${this.cropRange.startIdx}:${this.cropRange.endIdx}` : "";
+    const sceneKey = `${baseKey}|${this._trackVersion}|${cropKey}`;
+    if (this._sceneCacheKey !== sceneKey) {
+      if (this.sceneCanvas.width !== pxW || this.sceneCanvas.height !== pxH) {
+        this.sceneCanvas.width = pxW;
+        this.sceneCanvas.height = pxH;
+      }
+      const sCtx = this.sceneCtx;
+      sCtx.setTransform(1, 0, 0, 1, 0, 0);
+      sCtx.clearRect(0, 0, pxW, pxH);
+      sCtx.drawImage(this.baseCanvas, 0, 0);
+      sCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      if (this.mercator0Points.length === 0) {
+        sCtx.fillStyle = dark ? "#94949B" : "#6B6A66";
+        sCtx.font = "500 13px -apple-system, BlinkMacSystemFont, PingFang SC, sans-serif";
+        sCtx.textAlign = "center";
+        sCtx.fillText("暂无可绘制的 GPS 轨迹点", halfW, halfH);
+      } else {
+        const screenPts = new Array(this.mercator0Points.length);
+        const offsetX = halfW - centerWorld.x;
+        const offsetY = halfH - centerWorld.y;
+        let firstPt = null;
+        let lastPt = null;
+        for (let i = 0; i < this.mercator0Points.length; i++) {
+          const m0 = this.mercator0Points[i];
+          if (!m0) {
+            screenPts[i] = null;
+            continue;
+          }
+          const sp = { x: m0.x * zoomScale + offsetX, y: m0.y * zoomScale + offsetY };
+          screenPts[i] = sp;
+          if (!firstPt) firstPt = sp;
+          lastPt = sp;
+        }
+
+        if (this.cropRange) {
+          const { startIdx, endIdx } = this.cropRange;
+          this._strokeSegment(sCtx, screenPts, 0, startIdx, dark ? "rgba(180,180,190,0.38)" : "rgba(110,110,106,0.45)", 3, [5, 5], false);
+          this._strokeSegment(sCtx, screenPts, endIdx, screenPts.length - 1, dark ? "rgba(180,180,190,0.38)" : "rgba(110,110,106,0.45)", 3, [5, 5], false);
+          this._strokeSegment(sCtx, screenPts, startIdx, endIdx, "#FC4C02", 4.2, [], true, dark);
+
+          const startPt = screenPts[startIdx];
+          const endPt = screenPts[endIdx];
+          if (startPt) this._drawStartMarker(sCtx, startPt.x, startPt.y);
+          if (endPt) this._drawFinishMarker(sCtx, endPt.x, endPt.y);
+        } else {
+          this._strokeGradientRoute(sCtx, screenPts, dark, firstPt, lastPt);
+          if (firstPt) this._drawStartMarker(sCtx, firstPt.x, firstPt.y);
+          if (lastPt) this._drawFinishMarker(sCtx, lastPt.x, lastPt.y);
+        }
+      }
+      this._sceneCacheKey = sceneKey;
+    }
+
+    // 3. 合成到主 Canvas + 绘制轻量悬停游标（零三角函数、零瓦片滤镜）
+    const ctx = this.ctx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, pxW, pxH);
+    ctx.drawImage(this.sceneCanvas, 0, 0);
+
+    if (this.hoverIndex !== null && this.mercator0Points[this.hoverIndex]) {
+      const m0 = this.mercator0Points[this.hoverIndex];
+      const hx = m0.x * zoomScale - centerWorld.x + halfW;
+      const hy = m0.y * zoomScale - centerWorld.y + halfH;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.save();
       ctx.beginPath();
-      ctx.arc(hp.x, hp.y, 10, 0, Math.PI * 2);
+      ctx.arc(hx, hy, 10, 0, Math.PI * 2);
       ctx.fillStyle = "rgba(252, 76, 2, 0.24)";
       ctx.fill();
       ctx.beginPath();
-      ctx.arc(hp.x, hp.y, 5.5, 0, Math.PI * 2);
+      ctx.arc(hx, hy, 5.5, 0, Math.PI * 2);
       ctx.fillStyle = "#FC4C02";
       ctx.fill();
       ctx.lineWidth = 2;
@@ -445,9 +515,10 @@ export class RouteMapCanvas {
     ctx.restore();
   }
 
-  _strokeGradientRoute(ctx, screenPts, dark) {
-    const valid = screenPts.filter(Boolean);
-    if (valid.length < 2) return;
+  _strokeGradientRoute(ctx, screenPts, dark, firstPt = null, lastPt = null) {
+    const first = firstPt || screenPts.find(Boolean);
+    const last = lastPt || [...screenPts].reverse().find(Boolean);
+    if (!first || !last || first === last) return;
 
     // 底层柔和描边增强路网对比度
     ctx.save();
@@ -468,8 +539,6 @@ export class RouteMapCanvas {
     ctx.lineWidth = 6.8;
     ctx.stroke();
 
-    const first = valid[0];
-    const last = valid[valid.length - 1];
     const grad = ctx.createLinearGradient(first.x, first.y, last.x, last.y);
     grad.addColorStop(0, "#FF7A33");
     grad.addColorStop(0.5, "#FC4C02");

@@ -19,9 +19,9 @@ import unicodedata
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,6 +30,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -139,6 +140,21 @@ _pending_backup_futures: dict[str, Future[Path | None]] = {}
 _user_lifecycle_lock = threading.Lock()
 _last_backup_at_by_user: dict[str, datetime] = {}
 _tts_cache_lock = threading.Lock()
+_tts_cache_entry_count: int | None = None
+_tts_cache_tracked_dir: Path | None = None
+
+_storage_ready_lock = threading.Lock()
+_storage_ready_cache: dict[str, tuple[int, int]] = {}
+_STORAGE_READY_CACHE_MAX_SIZE = 4096
+
+_gear_token_cache_lock = threading.Lock()
+_gear_token_cache: OrderedDict[tuple[str, str, int, int, str], str | None] = OrderedDict()
+_GEAR_TOKEN_CACHE_MAX_SIZE = 512
+
+_shared_llm_http_client: httpx.AsyncClient | None = None
+_shared_llm_http_client_loop: asyncio.AbstractEventLoop | None = None
+
+_UNSET: Any = object()
 
 
 @dataclass(frozen=True)
@@ -241,11 +257,30 @@ def utc_now_iso() -> str:
     return format_iso8601_utc(datetime.now(timezone.utc))
 
 
-def configure_sqlite_connection(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode=WAL;")
+def configure_sqlite_connection(conn: sqlite3.Connection, *, enable_wal: bool = False) -> None:
+    if enable_wal:
+        conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA foreign_keys=ON;")
+
+
+def invalidate_user_storage_ready_cache(paths: UserStoragePaths | None = None) -> None:
+    with _storage_ready_lock:
+        if paths is None:
+            _storage_ready_cache.clear()
+        else:
+            _storage_ready_cache.pop(str(paths.db_path.resolve()), None)
+
+
+def _invalidate_gear_token_cache_for_user(user_id: str | None = None) -> None:
+    with _gear_token_cache_lock:
+        if user_id is None:
+            _gear_token_cache.clear()
+            return
+        stale_keys = [k for k in _gear_token_cache if k[0] == user_id]
+        for k in stale_keys:
+            _gear_token_cache.pop(k, None)
 
 
 def normalize_ride_id(raw_id: str | uuid.UUID) -> str:
@@ -261,12 +296,31 @@ def normalize_ride_id(raw_id: str | uuid.UUID) -> str:
 
 def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
     paths = get_user_storage_paths(user_id)
+    cache_key = str(paths.db_path.resolve())
+    try:
+        st = paths.db_path.stat()
+    except OSError:
+        st = None
+
+    if st is not None and st.st_size > 0:
+        with _storage_ready_lock:
+            cached_identity = _storage_ready_cache.get(cache_key)
+        if (
+            cached_identity == (st.st_dev, st.st_ino)
+            and paths.tracks_dir.is_dir()
+            and paths.backups_dir.is_dir()
+        ):
+            return paths
+    elif st is None:
+        with _storage_ready_lock:
+            _storage_ready_cache.pop(cache_key, None)
+
     paths.root_dir.mkdir(parents=True, exist_ok=True)
     paths.tracks_dir.mkdir(parents=True, exist_ok=True)
     paths.backups_dir.mkdir(parents=True, exist_ok=True)
 
-    with sqlite3.connect(paths.db_path) as conn:
-        configure_sqlite_connection(conn)
+    with closing(sqlite3.connect(paths.db_path)) as conn:
+        configure_sqlite_connection(conn, enable_wal=True)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS rides (
@@ -427,6 +481,15 @@ def ensure_user_storage_ready(user_id: str) -> UserStoragePaths:
                 (utc_now_iso(),),
             )
         conn.commit()
+    try:
+        st_after = paths.db_path.stat()
+        if st_after.st_size > 0:
+            with _storage_ready_lock:
+                if len(_storage_ready_cache) >= _STORAGE_READY_CACHE_MAX_SIZE:
+                    _storage_ready_cache.clear()
+                _storage_ready_cache[cache_key] = (st_after.st_dev, st_after.st_ino)
+    except OSError:
+        pass
     return paths
 
 
@@ -517,9 +580,9 @@ def run_rolling_backup_if_needed(paths: UserStoragePaths, force: bool = False) -
         tmp_path = paths.backups_dir / f".velopro_{date_str}.{uuid.uuid4().hex}.tmp"
 
         try:
-            with sqlite3.connect(paths.db_path, check_same_thread=False) as src_conn:
+            with closing(sqlite3.connect(paths.db_path, check_same_thread=False)) as src_conn:
                 src_conn.execute("PRAGMA busy_timeout=5000;")
-                with sqlite3.connect(tmp_path, check_same_thread=False) as dst_conn:
+                with closing(sqlite3.connect(tmp_path, check_same_thread=False)) as dst_conn:
                     src_conn.backup(dst_conn)
             os.replace(tmp_path, target_path)
             with _backup_lock:
@@ -633,6 +696,7 @@ def _startup_storage_maintenance_sync() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global _shared_llm_http_client, _shared_llm_http_client_loop
     await asyncio.to_thread(_startup_storage_maintenance_sync)
 
     api_key = os.environ.get("VELOPRO_API_KEY", "").strip()
@@ -648,12 +712,30 @@ async def lifespan(_app: FastAPI):
             "ADMIN_PASSWORD is NOT set! All /api/admin/* endpoints will fail closed with 503 until ADMIN_PASSWORD is configured."
         )
 
-    await _analysis_scheduler.start(asyncio.get_running_loop())
+    running_loop = asyncio.get_running_loop()
+    _shared_llm_http_client = httpx.AsyncClient(
+        limits=httpx.Limits(
+            max_connections=16,
+            max_keepalive_connections=8,
+            keepalive_expiry=60.0,
+        )
+    )
+    _shared_llm_http_client_loop = running_loop
+
+    await _analysis_scheduler.start(running_loop)
     try:
         yield
     finally:
         await _batch_regen_manager.stop()
         await _analysis_scheduler.stop()
+        client_to_close = _shared_llm_http_client
+        _shared_llm_http_client = None
+        _shared_llm_http_client_loop = None
+        if client_to_close is not None:
+            try:
+                await client_to_close.aclose()
+            except Exception:
+                pass
         await asyncio.to_thread(wait_pending_backups, None, 5.0)
 
 
@@ -662,6 +744,7 @@ app = FastAPI(
     version="3.0.0",
     lifespan=lifespan,
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 # MARK: - Pydantic Schemas (Aligned with iOS RideUploadPayload & TrackPoint)
@@ -1436,9 +1519,18 @@ def _read_tts_cache_sync(path: Path) -> bytes | None:
             return None
 
 
+def _count_tts_cache_entries_locked(cache_root: Path) -> int:
+    if not cache_root.exists():
+        return 0
+    return sum(1 for _ in cache_root.glob("*/*.mp3"))
+
+
 def _evict_tts_cache_lru_locked(max_entries: int = TTS_CACHE_MAX_ENTRIES) -> None:
+    global _tts_cache_entry_count, _tts_cache_tracked_dir
     cache_root = get_tts_cache_dir()
     if not cache_root.exists():
+        _tts_cache_entry_count = 0
+        _tts_cache_tracked_dir = cache_root
         return
     _cleanup_stale_tts_cache_locked()
     entries: list[tuple[float, Path]] = []
@@ -1449,25 +1541,40 @@ def _evict_tts_cache_lru_locked(max_entries: int = TTS_CACHE_MAX_ENTRIES) -> Non
             continue
     overflow = len(entries) - max_entries
     if overflow <= 0:
+        _tts_cache_entry_count = len(entries)
+        _tts_cache_tracked_dir = cache_root
         return
     entries.sort(key=lambda item: item[0])
+    removed = 0
     for _, old_path in entries[:overflow]:
         try:
             old_path.unlink(missing_ok=True)
+            removed += 1
         except OSError:
             pass
+    _tts_cache_entry_count = max(0, len(entries) - removed)
+    _tts_cache_tracked_dir = cache_root
 
 
 def _write_tts_cache_sync(path: Path, audio_bytes: bytes) -> None:
+    global _tts_cache_entry_count, _tts_cache_tracked_dir
     if not audio_bytes:
         return
     with _tts_cache_lock:
+        cache_root = get_tts_cache_dir()
+        if _tts_cache_entry_count is None or _tts_cache_tracked_dir != cache_root:
+            _tts_cache_entry_count = _count_tts_cache_entries_locked(cache_root)
+            _tts_cache_tracked_dir = cache_root
         path.parent.mkdir(parents=True, exist_ok=True)
+        existed = path.is_file()
         tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
         try:
             tmp_path.write_bytes(audio_bytes)
             os.replace(tmp_path, path)
-            _evict_tts_cache_lru_locked(TTS_CACHE_MAX_ENTRIES)
+            if not existed:
+                _tts_cache_entry_count += 1
+            if _tts_cache_entry_count > TTS_CACHE_MAX_ENTRIES:
+                _evict_tts_cache_lru_locked(TTS_CACHE_MAX_ENTRIES)
         finally:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
@@ -1924,12 +2031,32 @@ def list_rides(
     return [row_to_summary(row, server_cursor=server_cursor) for row in rows]
 
 
+def _client_accepts_gzip(accept_encoding: str | None) -> bool:
+    if not accept_encoding:
+        return False
+    for part in accept_encoding.split(","):
+        tokens = [t.strip().lower() for t in part.split(";") if t.strip()]
+        if not tokens or tokens[0] != "gzip":
+            continue
+        q_val = 1.0
+        for param in tokens[1:]:
+            if param.startswith("q="):
+                try:
+                    q_val = float(param[2:])
+                except ValueError:
+                    q_val = 0.0
+        if q_val > 0.0:
+            return True
+    return False
+
+
 @app.get(
     "/api/rides/{ride_id}/tracks",
     dependencies=[Depends(verify_api_key)],
 )
 def get_ride_tracks(
     ride_id: str,
+    request: Request,
     user_id: Annotated[str, Depends(resolve_user_id)],
 ) -> Response:
     paths = ensure_user_storage_ready(user_id)
@@ -1948,14 +2075,32 @@ def get_ride_tracks(
                 detail="Ride not found",
             )
         if row["track_point_count"] == 0:
-            return Response(content=b"[]", media_type="application/json")
+            return Response(
+                content=b"[]",
+                media_type="application/json",
+                headers={"Vary": "Accept-Encoding"},
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Track file not found",
         )
 
+    if _client_accepts_gzip(request.headers.get("accept-encoding")):
+        return FileResponse(
+            path=target,
+            media_type="application/json",
+            headers={
+                "Content-Encoding": "gzip",
+                "Vary": "Accept-Encoding",
+            },
+        )
+
     raw_json = gzip.decompress(target.read_bytes())
-    return Response(content=raw_json, media_type="application/json")
+    return Response(
+        content=raw_json,
+        media_type="application/json",
+        headers={"Vary": "Accept-Encoding"},
+    )
 
 
 @app.patch(
@@ -2255,8 +2400,11 @@ def clear_user_data(
     with _user_lifecycle_lock:
         with _backup_lock:
             _last_backup_at_by_user.pop(user_id, None)
+            _backup_user_locks.pop(user_id, None)
             if paths.root_dir.exists():
                 shutil.rmtree(paths.root_dir)
+            invalidate_user_storage_ready_cache(paths)
+            _invalidate_gear_token_cache_for_user(user_id)
     logger.info("Cleared all remote storage for user %s", user_id)
     return {"status": "cleared", "userId": user_id}
 
@@ -2538,6 +2686,9 @@ def _sanitize_track_points(raw_points: list[dict[str, Any]]) -> list[dict[str, A
             safe_power = 0.0
         gear_fields = _sanitize_gear_fields(pt)
 
+        raw_power_source = pt.get("powerSource")
+        safe_power_source = raw_power_source if raw_power_source in ("estimated", "meter") else None
+
         cleaned.append(
             {
                 "orig_idx": idx,
@@ -2548,6 +2699,7 @@ def _sanitize_track_points(raw_points: list[dict[str, Any]]) -> list[dict[str, A
                 "speed": safe_speed,
                 "heartRate": safe_hr,
                 "power": safe_power,
+                "powerSource": safe_power_source,
                 "grade": safe_grade,
                 "distance": safe_dist,
                 "cadence": safe_cadence,
@@ -2819,18 +2971,11 @@ def _compute_half_splits_and_decoupling(
     second = _summarize_half_bucket(second_bucket)
 
     speed_diff_pct: float | None = None
-    pacing_pattern: str | None = None
     if first["avg_speed_kmh"] > 0:
         speed_diff_pct = round(
             (second["avg_speed_kmh"] - first["avg_speed_kmh"]) / first["avg_speed_kmh"] * 100.0,
             1,
         )
-        if speed_diff_pct > 2.0:
-            pacing_pattern = "负配速（后半程提速）"
-        elif speed_diff_pct < -2.0:
-            pacing_pattern = "后半程掉速"
-        else:
-            pacing_pattern = "前后半程配速均匀"
 
     hr_diff_bpm: float | None = None
     if first["avg_hr_bpm"] is not None and second["avg_hr_bpm"] is not None:
@@ -2847,11 +2992,7 @@ def _compute_half_splits_and_decoupling(
             1,
         )
 
-    ef_basis: str | None = None
-    first_ef: float | None = None
-    second_ef: float | None = None
     decoupling_pct: float | None = None
-    decoupling_assessment: str | None = None
 
     first_p = first["normalized_power_w"] or first["avg_power_w"]
     second_p = second["normalized_power_w"] or second["avg_power_w"]
@@ -2862,11 +3003,8 @@ def _compute_half_splits_and_decoupling(
         and first_p
         and second_p
     ):
-        ef_basis = "power_per_hr"
         raw_ef1 = first_p / first["avg_hr_bpm"]
         raw_ef2 = second_p / second["avg_hr_bpm"]
-        first_ef = round(raw_ef1, 3)
-        second_ef = round(raw_ef2, 3)
         if raw_ef1 > 0:
             decoupling_pct = round((raw_ef1 - raw_ef2) / raw_ef1 * 100.0, 1)
     elif (
@@ -2875,39 +3013,20 @@ def _compute_half_splits_and_decoupling(
         and first["avg_speed_kmh"] > 0
         and second["avg_speed_kmh"] > 0
     ):
-        ef_basis = "speed_per_hr"
         raw_ef1 = first["avg_speed_kmh"] / first["avg_hr_bpm"]
         raw_ef2 = second["avg_speed_kmh"] / second["avg_hr_bpm"]
-        first_ef = round(raw_ef1, 3)
-        second_ef = round(raw_ef2, 3)
         if raw_ef1 > 0:
             decoupling_pct = round((raw_ef1 - raw_ef2) / raw_ef1 * 100.0, 1)
 
     is_short_for_decoupling = total_time < 1800.0
-    if decoupling_pct is not None:
-        if is_short_for_decoupling:
-            decoupling_assessment = "本次有效骑行不足30分钟，有氧脱钩率仅供参考"
-        elif decoupling_pct < 0.0:
-            decoupling_assessment = "有氧脱钩率为负值，后半程在心率基本未漂移的前提下提升了输出，心肺储备充裕"
-        elif decoupling_pct < 5.0:
-            decoupling_assessment = "有氧脱钩率低于5%，心率漂移极低，当前强度下有氧耐力基础稳固"
-        elif decoupling_pct <= 10.0:
-            decoupling_assessment = "有氧脱钩率处于5%至10%，后半程出现轻中度心率漂移"
-        else:
-            decoupling_assessment = "有氧脱钩率超过10%，后半程心率漂移显著，提示耐力耗竭或补水热负荷压力"
 
     return {
         "first_half": first,
         "second_half": second,
         "speed_diff_pct": speed_diff_pct,
-        "pacing_pattern": pacing_pattern,
         "hr_diff_bpm": hr_diff_bpm,
         "power_diff_pct": power_diff_pct,
-        "ef_basis": ef_basis,
-        "first_half_ef": first_ef,
-        "second_half_ef": second_ef,
         "decoupling_pct": decoupling_pct,
-        "decoupling_assessment": decoupling_assessment,
         "is_short_for_decoupling": is_short_for_decoupling,
     }
 
@@ -3044,7 +3163,6 @@ def _compute_historical_baseline(
             "total_distance_30d_km": 0.0,
             "ride_count_7d": 0,
             "total_distance_7d_km": 0.0,
-            "baseline_note": "缺少有效骑行时间，无法建立个人历史基线",
         }
 
     current_start_iso = format_iso8601_utc(current_start_dt)
@@ -3096,7 +3214,6 @@ def _compute_historical_baseline(
             "total_distance_7d_km": total_distance_7d_km,
             "total_moving_time_7d_hours": total_moving_7d_hours,
             "rest_days_since_last_ride": days_since_last_ride,
-            "baseline_note": "本次之前30天内有效骑行不足2次，无足够个人基线可供对比",
         }
 
     avg_distance_30d_km = round(total_distance_30d_km / ride_count_30d, 2)
@@ -3159,7 +3276,6 @@ def _compute_historical_baseline(
         "total_distance_7d_km": total_distance_7d_km,
         "total_moving_time_7d_hours": total_moving_7d_hours,
         "rest_days_since_last_ride": days_since_last_ride,
-        "baseline_note": None,
     }
 
 
@@ -4150,9 +4266,6 @@ DI2_CASSETTE_PRESETS_BY_ID: dict[str, tuple[int, ...]] = {
     "shimano12s11to36": (36, 32, 28, 24, 21, 19, 17, 15, 14, 13, 12, 11),
 }
 SHIMANO_12S_CASSETTE_PRESETS: tuple[tuple[int, ...], ...] = tuple(DI2_CASSETTE_PRESETS_BY_ID.values())
-DEFAULT_1X_FRONT_TEETH = 52
-DEFAULT_2X_SMALL_TEETH = 36
-DEFAULT_2X_LARGE_TEETH = 52
 
 
 HEAVY_GEAR_LOW_CADENCE_THRESHOLDS_BY_BIKE_TYPE: dict[str, tuple[float, float]] = {
@@ -4239,6 +4352,15 @@ def _compute_drivetrain_usage(
 ) -> dict[str, Any] | None:
     """与 iOS RideGearAnalyticsProcessor 同口径的档位与齿比分析引擎（未知齿数时如实按档位索引统计，绝不臆造齿数）。"""
     if not track_points:
+        return None
+    has_any_gear = False
+    for pt in track_points:
+        if isinstance(pt, dict) and (
+            pt.get("rearGearIndex") is not None or pt.get("rearGearTeeth") is not None
+        ):
+            has_any_gear = True
+            break
+    if not has_any_gear:
         return None
 
     clean_drivetrain = _sanitize_di2_drivetrain(drivetrain_config)
@@ -4729,6 +4851,7 @@ def _build_admin_gear_usage(
     drivetrain = _compute_drivetrain_usage(track_points, drivetrain_config=drivetrain_config)
     if drivetrain is None:
         return None
+    raw_weighted_ratio = drivetrain.get("weighted_avg_ratio")
     return {
         "isSingleChainring": bool(drivetrain["is_single_chainring"]),
         "drivetrainLabel": drivetrain["drivetrain_label"],
@@ -4736,7 +4859,7 @@ def _build_admin_gear_usage(
         "frontShifts": int(drivetrain["front_shifts"]),
         "rearShifts": int(drivetrain["rear_shifts"]),
         "totalGearMovingSeconds": float(drivetrain["total_gear_moving_seconds"]),
-        "weightedAverageRatio": float(drivetrain["weighted_avg_ratio"]),
+        "weightedAverageRatio": float(raw_weighted_ratio) if raw_weighted_ratio is not None else None,
         "mostUsedGear": drivetrain["most_used_cog_detail"],
         "groups": drivetrain["groups"],
     }
@@ -4766,6 +4889,7 @@ def compute_ride_analysis_features(
     raw_track_points: list[dict[str, Any]],
     user_profile: dict[str, Any] | None = None,
     post_workout_recovery: dict[str, Any] | None = None,
+    precomputed_drivetrain: Any = _UNSET,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """纯确定性骑行遥测特征与可视化计算器：返回 (llm_features, visual_payload, tag_tone)。"""
     profile = user_profile or {
@@ -5180,11 +5304,14 @@ def compute_ride_analysis_features(
     if cadence_payload is not None:
         llm_features["cadence"] = cadence_payload
 
-    drivetrain_usage = _compute_drivetrain_usage(
-        sanitized_points,
-        drivetrain_config=profile.get("di2_drivetrain"),
-        bike_type=profile_bike_type,
-    )
+    if precomputed_drivetrain is _UNSET:
+        drivetrain_usage = _compute_drivetrain_usage(
+            sanitized_points,
+            drivetrain_config=profile.get("di2_drivetrain"),
+            bike_type=profile_bike_type,
+        )
+    else:
+        drivetrain_usage = precomputed_drivetrain
     llm_drivetrain = _build_llm_drivetrain_payload(drivetrain_usage)
     if llm_drivetrain is not None:
         llm_features["drivetrain"] = llm_drivetrain
@@ -5539,6 +5666,7 @@ async def _invoke_llm_once(
     capabilities: LLMProviderCapabilities | None = None,
     thinking_payload: dict[str, str] | None = None,
     max_tokens: int | None = None,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """完全无状态单轮请求（仅 [system, user]，严禁跨用户或跨骑行复用对话历史）。"""
     resolved_caps = capabilities or resolve_llm_provider_capabilities(api_base, model_name)
@@ -5567,7 +5695,12 @@ async def _invoke_llm_once(
         "Content-Type": "application/json",
     }
 
-    response = await client.post(endpoint, headers=headers, json=body)
+    async def _post_once() -> Any:
+        if timeout is not None:
+            return await client.post(endpoint, headers=headers, json=body, timeout=timeout)
+        return await client.post(endpoint, headers=headers, json=body)
+
+    response = await _post_once()
     max_strip_retries = max(1, len(resolved_caps.strip_on_400_rules))
     for _ in range(max_strip_retries):
         if response.status_code != 400:
@@ -5581,7 +5714,7 @@ async def _invoke_llm_once(
             resolved_caps.provider_id,
             ",".join(stripped_keys),
         )
-        response = await client.post(endpoint, headers=headers, json=body)
+        response = await _post_once()
 
     if response.status_code != 200:
         raise RuntimeError(
@@ -5635,15 +5768,29 @@ async def generate_ride_analysis_with_llm(
     max_tokens = get_llm_max_tokens()
     requested_thinking_mode = get_llm_thinking_mode()
 
+    running_loop = asyncio.get_running_loop()
+    shared_client = (
+        _shared_llm_http_client
+        if (
+            _shared_llm_http_client is not None
+            and not _shared_llm_http_client.is_closed
+            and _shared_llm_http_client_loop is running_loop
+            and type(_shared_llm_http_client) is httpx.AsyncClient
+        )
+        else None
+    )
+
     for idx, model_name in enumerate(candidate_models):
         capabilities = resolve_llm_provider_capabilities(api_base, model_name)
         thinking_payload = capabilities.resolve_thinking_payload(model_name, requested_thinking_mode)
         model_timeout = primary_timeout if idx == 0 else fallback_timeout
         max_attempts = 2 if idx == 0 else 1
-        async with httpx.AsyncClient(timeout=model_timeout) as client:
+
+        async def _run_model_attempts(client: httpx.AsyncClient, per_req_timeout: float | None) -> dict[str, Any] | None:
+            nonlocal last_error
             for attempt in range(max_attempts):
                 try:
-                    report = await _invoke_llm_once(
+                    return await _invoke_llm_once(
                         client=client,
                         api_base=api_base,
                         api_key=api_key,
@@ -5652,8 +5799,8 @@ async def generate_ride_analysis_with_llm(
                         capabilities=capabilities,
                         thinking_payload=thinking_payload,
                         max_tokens=max_tokens,
+                        timeout=per_req_timeout,
                     )
-                    return report, model_name
                 except Exception as exc:
                     last_error = exc
                     err_text = _sanitize_llm_error_text(f"{type(exc).__name__}: {exc}")
@@ -5673,6 +5820,15 @@ async def generate_ride_analysis_with_llm(
                             await asyncio.sleep(LLM_RETRY_BACKOFF_SECONDS)
                         continue
                     break
+            return None
+
+        if shared_client is not None:
+            report = await _run_model_attempts(shared_client, model_timeout)
+        else:
+            async with httpx.AsyncClient(timeout=model_timeout) as client:
+                report = await _run_model_attempts(client, None)
+        if report is not None:
+            return report, model_name
 
     error_summary = (
         _sanitize_llm_error_text(f"{type(last_error).__name__}: {last_error}", max_len=180)
@@ -5688,6 +5844,56 @@ async def generate_ride_analysis_with_llm(
         status_code=status.HTTP_502_BAD_GATEWAY,
         detail=f"Upstream LLM analysis failed: {error_summary}",
     )
+
+
+def _resolve_gear_token_cached(
+    paths: UserStoragePaths,
+    ride_id: str,
+    profile: dict[str, Any],
+    *,
+    preloaded_raw_points: list[dict[str, Any]] | None = None,
+    precomputed_drivetrain: Any = _UNSET,
+) -> tuple[str | None, list[dict[str, Any]] | None, Any]:
+    """LRU 缓存 (user_id, ride_id, track_st_mtime_ns, track_st_size, dt_token) -> gear_token。
+    命中时跳过 gzip 解压与 json.loads；未命中时返回加载的轨迹与齿比结果供下游复用。
+    """
+    target = track_file_path(paths, ride_id)
+    try:
+        st = target.stat()
+    except OSError:
+        return None, ([] if preloaded_raw_points is None else preloaded_raw_points), None
+
+    dt_token = _drivetrain_config_fingerprint_token(profile.get("di2_drivetrain")) or ""
+    cache_key = (paths.user_id, ride_id, st.st_mtime_ns, st.st_size, dt_token)
+
+    if precomputed_drivetrain is _UNSET:
+        with _gear_token_cache_lock:
+            if cache_key in _gear_token_cache:
+                _gear_token_cache.move_to_end(cache_key)
+                return _gear_token_cache[cache_key], preloaded_raw_points, _UNSET
+
+    raw_points = (
+        preloaded_raw_points
+        if preloaded_raw_points is not None
+        else _load_ride_track_points_for_analysis(paths, ride_id)
+    )
+    if precomputed_drivetrain is _UNSET:
+        drivetrain = _compute_drivetrain_usage(
+            raw_points,
+            drivetrain_config=profile.get("di2_drivetrain"),
+            bike_type=profile.get("bike_type"),
+        )
+    else:
+        drivetrain = precomputed_drivetrain
+    gear_token = _drivetrain_fingerprint_token(drivetrain)
+
+    with _gear_token_cache_lock:
+        _gear_token_cache[cache_key] = gear_token
+        _gear_token_cache.move_to_end(cache_key)
+        while len(_gear_token_cache) > _GEAR_TOKEN_CACHE_MAX_SIZE:
+            _gear_token_cache.popitem(last=False)
+
+    return gear_token, raw_points, drivetrain
 
 
 def _load_ride_track_points_for_analysis(
@@ -6332,7 +6538,7 @@ class RideAnalysisScheduler:
         di2_drivetrain: dict[str, Any] | str | None = None,
         post_workout_recovery: dict[str, Any] | None = None,
         preserve_cached_recovery: bool = False,
-    ) -> tuple[str, str, RideAnalysisReportResponse | None]:
+    ) -> tuple[str, str, RideAnalysisReportResponse | None, list[dict[str, Any]] | None, Any]:
         paths = ensure_user_storage_ready(user_id)
         with get_user_db(paths) as conn:
             ride_row = conn.execute(
@@ -6359,13 +6565,10 @@ class RideAnalysisScheduler:
             if eff_recovery is None and preserve_cached_recovery:
                 eff_recovery = _load_cached_recovery_from_db(conn, ride_id)
             row_keys = ride_row.keys()
-            raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
-            gear_token = _drivetrain_fingerprint_token(
-                _compute_drivetrain_usage(
-                    raw_track_points,
-                    drivetrain_config=profile.get("di2_drivetrain"),
-                    bike_type=profile.get("bike_type"),
-                )
+            gear_token, preloaded_raw_points, precomputed_drivetrain = _resolve_gear_token_cached(
+                paths,
+                ride_id,
+                profile,
             )
             expected_fingerprint = _build_analysis_context_fingerprint(
                 profile,
@@ -6384,7 +6587,13 @@ class RideAnalysisScheduler:
                     ride_updated_at,
                     expected_context_fingerprint=expected_fingerprint,
                 )
-            return ride_updated_at, expected_fingerprint, cached
+            return (
+                ride_updated_at,
+                expected_fingerprint,
+                cached,
+                None if cached is not None else preloaded_raw_points,
+                _UNSET if cached is not None else precomputed_drivetrain,
+            )
 
     @staticmethod
     def _prepare_analysis_payload_sync(
@@ -6401,6 +6610,8 @@ class RideAnalysisScheduler:
         di2_drivetrain: dict[str, Any] | str | None = None,
         post_workout_recovery: dict[str, Any] | None = None,
         preserve_cached_recovery: bool = False,
+        preloaded_raw_points: list[dict[str, Any]] | None = None,
+        precomputed_drivetrain: Any = _UNSET,
     ) -> tuple[
         UserStoragePaths,
         str,
@@ -6439,13 +6650,12 @@ class RideAnalysisScheduler:
             if eff_recovery is None and preserve_cached_recovery:
                 eff_recovery = _load_cached_recovery_from_db(conn, ride_id)
             row_keys = ride_row.keys()
-            raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
-            gear_token = _drivetrain_fingerprint_token(
-                _compute_drivetrain_usage(
-                    raw_track_points,
-                    drivetrain_config=profile.get("di2_drivetrain"),
-                    bike_type=profile.get("bike_type"),
-                )
+            gear_token, raw_track_points, drivetrain_usage = _resolve_gear_token_cached(
+                paths,
+                ride_id,
+                profile,
+                preloaded_raw_points=preloaded_raw_points,
+                precomputed_drivetrain=precomputed_drivetrain,
             )
             expected_fingerprint = _build_analysis_context_fingerprint(
                 profile,
@@ -6466,12 +6676,16 @@ class RideAnalysisScheduler:
                 if cached is not None:
                     return paths, ride_updated_at, expected_fingerprint, cached, None, None, None
 
+            if raw_track_points is None:
+                raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
+
             llm_features, visual_payload, tag_tone = compute_ride_analysis_features(
                 conn=conn,
                 ride_row=ride_row,
                 raw_track_points=raw_track_points,
                 user_profile=profile,
                 post_workout_recovery=eff_recovery,
+                precomputed_drivetrain=drivetrain_usage,
             )
             return paths, ride_updated_at, expected_fingerprint, None, llm_features, visual_payload, tag_tone
 
@@ -6545,7 +6759,13 @@ class RideAnalysisScheduler:
         self._cancel_delayed_handle(user_id, ride_id)
         self._remove_from_bg_queue(user_id, ride_id)
 
-        ride_updated_at, expected_fingerprint, cached = await asyncio.to_thread(
+        (
+            ride_updated_at,
+            expected_fingerprint,
+            cached,
+            preloaded_raw_points,
+            precomputed_drivetrain,
+        ) = await asyncio.to_thread(
             self._lookup_foreground_ride_and_cache_sync,
             user_id=user_id,
             ride_id=ride_id,
@@ -6601,10 +6821,48 @@ class RideAnalysisScheduler:
                 di2_drivetrain=di2_drivetrain,
                 post_workout_recovery=post_workout_recovery,
                 preserve_cached_recovery=preserve_cached_recovery,
+                preloaded_raw_points=preloaded_raw_points,
+                precomputed_drivetrain=precomputed_drivetrain,
             )
         )
         if not force:
             self._inflight[key] = task
+        try:
+            return await task
+        finally:
+            if self._inflight.get(key) is task:
+                self._inflight.pop(key, None)
+
+    async def run_batch_item(
+        self,
+        *,
+        user_id: str,
+        ride_id: str,
+    ) -> RideAnalysisReportResponse:
+        """将管理端批量重生成纳入 `_inflight` 并发去重，防止与前台请求对同一骑行重复计费。"""
+        self._ensure_loop_primitives()
+        key = (user_id, ride_id)
+        self._cancel_delayed_handle(user_id, ride_id)
+        self._remove_from_bg_queue(user_id, ride_id)
+
+        existing_task = self._inflight.get(key)
+        if existing_task is not None and not existing_task.done():
+            return await asyncio.shield(existing_task)
+
+        task = asyncio.create_task(
+            self._generate_analysis_core(
+                user_id=user_id,
+                ride_id=ride_id,
+                is_foreground=False,
+                force=True,
+                max_hr=None,
+                rest_hr=None,
+                bike_type=None,
+                post_workout_recovery=None,
+                preserve_cached_recovery=True,
+            )
+        )
+        self._inflight[key] = task
         try:
             return await task
         finally:
@@ -6626,100 +6884,105 @@ class RideAnalysisScheduler:
         di2_drivetrain: dict[str, Any] | str | None = None,
         post_workout_recovery: dict[str, Any] | None = None,
         preserve_cached_recovery: bool = False,
+        preloaded_raw_points: list[dict[str, Any]] | None = None,
+        precomputed_drivetrain: Any = _UNSET,
     ) -> RideAnalysisReportResponse:
         assert self._slot_gate is not None
+        (
+            paths,
+            ride_updated_at,
+            expected_fingerprint,
+            cached,
+            llm_features,
+            visual_payload,
+            tag_tone,
+        ) = await asyncio.to_thread(
+            self._prepare_analysis_payload_sync,
+            user_id=user_id,
+            ride_id=ride_id,
+            is_foreground=is_foreground,
+            force=force,
+            max_hr=max_hr,
+            rest_hr=rest_hr,
+            bike_type=bike_type,
+            rider_weight_kg=rider_weight_kg,
+            bike_weight_kg=bike_weight_kg,
+            di2_drivetrain=di2_drivetrain,
+            post_workout_recovery=post_workout_recovery,
+            preserve_cached_recovery=preserve_cached_recovery,
+            preloaded_raw_points=preloaded_raw_points,
+            precomputed_drivetrain=precomputed_drivetrain,
+        )
+        if cached is not None:
+            return cached
+        assert llm_features is not None and visual_payload is not None and tag_tone is not None
+
         await self._slot_gate.acquire(is_foreground=is_foreground)
         try:
-            (
-                paths,
-                ride_updated_at,
-                expected_fingerprint,
-                cached,
-                llm_features,
-                visual_payload,
-                tag_tone,
-            ) = await asyncio.to_thread(
-                self._prepare_analysis_payload_sync,
-                user_id=user_id,
-                ride_id=ride_id,
-                is_foreground=is_foreground,
-                force=force,
-                max_hr=max_hr,
-                rest_hr=rest_hr,
-                bike_type=bike_type,
-                rider_weight_kg=rider_weight_kg,
-                bike_weight_kg=bike_weight_kg,
-                di2_drivetrain=di2_drivetrain,
-                post_workout_recovery=post_workout_recovery,
-                preserve_cached_recovery=preserve_cached_recovery,
-            )
-            if cached is not None:
-                return cached
-            assert llm_features is not None and visual_payload is not None and tag_tone is not None
-
             llm_report, used_model = await generate_ride_analysis_with_llm(llm_features)
-            insights_list = llm_report.get("insights")
-            if not isinstance(insights_list, list) or len(insights_list) < 3:
-                raise ValueError("Generated LLM report missing 3 structured v4 insights")
-            insights_list = insights_list[:3]
-            next_target = llm_report.get("nextRideTarget")
-            if not isinstance(next_target, dict) or not next_target.get("target"):
-                raise ValueError("Generated LLM report missing v4 nextRideTarget")
-            highlights_list = llm_report.get("highlights")
-            if not isinstance(highlights_list, list) or len(highlights_list) < 3:
-                highlights_list = _insights_to_highlights(insights_list)
-            highlights_list = highlights_list[:3]
-
-            generated_at = utc_now_iso()
-            stored_payload = {
-                "tag": llm_report["tag"],
-                "tagTone": tag_tone,
-                "summary": llm_report["summary"],
-                "insights": insights_list,
-                "highlights": highlights_list,
-                "nextRideTarget": next_target,
-                "advice": llm_report["advice"],
-                "visual": visual_payload,
-            }
-            report_json_str = json.dumps(stored_payload, ensure_ascii=False)
-
-            # 写入缓存前检查用户目录与该骑行是否仍存在，防止已清空用户数据被后台任务回写；规则兜底结果不落盘永久缓存
-            persisted = False
-            if used_model != RULE_FALLBACK_MODEL_NAME:
-                persisted = await asyncio.to_thread(
-                    self._persist_analysis_report_sync,
-                    paths=paths,
-                    ride_id=ride_id,
-                    ride_updated_at=ride_updated_at,
-                    used_model=used_model,
-                    report_json_str=report_json_str,
-                    generated_at=generated_at,
-                    expected_fingerprint=expected_fingerprint,
-                )
-
-            if persisted:
-                schedule_rolling_backup_if_needed(paths)
-
-            return RideAnalysisReportResponse(
-                rideId=ride_id,
-                userId=user_id,
-                schemaVersion=REPORT_SCHEMA_VERSION,
-                tag=llm_report["tag"],
-                tagTone=tag_tone,
-                summary=llm_report["summary"],
-                insights=[RideAnalysisInsightModel(**item) for item in insights_list],
-                highlights=highlights_list,
-                nextRideTarget=RideAnalysisNextTargetModel(**next_target),
-                advice=llm_report["advice"],
-                visual=RideAnalysisVisualModel(**visual_payload),
-                rideUpdatedAt=ride_updated_at,
-                generatedAt=generated_at,
-                model=used_model,
-                cached=False,
-                contextFingerprint=expected_fingerprint,
-            )
         finally:
             self._slot_gate.release()
+
+        insights_list = llm_report.get("insights")
+        if not isinstance(insights_list, list) or len(insights_list) < 3:
+            raise ValueError("Generated LLM report missing 3 structured v4 insights")
+        insights_list = insights_list[:3]
+        next_target = llm_report.get("nextRideTarget")
+        if not isinstance(next_target, dict) or not next_target.get("target"):
+            raise ValueError("Generated LLM report missing v4 nextRideTarget")
+        highlights_list = llm_report.get("highlights")
+        if not isinstance(highlights_list, list) or len(highlights_list) < 3:
+            highlights_list = _insights_to_highlights(insights_list)
+        highlights_list = highlights_list[:3]
+
+        generated_at = utc_now_iso()
+        stored_payload = {
+            "tag": llm_report["tag"],
+            "tagTone": tag_tone,
+            "summary": llm_report["summary"],
+            "insights": insights_list,
+            "highlights": highlights_list,
+            "nextRideTarget": next_target,
+            "advice": llm_report["advice"],
+            "visual": visual_payload,
+        }
+        report_json_str = json.dumps(stored_payload, ensure_ascii=False)
+
+        # 写入缓存前检查用户目录与该骑行是否仍存在，防止已清空用户数据被后台任务回写；规则兜底结果不落盘永久缓存
+        persisted = False
+        if used_model != RULE_FALLBACK_MODEL_NAME:
+            persisted = await asyncio.to_thread(
+                self._persist_analysis_report_sync,
+                paths=paths,
+                ride_id=ride_id,
+                ride_updated_at=ride_updated_at,
+                used_model=used_model,
+                report_json_str=report_json_str,
+                generated_at=generated_at,
+                expected_fingerprint=expected_fingerprint,
+            )
+
+        if persisted:
+            schedule_rolling_backup_if_needed(paths)
+
+        return RideAnalysisReportResponse(
+            rideId=ride_id,
+            userId=user_id,
+            schemaVersion=REPORT_SCHEMA_VERSION,
+            tag=llm_report["tag"],
+            tagTone=tag_tone,
+            summary=llm_report["summary"],
+            insights=[RideAnalysisInsightModel(**item) for item in insights_list],
+            highlights=highlights_list,
+            nextRideTarget=RideAnalysisNextTargetModel(**next_target),
+            advice=llm_report["advice"],
+            visual=RideAnalysisVisualModel(**visual_payload),
+            rideUpdatedAt=ride_updated_at,
+            generatedAt=generated_at,
+            model=used_model,
+            cached=False,
+            contextFingerprint=expected_fingerprint,
+        )
 
 
 _analysis_scheduler = RideAnalysisScheduler()
@@ -6789,7 +7052,10 @@ DEFAULT_DRIVETRAIN_EFFICIENCY = 0.95
 
 _admin_login_lock = threading.Lock()
 _admin_login_failures: dict[str, deque[float]] = {}
+ADMIN_LOGIN_MAX_TRACKED_IPS = 2048
 _admin_audit_lock = threading.Lock()
+_admin_audit_line_count: int | None = None
+_admin_audit_tracked_path: Path | None = None
 _admin_meta_lock = threading.Lock()
 
 
@@ -6952,9 +7218,29 @@ def _check_admin_login_rate_limit(client_ip: str) -> None:
             )
 
 
+def _sweep_admin_login_failures_locked(now: float) -> None:
+    expired_ips = [
+        ip
+        for ip, b in _admin_login_failures.items()
+        if not b or (now - b[-1]) > ADMIN_LOGIN_WINDOW_SECONDS
+    ]
+    for ip in expired_ips:
+        _admin_login_failures.pop(ip, None)
+    overflow = len(_admin_login_failures) - ADMIN_LOGIN_MAX_TRACKED_IPS
+    if overflow > 0:
+        oldest_ips = sorted(
+            _admin_login_failures.items(),
+            key=lambda kv: kv[1][-1] if kv[1] else 0.0,
+        )[:overflow]
+        for ip, _ in oldest_ips:
+            _admin_login_failures.pop(ip, None)
+
+
 def _record_admin_login_failure(client_ip: str) -> None:
     now = time.monotonic()
     with _admin_login_lock:
+        if len(_admin_login_failures) >= ADMIN_LOGIN_MAX_TRACKED_IPS:
+            _sweep_admin_login_failures_locked(now)
         bucket = _admin_login_failures.get(client_ip)
         if bucket is None:
             bucket = deque()
@@ -6962,6 +7248,8 @@ def _record_admin_login_failure(client_ip: str) -> None:
         while bucket and (now - bucket[0]) > ADMIN_LOGIN_WINDOW_SECONDS:
             bucket.popleft()
         bucket.append(now)
+        if len(_admin_login_failures) > ADMIN_LOGIN_MAX_TRACKED_IPS:
+            _sweep_admin_login_failures_locked(now)
 
 
 def _clear_admin_login_failures(client_ip: str) -> None:
@@ -6981,12 +7269,27 @@ def get_admin_audit_log_path() -> Path:
 
 
 def ensure_admin_meta_db() -> Path:
+    db_path = get_admin_meta_db_path()
+    cache_key = str(db_path.resolve())
+    try:
+        st = db_path.stat()
+    except OSError:
+        st = None
+
+    if st is not None and st.st_size > 0:
+        with _storage_ready_lock:
+            cached_identity = _storage_ready_cache.get(cache_key)
+        if cached_identity == (st.st_dev, st.st_ino):
+            return db_path
+    elif st is None:
+        with _storage_ready_lock:
+            _storage_ready_cache.pop(cache_key, None)
+
     data_dir = get_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
-    db_path = get_admin_meta_db_path()
     with _admin_meta_lock:
-        with sqlite3.connect(db_path, check_same_thread=False) as conn:
-            configure_sqlite_connection(conn)
+        with closing(sqlite3.connect(db_path, check_same_thread=False)) as conn:
+            configure_sqlite_connection(conn, enable_wal=True)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS user_meta (
@@ -6998,12 +7301,21 @@ def ensure_admin_meta_db() -> Path:
                 """
             )
             conn.commit()
+    try:
+        st_after = db_path.stat()
+        if st_after.st_size > 0:
+            with _storage_ready_lock:
+                if len(_storage_ready_cache) >= _STORAGE_READY_CACHE_MAX_SIZE:
+                    _storage_ready_cache.clear()
+                _storage_ready_cache[cache_key] = (st_after.st_dev, st_after.st_ino)
+    except OSError:
+        pass
     return db_path
 
 
 def get_all_user_meta() -> dict[str, dict[str, str]]:
     db_path = ensure_admin_meta_db()
-    with sqlite3.connect(db_path, check_same_thread=False) as conn:
+    with closing(sqlite3.connect(db_path, check_same_thread=False)) as conn:
         conn.row_factory = sqlite3.Row
         configure_sqlite_connection(conn)
         rows = conn.execute("SELECT user_id, alias, tag_color, updated_at FROM user_meta;").fetchall()
@@ -7019,7 +7331,7 @@ def get_all_user_meta() -> dict[str, dict[str, str]]:
 
 def get_user_meta(user_id: str) -> dict[str, str]:
     db_path = ensure_admin_meta_db()
-    with sqlite3.connect(db_path, check_same_thread=False) as conn:
+    with closing(sqlite3.connect(db_path, check_same_thread=False)) as conn:
         conn.row_factory = sqlite3.Row
         configure_sqlite_connection(conn)
         row = conn.execute(
@@ -7052,7 +7364,7 @@ def upsert_user_meta(
         )
     now_iso = utc_now_iso()
     with _admin_meta_lock:
-        with sqlite3.connect(db_path, check_same_thread=False) as conn:
+        with closing(sqlite3.connect(db_path, check_same_thread=False)) as conn:
             configure_sqlite_connection(conn)
             conn.execute(
                 """
@@ -7072,7 +7384,7 @@ def upsert_user_meta(
 def delete_user_meta(user_id: str) -> None:
     db_path = ensure_admin_meta_db()
     with _admin_meta_lock:
-        with sqlite3.connect(db_path, check_same_thread=False) as conn:
+        with closing(sqlite3.connect(db_path, check_same_thread=False)) as conn:
             configure_sqlite_connection(conn)
             conn.execute("DELETE FROM user_meta WHERE user_id = ?;", (user_id,))
             conn.commit()
@@ -7085,6 +7397,7 @@ def append_admin_audit_log(
     target_ride_id: str | None = None,
     detail: str | None = None,
 ) -> None:
+    global _admin_audit_line_count, _admin_audit_tracked_path
     log_path = get_admin_audit_log_path()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     entry = {
@@ -7097,23 +7410,31 @@ def append_admin_audit_log(
     line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
     with _admin_audit_lock:
         try:
+            if _admin_audit_line_count is None or _admin_audit_tracked_path != log_path:
+                if log_path.exists():
+                    with log_path.open("rb") as fh:
+                        _admin_audit_line_count = sum(chunk.count(b"\n") for chunk in iter(lambda: fh.read(65536), b""))
+                else:
+                    _admin_audit_line_count = 0
+                _admin_audit_tracked_path = log_path
             with log_path.open("a", encoding="utf-8") as fh:
                 fh.write(line)
-            if log_path.stat().st_size > ADMIN_AUDIT_MAX_BYTES:
-                _truncate_admin_audit_log_locked(log_path)
-            else:
-                with log_path.open("r", encoding="utf-8") as fh:
-                    lines = fh.readlines()
-                if len(lines) > ADMIN_AUDIT_MAX_LINES:
-                    _write_audit_lines_atomic_locked(log_path, lines[-ADMIN_AUDIT_KEEP_LINES:])
+            _admin_audit_line_count += 1
+            if (
+                log_path.stat().st_size > ADMIN_AUDIT_MAX_BYTES
+                or _admin_audit_line_count > ADMIN_AUDIT_MAX_LINES
+            ):
+                _admin_audit_line_count = _truncate_admin_audit_log_locked(log_path)
         except Exception:
             logger.exception("Failed writing admin audit log")
 
 
-def _truncate_admin_audit_log_locked(log_path: Path) -> None:
+def _truncate_admin_audit_log_locked(log_path: Path) -> int:
     with log_path.open("r", encoding="utf-8", errors="replace") as fh:
         lines = fh.readlines()
-    _write_audit_lines_atomic_locked(log_path, lines[-ADMIN_AUDIT_KEEP_LINES:])
+    kept = lines[-ADMIN_AUDIT_KEEP_LINES:]
+    _write_audit_lines_atomic_locked(log_path, kept)
+    return len(kept)
 
 
 def _write_audit_lines_atomic_locked(log_path: Path, lines: list[str]) -> None:
@@ -7689,6 +8010,8 @@ def _normalize_raw_track_for_recompute(raw_points: list[dict[str, Any]]) -> list
         safe_cadence = _sanitize_cadence_value(pt.get("cadence"), allow_zero=True)
         pwr = _safe_float(pt.get("estimatedPower"))
         safe_pwr = 0.0 if safe_cadence == 0 else (max(0.0, min(MAX_VALID_POWER_WATTS, pwr)) if pwr is not None else 0.0)
+        raw_power_source = pt.get("powerSource")
+        safe_power_source = raw_power_source if raw_power_source in ("estimated", "meter") else None
         grade = _safe_float(pt.get("grade"))
         safe_grade = max(-30.0, min(30.0, grade)) if grade is not None else 0.0
         dist = _safe_float(pt.get("distanceFromStart"))
@@ -7705,6 +8028,7 @@ def _normalize_raw_track_for_recompute(raw_points: list[dict[str, Any]]) -> list
                 "speed": safe_spd,
                 "heartRate": safe_hr,
                 "power": safe_pwr,
+                "powerSource": safe_power_source,
                 "grade": safe_grade,
                 "distance": safe_dist,
                 "cadence": safe_cadence,
@@ -8054,6 +8378,8 @@ def _downsample_normalized_track_points_for_preview(
             "grade": pt.get("grade", 0.0),
             "distanceFromStart": pt.get("distance", pt.get("distanceFromStart", 0.0)),
         }
+        if pt.get("powerSource") == "meter":
+            preview_item["powerSource"] = "meter"
         gear_fields = _sanitize_gear_fields(pt)
         for gear_key, gear_val in gear_fields.items():
             if gear_val is not None:
@@ -8961,8 +9287,11 @@ def admin_delete_user(user_id: str) -> dict[str, Any]:
     with _user_lifecycle_lock:
         with _backup_lock:
             _last_backup_at_by_user.pop(paths.user_id, None)
+            _backup_user_locks.pop(paths.user_id, None)
             if paths.root_dir.exists():
                 shutil.rmtree(paths.root_dir)
+            invalidate_user_storage_ready_cache(paths)
+            _invalidate_gear_token_cache_for_user(paths.user_id)
     delete_user_meta(paths.user_id)
     append_admin_audit_log("delete_user", target_user_id=paths.user_id)
     logger.info("Admin deleted all remote storage for user %s", paths.user_id)
@@ -10216,6 +10545,36 @@ def _admin_import_gpx_sync(
     )
 
 
+async def _read_request_body_limited(request: Request, max_bytes: int) -> bytes:
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="GPX file too large",
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+async def _read_upload_file_limited(file_obj: Any, max_bytes: int) -> bytes:
+    buf = bytearray()
+    chunk_size = 65536
+    while True:
+        chunk = await file_obj.read(chunk_size)
+        if not chunk:
+            break
+        if len(buf) + len(chunk) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="GPX file too large",
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 @app.post(
     "/api/admin/users/{user_id}/import-gpx",
     response_model=AdminImportGpxResponse,
@@ -10231,6 +10590,15 @@ async def admin_import_gpx(
     valid_user_id = validate_admin_user_id(user_id)
 
     content_type = (request.headers.get("content-type") or "").lower()
+    raw_content_length = request.headers.get("content-length")
+    if raw_content_length and raw_content_length.strip().isdigit():
+        overhead = 256 * 1024 if ("multipart/form-data" in content_type or "application/json" in content_type) else 0
+        if int(raw_content_length.strip()) > MAX_GPX_UPLOAD_BYTES + overhead:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="GPX file too large",
+            )
+
     xml_bytes = b""
     override_title = title
     override_location = location_name
@@ -10244,7 +10612,7 @@ async def admin_import_gpx(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Multipart upload requires a 'file' field",
             )
-        xml_bytes = await file_obj.read()
+        xml_bytes = await _read_upload_file_limited(file_obj, MAX_GPX_UPLOAD_BYTES)
         if getattr(file_obj, "filename", None):
             uploaded_filename = str(file_obj.filename)
         if not override_title and isinstance(form.get("title"), str) and str(form.get("title")).strip():
@@ -10253,14 +10621,22 @@ async def admin_import_gpx(
         if not override_location and isinstance(form_loc, str) and form_loc.strip():
             override_location = form_loc.strip()
     elif "application/json" in content_type:
+        raw_body = await _read_request_body_limited(request, MAX_GPX_UPLOAD_BYTES + 256 * 1024)
         try:
-            payload = await request.json()
+            payload = json.loads(raw_body.decode("utf-8"))
         except Exception as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON body") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON body")
         raw_xml = payload.get("gpxXml") or payload.get("content") or ""
         if not isinstance(raw_xml, str):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing gpxXml string")
         xml_bytes = raw_xml.encode("utf-8")
+        if len(xml_bytes) > MAX_GPX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="GPX file too large",
+            )
         if not override_title and isinstance(payload.get("title"), str):
             override_title = payload["title"].strip() or None
         if not override_location and isinstance(payload.get("locationName"), str):
@@ -10268,7 +10644,7 @@ async def admin_import_gpx(
         if not uploaded_filename and isinstance(payload.get("filename"), str):
             uploaded_filename = payload["filename"].strip() or None
     else:
-        xml_bytes = await request.body()
+        xml_bytes = await _read_request_body_limited(request, MAX_GPX_UPLOAD_BYTES)
 
     return await asyncio.to_thread(
         _admin_import_gpx_sync,
@@ -10299,7 +10675,7 @@ def admin_system_status() -> AdminSystemResponse:
         paths = get_user_storage_paths(uid)
         if paths.db_path.exists():
             try:
-                with sqlite3.connect(paths.db_path, check_same_thread=False) as conn:
+                with closing(sqlite3.connect(paths.db_path, check_same_thread=False)) as conn:
                     conn.execute("PRAGMA busy_timeout=5000;")
                     row = conn.execute("SELECT COUNT(*) FROM rides;").fetchone()
                     if row is not None:
@@ -10591,16 +10967,9 @@ class AdminBatchAnalysisManager:
             async with sem:
                 self._current_user_id = uid
                 try:
-                    await _analysis_scheduler._generate_analysis_core(
+                    await _analysis_scheduler.run_batch_item(
                         user_id=uid,
                         ride_id=rid,
-                        is_foreground=False,
-                        force=True,
-                        max_hr=None,
-                        rest_hr=None,
-                        bike_type=None,
-                        post_workout_recovery=None,
-                        preserve_cached_recovery=True,
                     )
                     self._succeeded += 1
                     self._completed += 1

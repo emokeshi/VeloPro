@@ -12,7 +12,6 @@ import {
   clear,
   el,
   formatDateRange,
-  formatDateShort,
   formatDateTimeCompact,
   formatDateTimeLocal,
   formatDistanceKm,
@@ -57,6 +56,48 @@ let chartsPanel = null;
 let searchDebounceTimer = null;
 let batchRegenPollTimer = null;
 let batchRegenControls = null;
+let ridesAbortController = null;
+let ridesRequestSeq = 0;
+let rideRowById = new Map();
+
+const RIDE_DETAIL_CACHE_MAX = 15;
+const rideDetailCache = {
+  _map: new Map(),
+  _key(userId, rideId) {
+    return `${userId}:${rideId}`;
+  },
+  get(userId, rideId) {
+    const k = this._key(userId, rideId);
+    if (!this._map.has(k)) return null;
+    const val = this._map.get(k);
+    this._map.delete(k);
+    this._map.set(k, val);
+    return val;
+  },
+  set(userId, rideId, detail) {
+    const k = this._key(userId, rideId);
+    if (this._map.has(k)) {
+      this._map.delete(k);
+    }
+    this._map.set(k, detail);
+    if (this._map.size > RIDE_DETAIL_CACHE_MAX) {
+      const oldestKey = this._map.keys().next().value;
+      if (oldestKey !== undefined) this._map.delete(oldestKey);
+    }
+  },
+  invalidate(userId, rideId) {
+    this._map.delete(this._key(userId, rideId));
+  },
+  invalidateUser(userId) {
+    const prefix = `${userId}:`;
+    for (const k of [...this._map.keys()]) {
+      if (k.startsWith(prefix)) this._map.delete(k);
+    }
+  },
+  clear() {
+    this._map.clear();
+  },
+};
 
 // MARK: - Theme Toggle (Two-State Override + Cross-Tab Sync)
 
@@ -179,6 +220,20 @@ function setActiveView(viewName) {
 // MARK: - Auth & Shell Views
 
 function showLoginView(message = "") {
+  stopBatchRegenPolling();
+  batchRegenControls = null;
+  if (ridesAbortController) {
+    ridesAbortController.abort();
+    ridesAbortController = null;
+  }
+  ridesRequestSeq += 1;
+  if (searchDebounceTimer !== null) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  rideDetailCache.clear();
+  rideRowById.clear();
+
   state.authenticated = false;
   state.users = [];
   state.rides = [];
@@ -816,6 +871,7 @@ async function handleSaveUserProfile(e) {
   btn.textContent = "保存中...";
   try {
     const updatedUser = await api.patchUser(userId, payload);
+    rideDetailCache.invalidateUser(userId);
     const idx = state.users.findIndex((u) => u.userId === userId);
     if (idx >= 0) {
       state.users[idx] = updatedUser;
@@ -885,6 +941,7 @@ async function handleConfirmDeleteUser() {
   btn.disabled = true;
   try {
     await api.deleteUser(userId);
+    rideDetailCache.invalidateUser(userId);
     document.getElementById("dialog-user-ops").close();
     showToast(`已永久清空用户 ${userId} 的全部云端数据`, "success");
     if (state.selectedUserId === userId) {
@@ -924,35 +981,59 @@ async function loadUserRides() {
   const hostEl = document.getElementById("rides-table-host");
   const badgeEl = document.getElementById("rides-count-badge");
 
-  if (!state.selectedUserId) {
+  const reqSeq = ++ridesRequestSeq;
+  if (ridesAbortController) {
+    ridesAbortController.abort();
+    ridesAbortController = null;
+  }
+
+  const targetUserId = state.selectedUserId;
+  if (!targetUserId) {
     clear(hostEl);
+    rideRowById.clear();
     badgeEl.textContent = "未选择用户";
     return;
   }
 
+  const controller = new AbortController();
+  ridesAbortController = controller;
   badgeEl.textContent = "加载中";
   try {
-    const res = await api.listUserRides(state.selectedUserId, {
-      q: state.filters.q,
-      start_date: state.filters.startDate,
-      end_date: state.filters.endDate,
-      sort_by: state.filters.sortBy,
-      sort_order: state.filters.sortOrder,
-      limit: 300,
-    });
+    const res = await api.listUserRides(
+      targetUserId,
+      {
+        q: state.filters.q,
+        start_date: state.filters.startDate,
+        end_date: state.filters.endDate,
+        sort_by: state.filters.sortBy,
+        sort_order: state.filters.sortOrder,
+        limit: 300,
+      },
+      { signal: controller.signal }
+    );
+    if (reqSeq !== ridesRequestSeq || state.selectedUserId !== targetUserId) return;
     state.rides = Array.isArray(res.rides) ? res.rides : [];
     state.ridesTotal = res.total || state.rides.length;
     badgeEl.textContent = `共 ${state.ridesTotal} 条`;
     renderRidesTable();
   } catch (err) {
+    if (err?.name === "AbortError" || reqSeq !== ridesRequestSeq || state.selectedUserId !== targetUserId) {
+      return;
+    }
     clear(hostEl);
+    rideRowById.clear();
     hostEl.appendChild(el("div", { className: "inline-error", text: err.message }));
+  } finally {
+    if (ridesAbortController === controller) {
+      ridesAbortController = null;
+    }
   }
 }
 
 function renderRidesTable() {
   const hostEl = document.getElementById("rides-table-host");
   clear(hostEl);
+  rideRowById.clear();
 
   if (!state.selectedUserId) return;
 
@@ -986,19 +1067,38 @@ function renderRidesTable() {
   );
 
   const tbody = el("tbody");
+  tbody.addEventListener("click", (e) => {
+    const target = e.target;
+    if (target instanceof HTMLInputElement && target.type === "checkbox") {
+      return;
+    }
+    const row = target instanceof Element ? target.closest("tr[data-ride-id]") : null;
+    if (!row) return;
+    const rideId = row.dataset.rideId;
+    if (!rideId) return;
+    if (state.mergeMode) {
+      toggleMergeSelection(rideId);
+    } else {
+      selectRide(rideId);
+    }
+  });
+  tbody.addEventListener("change", (e) => {
+    const target = e.target;
+    if (!(target instanceof HTMLInputElement) || target.type !== "checkbox") return;
+    const row = target.closest("tr[data-ride-id]");
+    const rideId = row?.dataset.rideId;
+    if (!rideId) return;
+    toggleMergeSelection(rideId, target.checked);
+  });
+
+  const frag = document.createDocumentFragment();
   for (const ride of state.rides) {
     const isChecked = state.mergeSelectedIds.has(ride.id);
     const cleanedLoc = cleanLocationName(ride.locationName);
 
     const row = el("tr", {
       className: `is-clickable${state.mergeMode && isChecked ? " is-checked" : ""}`,
-      onClick: () => {
-        if (state.mergeMode) {
-          toggleMergeSelection(ride.id);
-        } else {
-          selectRide(ride.id);
-        }
-      },
+      dataset: { rideId: ride.id },
     });
 
     if (state.mergeMode) {
@@ -1010,8 +1110,6 @@ function renderRidesTable() {
             type: "checkbox",
             checked: isChecked,
             "aria-label": `选择 ${ride.title}`,
-            onClick: (e) => e.stopPropagation(),
-            onChange: () => toggleMergeSelection(ride.id),
           })
         )
       );
@@ -1058,8 +1156,10 @@ function renderRidesTable() {
       )
     );
 
-    tbody.appendChild(row);
+    rideRowById.set(ride.id, row);
+    frag.appendChild(row);
   }
+  tbody.appendChild(frag);
 
   hostEl.appendChild(
     el(
@@ -1073,6 +1173,35 @@ function renderRidesTable() {
       el("table", { className: "data-table rides-table" }, el("thead", {}, headRow), tbody)
     )
   );
+}
+
+function updateRideRowMetadataInPlace(ride) {
+  const row = rideRowById.get(ride.id);
+  if (!row) return;
+  const titleEl = row.querySelector(".ride-cell-title");
+  if (titleEl) {
+    titleEl.textContent = ride.title;
+    titleEl.title = ride.title;
+  }
+  const mainEl = row.querySelector(".ride-cell-main");
+  if (mainEl) {
+    const cleanedLoc = cleanLocationName(ride.locationName);
+    let locEl = mainEl.querySelector(".ride-cell-loc");
+    if (cleanedLoc) {
+      if (!locEl) {
+        locEl = el("span", { className: "ride-cell-loc" });
+        mainEl.appendChild(locEl);
+      }
+      locEl.textContent = cleanedLoc;
+      locEl.title = cleanedLoc;
+    } else if (locEl) {
+      locEl.remove();
+    }
+  }
+  const titleRow = row.querySelector(".ride-cell-title-row");
+  if (titleRow && ride.hasAiReport && !titleRow.querySelector(".inline-marker")) {
+    titleRow.appendChild(el("span", { className: "inline-marker", text: "AI" }));
+  }
 }
 
 function buildNumCell(val, unit) {
@@ -1112,14 +1241,26 @@ function exitMergeMode(shouldRender = true) {
   if (shouldRender) renderRidesTable();
 }
 
-function toggleMergeSelection(rideId) {
-  if (state.mergeSelectedIds.has(rideId)) {
-    state.mergeSelectedIds.delete(rideId);
-  } else {
+function toggleMergeSelection(rideId, forcedChecked = null) {
+  const nextChecked =
+    typeof forcedChecked === "boolean" ? forcedChecked : !state.mergeSelectedIds.has(rideId);
+  if (nextChecked) {
     state.mergeSelectedIds.add(rideId);
+  } else {
+    state.mergeSelectedIds.delete(rideId);
   }
   updateMergeBar();
-  renderRidesTable();
+
+  const row = rideRowById.get(rideId);
+  if (row) {
+    row.classList.toggle("is-checked", state.mergeMode && nextChecked);
+    const cb = row.querySelector('input[type="checkbox"]');
+    if (cb) cb.checked = nextChecked;
+    const actionLabel = row.querySelector(".row-action-label");
+    if (actionLabel && state.mergeMode) {
+      actionLabel.textContent = nextChecked ? "已选" : "选择";
+    }
+  }
 }
 
 function updateMergeBar() {
@@ -1142,10 +1283,11 @@ async function handleConfirmMerge() {
       newTitle,
       deleteOriginals,
     });
+    rideDetailCache.invalidateUser(state.selectedUserId);
     exitMergeMode(false);
     showToast(`合并完成：${res.ride.title}`, "success");
     await Promise.all([loadUsers(false), loadUserRides()]);
-    await selectRide(res.ride.id);
+    await selectRide(res.ride.id, { forceRefresh: true });
   } catch (err) {
     showToast(err.message, "error");
     btn.disabled = false;
@@ -1225,14 +1367,26 @@ function setupGpxDropZone() {
 
 // MARK: - Ride Detail View
 
-async function selectRide(rideId) {
-  if (!state.selectedUserId) return;
+async function selectRide(rideId, { forceRefresh = false } = {}) {
+  const userId = state.selectedUserId;
+  if (!userId) return;
   state.selectedRideId = rideId;
   exitCropMode();
 
+  if (!forceRefresh) {
+    const cached = rideDetailCache.get(userId, rideId);
+    if (cached) {
+      state.rideDetail = cached;
+      renderRideDetail(cached);
+      setActiveView("detail");
+      return;
+    }
+  }
+
   try {
-    const detail = await api.getRideDetail(state.selectedUserId, rideId, 1200);
-    if (state.selectedRideId !== rideId) return;
+    const detail = await api.getRideDetail(userId, rideId, 1200);
+    if (state.selectedUserId !== userId || state.selectedRideId !== rideId) return;
+    rideDetailCache.set(userId, rideId, detail);
     state.rideDetail = detail;
     renderRideDetail(detail);
     setActiveView("detail");
@@ -1421,8 +1575,21 @@ function renderGearUsageCard(gearUsage) {
   const totalShifts = Number(gearUsage.totalShifts) || 0;
   const frontShifts = Number(gearUsage.frontShifts) || 0;
   const rearShifts = Number(gearUsage.rearShifts) || 0;
-  const avgRatio = Number(gearUsage.weightedAverageRatio) || 0;
+  const rawAvgRatio =
+    gearUsage.weightedAverageRatio !== null && gearUsage.weightedAverageRatio !== undefined
+      ? Number(gearUsage.weightedAverageRatio)
+      : NaN;
+  const avgRatio = Number.isFinite(rawAvgRatio) && rawAvgRatio > 0 ? rawAvgRatio : null;
   const movingSec = Number(gearUsage.totalGearMovingSeconds) || 0;
+  const rawMostUsedRatio =
+    mostUsed && mostUsed.ratio !== null && mostUsed.ratio !== undefined
+      ? Number(mostUsed.ratio)
+      : NaN;
+  const mostUsedSub = mostUsed
+    ? Number.isFinite(rawMostUsedRatio) && rawMostUsedRatio > 0
+      ? `齿比 ${rawMostUsedRatio.toFixed(2)} · 占 ${formatGearPct(mostUsed.usagePct)}`
+      : `占 ${formatGearPct(mostUsed.usagePct)}`
+    : "--";
 
   // 1. 3 列无框核心速览（总换挡 ｜ 主力齿比 ｜ 平均齿比）
   const shiftSub = !gearUsage.isSingleChainring && frontShifts > 0
@@ -1453,7 +1620,7 @@ function renderGearUsageCard(gearUsage) {
       }),
       el("span", {
         className: "gear-summary-sub",
-        text: mostUsed ? `齿比 ${Number(mostUsed.ratio).toFixed(2)} · 占 ${formatGearPct(mostUsed.usagePct)}` : "--",
+        text: mostUsedSub,
       })
     ),
     el(
@@ -1462,7 +1629,7 @@ function renderGearUsageCard(gearUsage) {
       el("span", { className: "metric-label", text: "平均齿比" }),
       el("div", {
         className: "gear-summary-val",
-        text: avgRatio > 0 ? avgRatio.toFixed(2) : "--",
+        text: avgRatio !== null ? avgRatio.toFixed(2) : "--",
       }),
       el("span", {
         className: "gear-summary-sub",
@@ -1886,12 +2053,13 @@ async function handleRegenerateAiReport() {
     const report = await api.generateRideAnalysis(state.selectedUserId, state.selectedRideId, true);
     if (state.rideDetail && state.rideDetail.ride.id === state.selectedRideId) {
       state.rideDetail.aiReport = report;
+      rideDetailCache.set(state.selectedUserId, state.selectedRideId, state.rideDetail);
       renderAiReport(report);
     }
     const targetRide = state.rides.find((r) => r.id === state.selectedRideId);
     if (targetRide) {
       targetRide.hasAiReport = true;
-      renderRidesTable();
+      updateRideRowMetadataInPlace(targetRide);
     }
     showToast("AI 骑行分析已更新", "success");
   } catch (err) {
@@ -1989,10 +2157,11 @@ async function handleApplyCrop() {
   btn.textContent = "重算中...";
   try {
     const res = await api.cropRide(state.selectedUserId, state.selectedRideId, startOrig, endOrig);
+    rideDetailCache.invalidate(state.selectedUserId, state.selectedRideId);
     exitCropMode();
     showToast(`裁剪完成：保留 ${res.croppedPointCount} / ${res.originalPointCount} 点`, "success");
     await Promise.all([loadUsers(false), loadUserRides()]);
-    await selectRide(state.selectedRideId);
+    await selectRide(state.selectedRideId, { forceRefresh: true });
   } catch (err) {
     showToast(`裁剪失败：${err.message}`, "error");
     btn.disabled = false;
@@ -2204,12 +2373,26 @@ async function handleSubmitEditRide(e) {
 
   const btn = document.getElementById("btn-submit-edit");
   btn.disabled = true;
+  const changedKeys = Object.keys(payload);
+  const isMetadataOnlyPatch = changedKeys.every((k) => k === "title" || k === "locationName");
   try {
-    await api.patchRide(state.selectedUserId, orig.id, payload);
+    const updatedRide = await api.patchRide(state.selectedUserId, orig.id, payload);
     document.getElementById("dialog-edit-ride").close();
     showToast("骑行记录已更新", "success");
-    await Promise.all([loadUsers(false), loadUserRides()]);
-    await selectRide(orig.id);
+    if (isMetadataOnlyPatch && updatedRide && state.rideDetail && state.rideDetail.ride.id === orig.id) {
+      state.rideDetail.ride = { ...state.rideDetail.ride, ...updatedRide };
+      rideDetailCache.set(state.selectedUserId, orig.id, state.rideDetail);
+      renderRideDetail(state.rideDetail);
+      const listRide = state.rides.find((r) => r.id === orig.id);
+      if (listRide) {
+        Object.assign(listRide, updatedRide);
+        updateRideRowMetadataInPlace(listRide);
+      }
+    } else {
+      rideDetailCache.invalidate(state.selectedUserId, orig.id);
+      await Promise.all([loadUsers(false), loadUserRides()]);
+      await selectRide(orig.id, { forceRefresh: true });
+    }
   } catch (err) {
     showToast(`更新失败：${err.message}`, "error");
   } finally {
@@ -2236,6 +2419,7 @@ async function handleConfirmDeleteRide() {
   btn.disabled = true;
   try {
     const res = await api.deleteRide(state.selectedUserId, rideId, recordTombstone);
+    rideDetailCache.invalidate(state.selectedUserId, rideId);
     document.getElementById("dialog-delete-ride").close();
     state.selectedRideId = null;
     state.rideDetail = null;
@@ -2319,11 +2503,13 @@ function updateBatchRegenUi(statusData) {
 
 function scheduleBatchRegenPoll() {
   stopBatchRegenPolling();
+  if (!state.authenticated || state.activeView !== "system") return;
   batchRegenPollTimer = setTimeout(async () => {
     batchRegenPollTimer = null;
-    if (state.activeView !== "system") return;
+    if (!state.authenticated || state.activeView !== "system") return;
     try {
       const st = await api.getBatchRegenerateStatus();
+      if (!state.authenticated || state.activeView !== "system") return;
       updateBatchRegenUi(st);
       if (st && st.running) {
         scheduleBatchRegenPoll();

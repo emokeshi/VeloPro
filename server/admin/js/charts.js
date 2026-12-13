@@ -113,11 +113,20 @@ export class TelemetryChartsPanel {
     this.onHoverIndex = options.onHoverIndex || (() => {});
     this.points = [];
     this.hoverIndex = null;
+    this._dataVersion = 0;
+    this._pendingHover = null;
+    this._hoverRafId = null;
+    this._drawRafId = null;
     this.charts = CHART_CONFIGS.map((cfg) => ({
       cfg,
       cardEl: cfg.cardId ? document.getElementById(cfg.cardId) : null,
       canvas: document.getElementById(cfg.canvasId),
       metaEl: document.getElementById(cfg.metaId),
+      offscreen: document.createElement("canvas"),
+      offscreenKey: "",
+      layoutW: 0,
+      layoutH: 0,
+      rectLeft: 0,
       values: [],
       hasData: false,
       minVal: 0,
@@ -140,7 +149,13 @@ export class TelemetryChartsPanel {
 
   _setupResizeObserver() {
     if (typeof ResizeObserver !== "undefined") {
-      this._ro = new ResizeObserver(() => this.drawAll());
+      this._ro = new ResizeObserver(() => {
+        if (this._drawRafId !== null) return;
+        this._drawRafId = requestAnimationFrame(() => {
+          this._drawRafId = null;
+          this.drawAll();
+        });
+      });
       for (const ch of this.charts) {
         if (ch.canvas) this._ro.observe(ch.canvas);
       }
@@ -148,26 +163,52 @@ export class TelemetryChartsPanel {
   }
 
   _bindEvents() {
+    const flushHover = () => {
+      this._hoverRafId = null;
+      const pending = this._pendingHover;
+      this._pendingHover = null;
+      if (!pending) return;
+      if (pending.clear) {
+        this.setHoverIndex(null, true);
+        return;
+      }
+      if (!this.points.length) return;
+      const ch = pending.ch;
+      const rect = ch.canvas.getBoundingClientRect();
+      ch.rectLeft = rect.left;
+      ch.layoutW = rect.width;
+      ch.layoutH = rect.height;
+      const plotW = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
+      const rel = Math.max(0, Math.min(1, (pending.clientX - rect.left - PAD_LEFT) / plotW));
+      const idx = Math.round(rel * (this.points.length - 1));
+      this.setHoverIndex(idx, true);
+    };
+
+    const schedulePointer = (ch, clientX) => {
+      if (!this.points.length) return;
+      this._pendingHover = { ch, clientX, clear: false };
+      if (this._hoverRafId === null) {
+        this._hoverRafId = requestAnimationFrame(flushHover);
+      }
+    };
+
     for (const ch of this.charts) {
       if (!ch.canvas) continue;
-      const handlePointer = (clientX) => {
-        if (!this.points.length) return;
-        const rect = ch.canvas.getBoundingClientRect();
-        const plotW = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
-        const rel = Math.max(0, Math.min(1, (clientX - rect.left - PAD_LEFT) / plotW));
-        const idx = Math.round(rel * (this.points.length - 1));
-        this.setHoverIndex(idx, true);
-      };
-
-      ch.canvas.addEventListener("pointermove", (e) => handlePointer(e.clientX));
-      ch.canvas.addEventListener("pointerdown", (e) => handlePointer(e.clientX));
-      ch.canvas.addEventListener("pointerleave", () => this.setHoverIndex(null, true));
+      ch.canvas.addEventListener("pointermove", (e) => schedulePointer(ch, e.clientX));
+      ch.canvas.addEventListener("pointerdown", (e) => schedulePointer(ch, e.clientX));
+      ch.canvas.addEventListener("pointerleave", () => {
+        this._pendingHover = { clear: true };
+        if (this._hoverRafId === null) {
+          this._hoverRafId = requestAnimationFrame(flushHover);
+        }
+      });
     }
   }
 
   setTrackPoints(points) {
     this.points = Array.isArray(points) ? points : [];
     this.hoverIndex = null;
+    this._dataVersion += 1;
 
     for (const ch of this.charts) {
       const vals = this.points.map((pt) => ch.cfg.extract(pt));
@@ -176,6 +217,7 @@ export class TelemetryChartsPanel {
       ch.hasData =
         valid.length >= 2 &&
         ((ch.cfg.key !== "power" && ch.cfg.key !== "cadence") || valid.some((v) => v > 0));
+      ch.offscreenKey = "";
 
       if (ch.cardEl && ch.cfg.optional) {
         ch.cardEl.hidden = !ch.hasData;
@@ -216,7 +258,7 @@ export class TelemetryChartsPanel {
     for (const ch of this.charts) {
       this._updateMetaHeader(ch);
     }
-    this.drawAll();
+    this.drawAll(true);
     if (notify) {
       this.onHoverIndex(next);
     }
@@ -243,10 +285,28 @@ export class TelemetryChartsPanel {
     }
   }
 
-  drawAll() {
+  drawAll(reuseLayout = false) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dark = this._isDarkMode();
+
+    // 阶段 1：统一集中读取可见 Canvas 布局尺寸，杜绝读写交替触发布局重排风暴
+    const visibleCharts = [];
     for (const ch of this.charts) {
-      if (ch.cardEl && ch.cardEl.hidden) continue;
-      this._drawChart(ch);
+      if (!ch.canvas || (ch.cardEl && ch.cardEl.hidden)) continue;
+      if (!reuseLayout || ch.layoutW <= 0 || ch.layoutH <= 0) {
+        const rect = ch.canvas.getBoundingClientRect();
+        ch.layoutW = rect.width;
+        ch.layoutH = rect.height;
+        ch.rectLeft = rect.left;
+      }
+      if (ch.layoutW > 0 && ch.layoutH > 0) {
+        visibleCharts.push(ch);
+      }
+    }
+
+    // 阶段 2：统一绘制（静态底图命中离屏缓存，悬停仅重绘前景十字准星与读数气泡）
+    for (const ch of visibleCharts) {
+      this._drawChart(ch, ch.layoutW, ch.layoutH, dpr, dark);
     }
   }
 
@@ -261,27 +321,16 @@ export class TelemetryChartsPanel {
     ctx.closePath();
   }
 
-  _drawChart(ch) {
-    const canvas = ch.canvas;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const pxW = Math.round(rect.width * dpr);
-    const pxH = Math.round(rect.height * dpr);
-    if (canvas.width !== pxW || canvas.height !== pxH) {
-      canvas.width = pxW;
-      canvas.height = pxH;
+  _renderStaticLayer(ch, w, h, pxW, pxH, dpr, dark) {
+    const off = ch.offscreen;
+    if (off.width !== pxW || off.height !== pxH) {
+      off.width = pxW;
+      off.height = pxH;
     }
-
-    const ctx = canvas.getContext("2d");
+    const ctx = off.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, rect.width, rect.height);
+    ctx.clearRect(0, 0, w, h);
 
-    const w = rect.width;
-    const h = rect.height;
-    const dark = this._isDarkMode();
     const plotW = Math.max(10, w - PAD_LEFT - PAD_RIGHT);
     const plotH = Math.max(10, h - PAD_TOP - PAD_BOTTOM);
     const baseY = PAD_TOP + plotH;
@@ -389,56 +438,91 @@ export class TelemetryChartsPanel {
       ctx.textAlign = "right";
       ctx.fillText(`${totalDistKm.toFixed(1)} km`, PAD_LEFT + plotW, baseY + 7);
     }
+  }
+
+  _drawChart(ch, w, h, dpr, dark) {
+    const canvas = ch.canvas;
+    if (!canvas) return;
+
+    const pxW = Math.round(w * dpr);
+    const pxH = Math.round(h * dpr);
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+    }
+
+    const bgKey = `${this._dataVersion}|${pxW}|${pxH}|${dpr}|${dark ? 1 : 0}`;
+    if (ch.offscreenKey !== bgKey) {
+      this._renderStaticLayer(ch, w, h, pxW, pxH, dpr, dark);
+      ch.offscreenKey = bgKey;
+    }
+
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, pxW, pxH);
+    ctx.drawImage(ch.offscreen, 0, 0);
+
+    if (!ch.hasData) return;
+
+    const n = ch.values.length;
+    if (this.hoverIndex === null || this.hoverIndex < 0 || this.hoverIndex >= n) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const plotW = Math.max(10, w - PAD_LEFT - PAD_RIGHT);
+    const plotH = Math.max(10, h - PAD_TOP - PAD_BOTTOM);
+    const baseY = PAD_TOP + plotH;
+    const denom = Math.max(1, n - 1);
+    const range = Math.max(1e-6, ch.maxVal - ch.minVal);
+    const hx = PAD_LEFT + (this.hoverIndex / denom) * plotW;
+    const yOf = (val) => PAD_TOP + plotH * (1 - Math.max(0, Math.min(1, (val - ch.minVal) / range)));
+    const strokeColor = dark ? ch.cfg.strokeDark : ch.cfg.strokeLight;
 
     // 悬停同步标尺线、圆点与干净读数气泡
-    if (this.hoverIndex !== null && this.hoverIndex >= 0 && this.hoverIndex < n) {
-      const hx = xOf(this.hoverIndex);
-      ctx.save();
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(Math.round(hx) + 0.5, PAD_TOP);
+    ctx.lineTo(Math.round(hx) + 0.5, baseY);
+    ctx.strokeStyle = dark ? "rgba(255, 255, 255, 0.35)" : "rgba(17, 17, 17, 0.28)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const hv = ch.values[this.hoverIndex];
+    if (hv !== null && hv !== undefined) {
+      const hy = yOf(hv);
       ctx.beginPath();
-      ctx.moveTo(Math.round(hx) + 0.5, PAD_TOP);
-      ctx.lineTo(Math.round(hx) + 0.5, baseY);
-      ctx.strokeStyle = dark ? "rgba(255, 255, 255, 0.35)" : "rgba(17, 17, 17, 0.28)";
+      ctx.arc(hx, hy, 4, 0, Math.PI * 2);
+      ctx.fillStyle = dark ? "#16161A" : "#FFFFFF";
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = strokeColor;
+      ctx.stroke();
+
+      // 干净纸面悬浮读数气泡
+      const distKm = ((Number(this.points[this.hoverIndex]?.distanceFromStart) || 0) / 1000).toFixed(2);
+      const bubbleText = `${hv.toFixed(ch.cfg.digits)} ${ch.cfg.unit} · ${distKm} km`;
+      ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+      const textW = ctx.measureText(bubbleText).width;
+      const boxW = textW + 16;
+      const boxH = 24;
+      let bx = hx - boxW / 2;
+      const minX = PAD_LEFT + 2;
+      const maxX = PAD_LEFT + plotW - boxW - 2;
+      if (bx < minX) bx = minX;
+      if (bx > maxX) bx = maxX;
+      const by = Math.max(2, PAD_TOP - 6);
+
+      this._drawRoundedRect(ctx, bx, by, boxW, boxH, 7);
+      ctx.fillStyle = dark ? "rgba(22, 22, 26, 0.96)" : "rgba(255, 255, 255, 0.96)";
+      ctx.fill();
+      ctx.strokeStyle = dark ? "rgba(255, 255, 255, 0.16)" : "rgba(17, 17, 17, 0.12)";
       ctx.lineWidth = 1;
       ctx.stroke();
 
-      const hv = ch.values[this.hoverIndex];
-      if (hv !== null && hv !== undefined) {
-        const hy = yOf(hv);
-        ctx.beginPath();
-        ctx.arc(hx, hy, 4, 0, Math.PI * 2);
-        ctx.fillStyle = dark ? "#16161A" : "#FFFFFF";
-        ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = strokeColor;
-        ctx.stroke();
-
-        // 干净纸面悬浮读数气泡
-        const distKm = ((Number(this.points[this.hoverIndex]?.distanceFromStart) || 0) / 1000).toFixed(2);
-        const bubbleText = `${hv.toFixed(ch.cfg.digits)} ${ch.cfg.unit} · ${distKm} km`;
-        ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
-        const textW = ctx.measureText(bubbleText).width;
-        const boxW = textW + 16;
-        const boxH = 24;
-        let bx = hx - boxW / 2;
-        const minX = PAD_LEFT + 2;
-        const maxX = PAD_LEFT + plotW - boxW - 2;
-        if (bx < minX) bx = minX;
-        if (bx > maxX) bx = maxX;
-        const by = Math.max(2, PAD_TOP - 6);
-
-        this._drawRoundedRect(ctx, bx, by, boxW, boxH, 7);
-        ctx.fillStyle = dark ? "rgba(22, 22, 26, 0.96)" : "rgba(255, 255, 255, 0.96)";
-        ctx.fill();
-        ctx.strokeStyle = dark ? "rgba(255, 255, 255, 0.16)" : "rgba(17, 17, 17, 0.12)";
-        ctx.lineWidth = 1;
-        ctx.stroke();
-
-        ctx.fillStyle = dark ? "#F5F5F7" : "#111111";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(bubbleText, bx + boxW / 2, by + boxH / 2 + 0.5);
-      }
-      ctx.restore();
+      ctx.fillStyle = dark ? "#F5F5F7" : "#111111";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(bubbleText, bx + boxW / 2, by + boxH / 2 + 0.5);
     }
+    ctx.restore();
   }
 }
