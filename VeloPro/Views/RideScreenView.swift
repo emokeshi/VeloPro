@@ -15,9 +15,9 @@ enum RideDisplayMode: Equatable {
 }
 
 /// 骑行主页面：
-/// - 待命态（`.idle`）与骑行态（`.riding` / `.autoPaused` / `.manualPaused`）的地图视图中均在底部操控底座上方 12pt 处保留独立悬浮白色圆角“骑行”数据方格（时间 ｜ 速度 ｜ 距离，右上角 `↗↙` 展开全屏码表）；
-/// - 待命态底部底座采用极简 2 键布局（左留白平衡 ｜ 居中开始骑行 ｜ 右侧设置）及可点击/上拉展开的快捷选项（自动暂停 / 声音提示 / 心率传感器）；
-/// - 骑行态底部底座保持简洁低矮（仅保留暂停或继续 + 长按结束，禁用上拉抽屉），全屏码表态在无缝画布上直接承接操控按钮。
+/// - 待命地图态（`.idle`）将指标方格（时间 ｜ 速度 ｜ 距离，右上角 `↗↙` 展开全屏码表）、上拉快捷面板与底部操作行（宽大电光蓝「开始骑行」胶囊 + 等高圆形设置按钮）整合进单一悬浮圆角玻璃卡，地图完整延伸至屏幕底部与悬浮 TabBar 后方；
+/// - 骑行态（`.riding` / `.autoPaused` / `.manualPaused`）隐藏原生底栏，保留独立悬浮指标方格与低矮可靠的操控底座（暂停 / 继续 + 长按结束 / 长按解锁，禁用上拉抽屉）；
+/// - 全屏码表态在无缝画布上直接承接与地图态一致的操作按钮。
 struct RideScreenView: View {
     @Environment(CyclingSessionManager.self) private var sessionManager
     @Environment(RideSettingsStore.self) private var settingsStore
@@ -32,7 +32,7 @@ struct RideScreenView: View {
     @State private var isFinishSheetPresented = false
     @State private var isSettingsSheetPresented = false
     @State private var isQuickPanelExpanded = false
-    @State private var bottomPanelHeight: CGFloat = 290
+    @State private var bottomPanelHeight: CGFloat = 220
     @State private var headingTracker = CompassHeadingTracker()
     @State private var standbyTracker = ForegroundStandbyLocationTracker()
 
@@ -106,7 +106,7 @@ struct RideScreenView: View {
         }
     }
 
-    // MARK: - 地图态主舞台（悬浮白色“骑行”数据方格 + 底部操控底座）
+    // MARK: - 地图态主舞台（待命态一体悬浮玻璃卡 / 骑行态悬浮数据方格 + 操控底座）
 
     private var mapStage: some View {
         ZStack(alignment: .bottom) {
@@ -124,27 +124,25 @@ struct RideScreenView: View {
                 onOpenSettings: openSettingsAction
             )
 
-            VStack(spacing: 12) {
-                FloatingRideMetricsCardView(
-                    liveState: liveState,
-                    speedDisplayMode: $floatingSpeedDisplayMode,
-                    isScreenLocked: isScreenLocked,
-                    hasPairedCadenceSensor: activeSettings.activeCadenceSensor != nil,
-                    onExpandDashboard: {
-                        HapticFeedback.light()
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                            isQuickPanelExpanded = false
-                            displayMode = .dashboard
-                        }
-                    }
-                )
-                .padding(.horizontal, 16)
-
+            Group {
                 if liveState.state.isActiveSession {
-                    activeBottomControlDock
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    VStack(spacing: 12) {
+                        FloatingRideMetricsCardView(
+                            liveState: liveState,
+                            speedDisplayMode: $floatingSpeedDisplayMode,
+                            isScreenLocked: isScreenLocked,
+                            hasPairedCadenceSensor: activeSettings.activeCadenceSensor != nil,
+                            onExpandDashboard: expandDashboardAction
+                        )
+                        .padding(.horizontal, 16)
+
+                        activeBottomControlDock
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 } else {
-                    idleBottomControlDock
+                    idleUnifiedFloatingCard
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -181,9 +179,9 @@ struct RideScreenView: View {
                     .padding(.bottom, 16)
             } else {
                 idleControlsRow
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, 20)
                     .padding(.top, 8)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 12)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -260,29 +258,48 @@ struct RideScreenView: View {
         .animation(.spring(response: 0.3, dampingFraction: 0.86), value: isScreenLocked)
     }
 
-    // MARK: - 待命态（.idle）底部圆角操控底座与 3 行快捷开关面板
+    // MARK: - 待命态（.idle）一体悬浮圆角玻璃卡（指标 + 上拉快捷面板 + 主操作行）
 
-    private var idleBottomControlDock: some View {
+    private var idleUnifiedFloatingCard: some View {
         VStack(spacing: 0) {
-            // 顶部短横条（仅待命态可用，轻点或上下滑动展开/收起 3 行快捷开关）
+            // 顶部短横条（轻点或上下滑动展开/收起快捷开关面板）
             dockGrabberArea
 
-            // 主操控按钮区（左留白平衡 ｜ 居中开始 ｜ 右侧设置）
-            idleControlsRow
-                .padding(.horizontal, 24)
-                .padding(.top, 4)
-                .padding(.bottom, isQuickPanelExpanded ? 18 : 16)
+            // 核心指标区（独立子视图收敛 1Hz 观测）
+            FloatingRideMetricsContentView(
+                liveState: liveState,
+                speedDisplayMode: $floatingSpeedDisplayMode,
+                isScreenLocked: isScreenLocked,
+                hasPairedCadenceSensor: activeSettings.activeCadenceSensor != nil,
+                topPadding: 0,
+                bottomPadding: 12,
+                onExpandDashboard: expandDashboardAction
+            )
 
-            // 展开后的极简快捷开关面板
+            // 展开后的极简快捷开关列表（直接融入玻璃卡，不套嵌套小灰盒）
             if isQuickPanelExpanded {
+                HairlineDivider(axis: .horizontal)
+                    .opacity(0.45)
+                    .padding(.horizontal, 16)
+
                 quickOptionsPanel
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .padding(.vertical, 4)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
+
+            // 饱满平衡 2 键操作行：宽大电光蓝「开始骑行」胶囊 + 等高 52pt 圆形设置按钮
+            idleControlsRow
+                .padding(.horizontal, 14)
+                .padding(.top, isQuickPanelExpanded ? 6 : 2)
+                .padding(.bottom, 14)
         }
         .frame(maxWidth: .infinity)
-        .background { dockBackground }
+        .veloFloatingGlass(
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous),
+            material: .regularMaterial,
+            shadowRadius: 12,
+            shadowY: 4
+        )
         .gesture(dockSwipeGesture)
     }
 
@@ -310,10 +327,10 @@ struct RideScreenView: View {
             VStack(spacing: 0) {
                 Capsule()
                     .fill(Color(uiColor: .systemGray4))
-                    .frame(width: 38, height: 4)
+                    .frame(width: 36, height: 4)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 28)
+            .frame(height: 22)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -332,48 +349,37 @@ struct RideScreenView: View {
             }
     }
 
-    // MARK: - 未开始（.idle）：左透明等宽占位 ｜ 中央严格居中开始 ｜ 右快捷设置圆按钮
+    // MARK: - 未开始（.idle）：宽大电光蓝「开始骑行」胶囊 + 右侧等高 52pt 圆形设置按钮
 
     private var idleControlsRow: some View {
-        HStack(alignment: .center, spacing: 0) {
-            Color.clear
-                .frame(maxWidth: .infinity)
-                .frame(height: 1)
-                .accessibilityHidden(true)
-
-            startCircularButton
-                .frame(maxWidth: .infinity)
-
+        HStack(alignment: .center, spacing: 10) {
+            startCapsuleButton
             quickSettingsButton
-                .frame(maxWidth: .infinity)
         }
     }
 
-    private var startCircularButton: some View {
+    private var startCapsuleButton: some View {
         Button {
             startRideAction()
         } label: {
-            VStack(spacing: 8) {
-                Circle()
-                    .fill(VeloPalette.athleticBlue)
-                    .frame(width: 74, height: 74)
-                    .overlay {
-                        if isStartingRide {
-                            ProgressView()
-                                .tint(.white)
-                        } else {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 28, weight: .bold))
-                                .foregroundStyle(.white)
-                                .offset(x: 2)
-                        }
-                    }
+            HStack(spacing: 8) {
+                if isStartingRide {
+                    ProgressView()
+                        .tint(.white)
+                } else {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                }
 
-                Text(isStartingRide ? "启动中" : "开始")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(VeloPalette.primaryText)
+                Text(isStartingRide ? "启动中" : "开始骑行")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
                     .lineLimit(1)
             }
+            .frame(maxWidth: .infinity)
+            .frame(height: 52)
+            .background(VeloPalette.athleticBlue, in: Capsule())
         }
         .buttonStyle(.veloTactilePress)
         .disabled(isStartingRide)
@@ -386,22 +392,18 @@ struct RideScreenView: View {
             isQuickPanelExpanded = false
             isSettingsSheetPresented = true
         } label: {
-            VStack(spacing: 8) {
-                Circle()
-                    .fill(VeloPalette.secondarySurface)
-                    .frame(width: 58, height: 58)
-                    .overlay {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 21, weight: .medium))
-                            .foregroundStyle(VeloPalette.primaryText)
-                    }
-                    .frame(width: 74, height: 74)
-
-                Text("设置")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(VeloPalette.primaryText)
-                    .lineLimit(1)
-            }
+            Circle()
+                .fill(Color(uiColor: .secondarySystemFill))
+                .frame(width: 52, height: 52)
+                .overlay {
+                    Circle()
+                        .strokeBorder(VeloPalette.hairline.opacity(0.35), lineWidth: 0.5)
+                }
+                .overlay {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(VeloPalette.primaryText)
+                }
         }
         .buttonStyle(.veloTactilePress)
         .accessibilityLabel("打开设置")
@@ -535,8 +537,6 @@ struct RideScreenView: View {
                 )
             }
         }
-        .background(VeloPalette.cardSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private func quickToggleRow(
@@ -601,6 +601,14 @@ struct RideScreenView: View {
 
     // MARK: - 动作
 
+    private func expandDashboardAction() {
+        HapticFeedback.light()
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+            isQuickPanelExpanded = false
+            displayMode = .dashboard
+        }
+    }
+
     private func toggleQuickPanel() {
         setQuickPanelExpanded(!isQuickPanelExpanded)
     }
@@ -646,12 +654,42 @@ struct RideScreenView: View {
 
 // MARK: - 独立 1Hz 遥测数据子视图（将高频数值观测与外层 RideScreenView / 地图容器彻底隔离）
 
-/// 悬浮白色“骑行”数据方格（待命态与骑行态通用，仅此子视图订阅 1Hz 时间/速度/距离/踏频更新）。
+/// 骑行态独立悬浮“骑行”数据方格（包裹共享内容子视图，仅叶节点订阅 1Hz 数值更新）。
 private struct FloatingRideMetricsCardView: View {
     let liveState: LiveRideState
     @Binding var speedDisplayMode: RideSpeedDisplayMode
     let isScreenLocked: Bool
     let hasPairedCadenceSensor: Bool
+    let onExpandDashboard: () -> Void
+
+    var body: some View {
+        FloatingRideMetricsContentView(
+            liveState: liveState,
+            speedDisplayMode: $speedDisplayMode,
+            isScreenLocked: isScreenLocked,
+            hasPairedCadenceSensor: hasPairedCadenceSensor,
+            topPadding: 10,
+            bottomPadding: 15,
+            onExpandDashboard: onExpandDashboard
+        )
+        .frame(maxWidth: .infinity)
+        .veloFloatingGlass(
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous),
+            material: .regularMaterial,
+            shadowRadius: 10,
+            shadowY: 3
+        )
+    }
+}
+
+/// 悬浮“骑行”指标核心内容（待命一体玻璃卡与骑行态独立方格共用，仅此子视图订阅 1Hz 时间/速度/距离/踏频更新）。
+private struct FloatingRideMetricsContentView: View {
+    let liveState: LiveRideState
+    @Binding var speedDisplayMode: RideSpeedDisplayMode
+    let isScreenLocked: Bool
+    let hasPairedCadenceSensor: Bool
+    let topPadding: CGFloat
+    let bottomPadding: CGFloat
     let onExpandDashboard: () -> Void
 
     private var shouldShowCadenceStrip: Bool {
@@ -690,7 +728,7 @@ private struct FloatingRideMetricsCardView: View {
             }
             .frame(height: 26)
             .padding(.horizontal, 14)
-            .padding(.top, 10)
+            .padding(.top, topPadding)
 
             VStack(spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -738,7 +776,7 @@ private struct FloatingRideMetricsCardView: View {
             }
             .padding(.horizontal, 14)
             .padding(.top, 4)
-            .padding(.bottom, shouldShowCadenceStrip ? 12 : 15)
+            .padding(.bottom, shouldShowCadenceStrip ? 12 : bottomPadding)
 
             if shouldShowCadenceStrip {
                 HairlineDivider(axis: .horizontal)
@@ -749,13 +787,6 @@ private struct FloatingRideMetricsCardView: View {
                     .padding(.vertical, 9)
             }
         }
-        .frame(maxWidth: .infinity)
-        .veloFloatingGlass(
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous),
-            material: .regularMaterial,
-            shadowRadius: 10,
-            shadowY: 3
-        )
     }
 
     @ViewBuilder

@@ -156,20 +156,15 @@ struct MainTabView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             Tab("骑行", systemImage: "bicycle", value: AppTab.ride) {
-                NavigationStack {
-                    RideScreenView()
-                        .toolbarVisibility(.hidden, for: .navigationBar)
-                        .toolbarVisibility(isRiding ? .hidden : .visible, for: .tabBar)
-                }
-                .toolbarVisibility(isRiding ? .hidden : .visible, for: .tabBar)
+                RideScreenView()
+                    .toolbarVisibility(isRiding ? .hidden : .automatic, for: .tabBar)
             }
 
             Tab("活动", systemImage: "map", value: AppTab.activities) {
                 NavigationStack(path: $activityNavigationPath) {
                     RideHistoryListView(navigationPath: $activityNavigationPath)
-                        .toolbarVisibility(shouldHideActivitiesTabBar ? .hidden : .visible, for: .tabBar)
+                        .toolbarVisibility(shouldHideActivitiesTabBar ? .hidden : .automatic, for: .tabBar)
                 }
-                .toolbarVisibility(shouldHideActivitiesTabBar ? .hidden : .visible, for: .tabBar)
             }
         }
         .tint(VeloPalette.athleticBlue)
