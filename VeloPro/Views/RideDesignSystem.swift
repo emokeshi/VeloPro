@@ -8,7 +8,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// VeloPro 专属材质色板与视觉常量（温润石膏纸白 / 哑光碳黑）。
+/// VeloPro 全局设计色彩系统（Apple 原生通透 × 纯黑白高反差）。
 enum VeloPalette {
     private static func rgb(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat, _ alpha: CGFloat = 1.0) -> UIColor {
         UIColor(red: red / 255.0, green: green / 255.0, blue: blue / 255.0, alpha: alpha)
@@ -28,122 +28,110 @@ enum VeloPalette {
         )
     }
 
-    /// 标志性骑行橙 `#FC4C02`（全 App 唯一品牌核心点睛色）。
-    static let cyclingOrange = Color(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0)
+    /// 纯黑白高反差主色（浅色 `#111111` / 深色 `#FFFFFF`）。
+    static let brandAccent = adaptiveRGB(light: (17, 17, 17, 1), dark: (255, 255, 255, 1))
+    static let accent = brandAccent
 
-    /// 主文字色（浅色深沉墨黑 `#111111` / 深色精密亮白 `#F5F5F7`）。
-    static let primaryText = adaptiveRGB(light: (17, 17, 17, 1), dark: (245, 245, 247, 1))
+    /// 主色按钮与高反差选中胶囊内的反色文本（浅色 `#FFFFFF` / 深色 `#000000`）。
+    static let accentForeground = adaptiveRGB(light: (255, 255, 255, 1), dark: (0, 0, 0, 1))
 
-    /// 次级文字色（浅色温润中性灰 `#6B6A66` / 深色石墨银灰 `#94949B`）。
-    static let secondaryText = adaptiveRGB(light: (107, 106, 102, 1), dark: (148, 148, 155, 1))
+    /// Apple 原生蓝（供地图路线、定位点与数据语义复用：`#007AFF` / `#0A84FF`）。
+    static let mapRouteBlue = adaptiveRGB(light: (0, 122, 255, 1), dark: (10, 132, 255, 1))
 
-    /// 自适应主画布背景（浅色温润石膏纸白 `#F4F3EE` / 深色哑光碳黑 `#0B0B0D`）。
-    static let canvas = adaptiveRGB(light: (244, 243, 238, 1), dark: (11, 11, 13, 1))
-    static let groupedBackground = canvas
-    static let detailCanvas = canvas
+    /// Batch 2~4 编译兼容别名，底层已全面切换为纯黑白高反差主色。
+    static let cyclingOrange = brandAccent
 
-    /// 统一卡片底色（浅色纯净 `#FFFFFF` / 深色精密石墨灰 `#16161A`）。
-    static let cardBackground = adaptive(light: .white, dark: rgb(22, 22, 26))
-    static let floatingCard = cardBackground
-    static let quickPanelSurface = cardBackground
-    static let mapControlFill = cardBackground
-    static let detailCardBackground = cardBackground
+    /// 主文字色（浅色 `#111111` / 深色 `#FFFFFF`）。
+    static let primaryText = adaptiveRGB(light: (17, 17, 17, 1), dark: (255, 255, 255, 1))
 
-    /// 自适应次级面板底色（浅色温润浅石膏 `#EAE8E1` / 深色 `#1E1E24`）。
-    static let surface = adaptiveRGB(light: (234, 232, 225, 1), dark: (30, 30, 36, 1))
+    /// 次级文字色（Apple 原生 `secondaryLabel`）。
+    static let secondaryText = Color(uiColor: .secondaryLabel)
 
-    /// 底部次级圆形按钮柔和填充（浅色温润浅灰 `#E7E5DE` / 深色 `#1E1E24`）。
-    static let secondaryControlFill = adaptiveRGB(light: (231, 229, 222, 1), dark: (30, 30, 36, 1))
+    /// 自适应主画布背景（浅色原生冷灰白 `#F2F2F7` / 深色纯正 OLED 黑 `#000000`）。
+    static let canvasBackground = adaptiveRGB(light: (242, 242, 247, 1), dark: (0, 0, 0, 1))
+    static let canvas = canvasBackground
+    static let groupedBackground = canvasBackground
+    static let detailCanvas = canvasBackground
 
-    /// 骑行车型按钮浅橙底色。
-    static let orangeTintSurface = cyclingOrange.opacity(0.14)
+    /// 统一卡片与内容面底色（浅色 `#FFFFFF` / 深色 `#1C1C1E`）。
+    static let cardSurface = adaptiveRGB(light: (255, 255, 255, 1), dark: (28, 28, 30, 1))
+    static let cardBackground = cardSurface
+    static let floatingCard = cardSurface
+    static let quickPanelSurface = cardSurface
+    static let mapControlFill = cardSurface
+    static let detailCardBackground = cardSurface
+
+    /// 次级内容面（浅色原生灰 `#E5E5EA` / 深色 `#2C2C2E`）。
+    static let secondarySurface = adaptiveRGB(light: (229, 229, 234, 1), dark: (44, 44, 46, 1))
+    static let surface = secondarySurface
+    static let secondaryControlFill = secondarySurface
+    static let detailInnerSurface = secondarySurface
+
+    /// 极淡主色高亮面（用于选中/按压态微弱背景）。
+    static let orangeTintSurface = brandAccent.opacity(0.09)
 
     /// 暂停态“长按结束”深色圆形按钮底色。
-    static let darkActionButton = adaptiveRGB(light: (17, 17, 17, 1), dark: (38, 38, 44, 1))
+    static let darkActionButton = adaptiveRGB(light: (17, 17, 17, 1), dark: (44, 44, 46, 1))
 
     /// 地图悬浮控件的轻微阴影。
     static let softShadow = adaptive(
-        light: .black.withAlphaComponent(0.09),
+        light: .black.withAlphaComponent(0.08),
         dark: .black.withAlphaComponent(0.45)
     )
 
-    /// 地图悬浮“骑行”方格的柔和轻环境影。
+    /// 地图悬浮方格的柔和轻环境影。
     static let ambientCardShadow = adaptive(
         light: .black.withAlphaComponent(0.08),
         dark: .black.withAlphaComponent(0.42)
     )
 
-    /// 常规分组卡片的极轻环境影（浅色 `opacity 0.04` / 深色透明）。
+    /// 常规分组卡片的极轻环境影（浅色 `opacity 0.03` / 深色透明）。
     static let cardAmbientShadow = adaptive(
-        light: .black.withAlphaComponent(0.04),
+        light: .black.withAlphaComponent(0.03),
         dark: .clear
     )
 
-    /// 地图悬浮圆形按钮 0.5pt 极淡亮边。
+    /// 地图悬浮圆形按钮 0.5pt 极淡分割边框。
     static let mapControlHighlightBorder = adaptive(
-        light: .black.withAlphaComponent(0.06),
-        dark: .white.withAlphaComponent(0.14)
-    )
-
-    /// 极细分割线（浅色柔和墨线 / 深色哑光细边线）。
-    static let hairline = adaptive(
-        light: rgb(17, 17, 17, 0.08),
-        dark: UIColor(white: 1.0, alpha: 0.11)
-    )
-
-    /// 14 天骑行节奏微条无骑行日静谧圆点色。
-    static let rhythmInactiveDot = adaptive(
-        light: rgb(17, 17, 17, 0.12),
+        light: .black.withAlphaComponent(0.08),
         dark: .white.withAlphaComponent(0.16)
     )
 
-    /// 状态警示琥珀色（GPS 弱信号 / 自动暂停 / 心率断流）。
-    static let statusAmber = Color(red: 0.85, green: 0.48, blue: 0.0)
-    /// 信号就绪功能绿。
-    static let statusGreen = Color(red: 0.14, green: 0.62, blue: 0.30)
-    /// 结束/舍弃功能红。
-    static let destructiveRed = Color(red: 0.84, green: 0.18, blue: 0.16)
+    /// Apple 原生 0.5pt 系统分割线。
+    static let hairline = Color(uiColor: .separator)
 
-    /// 实心面积图饱和色规范（功率经典紫 / 海拔暖灰 / 地形山影）。
+    /// 14 天骑行节奏微条无骑行日静谧圆点色。
+    static let rhythmInactiveDot = Color(uiColor: .quaternaryLabel)
+
+    /// 状态警示黄（暂停 / 低电 / 弱信号警示）。
+    static let statusAmber = adaptiveRGB(light: (196, 138, 0, 1), dark: (255, 214, 10, 1))
+    /// 原生系统绿（就绪 / 已连接）。
+    static let statusGreen = Color(uiColor: .systemGreen)
+    /// 原生系统红（删除 / 结束 / 危险状态）。
+    static let destructiveRed = Color(uiColor: .systemRed)
+
+    /// 实心面积图饱和色规范（功率紫 / 海拔中性灰 / 地形山影）。
     static let stravaPowerFill = Color(red: 122.0 / 255.0, green: 70.0 / 255.0, blue: 212.0 / 255.0)
-    static let stravaElevationFill = adaptiveRGB(light: (182, 182, 179, 1), dark: (126, 126, 123, 1))
-    static let stravaElevationSilhouette = adaptiveRGB(light: (224, 222, 216, 1), dark: (44, 44, 48, 1))
-    static let stravaChartGridLine = adaptive(
-        light: rgb(230, 228, 222),
-        dark: UIColor(white: 1.0, alpha: 0.11)
-    )
+    static let stravaElevationFill = adaptiveRGB(light: (174, 174, 178, 1), dark: (142, 142, 147, 1))
+    static let stravaElevationSilhouette = adaptiveRGB(light: (229, 229, 234, 1), dark: (44, 44, 46, 1))
+    static let stravaChartGridLine = Color(uiColor: .separator)
 
-    /// 卡片外缘 `0.5pt` 精工描边（深色：顶部 12% 淡出至底部 3% 阳极氧化金属微高光；浅色：极细 5% 柔和暖灰边）。
+    /// Batch 2~4 兼容辅助（已移除深色顶部金属高光渐变，改为干净无多余装饰的原生成层）。
     static func cardBorderGradient(for colorScheme: ColorScheme) -> LinearGradient {
-        if colorScheme == .dark {
-            return LinearGradient(
-                colors: [
-                    Color.white.opacity(0.12),
-                    Color.white.opacity(0.03),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
+        let edgeColor = colorScheme == .dark ? Color.clear : Color(uiColor: .separator).opacity(0.28)
         return LinearGradient(
-            colors: [
-                Color.black.opacity(0.05),
-                Color.black.opacity(0.05),
-            ],
+            colors: [edgeColor, edgeColor],
             startPoint: .top,
             endPoint: .bottom
         )
     }
-
-    /// 详情页卡片内部次级柔和容器底色（深色 `#222228` / 浅色温润浅石膏 `#ECEAE4`）。
-    static let detailInnerSurface = adaptiveRGB(light: (236, 234, 228, 1), dark: (34, 34, 40, 1))
 
     /// 深浅双色自适应语义调色板（浅色压深保证白底高对比度）。
     /// 速度语义色：深色 `#38D4D8` / 浅色 `#00789E`。
     static let semanticSpeed = adaptiveRGB(light: (0, 120, 158, 1), dark: (56, 212, 216, 1))
     /// 心率语义色：深色 `#FF453A` / 浅色 `#D62828`。
     static let semanticHeartRate = adaptiveRGB(light: (214, 40, 40, 1), dark: (255, 69, 58, 1))
-    /// 踏频语义色：深色 `#30D158` / 浅色 `#188A44`（与心率红/速度青蓝/功率紫清晰区分，浅色压深保对比）。
+    /// 踏频语义色：深色 `#30D158` / 浅色 `#188A44`。
     static let semanticCadence = adaptiveRGB(light: (24, 138, 68, 1), dark: (48, 209, 88, 1))
 
     /// 分段表格自适应文字色（深色亮色系 / 浅色墨黑与沉稳暗红）。
@@ -469,7 +457,6 @@ struct VeloMetricCaptionText: View {
     var body: some View {
         Text(text)
             .font(.system(size: size, weight: weight))
-            .tracking(0.6)
             .foregroundStyle(color)
             .lineLimit(1)
             .minimumScaleFactor(minimumScaleFactor)
@@ -579,9 +566,7 @@ struct HairlineDivider: View {
     }
 }
 
-/// VeloPro 专属卡片材质修饰器：
-/// - 浅色模式：纯净 `#FFFFFF` + 0.5pt 柔和暖灰边（`Color.black.opacity(0.05)`）+ 极轻环境影（`y: 2, blur: 10, opacity: 0.04`）；
-/// - 深色模式：精密石墨灰 `#16161A` + 0.5pt 顶部阳极氧化金属微高光渐变描边（12% -> 3%）。
+/// 原生系统层卡片修饰器（浅色纯净 `#FFFFFF` + 轻阴影；深色纯净 `#1C1C1E` 原生成层，零金属渐变描边）。
 struct VeloCardChromeModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
@@ -595,25 +580,19 @@ struct VeloCardChromeModifier: ViewModifier {
         } else {
             VeloPalette.cardAmbientShadow
         }
-        let shadowRadius: CGFloat = isFloatingOverMap ? 18 : 10
+        let shadowRadius: CGFloat = isFloatingOverMap ? 18 : 8
         let shadowY: CGFloat = isFloatingOverMap ? 6 : 2
 
         content
             .background {
                 if colorScheme == .light || isFloatingOverMap {
                     shape
-                        .fill(VeloPalette.detailCardBackground)
+                        .fill(VeloPalette.cardSurface)
                         .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)
                 } else {
                     shape
-                        .fill(VeloPalette.detailCardBackground)
+                        .fill(VeloPalette.cardSurface)
                 }
-            }
-            .overlay {
-                shape.strokeBorder(
-                    VeloPalette.cardBorderGradient(for: colorScheme),
-                    lineWidth: 0.5
-                )
             }
     }
 }
@@ -661,7 +640,7 @@ extension ButtonStyle where Self == VeloTactilePressButtonStyle {
     }
 }
 
-/// VeloPro 统一圆角卡片容器（浅色石膏纸白画布上的纯净白卡 / 深色哑光碳黑画布上的阳极氧化石墨灰卡）。
+/// 统一圆角卡片容器（浅色 `#FFFFFF` / 深色 `#1C1C1E`）。
 struct RideDetailCard<Content: View>: View {
     let innerPadding: CGFloat
     let content: Content
@@ -682,7 +661,7 @@ struct RideDetailCard<Content: View>: View {
     }
 }
 
-/// 统一表单/卡片分区眉标（13pt Semibold，字距 0.6，次级灰）。
+/// 精简表单/卡片分组标题（标准 SF Pro 次级灰，无多余字距装饰）。
 struct VeloSectionEyebrow: View {
     let title: String
 
@@ -692,8 +671,7 @@ struct VeloSectionEyebrow: View {
 
     var body: some View {
         Text(title)
-            .font(.system(size: 13, weight: .semibold))
-            .tracking(0.6)
+            .font(.subheadline.weight(.medium))
             .foregroundStyle(VeloPalette.secondaryText)
             .padding(.horizontal, 4)
     }
@@ -773,7 +751,7 @@ struct CircularLongPressHoldButton: View {
         diameter: CGFloat = 72,
         fillColor: Color,
         iconColor: Color = .white,
-        ringColor: Color = VeloPalette.cyclingOrange,
+        ringColor: Color = VeloPalette.brandAccent,
         labelColor: Color = .primary,
         action: @escaping () -> Void
     ) {
@@ -1008,6 +986,57 @@ extension View {
                 shadowY: 3
             )
         )
+    }
+
+    /// 原生毛玻璃悬浮容器（供地图悬浮控件复用 Apple 原生通透玻璃质感）。
+    func veloFloatingGlass<S: InsettableShape>(
+        in shape: S,
+        material: Material = .regularMaterial,
+        shadowColor: Color = VeloPalette.softShadow,
+        shadowRadius: CGFloat = 10,
+        shadowY: CGFloat = 3
+    ) -> some View {
+        modifier(
+            VeloFloatingGlassModifier(
+                shape: shape,
+                material: material,
+                shadowColor: shadowColor,
+                shadowRadius: shadowRadius,
+                shadowY: shadowY
+            )
+        )
+    }
+
+    func veloFloatingGlassCircle(
+        diameter: CGFloat,
+        material: Material = .regularMaterial
+    ) -> some View {
+        frame(width: diameter, height: diameter)
+            .veloFloatingGlass(in: Circle(), material: material)
+    }
+
+    func veloFloatingGlassCapsule(
+        material: Material = .regularMaterial
+    ) -> some View {
+        veloFloatingGlass(in: Capsule(), material: material)
+    }
+}
+
+/// Apple 原生通透毛玻璃悬浮修饰器（`.regularMaterial` / `.ultraThinMaterial` + 0.5pt 系统分隔细边 + 轻环境影）。
+struct VeloFloatingGlassModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let material: Material
+    let shadowColor: Color
+    let shadowRadius: CGFloat
+    let shadowY: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .background(material, in: shape)
+            .overlay {
+                shape.strokeBorder(VeloPalette.hairline.opacity(0.35), lineWidth: 0.5)
+            }
+            .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)
     }
 }
 

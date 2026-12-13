@@ -2,7 +2,7 @@
 //  SettingsView.swift
 //  VeloPro
 //
-//  双列大图标设置弹窗（屏幕锁定 / 声音提示 / 自动暂停 / 外接设备 / 身体与车辆 / 云端同步）。
+//  原生 Apple 分组列表设置页（骑行 / 设备与档案 / 数据）。
 //
 
 import Foundation
@@ -120,7 +120,6 @@ enum RideAccountSwitchCoordinator {
 
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.modelContext) private var modelContext
     @Environment(RideSettingsStore.self) private var settingsStore
     @Environment(CyclingSessionManager.self) private var sessionManager
@@ -163,11 +162,6 @@ struct SettingsView: View {
         self.voiceService = voiceService
     }
 
-    private let gridColumns: [GridItem] = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14),
-    ]
-
     private func refreshPendingUploadCount() {
         let pendingRaw = RideSyncStatus.pendingUpload.rawValue
         let failedRaw = RideSyncStatus.failed.rawValue
@@ -181,37 +175,48 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                headerBar
-
-                HairlineDivider(axis: .horizontal)
-                    .opacity(0.75)
-
-                ScrollView {
-                    LazyVGrid(columns: gridColumns, spacing: 14) {
-                        screenLockTile
-                        audioCueTile
-                        autoPauseTile
-                        externalDevicesTile
-                        bodyAndBikeTile
-                        cloudSyncTile
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 22)
-                    .padding(.bottom, 28)
-
-                    Text(Self.formattedAppVersion())
-                        .font(.system(size: 12, weight: .medium))
-                        .fontWidth(.condensed)
-                        .tracking(0.6)
-                        .monospacedDigit()
-                        .foregroundStyle(VeloPalette.secondaryText.opacity(0.72))
-                        .padding(.bottom, 28)
+            List {
+                Section("骑行") {
+                    screenLockRow
+                    audioCueRow
+                    autoPauseRow
                 }
-                .scrollIndicators(.hidden)
+
+                Section("设备与档案") {
+                    externalDevicesRow
+                    bodyAndBikeRow
+                }
+
+                Section {
+                    cloudSyncRow
+                } header: {
+                    Text("数据")
+                } footer: {
+                    Text(Self.formattedAppVersion())
+                        .font(.footnote)
+                        .monospacedDigit()
+                        .foregroundStyle(VeloPalette.secondaryText)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.top, 16)
+                }
             }
-            .background(VeloPalette.canvas.ignoresSafeArea())
-            .toolbarVisibility(.hidden, for: .navigationBar)
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(VeloPalette.canvasBackground.ignoresSafeArea())
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(VeloPalette.primaryText)
+                    }
+                    .accessibilityLabel("关闭设置")
+                }
+            }
             .task {
                 refreshPendingUploadCount()
                 await refreshHealthKitStatusAndProfile()
@@ -220,235 +225,81 @@ struct SettingsView: View {
                 audioCueActionSheet
                     .presentationDetents([.medium])
                     .presentationDragIndicator(.visible)
-                    .presentationBackground(VeloPalette.canvas)
+                    .presentationBackground(VeloPalette.canvasBackground)
             }
             .sheet(isPresented: $isCloudSyncSheetPresented) {
                 cloudSyncActionSheet
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationBackground(VeloPalette.canvas)
+                    .presentationBackground(VeloPalette.canvasBackground)
             }
         }
-        .tint(VeloPalette.cyclingOrange)
-        .presentationBackground(VeloPalette.canvas)
+        .presentationBackground(VeloPalette.canvasBackground)
     }
 
-    // MARK: - 顶部标题栏（居中“设置” + 右上角圆形边框“×”）
+    // MARK: - 1. 骑行分组
 
-    private var headerBar: some View {
-        ZStack {
-            Text("设置")
-                .font(.system(size: 17, weight: .semibold))
-                .tracking(0.4)
-                .foregroundStyle(VeloPalette.primaryText)
-
-            HStack {
-                Spacer()
-
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(VeloPalette.primaryText)
-                        .frame(width: 40, height: 40)
-                        .background(VeloPalette.detailCardBackground, in: Circle())
-                        .overlay {
-                            Circle()
-                                .strokeBorder(
-                                    VeloPalette.cardBorderGradient(for: colorScheme),
-                                    lineWidth: 0.5
-                                )
-                        }
-                        .shadow(
-                            color: colorScheme == .light ? VeloPalette.cardAmbientShadow : .clear,
-                            radius: 6,
-                            x: 0,
-                            y: 2
-                        )
+    private var screenLockRow: some View {
+        Toggle(
+            isOn: Binding(
+                get: { settingsStore.settings.isScreenLockEnabled },
+                set: { newValue in
+                    guard newValue != settingsStore.settings.isScreenLockEnabled else { return }
+                    triggerLightHaptic()
+                    settingsStore.settings.isScreenLockEnabled = newValue
                 }
-                .buttonStyle(.veloTactilePress)
-                .accessibilityLabel("关闭设置")
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, 14)
-        .padding(.bottom, 14)
-        .background(VeloPalette.canvas)
-    }
-
-    // MARK: - 1. 屏幕锁定
-
-    private var screenLockTile: some View {
-        let isEnabled = settingsStore.settings.isScreenLockEnabled
-        return SettingsGridTile(
-            title: "屏幕锁定",
-            statusText: isEnabled ? "已开启" : "关闭",
-            isStatusHighlighted: isEnabled,
-            action: {
-                triggerLightHaptic()
-                settingsStore.settings.isScreenLockEnabled.toggle()
-            }
+            )
         ) {
-            Image(systemName: "lock")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(VeloPalette.primaryText)
+            settingsRowLabel(title: "屏幕锁定", systemImage: "lock")
         }
+        .listRowBackground(VeloPalette.cardSurface)
     }
-
-    // MARK: - 2. 声音提示
 
     private var audioCueStatusText: String {
         settingsStore.settings.audioCueStatusText
     }
 
-    private var audioCueTile: some View {
-        let mode = settingsStore.settings.audioCueMode
-        return SettingsGridTile(
-            title: "声音提示",
-            statusText: audioCueStatusText,
-            isStatusHighlighted: mode.isEnabled,
-            action: {
-                triggerLightHaptic()
-                isAudioCueSheetPresented = true
-            }
-        ) {
-            Image(systemName: "speaker.wave.2")
-                .font(.system(size: 32, weight: .light))
-                .foregroundStyle(VeloPalette.primaryText)
-        }
-    }
-
-    private var audioCueActionSheet: some View {
-        let mode = settingsStore.settings.audioCueMode
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("声音提示")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(VeloPalette.primaryText)
-
-                Spacer()
-
+    private var audioCueRow: some View {
+        Button {
+            triggerLightHaptic()
+            isAudioCueSheetPresented = true
+        } label: {
+            HStack(spacing: 12) {
+                settingsRowLabel(title: "声音提示", systemImage: "speaker.wave.2")
+                Spacer(minLength: 8)
                 Text(audioCueStatusText)
-                    .font(.system(size: 13, weight: .semibold))
-                    .fontWidth(.condensed)
-                    .tracking(0.4)
-                    .foregroundStyle(
-                        mode.isEnabled
-                            ? VeloPalette.cyclingOrange
-                            : VeloPalette.secondaryText
-                    )
+                    .font(.subheadline)
+                    .foregroundStyle(VeloPalette.secondaryText)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 4)
-
-            VStack(spacing: 0) {
-                VeloSegmentedPickerRow(
-                    title: "提示模式",
-                    options: AudioCueMode.allCases,
-                    pickerMaxWidth: 196,
-                    selection: Binding(
-                        get: { settingsStore.settings.audioCueMode },
-                        set: { newMode in
-                            guard newMode != settingsStore.settings.audioCueMode else { return }
-                            HapticFeedback.selection()
-                            settingsStore.settings.audioCueMode = newMode
-                            sessionManager.syncPreferences(settingsStore.settings)
-                        }
-                    ),
-                    optionTitle: \.displayName
-                )
-
-                HairlineDivider(axis: .horizontal)
-                    .padding(.leading, 16)
-
-                VeloSegmentedPickerRow(
-                    title: "播报人声",
-                    options: VoiceCueSpeakerStyle.allCases,
-                    pickerMaxWidth: 164,
-                    selection: Binding(
-                        get: { settingsStore.settings.voiceCueSpeakerStyle },
-                        set: { newStyle in
-                            guard newStyle != settingsStore.settings.voiceCueSpeakerStyle else { return }
-                            selectVoiceSpeakerStyle(newStyle)
-                        }
-                    ),
-                    optionTitle: \.displayName
-                )
-
-                HairlineDivider(axis: .horizontal)
-                    .padding(.leading, 16)
-
-                VeloSegmentedPickerRow(
-                    title: "播报速度",
-                    options: Di2SpeedAnnouncementMode.allCases,
-                    pickerMaxWidth: 184,
-                    selection: Binding(
-                        get: { settingsStore.settings.di2SpeedAnnouncementMode },
-                        set: { newMode in
-                            guard newMode != settingsStore.settings.di2SpeedAnnouncementMode else { return }
-                            HapticFeedback.selection()
-                            settingsStore.settings.di2SpeedAnnouncementMode = newMode
-                            sessionManager.syncPreferences(settingsStore.settings)
-                        }
-                    ),
-                    optionTitle: \.displayName
-                )
-            }
-            .veloCardChrome(cornerRadius: 20)
-
-            Spacer(minLength: 0)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 24)
-        .padding(.bottom, 16)
-        .background(VeloPalette.canvas.ignoresSafeArea())
+        .buttonStyle(.plain)
+        .listRowBackground(VeloPalette.cardSurface)
     }
 
-    private func selectVoiceSpeakerStyle(_ newStyle: VoiceCueSpeakerStyle) {
-        HapticFeedback.selection()
-        settingsStore.settings.voiceCueSpeakerStyle = newStyle
-        let activeSettings = settingsStore.settings
-        sessionManager.syncPreferences(activeSettings)
-        let service = voiceService
-
-        voicePreviewTask?.cancel()
-        voicePreviewTask = Task {
-            await service.previewSpeakerStyle(newStyle, serverSettings: activeSettings)
-        }
-
-        if activeSettings.hasConfiguredServer {
-            voicePrewarmTask?.cancel()
-            voicePrewarmTask = Task(priority: .utility) {
-                await service.prewarmFixedVoiceCuesIfNeeded(
-                    style: newStyle,
-                    serverSettings: activeSettings
-                )
-            }
-        }
-    }
-
-    // MARK: - 3. 自动暂停
-
-    private var autoPauseTile: some View {
-        let isEnabled = settingsStore.settings.isAutoPauseEnabled
-        return SettingsGridTile(
-            title: "自动暂停",
-            statusText: isEnabled ? "已开启" : "关闭",
-            isStatusHighlighted: isEnabled,
-            action: {
-                triggerLightHaptic()
-                settingsStore.settings.isAutoPauseEnabled.toggle()
-            }
+    private var autoPauseRow: some View {
+        Toggle(
+            isOn: Binding(
+                get: { settingsStore.settings.isAutoPauseEnabled },
+                set: { newValue in
+                    guard newValue != settingsStore.settings.isAutoPauseEnabled else { return }
+                    triggerLightHaptic()
+                    settingsStore.settings.isAutoPauseEnabled = newValue
+                }
+            )
         ) {
-            Image(systemName: "pause.circle")
-                .font(.system(size: 36, weight: .light))
-                .foregroundStyle(VeloPalette.primaryText)
+            settingsRowLabel(title: "自动暂停", systemImage: "pause.circle")
         }
+        .listRowBackground(VeloPalette.cardSurface)
     }
 
-    // MARK: - 4. 外接设备
+    // MARK: - 2. 设备与档案分组
 
-    private var externalDevicesTile: some View {
+    private var externalDevicesRow: some View {
         let pairedCadence = settingsStore.settings.pairedCadenceSensor
         let pairedDi2 = settingsStore.settings.pairedDi2Device
         let isRiding = sessionManager.liveState.state.isActiveSession
@@ -481,82 +332,204 @@ struct SettingsView: View {
         return NavigationLink {
             ExternalDevicesSettingsView(healthKitService: healthKitService)
         } label: {
-            SettingsGridTileContent(
-                title: "外接设备",
-                statusText: summary.subtitle,
-                isStatusHighlighted: summary.isHighlighted
-            ) {
-                Image(systemName: "sensor.tag.radiowaves.forward")
-                    .font(.system(size: 32, weight: .light))
-                    .foregroundStyle(VeloPalette.primaryText)
+            HStack(spacing: 12) {
+                settingsRowLabel(title: "外接设备", systemImage: "sensor.tag.radiowaves.forward")
+                Spacer(minLength: 8)
+                Text(summary.subtitle)
+                    .font(.subheadline)
+                    .monospacedDigit()
+                    .foregroundStyle(VeloPalette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
         }
-        .buttonStyle(.veloTactilePress(scale: 0.96, opacity: 0.94))
+        .listRowBackground(VeloPalette.cardSurface)
     }
 
-    // MARK: - 5. 身体与车辆
-
-    private var bodyAndBikeTile: some View {
-        NavigationLink {
+    private var bodyAndBikeRow: some View {
+        let summaryText = "\(settingsStore.settings.bikeType.displayName) · \(settingsStore.settings.maxHeartRate) bpm"
+        return NavigationLink {
             BodyAndBikeSettingsView(healthKitService: healthKitService)
         } label: {
-            SettingsGridTileContent(
-                title: "身体与车辆",
-                statusText: settingsStore.settings.bikeType.displayName,
-                isStatusHighlighted: false
-            ) {
-                Image(systemName: "bicycle")
-                    .font(.system(size: 32, weight: .light))
-                    .foregroundStyle(VeloPalette.primaryText)
+            HStack(spacing: 12) {
+                settingsRowLabel(title: "身体与车辆", systemImage: "bicycle")
+                Spacer(minLength: 8)
+                Text(summaryText)
+                    .font(.subheadline)
+                    .monospacedDigit()
+                    .foregroundStyle(VeloPalette.secondaryText)
+                    .lineLimit(1)
             }
         }
-        .buttonStyle(.veloTactilePress(scale: 0.96, opacity: 0.94))
+        .listRowBackground(VeloPalette.cardSurface)
     }
 
-    // MARK: - 6. 云端同步
+    // MARK: - 3. 数据分组
 
-    private var cloudSyncStatus: (text: String, highlighted: Bool) {
+    private var cloudSyncStatus: (text: String, highlighted: Bool, isError: Bool) {
         if isSyncingNow {
-            return ("同步中", true)
+            return ("同步中", true, false)
         }
         if let syncTransientStatus {
-            return (syncTransientStatus, syncTransientIsHighlighted)
+            return (syncTransientStatus, syncTransientIsHighlighted, !syncTransientIsHighlighted)
         }
         if pendingUploadCount > 0 {
-            return ("待同步 \(pendingUploadCount) 条", true)
+            return ("待同步 \(pendingUploadCount) 条", true, false)
         }
-        return ("已同步", true)
+        return ("已同步", false, false)
     }
 
-    private var cloudSyncTile: some View {
+    private var cloudSyncRow: some View {
         let status = cloudSyncStatus
-        return SettingsGridTile(
-            title: "云端同步",
-            statusText: status.text,
-            isStatusHighlighted: status.highlighted,
-            action: {
-                triggerLightHaptic()
-                refreshPendingUploadCount()
-                cloudSyncSheetStatusMessage = nil
-                cloudSyncSheetStatusTone = nil
-                hasCopiedSyncUserID = false
-                currentSyncUserID = identityStore.currentUserID()
-                isCloudSyncSheetPresented = true
+        return Button {
+            triggerLightHaptic()
+            refreshPendingUploadCount()
+            cloudSyncSheetStatusMessage = nil
+            cloudSyncSheetStatusTone = nil
+            hasCopiedSyncUserID = false
+            currentSyncUserID = identityStore.currentUserID()
+            isCloudSyncSheetPresented = true
+        } label: {
+            HStack(spacing: 12) {
+                if isSyncingNow || isReimportingHealthKit {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                            .frame(width: 24)
+                        Text("云端同步")
+                            .font(.body)
+                            .foregroundStyle(VeloPalette.primaryText)
+                    }
+                } else {
+                    settingsRowLabel(title: "云端同步", systemImage: "icloud")
+                }
+                Spacer(minLength: 8)
+                Text(status.text)
+                    .font(.subheadline)
+                    .monospacedDigit()
+                    .foregroundStyle(status.isError ? VeloPalette.destructiveRed : VeloPalette.secondaryText)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
-        ) {
-            if isSyncingNow || isReimportingHealthKit {
-                ProgressView()
-                    .tint(VeloPalette.cyclingOrange)
-                    .scaleEffect(1.15)
-            } else {
-                Image(systemName: "icloud")
-                    .font(.system(size: 34, weight: .light))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(VeloPalette.cardSurface)
+    }
+
+    private func settingsRowLabel(title: String, systemImage: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.system(size: 16, weight: .regular))
+                .foregroundStyle(VeloPalette.primaryText)
+                .frame(width: 24, alignment: .center)
+
+            Text(title)
+                .font(.body)
+                .foregroundStyle(VeloPalette.primaryText)
+        }
+    }
+
+    // MARK: - 声音提示弹窗
+
+    private var audioCueActionSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VeloSegmentedPickerRow(
+                        title: "提示模式",
+                        options: AudioCueMode.allCases,
+                        pickerMaxWidth: 196,
+                        selection: Binding(
+                            get: { settingsStore.settings.audioCueMode },
+                            set: { newMode in
+                                guard newMode != settingsStore.settings.audioCueMode else { return }
+                                HapticFeedback.selection()
+                                settingsStore.settings.audioCueMode = newMode
+                                sessionManager.syncPreferences(settingsStore.settings)
+                            }
+                        ),
+                        optionTitle: \.displayName
+                    )
+                    .listRowBackground(VeloPalette.cardSurface)
+
+                    VeloSegmentedPickerRow(
+                        title: "播报人声",
+                        options: VoiceCueSpeakerStyle.allCases,
+                        pickerMaxWidth: 164,
+                        selection: Binding(
+                            get: { settingsStore.settings.voiceCueSpeakerStyle },
+                            set: { newStyle in
+                                guard newStyle != settingsStore.settings.voiceCueSpeakerStyle else { return }
+                                selectVoiceSpeakerStyle(newStyle)
+                            }
+                        ),
+                        optionTitle: \.displayName
+                    )
+                    .listRowBackground(VeloPalette.cardSurface)
+
+                    VeloSegmentedPickerRow(
+                        title: "播报速度",
+                        options: Di2SpeedAnnouncementMode.allCases,
+                        pickerMaxWidth: 184,
+                        selection: Binding(
+                            get: { settingsStore.settings.di2SpeedAnnouncementMode },
+                            set: { newMode in
+                                guard newMode != settingsStore.settings.di2SpeedAnnouncementMode else { return }
+                                HapticFeedback.selection()
+                                settingsStore.settings.di2SpeedAnnouncementMode = newMode
+                                sessionManager.syncPreferences(settingsStore.settings)
+                            }
+                        ),
+                        optionTitle: \.displayName
+                    )
+                    .listRowBackground(VeloPalette.cardSurface)
+                } header: {
+                    Text("当前模式：\(audioCueStatusText)")
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(VeloPalette.canvasBackground.ignoresSafeArea())
+            .navigationTitle("声音提示")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        isAudioCueSheetPresented = false
+                    }
+                    .fontWeight(.semibold)
                     .foregroundStyle(VeloPalette.primaryText)
+                }
             }
         }
     }
 
-    // MARK: - 6.1 云端同步二级操作面板
+    private func selectVoiceSpeakerStyle(_ newStyle: VoiceCueSpeakerStyle) {
+        HapticFeedback.selection()
+        settingsStore.settings.voiceCueSpeakerStyle = newStyle
+        let activeSettings = settingsStore.settings
+        sessionManager.syncPreferences(activeSettings)
+        let service = voiceService
+
+        voicePreviewTask?.cancel()
+        voicePreviewTask = Task {
+            await service.previewSpeakerStyle(newStyle, serverSettings: activeSettings)
+        }
+
+        if activeSettings.hasConfiguredServer {
+            voicePrewarmTask?.cancel()
+            voicePrewarmTask = Task(priority: .utility) {
+                await service.prewarmFixedVoiceCuesIfNeeded(
+                    style: newStyle,
+                    serverSettings: activeSettings
+                )
+            }
+        }
+    }
+
+    // MARK: - 云端同步二级操作面板
 
     private enum CloudSyncSheetStatusTone {
         case highlighted
@@ -568,16 +541,14 @@ struct SettingsView: View {
         if let tone = cloudSyncSheetStatusTone, cloudSyncSheetStatusMessage != nil {
             switch tone {
             case .highlighted:
-                return VeloPalette.cyclingOrange
+                return VeloPalette.primaryText
             case .secondary:
                 return VeloPalette.secondaryText
             case .error:
                 return VeloPalette.destructiveRed
             }
         }
-        return cloudSyncStatus.highlighted
-            ? VeloPalette.cyclingOrange
-            : VeloPalette.secondaryText
+        return cloudSyncStatus.isError ? VeloPalette.destructiveRed : VeloPalette.secondaryText
     }
 
     private var cloudSyncActionSheet: some View {
@@ -586,194 +557,188 @@ struct SettingsView: View {
         let isRideActive = sessionManager.liveState.state.isActiveSession
         let displayUserID = currentSyncUserID.isEmpty ? identityStore.currentUserID() : currentSyncUserID
 
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("云端同步")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(VeloPalette.primaryText)
-
-                Spacer()
-
-                Text(activeStatusText)
-                    .font(.system(size: 13, weight: .semibold))
-                    .fontWidth(.condensed)
-                    .tracking(0.4)
-                    .monospacedDigit()
-                    .foregroundStyle(activeCloudSyncSheetStatusColor)
-            }
-            .padding(.horizontal, 4)
-
-            VStack(spacing: 0) {
-                cloudSyncActionRow(
-                    icon: "icloud.and.arrow.up",
-                    title: "立即同步",
-                    isLoading: isSyncingNow,
-                    isDisabled: isBusy,
-                    action: performTwoWayCloudSync
-                )
-
-                HairlineDivider(axis: .horizontal)
-                    .padding(.leading, 52)
-
-                cloudSyncActionRow(
-                    icon: "arrow.counterclockwise",
-                    title: "重新导入健康记录",
-                    isLoading: isReimportingHealthKit,
-                    isDisabled: isBusy,
-                    action: reimportHealthKitRides
-                )
-            }
-            .veloCardChrome(cornerRadius: 20)
-
-            HStack(spacing: 10) {
-                Button {
-                    copySyncUserID(displayUserID)
-                } label: {
-                    HStack(spacing: 8) {
-                        Text("同步 ID")
-                            .font(.system(size: 13, weight: .medium))
-                            .tracking(0.6)
-                            .foregroundStyle(VeloPalette.secondaryText)
-
-                        Text(displayUserID)
-                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+        return NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        Text("同步状态")
+                            .font(.body)
                             .foregroundStyle(VeloPalette.primaryText)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        Spacer()
+                        Text(activeStatusText)
+                            .font(.subheadline.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(activeCloudSyncSheetStatusColor)
+                    }
+                    .listRowBackground(VeloPalette.cardSurface)
 
-                        if hasCopiedSyncUserID {
-                            Text("已复制")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(VeloPalette.cyclingOrange)
-                        } else {
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 12, weight: .regular))
+                    Button {
+                        copySyncUserID(displayUserID)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text("同步 ID")
+                                .font(.body)
+                                .foregroundStyle(VeloPalette.primaryText)
+                            Spacer(minLength: 8)
+                            Text(displayUserID)
+                                .font(.system(.subheadline, design: .monospaced))
                                 .foregroundStyle(VeloPalette.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if hasCopiedSyncUserID {
+                                Text("已复制")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(VeloPalette.statusGreen)
+                            } else {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.caption)
+                                    .foregroundStyle(VeloPalette.secondaryText)
+                            }
                         }
-
-                        Spacer(minLength: 0)
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("复制同步 ID \(displayUserID)")
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("复制同步 ID \(displayUserID)")
+                    .listRowBackground(VeloPalette.cardSurface)
 
-                HairlineDivider(axis: .vertical)
-                    .frame(height: 14)
-
-                Button {
-                    triggerLightHaptic()
-                    switchUserIDInput = displayUserID
-                    isSwitchUserIDAlertPresented = true
-                } label: {
-                    Text("切换 ID")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(
-                            isRideActive
-                                ? VeloPalette.secondaryText.opacity(0.45)
-                                : VeloPalette.secondaryText
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(isBusy || isRideActive)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .veloCardChrome(cornerRadius: 16)
-
-            Button(role: .destructive) {
-                triggerLightHaptic()
-                isClearRemoteDataAlertPresented = true
-            } label: {
-                HStack(spacing: 10) {
-                    Spacer()
-
-                    if isClearingRemoteData {
-                        ProgressView()
-                            .tint(VeloPalette.destructiveRed)
-                    } else {
-                        Text("清空云端数据")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(VeloPalette.destructiveRed)
+                    Button {
+                        triggerLightHaptic()
+                        switchUserIDInput = displayUserID
+                        isSwitchUserIDAlertPresented = true
+                    } label: {
+                        HStack {
+                            Text("切换同步 ID")
+                                .font(.body)
+                                .foregroundStyle(
+                                    isRideActive
+                                        ? VeloPalette.secondaryText.opacity(0.45)
+                                        : VeloPalette.primaryText
+                                )
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
                     }
-
-                    Spacer()
+                    .buttonStyle(.plain)
+                    .disabled(isBusy || isRideActive)
+                    .listRowBackground(VeloPalette.cardSurface)
                 }
-                .padding(.vertical, 15)
-                .veloCardChrome(cornerRadius: 16)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.veloTactilePress(scale: 0.97, opacity: 0.92))
-            .disabled(isBusy)
 
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, 24)
-        .padding(.bottom, 16)
-        .background(VeloPalette.canvas.ignoresSafeArea())
-        .alert("切换同步 ID", isPresented: $isSwitchUserIDAlertPresented) {
-            TextField("u_xxxxxxxxxxxx", text: $switchUserIDInput)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("取消", role: .cancel) {}
-            Button("继续") {
-                prepareImportedSyncUserIDSwitch()
-            }
-        } message: {
-            Text("输入 u_ 开头的同步 ID")
-        }
-        .alert("确认切换账号", isPresented: $isSwitchUserIDConfirmAlertPresented) {
-            Button("取消", role: .cancel) {
-                pendingSwitchUserID = ""
-            }
-            Button("清除并切换", role: .destructive) {
-                applyImportedSyncUserID()
-            }
-        } message: {
-            Text("切换至 \(pendingSwitchUserID) 并覆盖本地记录")
-        }
-        .alert("清空云端数据", isPresented: $isClearRemoteDataAlertPresented) {
-            Button("取消", role: .cancel) {}
-            Button("确认清空", role: .destructive) {
-                performClearRemoteUserData()
-            }
-        } message: {
-            Text("仅清空云端，保留本地记录")
-        }
-    }
+                Section {
+                    Button(action: performTwoWayCloudSync) {
+                        HStack(spacing: 8) {
+                            Spacer()
+                            if isSyncingNow {
+                                ProgressView()
+                                    .tint(VeloPalette.accentForeground)
+                            } else {
+                                Image(systemName: "icloud.and.arrow.up")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("立即同步")
+                                    .font(.body.weight(.semibold))
+                            }
+                            Spacer()
+                        }
+                        .foregroundStyle(VeloPalette.accentForeground)
+                        .padding(.vertical, 12)
+                        .background(VeloPalette.brandAccent, in: Capsule())
+                        .opacity(isBusy ? 0.55 : 1.0)
+                    }
+                    .buttonStyle(.veloTactilePress(scale: 0.98, opacity: 0.9))
+                    .disabled(isBusy)
+                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                    .listRowBackground(VeloPalette.cardSurface)
 
-    private func cloudSyncActionRow(
-        icon: String,
-        title: String,
-        isLoading: Bool,
-        isDisabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(VeloPalette.primaryText)
-                    .frame(width: 24)
+                    Button(action: reimportHealthKitRides) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 16, weight: .regular))
+                                .foregroundStyle(VeloPalette.primaryText)
+                                .frame(width: 24)
+                            Text("重新导入健康记录")
+                                .font(.body)
+                                .foregroundStyle(VeloPalette.primaryText)
+                            Spacer()
+                            if isReimportingHealthKit {
+                                ProgressView()
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                    .listRowBackground(VeloPalette.cardSurface)
+                }
 
-                Text(title)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(VeloPalette.primaryText)
-
-                Spacer()
-
-                if isLoading {
-                    ProgressView()
-                        .tint(VeloPalette.cyclingOrange)
+                Section {
+                    Button(role: .destructive) {
+                        triggerLightHaptic()
+                        isClearRemoteDataAlertPresented = true
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isClearingRemoteData {
+                                ProgressView()
+                                    .tint(VeloPalette.destructiveRed)
+                            } else {
+                                Text("清空云端数据")
+                                    .font(.body)
+                                    .foregroundStyle(VeloPalette.destructiveRed)
+                            }
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(isBusy)
+                    .listRowBackground(VeloPalette.cardSurface)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 16)
-            .contentShape(Rectangle())
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(VeloPalette.canvasBackground.ignoresSafeArea())
+            .navigationTitle("云端同步")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        isCloudSyncSheetPresented = false
+                    }
+                    .fontWeight(.semibold)
+                    .foregroundStyle(VeloPalette.primaryText)
+                }
+            }
+            .alert("切换同步 ID", isPresented: $isSwitchUserIDAlertPresented) {
+                TextField("u_xxxxxxxxxxxx", text: $switchUserIDInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("取消", role: .cancel) {}
+                Button("继续") {
+                    prepareImportedSyncUserIDSwitch()
+                }
+            } message: {
+                Text("输入 u_ 开头的同步 ID")
+            }
+            .alert("确认切换账号", isPresented: $isSwitchUserIDConfirmAlertPresented) {
+                Button("取消", role: .cancel) {
+                    pendingSwitchUserID = ""
+                }
+                Button("清除并切换", role: .destructive) {
+                    applyImportedSyncUserID()
+                }
+            } message: {
+                Text("切换至 \(pendingSwitchUserID) 并覆盖本地记录")
+            }
+            .alert("清空云端数据", isPresented: $isClearRemoteDataAlertPresented) {
+                Button("取消", role: .cancel) {}
+                Button("确认清空", role: .destructive) {
+                    performClearRemoteUserData()
+                }
+            } message: {
+                Text("仅清空云端，保留本地记录")
+            }
         }
-        .buttonStyle(.veloTactilePress(scale: 0.98, opacity: 0.9))
-        .disabled(isDisabled)
     }
 
     nonisolated static func formattedAppVersion(bundle: Bundle = .main) -> String {
@@ -1029,71 +994,6 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - 双列大图标单元组件
-
-private struct SettingsGridTile<Icon: View>: View {
-    let title: String
-    let statusText: String
-    let isStatusHighlighted: Bool
-    let action: () -> Void
-    @ViewBuilder let icon: () -> Icon
-
-    var body: some View {
-        Button(action: action) {
-            SettingsGridTileContent(
-                title: title,
-                statusText: statusText,
-                isStatusHighlighted: isStatusHighlighted,
-                icon: icon
-            )
-        }
-        .buttonStyle(.veloTactilePress(scale: 0.96, opacity: 0.94))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title)，\(statusText)")
-    }
-}
-
-private struct SettingsGridTileContent<Icon: View>: View {
-    let title: String
-    let statusText: String
-    let isStatusHighlighted: Bool
-    @ViewBuilder let icon: () -> Icon
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                icon()
-            }
-            .frame(width: 48, height: 44)
-
-            Text(title)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(VeloPalette.primaryText)
-                .lineLimit(1)
-                .padding(.top, 12)
-
-            Text(statusText)
-                .font(.system(size: 13, weight: .medium))
-                .fontWidth(.condensed)
-                .tracking(0.4)
-                .monospacedDigit()
-                .foregroundStyle(
-                    isStatusHighlighted
-                        ? VeloPalette.cyclingOrange
-                        : VeloPalette.secondaryText
-                )
-                .lineLimit(1)
-                .minimumScaleFactor(0.76)
-                .padding(.top, 4)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 22)
-        .veloCardChrome(cornerRadius: 20)
-        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-}
-
 // MARK: - 轻量二级页面：身体与车辆（车型 / 体重与车重 / 传动规格 / 心率基准 / 心率区间）
 
 private struct BodyAndBikeSettingsView: View {
@@ -1120,141 +1020,95 @@ private struct BodyAndBikeSettingsView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                // 1. 车型
-                VStack(alignment: .leading, spacing: 8) {
-                    VeloSectionEyebrow("车型")
+        List {
+            Section("车型") {
+                ForEach(BikeType.allCases) { bikeType in
+                    Button {
+                        HapticFeedback.light()
+                        settingsStore.settings.applyBikeTypeDefaults(bikeType)
+                    } label: {
+                        HStack {
+                            Text(bikeType.displayName)
+                                .font(.body)
+                                .foregroundStyle(VeloPalette.primaryText)
 
-                    VStack(spacing: 0) {
-                        ForEach(Array(BikeType.allCases.enumerated()), id: \.element.id) { index, bikeType in
-                            if index > 0 {
-                                HairlineDivider(axis: .horizontal)
-                                    .padding(.leading, 16)
-                            }
+                            Spacer()
 
-                            Button {
-                                HapticFeedback.light()
-                                settingsStore.settings.applyBikeTypeDefaults(bikeType)
-                            } label: {
-                                HStack {
-                                    Text(bikeType.displayName)
-                                        .font(.system(size: 16, weight: .medium))
-                                        .foregroundStyle(VeloPalette.primaryText)
-
-                                    Spacer()
-
-                                    if settingsStore.settings.bikeType == bikeType {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 14, weight: .bold))
-                                            .foregroundStyle(VeloPalette.cyclingOrange)
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .frame(minHeight: 52)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
-                        }
-                    }
-                    .veloCardChrome(cornerRadius: 20)
-                }
-
-                // 2. 体重与车重
-                VStack(alignment: .leading, spacing: 8) {
-                    VeloSectionEyebrow("体重与车重")
-
-                    VStack(spacing: 0) {
-                        VeloStepperSettingRow(
-                            title: "体重",
-                            valueText: formatWeight(settingsStore.settings.riderWeightKg),
-                            unit: "kg",
-                            value: riderWeightBinding,
-                            range: WeightLimits.riderRange,
-                            step: WeightLimits.step
-                        )
-
-                        HairlineDivider(axis: .horizontal)
-                            .padding(.leading, 16)
-
-                        VeloStepperSettingRow(
-                            title: "车重",
-                            valueText: formatWeight(settingsStore.settings.bikeWeightKg),
-                            unit: "kg",
-                            value: bikeWeightBinding,
-                            range: WeightLimits.bikeRange,
-                            step: WeightLimits.step
-                        )
-                    }
-                    .veloCardChrome(cornerRadius: 20)
-                }
-
-                // 3. 传动规格（脱离电变外设独立存在，支持单/双盘自定义齿数与 8~13 速飞轮自定义序列）
-                VStack(alignment: .leading, spacing: 8) {
-                    VeloSectionEyebrow("传动规格")
-
-                    VStack(spacing: 0) {
-                        drivetrainNavigationRow(title: "牙盘", summary: chainringSummaryText) {
-                            isChainringSheetPresented = true
-                        }
-
-                        HairlineDivider(axis: .horizontal)
-                            .padding(.leading, 16)
-
-                        drivetrainNavigationRow(title: "飞轮", summary: drivetrainConfig.cassetteDisplayLabel) {
-                            isCassetteSheetPresented = true
-                        }
-                    }
-                    .veloCardChrome(cornerRadius: 20)
-                }
-
-                // 4. 心率基准
-                VStack(alignment: .leading, spacing: 8) {
-                    VeloSectionEyebrow("心率基准")
-
-                    HeartRateBaselineSectionCard(healthKitService: healthKitService)
-                }
-
-                // 5. 心率区间（Karvonen 储备心率法 Z1~Z5 一览，彻底消除与外接设备的双入口重复）
-                VStack(alignment: .leading, spacing: 8) {
-                    VeloSectionEyebrow("心率区间")
-
-                    VStack(spacing: 0) {
-                        ForEach(Array(HeartRateZone.allCases.enumerated()), id: \.element.id) { index, zone in
-                            if index > 0 {
-                                HairlineDivider(axis: .horizontal)
-                                    .padding(.leading, 16)
-                            }
-                            HStack(spacing: 10) {
-                                Circle()
-                                    .fill(VeloPalette.heartRateZoneColor(zone))
-                                    .frame(width: 8, height: 8)
-                                Text(zone.displayName)
-                                    .font(.system(size: 15, weight: .medium))
+                            if settingsStore.settings.bikeType == bikeType {
+                                Image(systemName: "checkmark")
+                                    .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(VeloPalette.primaryText)
-                                Spacer(minLength: 8)
-                                Text(zone.bpmRangeText(for: settingsStore.settings))
-                                    .font(.system(size: 14, weight: .medium))
-                                    .monospacedDigit()
-                                    .foregroundStyle(VeloPalette.secondaryText)
                             }
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 46)
                         }
+                        .contentShape(Rectangle())
                     }
-                    .veloCardChrome(cornerRadius: 20)
+                    .buttonStyle(.plain)
+                    .listRowBackground(VeloPalette.cardSurface)
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-            .padding(.bottom, 36)
+
+            Section("体重与车重") {
+                VeloStepperSettingRow(
+                    title: "体重",
+                    valueText: formatWeight(settingsStore.settings.riderWeightKg),
+                    unit: "kg",
+                    value: riderWeightBinding,
+                    range: WeightLimits.riderRange,
+                    step: WeightLimits.step
+                )
+                .listRowBackground(VeloPalette.cardSurface)
+
+                VeloStepperSettingRow(
+                    title: "车重",
+                    valueText: formatWeight(settingsStore.settings.bikeWeightKg),
+                    unit: "kg",
+                    value: bikeWeightBinding,
+                    range: WeightLimits.bikeRange,
+                    step: WeightLimits.step
+                )
+                .listRowBackground(VeloPalette.cardSurface)
+            }
+
+            Section("传动规格") {
+                drivetrainNavigationRow(title: "牙盘", summary: chainringSummaryText) {
+                    isChainringSheetPresented = true
+                }
+                .listRowBackground(VeloPalette.cardSurface)
+
+                drivetrainNavigationRow(title: "飞轮", summary: drivetrainConfig.cassetteDisplayLabel) {
+                    isCassetteSheetPresented = true
+                }
+                .listRowBackground(VeloPalette.cardSurface)
+            }
+
+            Section("心率基准") {
+                HeartRateBaselineSectionRows(healthKitService: healthKitService)
+            }
+
+            Section("心率区间") {
+                ForEach(HeartRateZone.allCases) { zone in
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(VeloPalette.heartRateZoneColor(zone))
+                            .frame(width: 8, height: 8)
+                        Text(zone.displayName)
+                            .font(.body)
+                            .foregroundStyle(VeloPalette.primaryText)
+                        Spacer(minLength: 8)
+                        Text(zone.bpmRangeText(for: settingsStore.settings))
+                            .font(.subheadline)
+                            .monospacedDigit()
+                            .foregroundStyle(VeloPalette.secondaryText)
+                    }
+                    .listRowBackground(VeloPalette.cardSurface)
+                }
+            }
         }
-        .scrollIndicators(.hidden)
-        .background(VeloPalette.canvas.ignoresSafeArea())
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(VeloPalette.canvasBackground.ignoresSafeArea())
         .navigationTitle("身体与车辆")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarVisibility(.visible, for: .navigationBar)
-        .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
         .task {
             let profile = await healthKitService.fetchBodyProfile()
             settingsStore.applyHealthKitBodyProfile(profile)
@@ -1263,15 +1117,15 @@ private struct BodyAndBikeSettingsView: View {
             DrivetrainChainringEditorSheet(
                 initialChainring: settingsStore.settings.di2DrivetrainConfig.chainring
             )
-                .presentationDetents([.medium])
-                .presentationDragIndicator(.visible)
-                .presentationBackground(VeloPalette.canvas)
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(VeloPalette.canvasBackground)
         }
         .sheet(isPresented: $isCassetteSheetPresented) {
             DrivetrainCassetteEditorSheet()
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
-                .presentationBackground(VeloPalette.canvas)
+                .presentationBackground(VeloPalette.canvasBackground)
         }
     }
 
@@ -1284,24 +1138,22 @@ private struct BodyAndBikeSettingsView: View {
             HapticFeedback.light()
             action()
         } label: {
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
                 Text(title)
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.body)
                     .foregroundStyle(VeloPalette.primaryText)
                 Spacer(minLength: 8)
                 Text(summary)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.subheadline)
                     .monospacedDigit()
                     .foregroundStyle(VeloPalette.secondaryText)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(VeloPalette.secondaryText.opacity(0.65))
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 52)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
+        .buttonStyle(.plain)
     }
 
     private var riderWeightBinding: Binding<Double> {
@@ -1378,161 +1230,141 @@ private struct DrivetrainChainringEditorSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("牙盘规格")
-                    .font(.system(size: 19, weight: .bold))
+        NavigationStack {
+            List {
+                Section {
+                    Picker(
+                        "牙盘类型",
+                        selection: Binding(
+                            get: { mode },
+                            set: { newMode in
+                                guard newMode != mode else { return }
+                                mode = newMode
+                                HapticFeedback.selection()
+                                commitCurrentSelection(for: newMode)
+                            }
+                        )
+                    ) {
+                        ForEach(Mode.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(VeloPalette.cardSurface)
+
+                    if mode == .single1x {
+                        VeloStepperSettingRow(
+                            title: "前盘齿数",
+                            valueText: "\(singleTeeth)",
+                            unit: "T",
+                            valueFontSize: 20,
+                            unitFontSize: 13,
+                            value: Binding(
+                                get: { singleTeeth },
+                                set: { newValue in
+                                    singleTeeth = Di2ChainringConfig.clampedSingleTeeth(newValue)
+                                    commitCurrentSelection(for: .single1x)
+                                }
+                            ),
+                            range: Di2ChainringConfig.single1xTeethRange,
+                            step: 1
+                        )
+                        .listRowBackground(VeloPalette.cardSurface)
+                    } else {
+                        VeloStepperSettingRow(
+                            title: "大盘齿数",
+                            valueText: "\(doubleLargeTeeth)",
+                            unit: "T",
+                            valueFontSize: 20,
+                            unitFontSize: 13,
+                            value: Binding(
+                                get: { doubleLargeTeeth },
+                                set: { newValue in
+                                    let clampedLarge = min(
+                                        Di2ChainringConfig.double2xTeethRange.upperBound,
+                                        max(doubleSmallTeeth + 1, newValue)
+                                    )
+                                    doubleLargeTeeth = clampedLarge
+                                    commitCurrentSelection(for: .double2x)
+                                }
+                            ),
+                            range: (doubleSmallTeeth + 1)...Di2ChainringConfig.double2xTeethRange.upperBound,
+                            step: 1
+                        )
+                        .listRowBackground(VeloPalette.cardSurface)
+
+                        VeloStepperSettingRow(
+                            title: "小盘齿数",
+                            valueText: "\(doubleSmallTeeth)",
+                            unit: "T",
+                            valueFontSize: 20,
+                            unitFontSize: 13,
+                            value: Binding(
+                                get: { doubleSmallTeeth },
+                                set: { newValue in
+                                    let clampedSmall = max(
+                                        Di2ChainringConfig.double2xTeethRange.lowerBound,
+                                        min(doubleLargeTeeth - 1, newValue)
+                                    )
+                                    doubleSmallTeeth = clampedSmall
+                                    commitCurrentSelection(for: .double2x)
+                                }
+                            ),
+                            range: Di2ChainringConfig.double2xTeethRange.lowerBound...(doubleLargeTeeth - 1),
+                            step: 1
+                        )
+                        .listRowBackground(VeloPalette.cardSurface)
+                    }
+                }
+
+                Section("常用预设") {
+                    if mode == .single1x {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 68), spacing: 8)],
+                            spacing: 8
+                        ) {
+                            ForEach(Di2ChainringConfig.single1xQuickPresets, id: \.self) { teeth in
+                                let isSelected = singleTeeth == teeth
+                                chainringPresetButton(title: "\(teeth)T", isSelected: isSelected) {
+                                    singleTeeth = teeth
+                                    commitCurrentSelection(for: .single1x)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .listRowBackground(VeloPalette.cardSurface)
+                    } else {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 88), spacing: 8)],
+                            spacing: 8
+                        ) {
+                            ForEach(Di2ChainringConfig.double2xPresets) { preset in
+                                let isSelected = doubleSmallTeeth == preset.smallTeeth && doubleLargeTeeth == preset.largeTeeth
+                                chainringPresetButton(title: preset.displayLabel, isSelected: isSelected) {
+                                    doubleSmallTeeth = preset.smallTeeth
+                                    doubleLargeTeeth = preset.largeTeeth
+                                    commitCurrentSelection(for: .double2x)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .listRowBackground(VeloPalette.cardSurface)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(VeloPalette.canvasBackground.ignoresSafeArea())
+            .navigationTitle("牙盘规格")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        HapticFeedback.light()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
                     .foregroundStyle(VeloPalette.primaryText)
-                Spacer()
-                Button("完成") {
-                    HapticFeedback.light()
-                    dismiss()
-                }
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(VeloPalette.cyclingOrange)
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 4)
-
-            Picker(
-                "牙盘类型",
-                selection: Binding(
-                    get: { mode },
-                    set: { newMode in
-                        guard newMode != mode else { return }
-                        mode = newMode
-                        HapticFeedback.selection()
-                        commitCurrentSelection(for: newMode)
-                    }
-                )
-            ) {
-                ForEach(Mode.allCases) { item in
-                    Text(item.title).tag(item)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            if mode == .single1x {
-                singleChainringEditor
-            } else {
-                doubleChainringEditor
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, 22)
-        .padding(.bottom, 16)
-        .background(VeloPalette.canvas.ignoresSafeArea())
-    }
-
-    private var singleChainringEditor: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(spacing: 0) {
-                VeloStepperSettingRow(
-                    title: "前盘齿数",
-                    valueText: "\(singleTeeth)",
-                    unit: "T",
-                    valueFontSize: 22,
-                    unitFontSize: 13,
-                    verticalPadding: 14,
-                    value: Binding(
-                        get: { singleTeeth },
-                        set: { newValue in
-                            singleTeeth = Di2ChainringConfig.clampedSingleTeeth(newValue)
-                            commitCurrentSelection(for: .single1x)
-                        }
-                    ),
-                    range: Di2ChainringConfig.single1xTeethRange,
-                    step: 1
-                )
-            }
-            .veloCardChrome(cornerRadius: 20)
-
-            VStack(alignment: .leading, spacing: 8) {
-                VeloSectionEyebrow("常用预设")
-
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 68), spacing: 8)],
-                    spacing: 8
-                ) {
-                    ForEach(Di2ChainringConfig.single1xQuickPresets, id: \.self) { teeth in
-                        let isSelected = singleTeeth == teeth
-                        chainringPresetButton(title: "\(teeth)T", isSelected: isSelected) {
-                            singleTeeth = teeth
-                            commitCurrentSelection(for: .single1x)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var doubleChainringEditor: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(spacing: 0) {
-                VeloStepperSettingRow(
-                    title: "大盘齿数",
-                    valueText: "\(doubleLargeTeeth)",
-                    unit: "T",
-                    valueFontSize: 22,
-                    unitFontSize: 13,
-                    value: Binding(
-                        get: { doubleLargeTeeth },
-                        set: { newValue in
-                            let clampedLarge = min(
-                                Di2ChainringConfig.double2xTeethRange.upperBound,
-                                max(doubleSmallTeeth + 1, newValue)
-                            )
-                            doubleLargeTeeth = clampedLarge
-                            commitCurrentSelection(for: .double2x)
-                        }
-                    ),
-                    range: (doubleSmallTeeth + 1)...Di2ChainringConfig.double2xTeethRange.upperBound,
-                    step: 1
-                )
-
-                HairlineDivider(axis: .horizontal)
-                    .padding(.leading, 16)
-
-                VeloStepperSettingRow(
-                    title: "小盘齿数",
-                    valueText: "\(doubleSmallTeeth)",
-                    unit: "T",
-                    valueFontSize: 22,
-                    unitFontSize: 13,
-                    value: Binding(
-                        get: { doubleSmallTeeth },
-                        set: { newValue in
-                            let clampedSmall = max(
-                                Di2ChainringConfig.double2xTeethRange.lowerBound,
-                                min(doubleLargeTeeth - 1, newValue)
-                            )
-                            doubleSmallTeeth = clampedSmall
-                            commitCurrentSelection(for: .double2x)
-                        }
-                    ),
-                    range: Di2ChainringConfig.double2xTeethRange.lowerBound...(doubleLargeTeeth - 1),
-                    step: 1
-                )
-            }
-            .veloCardChrome(cornerRadius: 20)
-
-            VStack(alignment: .leading, spacing: 8) {
-                VeloSectionEyebrow("常用预设")
-
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 88), spacing: 8)],
-                    spacing: 8
-                ) {
-                    ForEach(Di2ChainringConfig.double2xPresets) { preset in
-                        let isSelected = doubleSmallTeeth == preset.smallTeeth && doubleLargeTeeth == preset.largeTeeth
-                        chainringPresetButton(title: preset.displayLabel, isSelected: isSelected) {
-                            doubleSmallTeeth = preset.smallTeeth
-                            doubleLargeTeeth = preset.largeTeeth
-                            commitCurrentSelection(for: .double2x)
-                        }
-                    }
                 }
             }
         }
@@ -1548,20 +1380,17 @@ private struct DrivetrainChainringEditorSheet: View {
             action()
         } label: {
             Text(title)
-                .font(.system(size: 14, weight: isSelected ? .bold : .medium))
+                .font(.subheadline.weight(isSelected ? .semibold : .medium))
                 .monospacedDigit()
-                .foregroundStyle(isSelected ? VeloPalette.cyclingOrange : VeloPalette.primaryText)
+                .foregroundStyle(isSelected ? VeloPalette.accentForeground : VeloPalette.primaryText)
                 .frame(maxWidth: .infinity)
-                .frame(height: 38)
-                .veloCardChrome(cornerRadius: 12)
-                .overlay {
-                    if isSelected {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(VeloPalette.cyclingOrange, lineWidth: 1.2)
-                    }
-                }
+                .frame(height: 36)
+                .background(
+                    isSelected ? VeloPalette.brandAccent : VeloPalette.secondarySurface,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
         }
-        .buttonStyle(.veloTactilePress(scale: 0.97, opacity: 0.92))
+        .buttonStyle(.plain)
     }
 
     private func commitCurrentSelection(for targetMode: Mode) {
@@ -1602,131 +1431,107 @@ private struct DrivetrainCassetteEditorSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("飞轮规格")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(VeloPalette.primaryText)
-                Spacer()
-                Button("完成") {
-                    HapticFeedback.light()
-                    dismiss()
-                }
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(VeloPalette.cyclingOrange)
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 4)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    // 1. 常用飞轮预设
-                    VStack(alignment: .leading, spacing: 8) {
-                        VeloSectionEyebrow("常用飞轮预设")
-
-                        VStack(spacing: 0) {
-                            ForEach(Array(Di2DrivetrainConfig.cassetteQuickOptions.enumerated()), id: \.element.id) { index, option in
-                                if index > 0 {
-                                    HairlineDivider(axis: .horizontal)
-                                        .padding(.leading, 16)
-                                }
-                                let isSelected = currentConfig.effectiveCassetteCogs == option.effectiveCogs
-                                Button {
-                                    HapticFeedback.selection()
-                                    applyQuickOption(option)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(option.title)
-                                                .font(.system(size: 16, weight: .medium))
-                                                .monospacedDigit()
-                                                .foregroundStyle(VeloPalette.primaryText)
-                                            Text(option.subtitle)
-                                                .font(.system(size: 12, weight: .regular))
-                                                .foregroundStyle(VeloPalette.secondaryText)
-                                        }
-                                        Spacer(minLength: 8)
-                                        if isSelected {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 14, weight: .bold))
-                                                .foregroundStyle(VeloPalette.cyclingOrange)
-                                        }
-                                    }
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 10)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.veloTactilePress(scale: 0.99, opacity: 0.9))
-                            }
-                        }
-                        .veloCardChrome(cornerRadius: 20)
-                    }
-
-                    // 2. 自定义 8~13 速齿数序列
-                    VStack(alignment: .leading, spacing: 8) {
-                        VeloSectionEyebrow("自定义齿数")
-
-                        VStack(alignment: .leading, spacing: 0) {
-                            TextField(
-                                "34, 30, 27, 24, 21, 19, 17, 15, 14, 13, 12, 11",
-                                text: $customCogsInput,
-                                axis: .vertical
-                            )
-                            .font(.system(size: 14, weight: .medium, design: .monospaced))
-                            .keyboardType(.numbersAndPunctuation)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 14)
-
-                            HairlineDivider(axis: .horizontal)
-                                .padding(.leading, 16)
-
+        NavigationStack {
+            List {
+                Section("常用飞轮预设") {
+                    ForEach(Di2DrivetrainConfig.cassetteQuickOptions) { option in
+                        let isSelected = currentConfig.effectiveCassetteCogs == option.effectiveCogs
+                        Button {
+                            HapticFeedback.selection()
+                            applyQuickOption(option)
+                        } label: {
                             HStack(spacing: 12) {
-                                if let parsed = parsedCustomCogs,
-                                   let maxCog = parsed.first,
-                                   let minCog = parsed.last {
-                                    Text("\(parsed.count) 速 · \(minCog)-\(maxCog)T")
-                                        .font(.system(size: 13, weight: .semibold))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(option.title)
+                                        .font(.body)
                                         .monospacedDigit()
+                                        .foregroundStyle(VeloPalette.primaryText)
+                                    Text(option.subtitle)
+                                        .font(.caption)
                                         .foregroundStyle(VeloPalette.secondaryText)
-                                } else {
-                                    Text("需 8–13 个不重复齿数，范围 9–60T")
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(VeloPalette.statusAmber)
                                 }
-
                                 Spacer(minLength: 8)
-
-                                Button("应用序列") {
-                                    guard let parsed = parsedCustomCogs else { return }
-                                    HapticFeedback.medium()
-                                    applyCustomCogs(parsed)
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(VeloPalette.primaryText)
                                 }
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(
-                                    (parsedCustomCogs != nil && isCustomDirty)
-                                        ? VeloPalette.cyclingOrange
-                                        : VeloPalette.secondaryText.opacity(0.45)
-                                )
-                                .disabled(parsedCustomCogs == nil || !isCustomDirty)
-                                .buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 48)
+                            .contentShape(Rectangle())
                         }
-                        .veloCardChrome(cornerRadius: 20)
+                        .buttonStyle(.plain)
+                        .listRowBackground(VeloPalette.cardSurface)
                     }
                 }
-                .padding(.bottom, 24)
+
+                Section("自定义齿数") {
+                    TextField(
+                        "34, 30, 27, 24, 21, 19, 17, 15, 14, 13, 12, 11",
+                        text: $customCogsInput,
+                        axis: .vertical
+                    )
+                    .font(.system(.subheadline, design: .monospaced))
+                    .keyboardType(.numbersAndPunctuation)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .listRowBackground(VeloPalette.cardSurface)
+
+                    HStack(spacing: 12) {
+                        if let parsed = parsedCustomCogs,
+                           let maxCog = parsed.first,
+                           let minCog = parsed.last {
+                            Text("\(parsed.count) 速 · \(minCog)-\(maxCog)T")
+                                .font(.subheadline)
+                                .monospacedDigit()
+                                .foregroundStyle(VeloPalette.secondaryText)
+                        } else {
+                            Text("需 8–13 个不重复齿数，范围 9–60T")
+                                .font(.footnote)
+                                .foregroundStyle(VeloPalette.statusAmber)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        let canApply = parsedCustomCogs != nil && isCustomDirty
+                        Button {
+                            guard let parsed = parsedCustomCogs else { return }
+                            HapticFeedback.medium()
+                            applyCustomCogs(parsed)
+                        } label: {
+                            Text("应用序列")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(canApply ? VeloPalette.accentForeground : VeloPalette.secondaryText)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(
+                                    canApply ? VeloPalette.brandAccent : VeloPalette.secondarySurface,
+                                    in: Capsule()
+                                )
+                        }
+                        .disabled(!canApply)
+                        .buttonStyle(.plain)
+                    }
+                    .listRowBackground(VeloPalette.cardSurface)
+                }
             }
-            .scrollIndicators(.hidden)
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, 22)
-        .background(VeloPalette.canvas.ignoresSafeArea())
-        .onAppear {
-            syncInputFromConfig()
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(VeloPalette.canvasBackground.ignoresSafeArea())
+            .navigationTitle("飞轮规格")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        HapticFeedback.light()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .foregroundStyle(VeloPalette.primaryText)
+                }
+            }
+            .onAppear {
+                syncInputFromConfig()
+            }
         }
     }
 
@@ -1759,9 +1564,9 @@ private struct DrivetrainCassetteEditorSheet: View {
     }
 }
 
-// MARK: - 心率基准设置卡片（唯一收口于「身体与车辆」）
+// MARK: - 心率基准设置组（唯一收口于「身体与车辆」）
 
-struct HeartRateBaselineSectionCard: View {
+private struct HeartRateBaselineSectionRows: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(RideSettingsStore.self) private var settingsStore
     let healthKitService: HealthKitWorkoutService
@@ -1779,47 +1584,41 @@ struct HeartRateBaselineSectionCard: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            heartRateStepperRow(
-                title: "最大心率",
-                isManual: settingsStore.settings.isMaxHeartRateLockedManually,
-                value: settingsStore.settings.maxHeartRate,
-                range: HeartRateLimits.maxRange,
-                binding: maxHeartRateBinding
-            )
+        heartRateStepperRow(
+            title: "最大心率",
+            isManual: settingsStore.settings.isMaxHeartRateLockedManually,
+            value: settingsStore.settings.maxHeartRate,
+            range: HeartRateLimits.maxRange,
+            binding: maxHeartRateBinding
+        )
+        .listRowBackground(VeloPalette.cardSurface)
 
-            HairlineDivider(axis: .horizontal).padding(.leading, 16)
+        heartRateStepperRow(
+            title: "静息心率",
+            isManual: settingsStore.settings.isRestingHeartRateLockedManually,
+            value: settingsStore.settings.restingHeartRate,
+            range: HeartRateLimits.restingRange,
+            binding: restingHeartRateBinding
+        )
+        .listRowBackground(VeloPalette.cardSurface)
 
-            heartRateStepperRow(
-                title: "静息心率",
-                isManual: settingsStore.settings.isRestingHeartRateLockedManually,
-                value: settingsStore.settings.restingHeartRate,
-                range: HeartRateLimits.restingRange,
-                binding: restingHeartRateBinding
-            )
-
-            if hasManualHeartRateLock {
-                HairlineDivider(axis: .horizontal).padding(.leading, 16)
-
-                Button(action: restoreAutomaticHeartRateCalibration) {
-                    HStack {
-                        Text("恢复自动校准")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(VeloPalette.cyclingOrange)
-                        Spacer()
-                        if isResettingHeartRateCalibration {
-                            ProgressView().tint(VeloPalette.cyclingOrange)
-                        }
+        if hasManualHeartRateLock {
+            Button(action: restoreAutomaticHeartRateCalibration) {
+                HStack {
+                    Text("恢复自动校准")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(VeloPalette.primaryText)
+                    Spacer()
+                    if isResettingHeartRateCalibration {
+                        ProgressView()
                     }
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 50)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.veloTactilePress(scale: 0.98, opacity: 0.9))
-                .disabled(isResettingHeartRateCalibration)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .disabled(isResettingHeartRateCalibration)
+            .listRowBackground(VeloPalette.cardSurface)
         }
-        .veloCardChrome(cornerRadius: 20)
     }
 
     private func heartRateStepperRow(
@@ -1898,45 +1697,43 @@ private struct VeloStepperSettingRow<Value: Strideable>: View {
     var subtitleHighlighted: Bool = false
     let valueText: String
     let unit: String
-    var valueFontSize: CGFloat = 20
-    var unitFontSize: CGFloat = 12
-    var verticalPadding: CGFloat = 12
+    var valueFontSize: CGFloat = 18
+    var unitFontSize: CGFloat = 13
     let value: Binding<Value>
     let range: ClosedRange<Value>
     var step: Value.Stride = 1
 
     var body: some View {
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.body)
                     .foregroundStyle(VeloPalette.primaryText)
 
                 if let subtitle {
                     Text(subtitle)
-                        .font(.system(size: 12, weight: .medium))
-                        .tracking(0.4)
-                        .foregroundStyle(subtitleHighlighted ? VeloPalette.cyclingOrange : VeloPalette.secondaryText)
+                        .font(.caption)
+                        .foregroundStyle(subtitleHighlighted ? VeloPalette.primaryText : VeloPalette.secondaryText)
                 }
             }
 
             Spacer(minLength: 8)
 
-            VeloMetricValueText(
-                value: valueText,
-                unit: unit,
-                valueFontSize: valueFontSize,
-                valueWeight: .bold,
-                unitFontSize: unitFontSize,
-                unitWeight: .medium,
-                unitSpacing: 2
-            )
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(valueText)
+                    .font(.system(size: valueFontSize, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(VeloPalette.primaryText)
+
+                Text(unit)
+                    .font(.system(size: unitFontSize, weight: .regular))
+                    .foregroundStyle(VeloPalette.secondaryText)
+            }
 
             Stepper("", value: value, in: range, step: step)
                 .labelsHidden()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, verticalPadding)
+        .padding(.vertical, 2)
     }
 }
 
@@ -1950,7 +1747,7 @@ private struct VeloSegmentedPickerRow<Option: Hashable & Identifiable>: View {
     var body: some View {
         HStack(spacing: 12) {
             Text(title)
-                .font(.system(size: 15, weight: .medium))
+                .font(.body)
                 .foregroundStyle(VeloPalette.primaryText)
                 .layoutPriority(1)
 
@@ -1964,8 +1761,7 @@ private struct VeloSegmentedPickerRow<Option: Hashable & Identifiable>: View {
             .pickerStyle(.segmented)
             .frame(maxWidth: pickerMaxWidth)
         }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 54)
+        .padding(.vertical, 2)
     }
 }
 
