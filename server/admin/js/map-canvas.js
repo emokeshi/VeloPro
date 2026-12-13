@@ -5,6 +5,7 @@
  */
 
 import { latLonToWorldPx, wgs84ToGcj02, worldPxToLatLon } from "./geo.js";
+import { isDarkTheme } from "./utils.js";
 
 const TILE_SIZE = 256;
 const MIN_ZOOM = 4;
@@ -57,11 +58,7 @@ export class RouteMapCanvas {
   }
 
   _isDarkMode() {
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    const content = meta ? meta.content : "light dark";
-    if (content === "dark") return true;
-    if (content === "light") return false;
-    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    return isDarkTheme();
   }
 
   _setupResizeObserver() {

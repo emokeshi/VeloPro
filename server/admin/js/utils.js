@@ -205,6 +205,50 @@ export function userDisplayName(user) {
   return user.alias && user.alias.trim() ? user.alias.trim() : user.userId;
 }
 
+export function isDarkTheme() {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  const content = meta ? meta.content : "light dark";
+  if (content === "dark") return true;
+  if (content === "light") return false;
+  return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+}
+
+/**
+ * 与后端和 iOS 对齐的 0 RPM 踏频功率门控：踏频明确为 0 时强制功率为 0 W。
+ */
+export function effectiveTrackPower(pt) {
+  if (!pt) return null;
+  if (pt.cadence !== null && pt.cadence !== undefined && Number(pt.cadence) === 0) {
+    return 0;
+  }
+  const v = Number(pt.estimatedPower);
+  return Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+/**
+ * 统一按钮异步防重入包装：执行前禁用并切换文案，结束后按配置恢复状态。
+ */
+export async function withBusyButton(btn, fn, options = {}) {
+  const { busyText = null, restoreText = null, restoreDisabled = true } = options;
+  const prevText = btn ? btn.textContent : null;
+  if (btn) {
+    btn.disabled = true;
+    if (busyText !== null) btn.textContent = busyText;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (btn) {
+      if (restoreDisabled) btn.disabled = false;
+      if (restoreText !== null) {
+        btn.textContent = typeof restoreText === "function" ? restoreText(prevText) : restoreText;
+      } else if (busyText !== null && prevText !== null) {
+        btn.textContent = prevText;
+      }
+    }
+  }
+}
+
 /**
  * 构建近 12 周每周里程纯 SVG 微型柱状图
  */

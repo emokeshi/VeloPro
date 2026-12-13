@@ -60,13 +60,23 @@ async function request(path, options = {}) {
   return data;
 }
 
+const ADMIN_BASE = "/api/admin";
+
+function userPath(userId, suffix = "") {
+  return `${ADMIN_BASE}/users/${encodeURIComponent(userId)}${suffix}`;
+}
+
+function ridePath(userId, rideId, suffix = "") {
+  return `${userPath(userId, "/rides")}/${encodeURIComponent(rideId)}${suffix}`;
+}
+
 export const api = {
   getSession() {
-    return request("/api/admin/session", { skipAuthRedirect: true });
+    return request(`${ADMIN_BASE}/session`, { skipAuthRedirect: true });
   },
 
   login(password) {
-    return request("/api/admin/login", {
+    return request(`${ADMIN_BASE}/login`, {
       method: "POST",
       json: { password },
       skipAuthRedirect: true,
@@ -74,37 +84,30 @@ export const api = {
   },
 
   logout() {
-    return request("/api/admin/logout", {
+    return request(`${ADMIN_BASE}/logout`, {
       method: "POST",
       skipAuthRedirect: true,
     });
   },
 
   listUsers() {
-    return request("/api/admin/users");
+    return request(`${ADMIN_BASE}/users`);
   },
 
   getUser(userId) {
-    return request(`/api/admin/users/${encodeURIComponent(userId)}`);
+    return request(userPath(userId));
   },
 
   patchUser(userId, payload) {
-    return request(`/api/admin/users/${encodeURIComponent(userId)}`, {
-      method: "PATCH",
-      json: payload,
-    });
+    return request(userPath(userId), { method: "PATCH", json: payload });
   },
 
   clearIgnoredHealthKit(userId) {
-    return request(`/api/admin/users/${encodeURIComponent(userId)}/ignored-healthkit`, {
-      method: "DELETE",
-    });
+    return request(userPath(userId, "/ignored-healthkit"), { method: "DELETE" });
   },
 
   deleteUser(userId) {
-    return request(`/api/admin/users/${encodeURIComponent(userId)}`, {
-      method: "DELETE",
-    });
+    return request(userPath(userId), { method: "DELETE" });
   },
 
   listUserRides(userId, params = {}, requestOptions = {}) {
@@ -116,74 +119,56 @@ export const api = {
     }
     const queryStr = qs.toString();
     return request(
-      `/api/admin/users/${encodeURIComponent(userId)}/rides${queryStr ? `?${queryStr}` : ""}`,
+      userPath(userId, `/rides${queryStr ? `?${queryStr}` : ""}`),
       requestOptions
     );
   },
 
   getRideDetail(userId, rideId, maxPoints = 1200, requestOptions = {}) {
-    return request(
-      `/api/admin/users/${encodeURIComponent(userId)}/rides/${encodeURIComponent(rideId)}?max_points=${maxPoints}`,
-      requestOptions
-    );
+    return request(ridePath(userId, rideId, `?max_points=${maxPoints}`), requestOptions);
   },
 
   patchRide(userId, rideId, payload) {
-    return request(
-      `/api/admin/users/${encodeURIComponent(userId)}/rides/${encodeURIComponent(rideId)}`,
-      { method: "PATCH", json: payload }
-    );
+    return request(ridePath(userId, rideId), { method: "PATCH", json: payload });
   },
 
   deleteRide(userId, rideId, recordTombstone = true) {
     return request(
-      `/api/admin/users/${encodeURIComponent(userId)}/rides/${encodeURIComponent(rideId)}?record_tombstone=${recordTombstone ? "true" : "false"}`,
+      ridePath(userId, rideId, `?record_tombstone=${recordTombstone ? "true" : "false"}`),
       { method: "DELETE" }
     );
   },
 
   copyRide(payload) {
-    return request("/api/admin/rides/copy", {
-      method: "POST",
-      json: payload,
-    });
+    return request(`${ADMIN_BASE}/rides/copy`, { method: "POST", json: payload });
   },
 
   mergeRides(userId, payload) {
-    return request(`/api/admin/users/${encodeURIComponent(userId)}/rides/merge`, {
-      method: "POST",
-      json: payload,
-    });
+    return request(userPath(userId, "/rides/merge"), { method: "POST", json: payload });
   },
 
   cropRide(userId, rideId, startIndex, endIndex) {
-    return request(
-      `/api/admin/users/${encodeURIComponent(userId)}/rides/${encodeURIComponent(rideId)}/crop`,
-      {
-        method: "POST",
-        json: { startIndex, endIndex },
-      }
-    );
+    return request(ridePath(userId, rideId, "/crop"), {
+      method: "POST",
+      json: { startIndex, endIndex },
+    });
   },
 
   importGpx(userId, file) {
     const form = new FormData();
     form.append("file", file, file.name);
-    return request(`/api/admin/users/${encodeURIComponent(userId)}/import-gpx`, {
-      method: "POST",
-      body: form,
-    });
+    return request(userPath(userId, "/import-gpx"), { method: "POST", body: form });
   },
 
   generateRideAnalysis(userId, rideId, force = true) {
     return request(
-      `/api/admin/users/${encodeURIComponent(userId)}/rides/${encodeURIComponent(rideId)}/analysis?force=${force ? "true" : "false"}`,
+      ridePath(userId, rideId, `/analysis?force=${force ? "true" : "false"}`),
       { method: "POST" }
     );
   },
 
   startBatchRegenerateAnalysis({ userId = null, onlyOutdated = true } = {}) {
-    return request("/api/admin/analysis/regenerate-all", {
+    return request(`${ADMIN_BASE}/analysis/regenerate-all`, {
       method: "POST",
       json: {
         userId: userId || null,
@@ -193,18 +178,18 @@ export const api = {
   },
 
   getBatchRegenerateStatus() {
-    return request("/api/admin/analysis/regenerate-status");
+    return request(`${ADMIN_BASE}/analysis/regenerate-status`);
   },
 
   getSystemStatus() {
-    return request("/api/admin/system");
+    return request(`${ADMIN_BASE}/system`);
   },
 
   gpxDownloadUrl(userId, rideId) {
-    return `/api/admin/users/${encodeURIComponent(userId)}/rides/${encodeURIComponent(rideId)}/gpx`;
+    return ridePath(userId, rideId, "/gpx");
   },
 
   backupDownloadUrl(userId, filename) {
-    return `/api/admin/users/${encodeURIComponent(userId)}/backups/${encodeURIComponent(filename)}`;
+    return userPath(userId, `/backups/${encodeURIComponent(filename)}`);
   },
 };

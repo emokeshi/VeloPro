@@ -4,6 +4,8 @@
  * 支持多图同步游标、干净悬浮读数气泡与高 DPI 锐利曲线。
  */
 
+import { effectiveTrackPower, isDarkTheme } from "./utils.js";
+
 const CHART_CONFIGS = [
   {
     key: "speed",
@@ -53,13 +55,7 @@ const CHART_CONFIGS = [
     fillBotLight: "rgba(111, 82, 184, 0.01)",
     fillTopDark: "rgba(149, 124, 224, 0.22)",
     fillBotDark: "rgba(149, 124, 224, 0.02)",
-    extract: (pt) => {
-      if (pt.cadence !== null && pt.cadence !== undefined && Number(pt.cadence) === 0) {
-        return 0;
-      }
-      const v = Number(pt.estimatedPower);
-      return Number.isFinite(v) && v >= 0 ? v : null;
-    },
+    extract: effectiveTrackPower,
     minFloor: 0,
   },
   {
@@ -140,11 +136,7 @@ export class TelemetryChartsPanel {
   }
 
   _isDarkMode() {
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    const content = meta ? meta.content : "light dark";
-    if (content === "dark") return true;
-    if (content === "light") return false;
-    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    return isDarkTheme();
   }
 
   _setupResizeObserver() {

@@ -116,12 +116,74 @@ body {
 }
 
 /* 卡片与基础分隔线 */
-.card {
+.card,
+.login-card,
+.user-tab,
+.metric-tile,
+.ops-kpi {
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-top-color: var(--border-top-highlight);
-  border-radius: var(--radius-card);
+}
+
+.card,
+.login-card,
+.metric-tile,
+.ops-kpi {
   box-shadow: var(--shadow-card);
+}
+
+.card {
+  border-radius: var(--radius-card);
+}
+
+.profile-card,
+.rides-card,
+.detail-header-card,
+.gear-card,
+.ai-card,
+.ops-section-card {
+  padding: 24px;
+}
+
+.login-title,
+.brand-name,
+.page-title,
+.ledger-value,
+.kpi-inline-val,
+.detail-title,
+.metric-tile-value,
+.gear-summary-val,
+.ai-quick-stat-val,
+.ai-insight-metric-val,
+.ops-kpi-val {
+  font-family: var(--font-display);
+}
+
+.metric-label,
+.metric-tile-label,
+.ops-kpi-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  letter-spacing: 0.04em;
+}
+
+.metric-label,
+.metric-tile-label {
+  white-space: nowrap;
+}
+
+.topbar-summary,
+.user-tab-name,
+.user-tab-meta,
+.ride-cell-title,
+.ride-cell-loc,
+.breadcrumb-caption,
+.metric-tile-sub {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hairline-sep {
@@ -330,11 +392,7 @@ body {
 .login-card {
   width: 100%;
   max-width: 400px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-card);
-  border-top-color: var(--border-top-highlight);
   border-radius: 20px;
-  box-shadow: var(--shadow-card);
   padding: 32px 28px 24px;
 }
 
@@ -356,7 +414,6 @@ body {
 
 .login-title {
   margin: 0;
-  font-family: var(--font-display);
   font-size: 24px;
   font-weight: 750;
   letter-spacing: -0.025em;
@@ -436,7 +493,6 @@ body {
 }
 
 .brand-name {
-  font-family: var(--font-display);
   font-size: 18px;
   font-weight: 750;
   letter-spacing: -0.025em;
@@ -495,9 +551,6 @@ body {
 .topbar-summary {
   font-size: 12.5px;
   color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .topbar-actions {
@@ -541,7 +594,6 @@ body {
 
 .page-title {
   margin: 0;
-  font-family: var(--font-display);
   font-size: 22px;
   font-weight: 750;
   letter-spacing: -0.02em;
@@ -615,9 +667,6 @@ body {
   max-width: 280px;
   flex-shrink: 0;
   text-align: left;
-  background: var(--bg-card);
-  border: 1px solid var(--border-card);
-  border-top-color: var(--border-top-highlight);
   border-radius: 14px;
   padding: 14px 16px;
   cursor: pointer;
@@ -662,22 +711,15 @@ body {
 .user-tab-name {
   font-size: 14.5px;
   font-weight: 700;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .user-tab-meta {
   font-size: 12px;
   color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* 骑行者档案卡片（宽敞通透，无套娃灰盒） */
 .profile-card {
-  padding: 24px;
   display: flex;
   flex-direction: column;
   gap: 22px;
@@ -718,14 +760,6 @@ body {
   min-width: 0;
 }
 
-.metric-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  letter-spacing: 0.04em;
-  white-space: nowrap;
-}
-
 .ledger-value-row {
   display: flex;
   align-items: baseline;
@@ -734,7 +768,6 @@ body {
 }
 
 .ledger-value {
-  font-family: var(--font-display);
   font-size: 22px;
   font-weight: 750;
   letter-spacing: -0.02em;
@@ -803,7 +836,6 @@ body {
 }
 
 .kpi-inline-val {
-  font-family: var(--font-display);
   font-size: 20px;
   font-weight: 750;
   letter-spacing: -0.02em;
@@ -841,7 +873,6 @@ body {
 /* 骑行记录卡片与筛选栏 */
 .rides-card {
   position: relative;
-  padding: 24px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -1051,17 +1082,11 @@ body {
 .ride-cell-title {
   font-weight: 650;
   color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .ride-cell-loc {
   font-size: 12px;
   color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .inline-marker {
@@ -1132,13 +1157,9 @@ body {
 .breadcrumb-caption {
   font-size: 13px;
   color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .detail-header-card {
-  padding: 24px;
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
@@ -1160,7 +1181,6 @@ body {
 
 .detail-title {
   margin: 0;
-  font-family: var(--font-display);
   font-size: 26px;
   font-weight: 750;
   letter-spacing: -0.025em;
@@ -1200,28 +1220,15 @@ body {
 }
 
 .metric-tile {
-  background: var(--bg-card);
-  border: 1px solid var(--border-card);
-  border-top-color: var(--border-top-highlight);
   border-radius: 16px;
   padding: 18px 20px;
-  box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
 }
 
-.metric-tile-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  letter-spacing: 0.04em;
-  white-space: nowrap;
-}
-
 .metric-tile-value {
-  font-family: var(--font-display);
   font-size: 27px;
   font-weight: 750;
   letter-spacing: -0.025em;
@@ -1241,9 +1248,6 @@ body {
   font-size: 12px;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* 地图卡片 */
@@ -1479,7 +1483,6 @@ body {
 
 /* E-TUBE 风格档位与齿比卡片 */
 .gear-card {
-  padding: 24px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -1519,7 +1522,6 @@ body {
 }
 
 .gear-summary-val {
-  font-family: var(--font-display);
   font-size: 24px;
   font-weight: 750;
   letter-spacing: -0.02em;
@@ -1692,34 +1694,8 @@ body {
   color: var(--text-tertiary);
 }
 
-@media (max-width: 720px) {
-  .gear-summary-strip {
-    grid-template-columns: 1fr;
-    gap: 12px;
-  }
-
-  .gear-summary-cell {
-    padding: 0;
-  }
-
-  .gear-summary-cell + .gear-summary-cell {
-    border-left: none;
-    border-top: 1px solid var(--border-card);
-    padding-top: 12px;
-  }
-
-  .gear-bars-row {
-    gap: 4px;
-  }
-
-  .gear-bar-teeth {
-    font-size: 10px;
-  }
-}
-
 /* AI 骑行分析纸面排版 */
 .ai-card {
-  padding: 24px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -1779,7 +1755,6 @@ body {
 }
 
 .ai-quick-stat-val {
-  font-family: var(--font-display);
   font-size: 16px;
   font-weight: 700;
 }
@@ -1911,7 +1886,6 @@ body {
 }
 
 .ai-insight-metric-val {
-  font-family: var(--font-display);
   font-size: 20px;
   font-weight: 750;
   letter-spacing: -0.02em;
@@ -1993,18 +1967,6 @@ body {
   line-height: 1.55;
 }
 
-@media (max-width: 720px) {
-  .ai-insight-row {
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .ai-insight-metric {
-    text-align: left;
-    min-width: 0;
-  }
-}
-
 .ai-intensity-bar {
   display: flex;
   height: 8px;
@@ -2082,7 +2044,6 @@ body {
 }
 
 .ops-section-card {
-  padding: 24px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -2095,26 +2056,14 @@ body {
 }
 
 .ops-kpi {
-  background: var(--bg-card);
-  border: 1px solid var(--border-card);
-  border-top-color: var(--border-top-highlight);
   border-radius: 16px;
   padding: 20px 22px;
-  box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.ops-kpi-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  letter-spacing: 0.04em;
-}
-
 .ops-kpi-val {
-  font-family: var(--font-display);
   font-size: 24px;
   font-weight: 750;
   letter-spacing: -0.02em;
@@ -2484,10 +2433,37 @@ dialog::backdrop {
   .profile-card,
   .rides-card,
   .detail-header-card,
+  .gear-card,
   .ai-card,
   .ops-header-card,
   .ops-section-card {
     padding: 18px;
+  }
+  .gear-summary-strip {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .gear-summary-cell {
+    padding: 0;
+  }
+  .gear-summary-cell + .gear-summary-cell {
+    border-left: none;
+    border-top: 1px solid var(--border-card);
+    padding-top: 12px;
+  }
+  .gear-bars-row {
+    gap: 4px;
+  }
+  .gear-bar-teeth {
+    font-size: 10px;
+  }
+  .ai-insight-row {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ai-insight-metric {
+    text-align: left;
+    min-width: 0;
   }
   .map-card > .card-head,
   .crop-panel {
