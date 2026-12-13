@@ -16,7 +16,7 @@ enum RideDisplayMode: Equatable {
 
 /// 骑行主页面：
 /// - 待命态（`.idle`）与骑行态（`.riding` / `.autoPaused` / `.manualPaused`）的地图视图中均在底部操控底座上方 12pt 处保留独立悬浮白色圆角“骑行”数据方格（时间 ｜ 速度 ｜ 距离，右上角 `↗↙` 展开全屏码表）；
-/// - 待命态底部底座保留车型 ｜ 大橙开始 ｜ 设置及可点击/上拉展开的 3 行快捷选项（自动暂停 / 声音提示 / 心率传感器）；
+/// - 待命态底部底座保留车型 ｜ 开始骑行 ｜ 设置及可点击/上拉展开的 3 行快捷选项（自动暂停 / 声音提示 / 心率传感器）；
 /// - 骑行态底部底座保持简洁低矮（仅保留暂停或继续 + 长按结束，禁用上拉抽屉），全屏码表态在无缝画布上直接承接操控按钮。
 struct RideScreenView: View {
     @Environment(CyclingSessionManager.self) private var sessionManager

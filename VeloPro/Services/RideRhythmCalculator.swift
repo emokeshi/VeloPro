@@ -43,7 +43,7 @@ nonisolated struct RideRhythmDayBucket: Identifiable, Equatable, Sendable {
         distanceMeters / 1000.0
     }
 
-    /// 当日存在有效骑行里程（>= 50 m）时为 `true`（渲染骑行橙竖条，否则渲染静谧淡灰圆点）。
+    /// 当日存在有效骑行里程（>= 50 m）时为 `true`（渲染高对比竖条，否则渲染静谧淡灰圆点）。
     var hasActivity: Bool {
         distanceMeters >= RideRhythmCalculator.minimumValidDistanceMeters
     }

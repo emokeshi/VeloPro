@@ -13,12 +13,12 @@ const CHART_CONFIGS = [
     metaId: "chart-meta-speed",
     unit: "km/h",
     digits: 1,
-    strokeLight: "#2D73C7",
-    strokeDark: "#5396E6",
-    fillTopLight: "rgba(45, 115, 199, 0.18)",
-    fillBotLight: "rgba(45, 115, 199, 0.01)",
-    fillTopDark: "rgba(83, 150, 230, 0.22)",
-    fillBotDark: "rgba(83, 150, 230, 0.02)",
+    strokeLight: "#007AFF",
+    strokeDark: "#0A84FF",
+    fillTopLight: "rgba(0, 122, 255, 0.18)",
+    fillBotLight: "rgba(0, 122, 255, 0.01)",
+    fillTopDark: "rgba(10, 132, 255, 0.24)",
+    fillBotDark: "rgba(10, 132, 255, 0.02)",
     extract: (pt) => {
       const v = Number(pt.speed);
       return Number.isFinite(v) && v >= 0 ? v * 3.6 : null;
@@ -31,12 +31,12 @@ const CHART_CONFIGS = [
     metaId: "chart-meta-hr",
     unit: "bpm",
     digits: 0,
-    strokeLight: "#C83737",
-    strokeDark: "#E05A5A",
-    fillTopLight: "rgba(200, 55, 55, 0.16)",
-    fillBotLight: "rgba(200, 55, 55, 0.01)",
-    fillTopDark: "rgba(224, 90, 90, 0.22)",
-    fillBotDark: "rgba(224, 90, 90, 0.02)",
+    strokeLight: "#FF2D55",
+    strokeDark: "#FF375F",
+    fillTopLight: "rgba(255, 45, 85, 0.16)",
+    fillBotLight: "rgba(255, 45, 85, 0.01)",
+    fillTopDark: "rgba(255, 55, 95, 0.22)",
+    fillBotDark: "rgba(255, 55, 95, 0.02)",
     extract: (pt) =>
       pt.heartRate !== null && pt.heartRate !== undefined && Number(pt.heartRate) > 0
         ? Number(pt.heartRate)
@@ -49,12 +49,12 @@ const CHART_CONFIGS = [
     metaId: "chart-meta-power",
     unit: "W",
     digits: 0,
-    strokeLight: "#6F52B8",
-    strokeDark: "#957CE0",
-    fillTopLight: "rgba(111, 82, 184, 0.16)",
-    fillBotLight: "rgba(111, 82, 184, 0.01)",
-    fillTopDark: "rgba(149, 124, 224, 0.22)",
-    fillBotDark: "rgba(149, 124, 224, 0.02)",
+    strokeLight: "#404A7A",
+    strokeDark: "#7E8AC2",
+    fillTopLight: "rgba(64, 74, 122, 0.18)",
+    fillBotLight: "rgba(64, 74, 122, 0.01)",
+    fillTopDark: "rgba(126, 138, 194, 0.24)",
+    fillBotDark: "rgba(126, 138, 194, 0.02)",
     extract: effectiveTrackPower,
     minFloor: 0,
   },
@@ -65,12 +65,12 @@ const CHART_CONFIGS = [
     metaId: "chart-meta-cadence",
     unit: "RPM",
     digits: 0,
-    strokeLight: "#1F8A70",
-    strokeDark: "#38B294",
-    fillTopLight: "rgba(31, 138, 112, 0.16)",
-    fillBotLight: "rgba(31, 138, 112, 0.01)",
-    fillTopDark: "rgba(56, 178, 148, 0.22)",
-    fillBotDark: "rgba(56, 178, 148, 0.02)",
+    strokeLight: "#2A767E",
+    strokeDark: "#5AB2BA",
+    fillTopLight: "rgba(42, 118, 126, 0.18)",
+    fillBotLight: "rgba(42, 118, 126, 0.01)",
+    fillTopDark: "rgba(90, 178, 186, 0.24)",
+    fillBotDark: "rgba(90, 178, 186, 0.02)",
     optional: true,
     extract: (pt) => {
       if (pt.cadence === null || pt.cadence === undefined) return null;
@@ -85,12 +85,12 @@ const CHART_CONFIGS = [
     metaId: "chart-meta-elev",
     unit: "m",
     digits: 0,
-    strokeLight: "#7C7A74",
-    strokeDark: "#94949B",
-    fillTopLight: "rgba(124, 122, 116, 0.22)",
-    fillBotLight: "rgba(124, 122, 116, 0.03)",
-    fillTopDark: "rgba(148, 148, 155, 0.24)",
-    fillBotDark: "rgba(148, 148, 155, 0.03)",
+    strokeLight: "#8E8E93",
+    strokeDark: "#98989F",
+    fillTopLight: "rgba(142, 142, 147, 0.22)",
+    fillBotLight: "rgba(142, 142, 147, 0.03)",
+    fillTopDark: "rgba(152, 152, 159, 0.24)",
+    fillBotDark: "rgba(152, 152, 159, 0.03)",
     extract: (pt) => {
       const v = Number(pt.altitude);
       return Number.isFinite(v) ? v : null;
@@ -328,7 +328,7 @@ export class TelemetryChartsPanel {
     const baseY = PAD_TOP + plotH;
 
     if (!ch.hasData) {
-      ctx.fillStyle = dark ? "#6D6D76" : "#8C8A82";
+      ctx.fillStyle = dark ? "#636366" : "#8E8E93";
       ctx.font = "500 12.5px -apple-system, BlinkMacSystemFont, PingFang SC, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -336,8 +336,8 @@ export class TelemetryChartsPanel {
       return;
     }
 
-    const gridColor = dark ? "rgba(255, 255, 255, 0.075)" : "rgba(17, 17, 17, 0.065)";
-    const labelColor = dark ? "#8A8A94" : "#85837B";
+    const gridColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(17, 17, 17, 0.065)";
+    const labelColor = dark ? "#98989F" : "#6E6E73";
     const strokeColor = dark ? ch.cfg.strokeDark : ch.cfg.strokeLight;
 
     // 极淡水平参考线与 3 档 Y 轴刻度
@@ -483,7 +483,7 @@ export class TelemetryChartsPanel {
       const hy = yOf(hv);
       ctx.beginPath();
       ctx.arc(hx, hy, 4, 0, Math.PI * 2);
-      ctx.fillStyle = dark ? "#16161A" : "#FFFFFF";
+      ctx.fillStyle = dark ? "#1C1C1E" : "#FFFFFF";
       ctx.fill();
       ctx.lineWidth = 2;
       ctx.strokeStyle = strokeColor;
@@ -504,13 +504,13 @@ export class TelemetryChartsPanel {
       const by = Math.max(2, PAD_TOP - 6);
 
       this._drawRoundedRect(ctx, bx, by, boxW, boxH, 7);
-      ctx.fillStyle = dark ? "rgba(22, 22, 26, 0.96)" : "rgba(255, 255, 255, 0.96)";
+      ctx.fillStyle = dark ? "rgba(28, 28, 30, 0.96)" : "rgba(255, 255, 255, 0.96)";
       ctx.fill();
       ctx.strokeStyle = dark ? "rgba(255, 255, 255, 0.16)" : "rgba(17, 17, 17, 0.12)";
       ctx.lineWidth = 1;
       ctx.stroke();
 
-      ctx.fillStyle = dark ? "#F5F5F7" : "#111111";
+      ctx.fillStyle = dark ? "#FFFFFF" : "#111111";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(bubbleText, bx + boxW / 2, by + boxH / 2 + 0.5);

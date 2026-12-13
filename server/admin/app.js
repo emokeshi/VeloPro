@@ -27,7 +27,7 @@ import {
   withBusyButton,
 } from "./js/utils.js";
 
-const COLOR_PRESETS = ["#FC4C02", "#2D73C7", "#1F8A70", "#6F52B8", "#C98324", "#111111"];
+const COLOR_PRESETS = ["#007AFF", "#248A3D", "#FF2D55", "#404A7A", "#2A767E", "#111111"];
 
 const state = {
   authenticated: false,
@@ -372,7 +372,7 @@ function renderUsersStrip() {
   for (const user of state.users) {
     const selected = user.userId === state.selectedUserId;
     const displayName = userDisplayName(user);
-    const dotColor = user.tagColor || "#FC4C02";
+    const dotColor = user.tagColor || "#007AFF";
     const metaText = `${user.rideCount || 0} 次 · ${formatNumber(user.totalDistanceKm, 1, "0.0")} km · ${bikeTypeLabel(user.userProfile?.bikeType)}`;
 
     const tabBtn = el(
@@ -402,7 +402,7 @@ function renderRiderProfile(user) {
   const profile = user.userProfile || {};
   const displayName = userDisplayName(user);
 
-  document.getElementById("profile-user-dot").style.backgroundColor = user.tagColor || "#FC4C02";
+  document.getElementById("profile-user-dot").style.backgroundColor = user.tagColor || "#007AFF";
   document.getElementById("profile-user-name").textContent = displayName;
   document.getElementById("profile-user-id").textContent = user.alias && user.alias.trim() ? user.userId : "";
 
@@ -737,7 +737,7 @@ function openEditProfileDialog() {
   updateDrivetrainDialogFields();
 
   document.getElementById("user-alias-input").value = user.alias || "";
-  const colorVal = user.tagColor || "#FC4C02";
+  const colorVal = user.tagColor || "#007AFF";
   document.getElementById("user-color-input").value = colorVal;
   renderColorSwatches(colorVal);
 

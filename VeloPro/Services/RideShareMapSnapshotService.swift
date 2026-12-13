@@ -6,13 +6,15 @@
 //  - 严格沿用 RideRouteSnapshotStore 已在线上真机验证严丝合缝的 MKMapSnapshotter 坐标规范：
 //    底层 TrackPoint 保持原始 WGS-84，仅在构建 MKCoordinateRegion 与投影 mapSnapshot.point(for:)
 //    时通过 ChinaCoordinateConverter.wgs84ToGcj02 执行单次显示层纠偏（绝不双次纠偏）
-//  - 提供 2 种无杂乱楼盘/小区地址的高级实底：
+//  - 提供 3 种无杂乱楼盘/小区地址的高级实底（按明暗风格严格隔离缓存键）：
 //    1. `.satelliteNoLabels`：MKImageryMapConfiguration() 100% 零文字纯卫星航拍
-//    2. `.midnightMinimal`：MKStandardMapConfiguration(.flat, .muted) + excludingAll POI + 暗黑碳黑压噪调色
+//    2. `.darkRoadNetwork`：MKStandardMapConfiguration(.flat, .muted) + excludingAll POI + 暗黑碳黑压噪调色
+//    3. `.lightRoadNetwork`：MKStandardMapConfiguration(.flat, .muted) + excludingAll POI + 高调去色白纸银灰肌理
 //  - 内置 Mutex 保护内存 LRU 缓存并响应系统内存警告淘汰，无轨迹或离线失败时优雅返回 nil
 //
 
 import CoreGraphics
+import CoreImage
 import CoreLocation
 import Foundation
 import MapKit
@@ -233,9 +235,10 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
         }
 
         let safeScale = min(max(scale, 1.0), 3.0)
+        let interfaceStyle: UIUserInterfaceStyle = style == .lightRoadNetwork ? .light : .dark
         let traits = await MainActor.run {
             UITraitCollection { mutableTraits in
-                mutableTraits.userInterfaceStyle = .dark
+                mutableTraits.userInterfaceStyle = interfaceStyle
                 mutableTraits.displayScale = safeScale
             }
         }
@@ -250,8 +253,8 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
         case .satelliteNoLabels:
             // 原生纯卫星影像：100% 零文字、零小区/道路/POI 标注
             options.preferredConfiguration = MKImageryMapConfiguration(elevationStyle: .flat)
-        case .midnightMinimal:
-            // 极简暗黑低噪路网：关闭全部 POI 与实时路况，仅保留克制路网与水系骨架
+        case .darkRoadNetwork, .lightRoadNetwork:
+            // 极简低噪路网：关闭全部 POI 与实时路况，仅保留克制路网与水系骨架
             let standardConfig = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
             standardConfig.pointOfInterestFilter = .excludingAll
             standardConfig.showsTraffic = false
@@ -300,6 +303,25 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
         )
     }
 
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    private static func desaturateLightRoadImage(_ image: UIImage) -> UIImage {
+        guard let ciImage = CIImage(image: image),
+              let filter = CIFilter(name: "CIColorControls") else {
+            return image
+        }
+        filter.setValue(ciImage, forKey: kCIInputImageKey)
+        filter.setValue(0.05, forKey: kCIInputSaturationKey)
+        filter.setValue(0.07, forKey: kCIInputBrightnessKey)
+        filter.setValue(0.92, forKey: kCIInputContrastKey)
+
+        guard let output = filter.outputImage,
+              let cgImage = sharedCIContext.createCGImage(output, from: ciImage.extent) else {
+            return image
+        }
+        return UIImage(cgImage: cgImage, scale: image.scale, orientation: image.imageOrientation)
+    }
+
     private static func composeRouteOverlay(
         baseImage: UIImage,
         projectedPoints: [CGPoint],
@@ -307,6 +329,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
         size: CGSize,
         scale: CGFloat
     ) -> UIImage {
+        let preparedBaseImage = style == .lightRoadNetwork ? desaturateLightRoadImage(baseImage) : baseImage
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
         format.opaque = true
@@ -317,20 +340,43 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
             let rect = CGRect(origin: .zero, size: size)
 
             // 1. 绘制高清底图
-            baseImage.draw(in: rect)
+            preparedBaseImage.draw(in: rect)
 
-            // 2. 叠加克制胶片压暗/碳黑压噪调色层，强化品牌橙轨迹与文字层次
+            // 2. 按风格叠加底图调色层（暗夜压噪 / 白色高调柔化）
+            let casingColor: UIColor
+            let routeColor: UIColor
+            let startInnerColor: UIColor
+            let endInnerColor: UIColor
+
             switch style {
             case .satelliteNoLabels:
                 cg.setFillColor(
                     UIColor(red: 9.0 / 255.0, green: 11.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.18).cgColor
                 )
                 cg.fill(rect)
-            case .midnightMinimal:
+                casingColor = UIColor(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0, alpha: 0.72)
+                routeColor = .white
+                startInnerColor = UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 1.0)
+                endInnerColor = UIColor(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
+
+            case .darkRoadNetwork:
                 cg.setFillColor(
                     UIColor(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0, alpha: 0.44).cgColor
                 )
                 cg.fill(rect)
+                casingColor = UIColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.78)
+                routeColor = .white
+                startInnerColor = UIColor(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0, alpha: 1.0)
+                endInnerColor = UIColor(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
+
+            case .lightRoadNetwork:
+                // 亮白柔化遮罩：让淡雅银灰路网形成极简白纸肌理，杜绝杂色抢戏
+                cg.setFillColor(UIColor(white: 1.0, alpha: 0.34).cgColor)
+                cg.fill(rect)
+                casingColor = UIColor(white: 1.0, alpha: 0.92)
+                routeColor = UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 1.0)
+                startInnerColor = UIColor(red: 110.0 / 255.0, green: 110.0 / 255.0, blue: 115.0 / 255.0, alpha: 1.0)
+                endInnerColor = routeColor
             }
 
             guard projectedPoints.count >= 2 else { return }
@@ -341,37 +387,35 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
                 routePath.addLine(to: projectedPoints[index])
             }
 
-            // 3. 极细深色底描边，保障轨迹在明亮地形或公路纹理上依然锐利可读
+            // 3. 极细外描边，保障轨迹在亮暗纹理上依然锐利可读
             cg.saveGState()
             cg.setLineCap(.round)
             cg.setLineJoin(.round)
             cg.setLineWidth(5.4)
-            cg.setStrokeColor(
-                UIColor(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0, alpha: 0.72).cgColor
-            )
+            cg.setStrokeColor(casingColor.cgColor)
             cg.addPath(routePath)
             cg.strokePath()
             cg.restoreGState()
 
-            // 4. 锐利抗锯齿品牌骑行橙 `#FC4C02` 主轨迹线
-            let brandOrange = UIColor(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0, alpha: 1.0)
+            // 4. 锐利抗锯齿主轨迹线
             cg.saveGState()
             cg.setLineCap(.round)
             cg.setLineJoin(.round)
             cg.setLineWidth(3.2)
-            cg.setStrokeColor(brandOrange.cgColor)
+            cg.setStrokeColor(routeColor.cgColor)
             cg.addPath(routePath)
             cg.strokePath()
             cg.restoreGState()
 
-            // 5. 极简起终点圆点（起点白环深心，终点白环橙心）
+            // 5. 极简起终点圆点
             if let startPoint = projectedPoints.first {
                 VeloRouteBadgeRenderer.drawDot(
                     in: cg,
                     center: startPoint,
                     outerRadius: 4.6,
                     innerRadius: 2.3,
-                    innerColor: UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 1.0)
+                    innerColor: startInnerColor,
+                    shadow: style == .lightRoadNetwork ? (blur: 2.0, offsetY: 0.5, alpha: 0.16) : nil
                 )
             }
             if let endPoint = projectedPoints.last {
@@ -380,7 +424,8 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
                     center: endPoint,
                     outerRadius: 5.2,
                     innerRadius: 3.0,
-                    innerColor: brandOrange
+                    innerColor: endInnerColor,
+                    shadow: style == .lightRoadNetwork ? (blur: 2.2, offsetY: 0.5, alpha: 0.18) : nil
                 )
             }
         }

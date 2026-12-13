@@ -6,7 +6,7 @@
 //  1. RideShareGeometryBuilder：cos(lat) 经度等比投影校正、0/单点/重合/大点数抽稀与海拔剖面归一化
 //  2. RideSharePosterPayload：含/不含踏频与心率的智能默认指标选择、日期星期与隐私区县格式化
 //  3. RideShareMapSnapshotService：单次 GCJ-02 视口居中偏移、内存缓存与内存告警淘汰
-//  4. RideSharePosterExporter：6 套模板 × (4:5 / 9:16) @3x 精确像素尺寸（1200×1500 / 1080×1920）与 PNG 头校验
+//  4. RideSharePosterExporter：7 套模板 × (4:5 / 9:16) @3x 精确像素尺寸（1200×1500 / 1080×1920）与 PNG 头校验
 //
 
 import CoreGraphics
@@ -333,18 +333,20 @@ struct RideSharePosterTests {
         #expect(abs((editorialRegion?.center.longitude ?? 0) - expectedRouteMidLon) < 1e-6)
     }
 
-    @Test("地图快照服务支持内存缓存命中、内存警告淘汰与不足 2 点安全降级")
+    @Test("地图快照服务支持内存缓存命中、黑白路网风格键严格隔离、内存警告淘汰与不足 2 点安全降级")
     func mapSnapshotServiceCachesEvictsOnMemoryWarningAndFallsBackGracefully() async {
         let center = NotificationCenter()
         let renderCalls = Mutex<Int>(0)
-        let stubImage = Self.makeSolidUIImage(size: CGSize(width: 40, height: 50), color: .darkGray)
+        let renderedStyles = Mutex<[RideShareMapSnapshotStyle]>([])
 
         let service = RideShareMapSnapshotService(
             notificationCenter: center,
             maxMemoryEntries: 8,
-            renderer: { _, _, _, _, _ in
+            renderer: { _, style, _, size, _ in
                 renderCalls.withLock { $0 += 1 }
-                return stubImage
+                renderedStyles.withLock { $0.append(style) }
+                let color: UIColor = style == .lightRoadNetwork ? .white : .darkGray
+                return Self.makeSolidUIImage(size: size, color: color)
             }
         )
 
@@ -368,22 +370,37 @@ struct RideSharePosterTests {
             rideID: rideID,
             updatedAt: updatedAt,
             trackPoints: track,
-            style: .satelliteNoLabels,
+            style: .darkRoadNetwork,
             aspectRatio: .portrait4x5,
-            framing: .editorialBottomSafe
+            framing: .midnightBottomSafe
         )
         let second = await service.snapshot(
             rideID: rideID,
             updatedAt: updatedAt,
             trackPoints: track,
-            style: .satelliteNoLabels,
+            style: .darkRoadNetwork,
             aspectRatio: .portrait4x5,
-            framing: .editorialBottomSafe
+            framing: .midnightBottomSafe
         )
         #expect(first != nil)
         #expect(second != nil)
         #expect(renderCalls.withLock { $0 } == 1)
         #expect(service.memoryCacheCount == 1)
+
+        // 同一骑行与尺寸下切换为「白色路网」(.lightRoadNetwork)，绝不串用午夜路网缓存
+        let lightRoad = await service.snapshot(
+            rideID: rideID,
+            updatedAt: updatedAt,
+            trackPoints: track,
+            style: .lightRoadNetwork,
+            aspectRatio: .portrait4x5,
+            framing: .midnightBottomSafe
+        )
+        #expect(lightRoad != nil)
+        #expect(first !== lightRoad)
+        #expect(renderCalls.withLock { $0 } == 2)
+        #expect(renderedStyles.withLock { $0 } == [.darkRoadNetwork, .lightRoadNetwork])
+        #expect(service.memoryCacheCount == 2)
 
         // 模拟系统内存警告，内存缓存应立即清空
         center.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
@@ -392,9 +409,19 @@ struct RideSharePosterTests {
 
     // MARK: - 4. @3x 全模板渲染导出与 PNG 文件校验
 
-    @Test("6 套模板分别在 4:5 (1200×1500) 与 9:16 (1080×1920) 导出精确像素尺寸与合法 PNG 头")
+    @Test("7 套模板（含白色路网与午夜路网双生）分别在 4:5 (1200×1500) 与 9:16 (1080×1920) 导出精确像素尺寸与合法 PNG 头")
     @MainActor
     func exporterRendersAllTemplatesInBothAspectRatiosAtExact3xPixelDimensions() throws {
+        // 验证 7 套模板完整存在，且「白色路网」紧邻「午夜路网」呈现并严格区分快照风格
+        let allTemplates = RideSharePosterTemplate.allCases
+        #expect(allTemplates.count == 7)
+        let midnightIndex = try #require(allTemplates.firstIndex(of: .midnightMinimalMap))
+        let whiteIndex = try #require(allTemplates.firstIndex(of: .whiteMinimalMap))
+        #expect(abs(whiteIndex - midnightIndex) == 1)
+        #expect(RideSharePosterTemplate.midnightMinimalMap.requiredMapSnapshotStyle == .darkRoadNetwork)
+        #expect(RideSharePosterTemplate.whiteMinimalMap.requiredMapSnapshotStyle == .lightRoadNetwork)
+        #expect(RideSharePosterTemplate.whiteMinimalMap.defaultSurfaceTone == .paperLight)
+        #expect(RideSharePosterTemplate.midnightMinimalMap.defaultSurfaceTone == .carbonDark)
         let calendar = Self.makeFixedCalendar()
         let startDate = calendar.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 7, minute: 32))!
         let track = Self.makeLoopTrack(count: 100)
@@ -460,7 +487,7 @@ struct RideSharePosterTests {
             calendar: calendar
         )
 
-        // 纸白藏书票切换碳黑画布 + 照片封面未选图回落碳黑底均应稳定输出精确尺寸
+        // 纸白藏书票切换碳黑画布 + 白色路网无图回落白底 + 照片封面未选图回落碳黑底均应稳定输出精确尺寸
         let carbonPaperConfig = RideSharePosterConfiguration(
             template: .paperPrint,
             aspectRatio: .portrait4x5,
@@ -474,6 +501,20 @@ struct RideSharePosterTests {
         )
         #expect(carbonResult.pixelWidth == 1_200)
         #expect(carbonResult.pixelHeight == 1_500)
+
+        let whiteRoadFallbackConfig = RideSharePosterConfiguration(
+            template: .whiteMinimalMap,
+            aspectRatio: .portrait4x5,
+            selectedMetrics: payload.defaultSelectedMetrics,
+            showsWatermark: true
+        )
+        let whiteRoadFallbackResult = try RideSharePosterExporter.renderPoster(
+            payload: payload,
+            configuration: whiteRoadFallbackConfig,
+            mapImage: nil
+        )
+        #expect(whiteRoadFallbackResult.pixelWidth == 1_200)
+        #expect(whiteRoadFallbackResult.pixelHeight == 1_500)
 
         let fallbackPhotoConfig = RideSharePosterConfiguration(
             template: .photoStory,

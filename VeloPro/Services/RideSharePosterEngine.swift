@@ -3,7 +3,7 @@
 //  VeloPro
 //
 //  骑行海报工坊底层纯逻辑引擎（Swift 6.4 严格并发安全，全部 nonisolated + Sendable）：
-//  - 定义 6 套实底成品模板、画布比例（4:5 / 9:16）、画布色调（纸白 / 碳黑）与可配置指标
+//  - 定义 7 套实底成品模板（含「午夜路网」与「白色路网」黑白双生）、画布比例（4:5 / 9:16）、画布色调（纯白 / 碳黑）与可配置指标
 //  - 实现 cos(meanLatitude) 经度等比投影归一化与最多 360 点平滑抽稀，杜绝轨迹变形与除零
 //  - 实现最多 72 点平滑海拔剖面剪影归一化（平缓路况防噪声放大）
 //  - 构建隐私脱敏区县地名、日期星期文案与智能默认指标清单
@@ -15,17 +15,19 @@ import Foundation
 import ImageIO
 import UIKit
 
-/// 骑行海报 6 套成品模板（全部实底直出，零透明棋盘格、零杂乱装饰）。
+/// 骑行海报 7 套成品模板（全部实底直出，零透明棋盘格、零杂乱装饰）。
 nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Sendable, Hashable, Codable {
     /// 航拍大片：全幅 100% 无文字纯卫星底图 + 底部渐暗蒙版 + 三列大数字。
     case satelliteEditorial
-    /// 午夜路网：关闭全部 POI 的极简暗黑低噪路网 + 底部四项紧凑指标条。
+    /// 午夜路网：关闭全部 POI 的极简暗黑低噪路网 + 纯白轨迹 + 底部四项紧凑指标条。
     case midnightMinimalMap
-    /// 纸白藏书票：美术纸画布 + 超大矢量轨迹 + 海拔剖面剪影 + 杂志数据排版。
+    /// 白色路网：高调极简白纸银灰路网 + 深墨纯黑轨迹 + 底部四项紧凑指标条（与「午夜路网」黑白双生）。
+    case whiteMinimalMap
+    /// 纸白藏书票：纯净美术纸画布 + 超大矢量轨迹 + 海拔剖面剪影 + 杂志数据排版。
     case paperPrint
-    /// 黑橙赛道：碳黑质感底 + `#FC4C02` 几何斜条 + 居中大圆角无字地图卡。
+    /// 几何赛道：碳黑质感底 + 建筑级几何斜条 + 居中大圆角无字地图卡。
     case trackPoster
-    /// 骑行小票：纸白/碳黑画布 + 轨迹 + 复古等宽点状引导线清单。
+    /// 骑行小票：纯白/碳黑画布 + 轨迹 + 复古等宽点状引导线清单。
     case editorialReceipt
     /// 照片封面：实拍骑行照（未选图时回落碳黑极简画布）+ 底部暗角 + 悬浮小轨迹。
     case photoStory
@@ -37,8 +39,9 @@ nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Se
         switch self {
         case .satelliteEditorial: "航拍大片"
         case .midnightMinimalMap: "午夜路网"
+        case .whiteMinimalMap: "白色路网"
         case .paperPrint: "纸白藏书票"
-        case .trackPoster: "黑橙赛道"
+        case .trackPoster: "几何赛道"
         case .editorialReceipt: "骑行小票"
         case .photoStory: "照片封面"
         }
@@ -49,19 +52,20 @@ nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Se
         switch self {
         case .satelliteEditorial: "无文字纯卫星底图"
         case .midnightMinimalMap: "暗黑低噪路网"
-        case .paperPrint: "美术纸矢量与海拔"
-        case .trackPoster: "黑橙几何赛道卡片"
+        case .whiteMinimalMap: "极简白纸路网"
+        case .paperPrint: "纯白矢量与海拔"
+        case .trackPoster: "碳黑几何赛道卡片"
         case .editorialReceipt: "等宽点线数据清单"
         case .photoStory: "实拍封面与小轨迹"
         }
     }
 
-    /// 是否支持纸白 / 碳黑画布色调切换。
+    /// 是否支持纯白 / 碳黑画布色调切换。
     var supportsSurfaceTone: Bool {
         switch self {
         case .paperPrint, .editorialReceipt:
             true
-        case .satelliteEditorial, .midnightMinimalMap, .trackPoster, .photoStory:
+        case .satelliteEditorial, .midnightMinimalMap, .whiteMinimalMap, .trackPoster, .photoStory:
             false
         }
     }
@@ -69,7 +73,7 @@ nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Se
     /// 模板默认画布色调。
     var defaultSurfaceTone: RideShareSurfaceTone {
         switch self {
-        case .paperPrint, .editorialReceipt:
+        case .whiteMinimalMap, .paperPrint, .editorialReceipt:
             .paperLight
         case .satelliteEditorial, .midnightMinimalMap, .trackPoster, .photoStory:
             .carbonDark
@@ -87,7 +91,9 @@ nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Se
         case .satelliteEditorial, .trackPoster:
             .satelliteNoLabels
         case .midnightMinimalMap:
-            .midnightMinimal
+            .darkRoadNetwork
+        case .whiteMinimalMap:
+            .lightRoadNetwork
         case .paperPrint, .editorialReceipt, .photoStory:
             nil
         }
@@ -98,7 +104,7 @@ nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Se
         switch self {
         case .satelliteEditorial:
             .editorialBottomSafe
-        case .midnightMinimalMap:
+        case .midnightMinimalMap, .whiteMinimalMap:
             .midnightBottomSafe
         case .trackPoster:
             .centeredCard
@@ -111,7 +117,7 @@ nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Se
     var maxDisplayedMetrics: Int {
         switch self {
         case .satelliteEditorial: 3
-        case .midnightMinimalMap: 4
+        case .midnightMinimalMap, .whiteMinimalMap: 4
         case .paperPrint: 3
         case .trackPoster: 3
         case .editorialReceipt: 6
@@ -142,7 +148,7 @@ nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Se
                 width: max(40, canvas.width - layout.horizontalPadding * 2),
                 height: layout.cardHeight
             )
-        case .satelliteEditorial, .midnightMinimalMap, .paperPrint, .editorialReceipt, .photoStory:
+        case .satelliteEditorial, .midnightMinimalMap, .whiteMinimalMap, .paperPrint, .editorialReceipt, .photoStory:
             return canvas
         }
     }
@@ -198,18 +204,18 @@ nonisolated enum RideShareAspectRatio: String, CaseIterable, Identifiable, Senda
     }
 }
 
-/// 海报画布材质基调（严格对应 VeloPro 纸白 `#F4F3EE` 与碳黑 `#0B0B0D`）。
+/// 海报画布材质基调（纯净白 `#FFFFFF` 与哑光纯黑 `#0B0B0D`）。
 nonisolated enum RideShareSurfaceTone: String, CaseIterable, Identifiable, Sendable, Hashable, Codable {
-    /// 温润石膏纸白 `#F4F3EE`。
+    /// 纯净画廊白 `#FFFFFF`。
     case paperLight
-    /// 哑光碳黑 `#0B0B0D`。
+    /// 哑光纯黑 `#0B0B0D`。
     case carbonDark
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .paperLight: "纸白"
+        case .paperLight: "纯白"
         case .carbonDark: "碳黑"
         }
     }
@@ -276,12 +282,14 @@ nonisolated enum RideShareMetricKind: String, CaseIterable, Identifiable, Sendab
     }
 }
 
-/// 海报底图风格（用于地图快照服务与模板联动）。
+/// 海报底图风格（用于地图快照服务与模板联动，按明暗风格严格隔离缓存键）。
 nonisolated enum RideShareMapSnapshotStyle: String, CaseIterable, Identifiable, Sendable, Hashable, Codable {
     /// 100% 零文字纯卫星航拍底图。
     case satelliteNoLabels
-    /// 关闭全部 POI 的极简暗黑低噪路网。
-    case midnightMinimal
+    /// 午夜暗黑低噪路网（`.dark`）。
+    case darkRoadNetwork
+    /// 高调极简白纸路网（`.light` 去色柔化）。
+    case lightRoadNetwork
 
     var id: String { rawValue }
 }
@@ -316,7 +324,7 @@ nonisolated struct RideShareMapFraming: Sendable, Equatable, Hashable, Codable {
         horizontalInsetFraction: 0.12
     )
 
-    /// 黑橙赛道居中卡片构图：四周对称舒展留白。
+    /// 几何赛道居中卡片构图：四周对称舒展留白。
     static let centeredCard = RideShareMapFraming(
         topInsetFraction: 0.14,
         bottomInsetFraction: 0.14,

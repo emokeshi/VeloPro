@@ -152,7 +152,7 @@ struct RideShareStudioView: View {
             }
             .padding(.top, 10)
         }
-        .background(VeloPalette.canvas.ignoresSafeArea())
+        .background(VeloPalette.canvasBackground.ignoresSafeArea())
         .task(id: ride.id) {
             await ensureTrackPointsLoadedIfNeeded()
         }
@@ -235,8 +235,7 @@ struct RideShareStudioView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(VeloPalette.primaryText)
-                        .frame(width: 34, height: 34)
-                        .background(VeloPalette.secondaryControlFill, in: Circle())
+                        .veloFloatingGlassCircle(diameter: 34, material: .regularMaterial)
                 }
                 .buttonStyle(.veloTactilePress)
                 .accessibilityLabel("关闭海报工坊")
@@ -261,7 +260,7 @@ struct RideShareStudioView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Circle()
-                                .fill(configuration.showsWatermark ? VeloPalette.cyclingOrange : VeloPalette.secondaryText.opacity(0.35))
+                                .fill(configuration.showsWatermark ? VeloPalette.accent : VeloPalette.secondaryText.opacity(0.35))
                                 .frame(width: 5, height: 5)
                             Text("水印")
                                 .font(.system(size: 12.5, weight: .medium))
@@ -360,14 +359,14 @@ struct RideShareStudioView: View {
             if configuration.template.supportsSurfaceTone {
                 pillToolbarButton(
                     horizontalPadding: 13,
-                    accessibilityLabel: "切换纸白与碳黑画布，当前 \(preferredSurfaceTone.displayName)",
+                    accessibilityLabel: "切换纯白与碳黑画布，当前 \(preferredSurfaceTone.displayName)",
                     action: toggleSurfaceTone
                 ) {
                     HStack(spacing: 6) {
                         Circle()
                             .fill(
                                 preferredSurfaceTone == .paperLight
-                                    ? Color(red: 244.0 / 255.0, green: 243.0 / 255.0, blue: 238.0 / 255.0)
+                                    ? Color.white
                                     : Color(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0)
                             )
                             .frame(width: 13, height: 13)
@@ -380,7 +379,7 @@ struct RideShareStudioView: View {
                                         lineWidth: 0.75
                                     )
                             }
-                        Text(preferredSurfaceTone == .paperLight ? "纸白" : "碳黑")
+                        Text(preferredSurfaceTone.displayName)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(VeloPalette.primaryText)
                     }
@@ -448,14 +447,14 @@ struct RideShareStudioView: View {
                 .foregroundStyle(didSaveToPhotos ? VeloPalette.statusGreen : VeloPalette.primaryText)
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
-                .background(VeloPalette.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(VeloPalette.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(
                             didSaveToPhotos
                                 ? VeloPalette.statusGreen.opacity(0.45)
-                                : VeloPalette.primaryText.opacity(colorScheme == .dark ? 0.16 : 0.14),
-                            lineWidth: 1
+                                : VeloPalette.hairline,
+                            lineWidth: 0.75
                         )
                 }
             }
@@ -471,7 +470,7 @@ struct RideShareStudioView: View {
                     if activeExportAction == .shareSheet {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(.white)
+                            .tint(VeloPalette.accentForeground)
                         Text("生成中")
                     } else {
                         Image(systemName: "square.and.arrow.up")
@@ -480,10 +479,10 @@ struct RideShareStudioView: View {
                     }
                 }
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(VeloPalette.accentForeground)
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
-                .background(VeloPalette.cyclingOrange, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(VeloPalette.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             .buttonStyle(.veloTactilePress)
             .disabled(isExporting)
@@ -1009,7 +1008,7 @@ private struct RideShareInteractivePosterStageView: View {
     }
 }
 
-// MARK: - 独立 6 套所见即所得模板横向选择器（Equatable 精确拦截无效重绘 + 轻量栅格化缩略图）
+// MARK: - 独立 7 套所见即所得模板横向选择器（Equatable 精确拦截无效重绘 + 轻量栅格化缩略图）
 
 private struct RideShareTemplateStripView: View, Equatable {
     let payload: RideSharePosterPayload
@@ -1079,7 +1078,7 @@ private struct RideShareTemplateStripView: View, Equatable {
                                 .overlay {
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .strokeBorder(
-                                            isSelected ? VeloPalette.cyclingOrange : VeloPalette.hairline,
+                                            isSelected ? VeloPalette.accent : VeloPalette.hairline,
                                             lineWidth: isSelected ? 2 : 0.75
                                         )
                                 }
@@ -1087,7 +1086,7 @@ private struct RideShareTemplateStripView: View, Equatable {
                                 Text(template.displayName)
                                     .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
                                     .foregroundStyle(
-                                        isSelected ? VeloPalette.cyclingOrange : VeloPalette.secondaryText
+                                        isSelected ? VeloPalette.primaryText : VeloPalette.secondaryText
                                     )
                                     .lineLimit(1)
                             }
@@ -1150,7 +1149,7 @@ private struct RideShareMetricsPickerSheet: View {
                     dismiss()
                 }
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(VeloPalette.cyclingOrange)
+                .foregroundStyle(VeloPalette.accent)
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 20)
@@ -1170,12 +1169,12 @@ private struct RideShareMetricsPickerSheet: View {
                         metricRow(for: kind)
                     }
                 }
-                .veloCardChrome(cornerRadius: 18)
+                .veloCardChrome(cornerRadius: 16)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
             }
         }
-        .background(VeloPalette.canvas.ignoresSafeArea())
+        .background(VeloPalette.canvasBackground.ignoresSafeArea())
     }
 
     private func metricRow(for kind: RideShareMetricKind) -> some View {
@@ -1220,7 +1219,7 @@ private struct RideShareMetricsPickerSheet: View {
                     .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(
                         isSelected
-                            ? (isDisplayedOnCurrentTemplate ? VeloPalette.cyclingOrange : VeloPalette.secondaryText)
+                            ? (isDisplayedOnCurrentTemplate ? VeloPalette.accent : VeloPalette.secondaryText)
                             : VeloPalette.secondaryText.opacity(0.35)
                     )
                     .opacity(isLastRemaining ? 0.55 : 1.0)
@@ -1258,11 +1257,7 @@ private struct RideShareCapsuleChromeModifier: ViewModifier {
         content
             .padding(.horizontal, horizontalPadding)
             .frame(minWidth: minWidth, minHeight: height)
-            .background(VeloPalette.cardBackground, in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
-            }
+            .veloFloatingGlassCapsule(material: .regularMaterial)
     }
 }
 

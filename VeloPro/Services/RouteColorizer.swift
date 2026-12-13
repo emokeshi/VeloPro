@@ -288,7 +288,7 @@ nonisolated enum RouteColorizer: Sendable {
         ).normalize(heartRate)
     }
 
-    /// 经典单色骑行橙（`#FC4C02`）。
+    /// 经典单色路线基准色值（供单色路线模式底层复用，展示层已全面统一为 Apple Maps 经典蓝）。
     static let classicOrangeRGBA = RouteRGBA(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0)
 
     /// 将归一化强度 `t`（`0.0...1.0`）平滑映射为对应着色模式的 RGBA 颜色。

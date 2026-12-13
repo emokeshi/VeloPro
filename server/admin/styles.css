@@ -1,51 +1,52 @@
-/* VeloPro Web Admin — 极简运动编辑美学（纸白 #F4F3EE / 碳黑 #0B0B0D / 品牌橙 #FC4C02） */
+/* VeloPro Web Admin — Apple 原生通透 × 纯黑白高反差（浅色 #F2F2F7 / 深色 OLED #000000） */
 
 :root {
   color-scheme: light dark;
 
-  --brand: #FC4C02;
-  --brand-hover: #E04300;
-  --brand-tint: light-dark(rgba(252, 76, 2, 0.08), rgba(252, 76, 2, 0.16));
-  --brand-border: light-dark(rgba(252, 76, 2, 0.28), rgba(252, 76, 2, 0.42));
+  --brand: light-dark(#111111, #FFFFFF);
+  --brand-fg: light-dark(#FFFFFF, #000000);
+  --brand-hover: light-dark(#2C2C2E, #E5E5EA);
+  --brand-tint: light-dark(rgba(17, 17, 17, 0.06), rgba(255, 255, 255, 0.10));
+  --brand-border: light-dark(rgba(17, 17, 17, 0.22), rgba(255, 255, 255, 0.26));
+  --accent-blue: light-dark(#007AFF, #0A84FF);
 
-  --bg-canvas: light-dark(#F4F3EE, #0B0B0D);
-  --bg-card: light-dark(#FFFFFF, #16161A);
-  --bg-subtle: light-dark(#FAF9F6, #1B1B20);
-  --bg-hover: light-dark(#F5F3EC, #1F1F26);
-  --bg-input: light-dark(#FFFFFF, #111115);
+  --bg-canvas: light-dark(#F2F2F7, #000000);
+  --bg-card: light-dark(#FFFFFF, #1C1C1E);
+  --bg-subtle: light-dark(#F5F6F8, #2C2C2E);
+  --bg-hover: light-dark(#E5E5EA, #2C2C2E);
+  --bg-input: light-dark(#FFFFFF, #1C1C1E);
 
-  --text-primary: light-dark(#111111, #F5F5F7);
-  --text-secondary: light-dark(#66655F, #96969F);
-  --text-tertiary: light-dark(#8C8A82, #6D6D76);
+  --text-primary: light-dark(#111111, #FFFFFF);
+  --text-secondary: light-dark(#6E6E73, #98989F);
+  --text-tertiary: light-dark(#8E8E93, #636366);
 
-  --border-card: light-dark(rgba(17, 17, 17, 0.08), rgba(255, 255, 255, 0.09));
-  --border-strong: light-dark(rgba(17, 17, 17, 0.15), rgba(255, 255, 255, 0.16));
-  --border-top-highlight: light-dark(rgba(17, 17, 17, 0.08), rgba(255, 255, 255, 0.14));
-  --shadow-card: light-dark(0 1px 3px rgba(17, 17, 17, 0.03), none);
-  --shadow-dialog: light-dark(0 16px 40px rgba(17, 17, 17, 0.12), 0 18px 44px rgba(0, 0, 0, 0.56));
+  --border-card: light-dark(rgba(17, 17, 17, 0.08), rgba(255, 255, 255, 0.10));
+  --border-strong: light-dark(rgba(17, 17, 17, 0.16), rgba(255, 255, 255, 0.18));
+  --shadow-card: light-dark(0 1px 3px rgba(0, 0, 0, 0.03), none);
+  --shadow-dialog: light-dark(0 16px 40px rgba(0, 0, 0, 0.12), 0 18px 44px rgba(0, 0, 0, 0.64));
 
-  --status-green: light-dark(#1F7A42, #3CB868);
-  --status-red: light-dark(#C9332E, #E2534D);
-  --status-red-bg: light-dark(rgba(201, 51, 46, 0.08), rgba(226, 83, 77, 0.15));
+  --status-green: light-dark(#248A3D, #30D158);
+  --status-red: light-dark(#D70015, #FF453A);
+  --status-red-bg: light-dark(rgba(215, 0, 21, 0.08), rgba(255, 69, 58, 0.16));
 
-  /* 曲线与强度低饱和专业色（与 iOS VeloPalette 同源） */
-  --chart-speed: light-dark(#2D73C7, #5396E6);
-  --chart-hr: light-dark(#C83737, #E05A5A);
-  --chart-power: light-dark(#6F52B8, #957CE0);
-  --chart-cadence: light-dark(#1F8A70, #38B294);
-  --chart-elev: light-dark(#7C7A74, #8E8E93);
+  /* 曲线与强度冷静数据色（与 iOS VeloPalette 同源） */
+  --chart-speed: light-dark(#007AFF, #0A84FF);
+  --chart-hr: light-dark(#FF2D55, #FF375F);
+  --chart-power: light-dark(#404A7A, #7E8AC2);
+  --chart-cadence: light-dark(#2A767E, #5AB2BA);
+  --chart-elev: light-dark(#8E8E93, #98989F);
 
-  --zone-recovery: light-dark(#4B89C8, #5C9CE0);
-  --zone-aerobic: light-dark(#2F9460, #3EB074);
-  --zone-tempo: light-dark(#C98324, #DE9A3B);
-  --zone-anaerobic: light-dark(#C43B37, #DC544F);
+  --zone-recovery: light-dark(#C7C7CC, #48484A);
+  --zone-aerobic: light-dark(#8E8E93, #76767C);
+  --zone-tempo: light-dark(#525258, #B6B6BC);
+  --zone-anaerobic: light-dark(#111111, #FFFFFF);
 
-  --radius-card: 18px;
+  --radius-card: 16px;
   --topbar-h: 62px;
   --page-max-w: 1320px;
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
-  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", "PingFang SC", sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
 }
 
@@ -123,7 +124,6 @@ body {
 .ops-kpi {
   background: var(--bg-card);
   border: 1px solid var(--border-card);
-  border-top-color: var(--border-top-highlight);
 }
 
 .card,
@@ -166,7 +166,6 @@ body {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
-  letter-spacing: 0.04em;
 }
 
 .metric-label,
@@ -192,7 +191,7 @@ body {
   width: 100%;
 }
 
-/* 按钮体系（严格区分主次，每组最多 1 个品牌橙主按钮） */
+/* 按钮体系（纯黑白高反差主次分层） */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -218,7 +217,7 @@ body {
 
 .btn-primary {
   background: var(--brand);
-  color: #FFFFFF;
+  color: var(--brand-fg);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -236,9 +235,9 @@ body {
 }
 
 .btn-secondary.is-active {
-  background: var(--brand-tint);
-  color: var(--brand);
-  border-color: var(--brand-border);
+  background: var(--brand);
+  color: var(--brand-fg);
+  border-color: var(--brand);
 }
 
 .btn-ghost {
@@ -343,7 +342,6 @@ body {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-secondary);
-  letter-spacing: 0.02em;
 }
 
 .field-hint {
@@ -381,7 +379,7 @@ body {
   cursor: pointer;
 }
 
-/* 登录视图（纯纸白居中，零装饰） */
+/* 登录视图（原生冷灰白/OLED 纯黑居中，零装饰） */
 .login-view {
   min-height: 100dvh;
   display: grid;
@@ -454,8 +452,8 @@ body {
   position: sticky;
   top: 0;
   z-index: 30;
-  background: light-dark(rgba(244, 243, 238, 0.92), rgba(11, 11, 13, 0.92));
-  backdrop-filter: blur(12px);
+  background: light-dark(rgba(242, 242, 247, 0.88), rgba(0, 0, 0, 0.88));
+  backdrop-filter: saturate(180%) blur(20px);
   border-bottom: 1px solid var(--border-card);
 }
 
@@ -536,9 +534,9 @@ body {
 }
 
 .nav-tab.is-active {
-  color: var(--brand);
-  background: var(--bg-card);
-  border-color: var(--border-card);
+  color: var(--brand-fg);
+  background: var(--brand);
+  border-color: transparent;
 }
 
 .topbar-right {
@@ -613,7 +611,6 @@ body {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-secondary);
-  letter-spacing: 0.04em;
 }
 
 .muted-count {
@@ -919,7 +916,7 @@ body {
   z-index: 30;
   border-radius: 14px;
   border: 2px dashed var(--brand);
-  background: light-dark(rgba(255, 255, 255, 0.96), rgba(22, 22, 26, 0.96));
+  background: light-dark(rgba(255, 255, 255, 0.96), rgba(28, 28, 30, 0.96));
   display: grid;
   place-items: center;
   pointer-events: none;
@@ -1006,7 +1003,6 @@ body {
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.03em;
   text-align: left;
   padding: 13px 14px;
   border-bottom: 1px solid var(--border-card);
@@ -1264,7 +1260,7 @@ body {
   position: relative;
   width: 100%;
   height: 420px;
-  background: light-dark(#EAE8E1, #111115);
+  background: light-dark(#E5E5EA, #111113);
   overflow: hidden;
 }
 
@@ -1284,7 +1280,7 @@ body {
   position: absolute;
   top: 14px;
   left: 16px;
-  background: light-dark(rgba(255, 255, 255, 0.95), rgba(22, 22, 26, 0.95));
+  background: light-dark(rgba(255, 255, 255, 0.94), rgba(28, 28, 30, 0.94));
   border: 1px solid var(--border-strong);
   border-radius: 10px;
   padding: 8px 12px;
@@ -1313,7 +1309,7 @@ body {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-primary);
-  background: light-dark(rgba(255, 255, 255, 0.92), rgba(22, 22, 26, 0.92));
+  background: light-dark(rgba(255, 255, 255, 0.92), rgba(28, 28, 30, 0.92));
   border: 1px solid var(--border-card);
   padding: 4px 10px;
   border-radius: 8px;
@@ -1338,7 +1334,7 @@ body {
   margin-left: auto;
   font-size: 11.5px;
   color: var(--text-secondary);
-  background: light-dark(rgba(255, 255, 255, 0.9), rgba(22, 22, 26, 0.9));
+  background: light-dark(rgba(255, 255, 255, 0.90), rgba(28, 28, 30, 0.90));
   border: 1px solid var(--border-card);
   padding: 4px 10px;
   border-radius: 8px;
@@ -1652,7 +1648,7 @@ body {
 .gear-bar-fill {
   width: 100%;
   border-radius: 5px;
-  background: light-dark(rgba(36, 36, 40, 0.78), rgba(160, 160, 168, 0.78));
+  background: light-dark(#98989E, #707076);
   transition: background-color 0.14s ease, box-shadow 0.14s ease;
 }
 
@@ -1727,10 +1723,10 @@ body {
   color: var(--text-primary);
 }
 
-.ai-tone-orange { color: var(--brand); }
-.ai-tone-green { color: var(--zone-aerobic); }
-.ai-tone-blue { color: var(--zone-recovery); }
-.ai-tone-red { color: var(--zone-anaerobic); }
+.ai-tone-orange { color: var(--text-primary); }
+.ai-tone-green { color: var(--status-green); }
+.ai-tone-blue { color: var(--accent-blue); }
+.ai-tone-red { color: var(--status-red); }
 .ai-tone-neutral { color: var(--text-primary); }
 
 .ai-quick-stats {
@@ -1751,7 +1747,6 @@ body {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-tertiary);
-  letter-spacing: 0.04em;
 }
 
 .ai-quick-stat-val {
@@ -1785,7 +1780,6 @@ body {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
-  letter-spacing: 0.03em;
 }
 
 .ai-visual-meta-grid {
@@ -1859,7 +1853,6 @@ body {
 .ai-insight-category {
   font-size: 11.5px;
   font-weight: 700;
-  letter-spacing: 0.05em;
   color: var(--text-tertiary);
 }
 
@@ -1929,7 +1922,7 @@ body {
 }
 
 .ops-batch-badge.is-done {
-  color: var(--zone-aerobic);
+  color: var(--status-green);
 }
 
 .ops-batch-controls {
@@ -2176,8 +2169,7 @@ dialog.modal-dialog {
   max-height: calc(100dvh - 40px);
   padding: 0;
   border: 1px solid var(--border-strong);
-  border-top-color: var(--border-top-highlight);
-  border-radius: 20px;
+  border-radius: 16px;
   background: var(--bg-card);
   color: var(--text-primary);
   box-shadow: var(--shadow-dialog);
@@ -2206,7 +2198,7 @@ dialog:modal {
 }
 
 dialog::backdrop {
-  background: rgba(11, 11, 13, 0.48);
+  background: rgba(0, 0, 0, 0.52);
   backdrop-filter: blur(2px);
   overflow: hidden;
   overscroll-behavior: contain;
@@ -2254,7 +2246,6 @@ dialog::backdrop {
   font-size: 13px;
   font-weight: 700;
   color: var(--text-secondary);
-  letter-spacing: 0.03em;
 }
 
 .modal-footer-inline {
@@ -2379,9 +2370,9 @@ dialog::backdrop {
 }
 
 .toast {
-  background: light-dark(#111111, #23232A);
+  background: light-dark(#111111, #1C1C1E);
   color: #FFFFFF;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 12px;
   padding: 12px 16px;
   font-size: 13.5px;

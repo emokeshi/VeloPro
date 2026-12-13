@@ -2,7 +2,7 @@
 //  RideSharePosterViews.swift
 //  VeloPro
 //
-//  骑行海报工坊 6 套固定基准尺寸海报视图（4:5 400×500，9:16 360×640，ImageRenderer @3x 导出）。
+//  骑行海报工坊 7 套固定基准尺寸海报视图（4:5 400×500，9:16 360×640，ImageRenderer @3x 导出）。
 //
 
 import CoreGraphics
@@ -12,15 +12,18 @@ import UIKit
 // MARK: - 固定静态海报材质色板（脱离系统深浅模式动态漂移，保证 ImageRenderer 导出 100% 稳定）
 
 private enum PosterPalette {
-    static let paperCanvas = Color(red: 244.0 / 255.0, green: 243.0 / 255.0, blue: 238.0 / 255.0)
+    static let paperCanvas = Color.white
+    static let coolPaperCanvas = Color(red: 245.0 / 255.0, green: 246.0 / 255.0, blue: 248.0 / 255.0)
     static let carbonCanvas = Color(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0)
-    static let graphiteCard = Color(red: 22.0 / 255.0, green: 22.0 / 255.0, blue: 26.0 / 255.0)
+    static let graphiteCard = Color(red: 24.0 / 255.0, green: 24.0 / 255.0, blue: 28.0 / 255.0)
+    static let trackSlashFill = Color(red: 26.0 / 255.0, green: 26.0 / 255.0, blue: 30.0 / 255.0)
     static let darkroomGlow = Color(red: 34.0 / 255.0, green: 34.0 / 255.0, blue: 40.0 / 255.0)
     static let inkPrimary = Color(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0)
-    static let inkSecondary = Color(red: 107.0 / 255.0, green: 106.0 / 255.0, blue: 102.0 / 255.0)
-    static let lightPrimary = Color(red: 245.0 / 255.0, green: 245.0 / 255.0, blue: 247.0 / 255.0)
-    static let lightSecondary = Color(red: 148.0 / 255.0, green: 148.0 / 255.0, blue: 155.0 / 255.0)
-    static let cyclingOrange = Color(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0)
+    static let inkSecondary = Color(red: 110.0 / 255.0, green: 110.0 / 255.0, blue: 115.0 / 255.0)
+    static let lightPrimary = Color.white
+    static let lightSecondary = Color(red: 152.0 / 255.0, green: 152.0 / 255.0, blue: 159.0 / 255.0)
+    static let appleBlueLight = Color(red: 0.0, green: 122.0 / 255.0, blue: 1.0)
+    static let appleBlueDark = Color(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0)
 
     static func surfaceBackground(for tone: RideShareSurfaceTone) -> Color {
         switch tone {
@@ -45,21 +48,28 @@ private enum PosterPalette {
 
     static func hairline(for tone: RideShareSurfaceTone) -> Color {
         switch tone {
-        case .paperLight: inkPrimary.opacity(0.11)
+        case .paperLight: Color.black.opacity(0.11)
         case .carbonDark: Color.white.opacity(0.14)
+        }
+    }
+
+    static func routeAccentEndColor(for tone: RideShareSurfaceTone) -> Color {
+        switch tone {
+        case .paperLight: appleBlueLight
+        case .carbonDark: appleBlueDark
         }
     }
 
     static func elevationFill(for tone: RideShareSurfaceTone) -> Color {
         switch tone {
-        case .paperLight: inkPrimary.opacity(0.08)
+        case .paperLight: inkPrimary.opacity(0.07)
         case .carbonDark: Color.white.opacity(0.10)
         }
     }
 
     static func elevationStroke(for tone: RideShareSurfaceTone) -> Color {
         switch tone {
-        case .paperLight: inkPrimary.opacity(0.32)
+        case .paperLight: inkPrimary.opacity(0.30)
         case .carbonDark: Color.white.opacity(0.36)
         }
     }
@@ -99,11 +109,20 @@ struct RideSharePosterCanvasView: View {
                     canvasSize: canvasSize
                 )
             case .midnightMinimalMap:
-                MidnightMinimalMapPosterView(
+                RoadNetworkMinimalMapPosterView(
                     payload: payload,
                     configuration: configuration,
                     mapImage: mapImage,
-                    canvasSize: canvasSize
+                    canvasSize: canvasSize,
+                    isLight: false
+                )
+            case .whiteMinimalMap:
+                RoadNetworkMinimalMapPosterView(
+                    payload: payload,
+                    configuration: configuration,
+                    mapImage: mapImage,
+                    canvasSize: canvasSize,
+                    isLight: true
                 )
             case .paperPrint:
                 PaperPrintPosterView(
@@ -225,19 +244,19 @@ private struct SatelliteEditorialPosterView: View {
             VStack(alignment: .leading, spacing: 0) {
                 PosterHeaderRow(
                     showsWatermark: configuration.showsWatermark,
-                    watermarkColor: Color.white.opacity(0.92),
+                    watermarkColor: Color.white.opacity(0.94),
                     accentDot: true
                 ) {
                     HStack(spacing: 6) {
                         Rectangle()
-                            .fill(PosterPalette.cyclingOrange)
+                            .fill(Color.white.opacity(0.88))
                             .frame(width: 2.5, height: 11)
                         PosterMetaLineText(
                             text: payload.dateText,
                             size: 10.5,
                             weight: .semibold,
-                            tracking: 1.1,
-                            color: Color.white.opacity(0.82),
+                            tracking: 1.0,
+                            color: Color.white.opacity(0.84),
                             minimumScaleFactor: 1.0
                         )
                     }
@@ -260,8 +279,8 @@ private struct SatelliteEditorialPosterView: View {
                             text: payload.metaLine,
                             size: 11.5,
                             weight: .medium,
-                            tracking: 0.6,
-                            color: Color.white.opacity(0.72),
+                            tracking: 0,
+                            color: Color.white.opacity(0.76),
                             minimumScaleFactor: 0.82
                         )
                     }
@@ -285,21 +304,30 @@ private struct SatelliteEditorialPosterView: View {
     }
 }
 
-// MARK: - 模板 2：午夜路网（.midnightMinimalMap）
+// MARK: - 模板 2 & 3：午夜路网（.midnightMinimalMap）与白色路网（.whiteMinimalMap）黑白双生
 
-private struct MidnightMinimalMapPosterView: View {
+private struct RoadNetworkMinimalMapPosterView: View {
     let payload: RideSharePosterPayload
     let configuration: RideSharePosterConfiguration
     let mapImage: UIImage?
     let canvasSize: CGSize
+    let isLight: Bool
 
     private var isStory: Bool {
         configuration.aspectRatio == .story9x16
     }
 
     var body: some View {
-        let metrics = configuration.resolvedMetrics(for: payload, limit: RideSharePosterTemplate.midnightMinimalMap.maxDisplayedMetrics)
+        let metrics = configuration.resolvedMetrics(
+            for: payload,
+            limit: configuration.template.maxDisplayedMetrics
+        )
         let horizontalPadding: CGFloat = isStory ? 20 : 22
+        let vignetteColor = isLight ? PosterPalette.paperCanvas : PosterPalette.carbonCanvas
+        let primaryColor = isLight ? PosterPalette.inkPrimary : PosterPalette.lightPrimary
+        let secondaryColor = isLight ? PosterPalette.inkSecondary : PosterPalette.lightSecondary
+        let ruleColor = isLight ? Color.black.opacity(0.12) : Color.white.opacity(0.16)
+        let verticalRuleColor = isLight ? Color.black.opacity(0.10) : Color.white.opacity(0.12)
 
         ZStack {
             PosterMapOrFallbackBackdrop(
@@ -311,18 +339,19 @@ private struct MidnightMinimalMapPosterView: View {
                     leading: 32,
                     bottom: isStory ? 176 : 138,
                     trailing: 32
-                )
+                ),
+                isLight: isLight
             )
 
             PosterVignetteOverlay(
                 canvasSize: canvasSize,
-                topColor: PosterPalette.carbonCanvas,
-                topOpacity: 0.82,
+                topColor: vignetteColor,
+                topOpacity: isLight ? 0.88 : 0.82,
                 topHeightRatio: 0.24,
-                bottomColor: PosterPalette.carbonCanvas,
-                bottomMidOpacity: 0.84,
+                bottomColor: vignetteColor,
+                bottomMidOpacity: isLight ? 0.90 : 0.84,
                 bottomMidLocation: 0.45,
-                bottomEndOpacity: 0.96,
+                bottomEndOpacity: isLight ? 0.98 : 0.96,
                 bottomHeightRatio: isStory ? 0.30 : 0.34
             )
 
@@ -334,15 +363,15 @@ private struct MidnightMinimalMapPosterView: View {
                             text: payload.metaLine,
                             size: 10.5,
                             weight: .medium,
-                            tracking: 0.8,
-                            color: PosterPalette.lightSecondary,
+                            tracking: 0,
+                            color: secondaryColor,
                             minimumScaleFactor: 0.82
                         )
 
                         PosterTitleText(
                             text: payload.title,
                             size: isStory ? 18 : 19,
-                            color: PosterPalette.lightPrimary,
+                            color: primaryColor,
                             minimumScaleFactor: 0.72
                         )
                     }
@@ -350,7 +379,7 @@ private struct MidnightMinimalMapPosterView: View {
                     Spacer(minLength: 8)
 
                     if configuration.showsWatermark {
-                        PosterBrandWordmark(color: PosterPalette.lightPrimary, accentDot: true)
+                        PosterBrandWordmark(color: primaryColor, accentDot: true)
                             .padding(.top, 2)
                     }
                 }
@@ -361,18 +390,19 @@ private struct MidnightMinimalMapPosterView: View {
 
                 // 底部四项紧凑等宽指标条
                 VStack(spacing: isStory ? 12 : 10) {
-                    PosterHorizontalRule(color: Color.white.opacity(0.16))
+                    PosterHorizontalRule(color: ruleColor)
 
                     PosterMetricsRow(
                         metrics: metrics,
                         useCompactLabel: true,
                         showsVerticalDividers: true,
+                        verticalDividerColor: verticalRuleColor,
                         valueSize: isStory ? 20 : 22,
                         unitSize: 10,
                         labelSize: 9,
-                        valueColor: PosterPalette.lightPrimary,
-                        unitColor: PosterPalette.lightSecondary,
-                        labelColor: PosterPalette.lightSecondary
+                        valueColor: primaryColor,
+                        unitColor: secondaryColor,
+                        labelColor: secondaryColor
                     )
                 }
                 .padding(.horizontal, horizontalPadding)
@@ -418,7 +448,7 @@ private struct PaperPrintPosterView: View {
                         text: payload.metaLine,
                         size: 10,
                         weight: .medium,
-                        tracking: 0.8,
+                        tracking: 0,
                         color: secondary,
                         minimumScaleFactor: 0.8
                     )
@@ -440,10 +470,10 @@ private struct PaperPrintPosterView: View {
                 PosterVectorRouteView(
                     geometry: payload.routeGeometry,
                     lineWidth: isStory ? 3.5 : 3.3,
-                    strokeColor: PosterPalette.cyclingOrange,
+                    strokeColor: primary,
                     casingColor: nil,
-                    startFillColor: primary,
-                    endFillColor: PosterPalette.cyclingOrange,
+                    startFillColor: secondary,
+                    endFillColor: PosterPalette.routeAccentEndColor(for: tone),
                     ringColor: PosterPalette.surfaceBackground(for: tone)
                 )
                 .frame(maxWidth: .infinity)
@@ -462,7 +492,6 @@ private struct PaperPrintPosterView: View {
                     HStack {
                         Text("海拔剖面")
                             .font(.system(size: 9, weight: .medium))
-                            .tracking(0.8)
                             .foregroundStyle(secondary)
 
                         Spacer(minLength: 8)
@@ -470,7 +499,6 @@ private struct PaperPrintPosterView: View {
                         Text("爬升 \(Int(payload.elevationGainMeters.rounded())) m")
                             .font(.system(size: 9.5, weight: .semibold))
                             .monospacedDigit()
-                            .tracking(0.4)
                             .foregroundStyle(secondary)
                     }
                 }
@@ -515,7 +543,7 @@ private struct PaperPrintPosterView: View {
     }
 }
 
-// MARK: - 模板 4：黑橙赛道（.trackPoster）
+// MARK: - 模板 5：几何赛道（.trackPoster）
 
 private struct TrackPosterView: View {
     let payload: RideSharePosterPayload
@@ -537,9 +565,13 @@ private struct TrackPosterView: View {
             // 1. 哑光碳黑质感底
             PosterPalette.carbonCanvas
 
-            // 2. 锐利 `#FC4C02` 几何斜切赛道色带（零模糊、零发光）
+            // 2. 建筑级深石墨几何斜切平面（零模糊、零发光、纯黑白灰阶）
             TrackDiagonalSlashShape()
-                .fill(PosterPalette.cyclingOrange)
+                .fill(PosterPalette.trackSlashFill)
+                .overlay {
+                    TrackDiagonalSlashShape()
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.75)
+                }
                 .frame(width: canvasSize.width, height: canvasSize.height)
 
             VStack(alignment: .leading, spacing: 0) {
@@ -553,7 +585,7 @@ private struct TrackPosterView: View {
                         text: payload.metaLine,
                         size: 10.5,
                         weight: .semibold,
-                        tracking: 0.8,
+                        tracking: 0,
                         color: PosterPalette.lightPrimary.opacity(0.82),
                         minimumScaleFactor: 0.80
                     )
@@ -578,10 +610,10 @@ private struct TrackPosterView: View {
                             PosterVectorRouteView(
                                 geometry: payload.routeGeometry,
                                 lineWidth: 3.4,
-                                strokeColor: PosterPalette.cyclingOrange,
+                                strokeColor: PosterPalette.lightPrimary,
                                 casingColor: PosterPalette.carbonCanvas.opacity(0.75),
-                                startFillColor: PosterPalette.lightPrimary,
-                                endFillColor: PosterPalette.cyclingOrange,
+                                startFillColor: PosterPalette.lightSecondary,
+                                endFillColor: PosterPalette.appleBlueDark,
                                 ringColor: PosterPalette.graphiteCard
                             )
                             .padding(24)
@@ -602,7 +634,7 @@ private struct TrackPosterView: View {
                 VStack(alignment: .leading, spacing: isStory ? 12 : 10) {
                     HStack(alignment: .center, spacing: 8) {
                         Rectangle()
-                            .fill(PosterPalette.cyclingOrange)
+                            .fill(PosterPalette.lightPrimary)
                             .frame(width: 24, height: 2.5)
                         Text(payload.timeText)
                             .font(.system(size: 10.5, weight: .semibold))
@@ -670,7 +702,6 @@ private struct EditorialReceiptPosterView: View {
                     } else {
                         Text("骑行记录")
                             .font(.system(size: 11, weight: .bold))
-                            .tracking(1.6)
                             .foregroundStyle(primary)
                     }
 
@@ -703,20 +734,20 @@ private struct EditorialReceiptPosterView: View {
                         text: payload.metaLine,
                         size: 10.5,
                         weight: .medium,
-                        tracking: 0.6,
+                        tracking: 0,
                         color: secondary,
                         minimumScaleFactor: 0.82
                     )
                 }
 
-                // 居中橙色矢量路线印记
+                // 居中高反差矢量路线印记
                 PosterVectorRouteView(
                     geometry: payload.routeGeometry,
                     lineWidth: 2.9,
-                    strokeColor: PosterPalette.cyclingOrange,
+                    strokeColor: primary,
                     casingColor: nil,
-                    startFillColor: primary,
-                    endFillColor: PosterPalette.cyclingOrange,
+                    startFillColor: secondary,
+                    endFillColor: PosterPalette.routeAccentEndColor(for: tone),
                     ringColor: PosterPalette.surfaceBackground(for: tone)
                 )
                 .frame(maxWidth: .infinity)
@@ -732,7 +763,6 @@ private struct EditorialReceiptPosterView: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(item.label)
                                 .font(.system(size: isStory ? 12.5 : 12, weight: .medium))
-                                .tracking(0.4)
                                 .foregroundStyle(secondary)
                                 .fixedSize(horizontal: true, vertical: false)
 
@@ -758,7 +788,7 @@ private struct EditorialReceiptPosterView: View {
                 HStack(alignment: .center) {
                     Text("\(payload.dateText) \(payload.timeText)")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .tracking(0.6)
+                        .tracking(0.4)
                         .foregroundStyle(secondary)
 
                     Spacer(minLength: 8)
@@ -834,7 +864,7 @@ private struct PhotoStoryPosterView: View {
                 bottomHeightRatio: isStory ? 0.44 : 0.48
             )
 
-            // 3. 排版层：顶部极简日期与字标 + 底部左侧大数字 / 右侧悬浮精巧橙色轨迹
+            // 3. 排版层：顶部极简日期与字标 + 底部左侧大数字 / 右侧悬浮精巧纯白轨迹
             VStack(alignment: .leading, spacing: 0) {
                 PosterHeaderRow(
                     showsWatermark: configuration.showsWatermark,
@@ -845,7 +875,7 @@ private struct PhotoStoryPosterView: View {
                         text: payload.metaLine,
                         size: 10.5,
                         weight: .semibold,
-                        tracking: 0.8,
+                        tracking: 0,
                         color: Color.white.opacity(0.84),
                         minimumScaleFactor: 0.80
                     )
@@ -879,16 +909,16 @@ private struct PhotoStoryPosterView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    // 右侧悬浮精巧橙色轨迹（零底框，直接悬浮在暗角之上）
+                    // 右侧悬浮精巧纯白轨迹（零底框，直接悬浮在暗角之上）
                     if payload.routeGeometry.hasDrawablePath {
                         PosterVectorRouteView(
                             geometry: payload.routeGeometry,
                             lineWidth: 2.6,
-                            strokeColor: PosterPalette.cyclingOrange,
+                            strokeColor: PosterPalette.lightPrimary,
                             casingColor: Color.black.opacity(0.55),
-                            startFillColor: Color.white,
-                            endFillColor: PosterPalette.cyclingOrange,
-                            ringColor: Color.black.opacity(0.85),
+                            startFillColor: Color(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0),
+                            endFillColor: PosterPalette.appleBlueDark,
+                            ringColor: Color.white,
                             showsEndpoints: true
                         )
                         .frame(width: isStory ? 80 : 86, height: isStory ? 80 : 86)
@@ -933,14 +963,16 @@ private struct PosterMapOrFallbackBackdrop: View {
     let canvasSize: CGSize
     let geometry: RideShareRouteGeometry
     let fallbackRouteInsets: EdgeInsets
+    var isLight: Bool = false
 
     var body: some View {
         if let mapImage {
             PosterFullBleedImageView(image: mapImage, targetSize: canvasSize)
         } else {
-            PosterDarkFallbackBackdrop(
+            PosterRouteFallbackBackdrop(
                 geometry: geometry,
-                routeInsets: fallbackRouteInsets
+                routeInsets: fallbackRouteInsets,
+                isLight: isLight
             )
         }
     }
@@ -1067,6 +1099,7 @@ private struct PosterMetricsRow: View {
     let metrics: [RideShareMetricItem]
     var useCompactLabel: Bool = false
     var showsVerticalDividers: Bool = false
+    var verticalDividerColor: Color = Color.white.opacity(0.12)
     var expandsColumns: Bool = true
     let valueSize: CGFloat
     let unitSize: CGFloat
@@ -1083,7 +1116,7 @@ private struct PosterMetricsRow: View {
             ForEach(Array(metrics.enumerated()), id: \.element.id) { index, item in
                 if showsVerticalDividers && index > 0 {
                     Rectangle()
-                        .fill(Color.white.opacity(0.12))
+                        .fill(verticalDividerColor)
                         .frame(width: 0.5, height: 30)
                         .padding(.horizontal, 6)
                 }
@@ -1118,7 +1151,7 @@ private struct PosterBrandWordmark: View {
         HStack(spacing: 5) {
             if accentDot {
                 Rectangle()
-                    .fill(PosterPalette.cyclingOrange)
+                    .fill(color.opacity(0.9))
                     .frame(width: 4.5, height: 4.5)
             }
             Text("VELOPRO")
@@ -1130,7 +1163,7 @@ private struct PosterBrandWordmark: View {
     }
 }
 
-/// 海报单列指标排版：小字距追踪标签 + 凝缩等宽大数字与克制单位。
+/// 海报单列指标排版：自然紧凑中文标签 + 凝缩等宽大数字与克制单位。
 private struct PosterMetricColumn: View {
     let item: RideShareMetricItem
     var useCompactLabel: Bool = false
@@ -1145,7 +1178,6 @@ private struct PosterMetricColumn: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(useCompactLabel ? item.compactLabel : item.label)
                 .font(.system(size: labelSize, weight: .medium))
-                .tracking(0.6)
                 .foregroundStyle(labelColor)
                 .lineLimit(1)
 
@@ -1327,24 +1359,33 @@ private struct PosterElevationSilhouetteView: View {
     }
 }
 
-/// 无地图快照或离线状态下的碳黑精密矢量轨迹兜底背景。
-private struct PosterDarkFallbackBackdrop: View {
+/// 无地图快照或离线状态下的极简精密矢量轨迹兜底背景（支持纯白与碳黑双生模式）。
+private struct PosterRouteFallbackBackdrop: View {
     let geometry: RideShareRouteGeometry
     let routeInsets: EdgeInsets
+    let isLight: Bool
 
     var body: some View {
+        let canvas = isLight ? PosterPalette.coolPaperCanvas : PosterPalette.carbonCanvas
+        let gridColor = isLight ? Color.black.opacity(0.05) : Color.white.opacity(0.045)
+        let strokeColor = isLight ? PosterPalette.inkPrimary : PosterPalette.lightPrimary
+        let casingColor = isLight ? Color.white.opacity(0.85) : PosterPalette.carbonCanvas.opacity(0.8)
+        let startColor = isLight ? PosterPalette.inkSecondary : PosterPalette.lightSecondary
+        let endColor = isLight ? PosterPalette.inkPrimary : PosterPalette.appleBlueDark
+        let ringColor = isLight ? Color.white : PosterPalette.carbonCanvas
+
         ZStack {
-            PosterPalette.carbonCanvas
+            canvas
             PosterSubtleTechnicalGrid()
-                .stroke(Color.white.opacity(0.045), lineWidth: 0.5)
+                .stroke(gridColor, lineWidth: 0.5)
             PosterVectorRouteView(
                 geometry: geometry,
                 lineWidth: 3.4,
-                strokeColor: PosterPalette.cyclingOrange,
-                casingColor: PosterPalette.carbonCanvas.opacity(0.8),
-                startFillColor: PosterPalette.lightPrimary,
-                endFillColor: PosterPalette.cyclingOrange,
-                ringColor: PosterPalette.carbonCanvas
+                strokeColor: strokeColor,
+                casingColor: casingColor,
+                startFillColor: startColor,
+                endFillColor: endColor,
+                ringColor: ringColor
             )
             .padding(routeInsets)
         }
@@ -1372,7 +1413,7 @@ private nonisolated struct PosterSubtleTechnicalGrid: Shape {
     }
 }
 
-/// `.trackPoster` 黑橙赛道几何斜切色带。
+/// `.trackPoster` 几何赛道斜切底平面。
 private nonisolated struct TrackDiagonalSlashShape: Shape {
     func path(in rect: CGRect) -> Path {
         var path = Path()

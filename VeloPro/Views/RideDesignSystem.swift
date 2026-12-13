@@ -38,9 +38,6 @@ enum VeloPalette {
     /// Apple 原生蓝（供地图路线、定位点与数据语义复用：`#007AFF` / `#0A84FF`）。
     static let mapRouteBlue = adaptiveRGB(light: (0, 122, 255, 1), dark: (10, 132, 255, 1))
 
-    /// Batch 2~4 编译兼容别名，底层已全面切换为纯黑白高反差主色。
-    static let cyclingOrange = brandAccent
-
     /// 主文字色（浅色 `#111111` / 深色 `#FFFFFF`）。
     static let primaryText = adaptiveRGB(light: (17, 17, 17, 1), dark: (255, 255, 255, 1))
 
@@ -66,9 +63,6 @@ enum VeloPalette {
     static let surface = secondarySurface
     static let secondaryControlFill = secondarySurface
     static let detailInnerSurface = secondarySurface
-
-    /// 极淡主色高亮面（用于选中/按压态微弱背景）。
-    static let orangeTintSurface = brandAccent.opacity(0.09)
 
     /// 暂停态“长按结束”深色圆形按钮底色。
     static let darkActionButton = adaptiveRGB(light: (17, 17, 17, 1), dark: (44, 44, 46, 1))
@@ -134,16 +128,6 @@ enum VeloPalette {
     static let cadenceLowSlate = adaptiveRGB(light: (188, 188, 194, 1), dark: (82, 82, 86, 1))
     static let cadenceEfficientInk = brandAccent
     static let cadenceHighSlate = adaptiveRGB(light: (116, 116, 122, 1), dark: (162, 162, 168, 1))
-
-    /// Batch 2~4 兼容辅助（已移除深色顶部金属高光渐变，改为干净无多余装饰的原生成层）。
-    static func cardBorderGradient(for colorScheme: ColorScheme) -> LinearGradient {
-        let edgeColor = colorScheme == .dark ? Color.clear : Color(uiColor: .separator).opacity(0.28)
-        return LinearGradient(
-            colors: [edgeColor, edgeColor],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
 
     /// 深浅双色自适应语义调色板（浅色压深保证白底高对比度）。
     /// 速度语义色：深色 `#38D4D8` / 浅色 `#00789E`。
@@ -953,7 +937,7 @@ struct MapTopStatusBarScrim: View {
     }
 }
 
-/// 地图悬浮圆形/胶囊控制面统一装饰（支持常规微边框与橙色高亮激活边框）。
+/// 地图悬浮圆形/胶囊控制面统一装饰（支持常规微边框与高亮激活边框）。
 struct VeloFloatingMapControlModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let fillColor: Color
@@ -1078,9 +1062,4 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
-
-extension VeloAmapMarkerImages {
-    /// Batch 3~4 编译兼容别名，底层已切换为 Apple Maps 经典蓝。
-    static var cyclingOrangeUI: UIColor { mapRouteBlueUI }
 }

@@ -277,8 +277,8 @@ export function buildWeeklySparklineSvg(weeklyKm = []) {
     rect.setAttribute("width", String(barW));
     rect.setAttribute("height", String(h));
     rect.setAttribute("rx", "2.5");
-    rect.setAttribute("fill", km > 0 ? "#FC4C02" : "currentColor");
-    rect.setAttribute("fill-opacity", km > 0 ? (idx === 11 ? "1" : "0.72") : "0.14");
+    rect.setAttribute("fill", "currentColor");
+    rect.setAttribute("fill-opacity", km > 0 ? (idx === 11 ? "1" : "0.68") : "0.14");
 
     const title = document.createElementNS(ns, "title");
     const weeksAgo = 11 - idx;

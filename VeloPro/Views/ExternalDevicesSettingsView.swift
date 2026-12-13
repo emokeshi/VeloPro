@@ -1705,7 +1705,7 @@ private struct ExternalSensorDetailView: View {
                     .labelsHidden()
                 }
                 .listRowBackground(
-                    isHighlighted ? VeloPalette.orangeTintSurface : VeloPalette.cardSurface
+                    isHighlighted ? VeloPalette.accent.opacity(0.08) : VeloPalette.cardSurface
                 )
                 .animation(.easeOut(duration: 0.2), value: isHighlighted)
             }

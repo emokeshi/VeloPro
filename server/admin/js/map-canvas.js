@@ -363,7 +363,7 @@ export class RouteMapCanvas {
       }
       const bCtx = this.baseCtx;
       bCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      bCtx.fillStyle = dark ? "#111115" : "#ECEAE2";
+      bCtx.fillStyle = dark ? "#000000" : "#F2F2F7";
       bCtx.fillRect(0, 0, w, h);
       this._drawCoordinateGrid(bCtx, w, h, dark);
       if (this.showRoadTiles) {
@@ -387,7 +387,7 @@ export class RouteMapCanvas {
       sCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
       if (this.mercator0Points.length === 0) {
-        sCtx.fillStyle = dark ? "#94949B" : "#6B6A66";
+        sCtx.fillStyle = dark ? "#98989F" : "#6E6E73";
         sCtx.font = "500 13px -apple-system, BlinkMacSystemFont, PingFang SC, sans-serif";
         sCtx.textAlign = "center";
         sCtx.fillText("暂无可绘制的 GPS 轨迹点", halfW, halfH);
@@ -409,11 +409,12 @@ export class RouteMapCanvas {
           lastPt = sp;
         }
 
+        const routeBlue = dark ? "#0A84FF" : "#007AFF";
         if (this.cropRange) {
           const { startIdx, endIdx } = this.cropRange;
-          this._strokeSegment(sCtx, screenPts, 0, startIdx, dark ? "rgba(180,180,190,0.38)" : "rgba(110,110,106,0.45)", 3, [5, 5], false);
-          this._strokeSegment(sCtx, screenPts, endIdx, screenPts.length - 1, dark ? "rgba(180,180,190,0.38)" : "rgba(110,110,106,0.45)", 3, [5, 5], false);
-          this._strokeSegment(sCtx, screenPts, startIdx, endIdx, "#FC4C02", 4.2, [], true, dark);
+          this._strokeSegment(sCtx, screenPts, 0, startIdx, dark ? "rgba(180,180,190,0.38)" : "rgba(110,110,115,0.42)", 3, [5, 5], false);
+          this._strokeSegment(sCtx, screenPts, endIdx, screenPts.length - 1, dark ? "rgba(180,180,190,0.38)" : "rgba(110,110,115,0.42)", 3, [5, 5], false);
+          this._strokeSegment(sCtx, screenPts, startIdx, endIdx, routeBlue, 4.2, [], true, dark);
 
           const startPt = screenPts[startIdx];
           const endPt = screenPts[endIdx];
@@ -438,15 +439,16 @@ export class RouteMapCanvas {
       const m0 = this.mercator0Points[this.hoverIndex];
       const hx = m0.x * zoomScale - centerWorld.x + halfW;
       const hy = m0.y * zoomScale - centerWorld.y + halfH;
+      const routeBlue = dark ? "#0A84FF" : "#007AFF";
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.save();
       ctx.beginPath();
       ctx.arc(hx, hy, 10, 0, Math.PI * 2);
-      ctx.fillStyle = "rgba(252, 76, 2, 0.24)";
+      ctx.fillStyle = dark ? "rgba(10, 132, 255, 0.26)" : "rgba(0, 122, 255, 0.22)";
       ctx.fill();
       ctx.beginPath();
       ctx.arc(hx, hy, 5.5, 0, Math.PI * 2);
-      ctx.fillStyle = "#FC4C02";
+      ctx.fillStyle = routeBlue;
       ctx.fill();
       ctx.lineWidth = 2;
       ctx.strokeStyle = "#FFFFFF";
@@ -532,16 +534,11 @@ export class RouteMapCanvas {
         ctx.lineTo(p.x, p.y);
       }
     }
-    ctx.strokeStyle = dark ? "rgba(11, 11, 13, 0.78)" : "rgba(255, 255, 255, 0.85)";
+    ctx.strokeStyle = dark ? "rgba(0, 0, 0, 0.80)" : "rgba(255, 255, 255, 0.90)";
     ctx.lineWidth = 6.8;
     ctx.stroke();
 
-    const grad = ctx.createLinearGradient(first.x, first.y, last.x, last.y);
-    grad.addColorStop(0, "#FF7A33");
-    grad.addColorStop(0.5, "#FC4C02");
-    grad.addColorStop(1, "#D93B00");
-
-    ctx.strokeStyle = grad;
+    ctx.strokeStyle = dark ? "#0A84FF" : "#007AFF";
     ctx.lineWidth = 3.8;
     ctx.stroke();
     ctx.restore();
