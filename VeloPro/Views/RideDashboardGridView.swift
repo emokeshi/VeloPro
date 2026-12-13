@@ -213,7 +213,7 @@ struct RideDashboardGridView: View {
             HStack(spacing: 0) {
                 if let pausedStatusText {
                     Text(pausedStatusText)
-                        .font(VeloTypography.caption(size: 12, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Color.black)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
@@ -299,7 +299,7 @@ struct RideDashboardGridView: View {
                     .minimumScaleFactor(0.75)
 
                 Text(speedDisplayMode.label)
-                    .font(VeloTypography.metricLabel(size: 13, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
             }

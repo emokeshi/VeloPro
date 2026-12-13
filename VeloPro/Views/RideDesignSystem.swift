@@ -148,7 +148,9 @@ enum VeloPalette {
     }
 }
 
-/// VeloPro 唯一排版字阶数据源（`Figtree` 英文/数字 + 同字重 `PingFang SC` 中文级联，静态页默认比例数字，实时码表启用 `tnum` 等宽）。
+/// VeloPro 唯一排版字阶数据源：
+/// - 静态回顾页面（活动/详情/结算/海报）使用 `Figtree` + 同字重 `PingFang SC` 比例数字级联；
+/// - 实时仪表与灵动岛（`liveTimerMetric`）使用 Apple 原生 `SF Pro` 光学等宽体系。
 enum VeloTypography {
     static let pageTitleTracking: CGFloat = -0.3
 
@@ -190,9 +192,9 @@ enum VeloTypography {
         VeloFontCascade.font(size: size, weight: weight, tabularNumbers: false)
     }
 
-    /// 专供实时跳动码表与灵动岛计时：启用 `Figtree` OpenType `tnum` 等宽数字特性（回退系统等宽数字），防每秒跳动横向抖动。
+    /// 专供实时跳动码表、回放胶囊与灵动岛计时：使用 Apple 原生 `SF Pro`（`>=20pt` 自动享有 `SF Pro Display` 光学收紧）+ `.monospacedDigit()`，防每秒跳动横向抖动。
     static func liveTimerMetric(size: CGFloat, weight: VeloFontWeight = .semibold) -> Font {
-        VeloFontCascade.font(size: size, weight: weight, tabularNumbers: true)
+        .system(size: size, weight: weight.swiftUIFontWeight, design: .default).monospacedDigit()
     }
 
     /// 通用字阶入口（统一走 `Figtree` + 同字重 `PingFang SC` 级联）。
@@ -500,7 +502,11 @@ struct VeloMetricValueText: View {
 
                     if let unit = segment.unit, !unit.isEmpty {
                         Text(unit)
-                            .font(VeloTypography.metricUnit(size: unitFontSize, weight: resolvedUnitWeight))
+                            .font(
+                                isLiveTicking
+                                    ? .system(size: unitFontSize, weight: unitWeight, design: .default)
+                                    : VeloTypography.metricUnit(size: unitFontSize, weight: resolvedUnitWeight)
+                            )
                             .foregroundStyle(unitColor)
                     }
                 }
@@ -512,7 +518,7 @@ struct VeloMetricValueText: View {
     }
 }
 
-/// 精密运动数值文本组件（静态默认比例数字；实时跳动码表传入 `isLiveTicking: true` 启用 `tnum` 等宽防抖）。
+/// 精密运动数值文本组件（静态回顾页使用 `Figtree` 比例数字；实时跳动码表传入 `isLiveTicking: true` 切换至 Apple 原生 `SF Pro` 光学等宽数字）。
 struct VeloCondensedValueText: View {
     let text: String
     let size: CGFloat
@@ -543,10 +549,15 @@ struct VeloMetricCaptionText: View {
     var weight: Font.Weight = .regular
     var color: Color = VeloPalette.secondaryText
     var minimumScaleFactor: CGFloat = 0.85
+    var useSystemFont: Bool = false
 
     var body: some View {
         Text(text)
-            .font(VeloTypography.metricLabel(size: size, weight: VeloFontWeight(swiftUIWeight: weight)))
+            .font(
+                useSystemFont
+                    ? .system(size: size, weight: weight, design: .default)
+                    : VeloTypography.metricLabel(size: size, weight: VeloFontWeight(swiftUIWeight: weight))
+            )
             .foregroundStyle(color)
             .lineLimit(1)
             .minimumScaleFactor(minimumScaleFactor)
@@ -603,7 +614,8 @@ struct VeloLabeledMetricBlock: View {
             text: label,
             size: labelSize,
             weight: labelWeight,
-            color: labelColor
+            color: labelColor,
+            useSystemFont: isLiveTicking
         )
     }
 
@@ -630,7 +642,11 @@ struct VeloLabeledMetricBlock: View {
 
             if let unit {
                 Text(unit)
-                    .font(VeloTypography.metricUnit(size: unitSize, weight: .medium))
+                    .font(
+                        isLiveTicking
+                            ? .system(size: unitSize, weight: .medium, design: .default)
+                            : VeloTypography.metricUnit(size: unitSize, weight: .medium)
+                    )
                     .foregroundStyle(VeloPalette.secondaryText)
             }
         }
@@ -915,7 +931,7 @@ struct CircularLongPressHoldButton: View {
             )
 
             Text(label)
-                .font(VeloTypography.custom(size: 13, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold, design: .default))
                 .foregroundStyle(labelColor)
                 .lineLimit(1)
         }

@@ -56,7 +56,7 @@ struct VeloProWidgetLiveActivity: Widget {
                 .padding(.leading, 2)
             } compactTrailing: {
                 Text(context.state.formattedAverageSpeed)
-                    .font(VeloFontCascade.font(size: 14, weight: .semibold, tabularNumbers: true))
+                    .font(.system(size: 14, weight: .semibold, design: .default).monospacedDigit())
                     .foregroundStyle(context.isStale ? LiveActivityPalette.titleGray : .white)
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
@@ -94,17 +94,17 @@ struct VeloProWidgetLiveActivity: Widget {
     private func expandedStatusTitle(for status: RideActivityStatus, isStale: Bool) -> some View {
         if isStale {
             Text("等待数据同步")
-                .font(VeloFontCascade.font(size: 16, weight: .medium))
+                .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(LiveActivityPalette.titleGray)
                 .lineLimit(1)
         } else if status.isPaused {
             Text(status.statusTitle)
-                .font(VeloFontCascade.font(size: 17, weight: .semibold))
+                .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(LiveActivityPalette.pausedYellow)
                 .lineLimit(1)
         } else {
             Text(status.statusTitle)
-                .font(VeloFontCascade.font(size: 16, weight: .medium))
+                .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(LiveActivityPalette.titleGray)
                 .lineLimit(1)
         }
@@ -154,7 +154,7 @@ private struct RideLockScreenBannerView: View {
             // 顶部通栏亮黄顶条（约 40pt）：居中纯黑 Semibold 文案 + 最右侧纯黑极简单车标
             ZStack {
                 Text(isStale ? "\(state.status.statusTitle) · 等待同步" : state.status.statusTitle)
-                    .font(VeloFontCascade.font(size: 17, weight: .semibold))
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(LiveActivityPalette.pureBlack)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
@@ -188,7 +188,7 @@ private struct RideLockScreenBannerView: View {
         VStack(spacing: 12) {
             ZStack {
                 Text(isStale ? "等待数据同步" : state.status.statusTitle)
-                    .font(VeloFontCascade.font(size: 16, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(LiveActivityPalette.titleGray)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
@@ -256,7 +256,7 @@ private struct LiveActivityMetricsRow: View {
     private func movingTimeCell(size: CGFloat, minScale: CGFloat) -> some View {
         if !state.status.isPaused, !isStale, let timerStart = state.movingTimerStartDate {
             Text(timerStart, style: .timer)
-                .font(VeloFontCascade.font(size: size, weight: .semibold, tabularNumbers: true))
+                .font(.system(size: size, weight: .semibold, design: .default).monospacedDigit())
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
                 .lineLimit(1)
@@ -279,7 +279,7 @@ private struct LiveActivityMetricsRow: View {
         tracking: CGFloat = 0
     ) -> some View {
         Text(value)
-            .font(VeloFontCascade.font(size: size, weight: .semibold, tabularNumbers: true))
+            .font(.system(size: size, weight: .semibold, design: .default).monospacedDigit())
             .tracking(tracking)
             .foregroundStyle(.white)
             .lineLimit(1)
@@ -293,7 +293,7 @@ private struct LiveActivityMetricsRow: View {
         size: CGFloat
     ) -> some View {
         Text(label)
-            .font(VeloFontCascade.font(size: size, weight: .regular))
+            .font(.system(size: size, weight: .regular))
             .foregroundStyle(LiveActivityPalette.labelGray)
             .lineLimit(1)
             .minimumScaleFactor(0.72)

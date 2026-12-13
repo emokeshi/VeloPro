@@ -2,10 +2,10 @@
 //  VeloFontCascade.swift
 //  VeloPro
 //
-//  跨目标（主 App + Widget 扩展）唯一字体级联引擎：
-//  - 拉丁字母与数字优先命中开源 Figtree 静态字重；
+//  静态回顾页面（活动列表 / 骑行详情 / 结算页 / 分享海报）唯一字体级联引擎：
+//  - 拉丁字母与数字优先命中开源 Figtree 静态字重（比例数字）；
 //  - 中文字符通过 UIFontDescriptor cascadeList 严格衔接同等字重的 PingFang SC；
-//  - 默认采用比例数字，仅实时跳动码表与计时器启用 OpenType `tnum` 等宽数字特性。
+//  - 骑行实时仪表盘与灵动岛/锁屏实时活动使用 Apple 原生 SF Pro 光学等宽体系（不经由此级联）。
 //
 
 import CoreText
@@ -39,6 +39,15 @@ nonisolated enum VeloFontWeight: String, CaseIterable, Sendable {
     }
 
     var systemUIFontWeight: UIFont.Weight {
+        switch self {
+        case .regular: .regular
+        case .medium: .medium
+        case .semibold: .semibold
+        case .bold: .bold
+        }
+    }
+
+    var swiftUIFontWeight: Font.Weight {
         switch self {
         case .regular: .regular
         case .medium: .medium
