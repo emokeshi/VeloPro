@@ -192,8 +192,7 @@ struct SettingsView: View {
                     Text("数据")
                 } footer: {
                     Text(Self.formattedAppVersion())
-                        .font(.footnote)
-                        .monospacedDigit()
+                        .font(VeloTypography.caption(size: 12.5, weight: .regular))
                         .foregroundStyle(VeloPalette.secondaryText)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 16)
@@ -356,8 +355,7 @@ struct SettingsView: View {
                 }
                 Spacer(minLength: 8)
                 Text(status.text)
-                    .font(.subheadline)
-                    .monospacedDigit()
+                    .font(VeloTypography.body(size: 14, weight: .regular))
                     .foregroundStyle(status.isError ? VeloPalette.destructiveRed : VeloPalette.secondaryText)
                     .lineLimit(1)
                 Image(systemName: "chevron.right")
@@ -518,8 +516,7 @@ struct SettingsView: View {
                             .foregroundStyle(VeloPalette.primaryText)
                         Spacer()
                         Text(activeStatusText)
-                            .font(.subheadline.weight(.medium))
-                            .monospacedDigit()
+                            .font(VeloTypography.body(size: 14, weight: .medium))
                             .foregroundStyle(activeCloudSyncSheetStatusColor)
                     }
                     .listRowBackground(VeloPalette.cardSurface)
@@ -1144,8 +1141,7 @@ private struct BodyAndBikeSettingsView: View {
                             .foregroundStyle(VeloPalette.primaryText)
                         Spacer(minLength: 8)
                         Text(zone.bpmRangeText(for: settingsStore.settings))
-                            .font(.subheadline.weight(.medium))
-                            .monospacedDigit()
+                            .font(VeloTypography.body(size: 14, weight: .medium))
                             .foregroundStyle(VeloPalette.secondaryText)
                     }
                     .padding(.vertical, 2)
@@ -1212,11 +1208,10 @@ private struct BodyAndBikeSettingsView: View {
 
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Text(valueText)
-                        .font(.body.weight(.semibold))
-                        .monospacedDigit()
+                        .font(VeloTypography.body(size: 16, weight: .semibold))
                         .foregroundStyle(VeloPalette.athleticBlue)
                     Text(unit)
-                        .font(.subheadline)
+                        .font(VeloTypography.metricUnit(size: 13.5, weight: .medium))
                         .foregroundStyle(VeloPalette.secondaryText)
                 }
 
@@ -1340,8 +1335,7 @@ private struct BodyAndBikeSettingsView: View {
                     .foregroundStyle(VeloPalette.primaryText)
                 Spacer(minLength: 8)
                 Text(summary)
-                    .font(.subheadline)
-                    .monospacedDigit()
+                    .font(VeloTypography.body(size: 14, weight: .regular))
                     .foregroundStyle(VeloPalette.secondaryText)
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
@@ -1400,12 +1394,11 @@ private struct VeloNumericWheelPickerSheet: View {
 
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(formatIndex(selectedIndex))
-                            .font(.system(size: 32, weight: .bold))
-                            .monospacedDigit()
+                            .font(VeloTypography.heroMetric(size: 32))
                             .foregroundStyle(VeloPalette.primaryText)
                             .contentTransition(.numericText())
                         Text(unit)
-                            .font(.subheadline.weight(.medium))
+                            .font(VeloTypography.metricUnit(size: 14, weight: .medium))
                             .foregroundStyle(VeloPalette.secondaryText)
                     }
                     .frame(minWidth: 112)
@@ -1419,8 +1412,7 @@ private struct VeloNumericWheelPickerSheet: View {
                 Picker(title, selection: $selectedIndex) {
                     ForEach(range, id: \.self) { index in
                         Text("\(formatIndex(index)) \(unit)")
-                            .font(.body)
-                            .monospacedDigit()
+                            .font(VeloTypography.body(size: 16, weight: .regular))
                             .tag(index)
                     }
                 }
@@ -1664,8 +1656,7 @@ private struct DrivetrainChainringEditorSheet: View {
             action()
         } label: {
             Text(title)
-                .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                .monospacedDigit()
+                .font(VeloTypography.body(size: 14, weight: isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? .white : VeloPalette.primaryText)
                 .frame(maxWidth: .infinity)
                 .frame(height: 36)
@@ -1727,8 +1718,7 @@ private struct DrivetrainCassetteEditorSheet: View {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(option.title)
-                                        .font(.body)
-                                        .monospacedDigit()
+                                        .font(VeloTypography.body(size: 16, weight: .regular))
                                         .foregroundStyle(VeloPalette.primaryText)
                                     Text(option.subtitle)
                                         .font(.caption)
@@ -1765,8 +1755,7 @@ private struct DrivetrainCassetteEditorSheet: View {
                            let maxCog = parsed.first,
                            let minCog = parsed.last {
                             Text("\(parsed.count) 速 · \(minCog)-\(maxCog)T")
-                                .font(.subheadline)
-                                .monospacedDigit()
+                                .font(VeloTypography.body(size: 14, weight: .regular))
                                 .foregroundStyle(VeloPalette.secondaryText)
                         } else {
                             Text("需 8–13 个不重复齿数，范围 9–60T")
@@ -1880,12 +1869,11 @@ private struct VeloStepperSettingRow<Value: Strideable>: View {
 
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(valueText)
-                    .font(.system(size: valueFontSize, weight: .semibold))
-                    .monospacedDigit()
+                    .font(VeloTypography.metric(size: valueFontSize, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
 
                 Text(unit)
-                    .font(.system(size: unitFontSize, weight: .regular))
+                    .font(VeloTypography.metricUnit(size: unitFontSize, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
             }
 

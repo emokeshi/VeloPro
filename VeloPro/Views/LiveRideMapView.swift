@@ -1815,7 +1815,7 @@ struct LiveRideMapView: View {
                 action: toggle3DMode
             ) {
                 Text(is3DEnabled ? "2D" : "3D")
-                    .font(.system(size: 14, weight: .bold))
+                    .font(VeloTypography.custom(size: 14, weight: .semibold))
                     .foregroundStyle(is3DEnabled ? VeloPalette.mapRouteBlue : VeloPalette.primaryText)
             }
 
@@ -2139,7 +2139,7 @@ private struct TopLeftLiveMapOverlayView: View {
                 .frame(width: 6, height: 6)
 
             Text("定位中")
-                .font(.system(size: 12, weight: .semibold))
+                .font(VeloTypography.caption(size: 12, weight: .semibold))
                 .foregroundStyle(VeloPalette.primaryText)
         }
         .padding(.horizontal, 12)

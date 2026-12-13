@@ -223,7 +223,7 @@ struct RideShareStudioView: View {
     private var topNavigationBar: some View {
         ZStack {
             Text("分享海报")
-                .font(.system(size: 16, weight: .semibold))
+                .font(VeloTypography.sectionTitle(size: 16))
                 .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
 
@@ -247,8 +247,7 @@ struct RideShareStudioView: View {
                         toggleAspectRatio()
                     } label: {
                         Text(configuration.aspectRatio.displayName)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .monospacedDigit()
+                            .font(VeloTypography.caption(size: 12.5, weight: .semibold))
                             .foregroundStyle(VeloPalette.primaryText)
                             .rideShareCapsuleChrome(horizontalPadding: 10, minWidth: 44, height: 32)
                     }
@@ -263,7 +262,7 @@ struct RideShareStudioView: View {
                                 .fill(configuration.showsWatermark ? VeloPalette.accent : VeloPalette.secondaryText.opacity(0.35))
                                 .frame(width: 5, height: 5)
                             Text("水印")
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(VeloTypography.caption(size: 12.5, weight: .medium))
                                 .foregroundStyle(
                                     configuration.showsWatermark
                                         ? VeloPalette.primaryText
@@ -334,7 +333,7 @@ struct RideShareStudioView: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .semibold))
                         Text("清除")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(VeloTypography.body(size: 13, weight: .medium))
                     }
                     .foregroundStyle(VeloPalette.secondaryText)
                 }
@@ -350,7 +349,7 @@ struct RideShareStudioView: View {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.system(size: 11.5, weight: .semibold))
                         Text("复位")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(VeloTypography.body(size: 13, weight: .medium))
                     }
                     .foregroundStyle(VeloPalette.primaryText)
                 }
@@ -380,7 +379,7 @@ struct RideShareStudioView: View {
                                     )
                             }
                         Text(preferredSurfaceTone.displayName)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(VeloTypography.body(size: 13, weight: .medium))
                             .foregroundStyle(VeloPalette.primaryText)
                     }
                 }
@@ -398,7 +397,7 @@ struct RideShareStudioView: View {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 12.5, weight: .semibold))
                     Text("数据项")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(VeloTypography.body(size: 13, weight: .medium))
                 }
                 .foregroundStyle(VeloPalette.primaryText)
             }
@@ -443,7 +442,7 @@ struct RideShareStudioView: View {
                         Text("保存相册")
                     }
                 }
-                .font(.system(size: 15, weight: .semibold))
+                .font(VeloTypography.body(size: 15, weight: .semibold))
                 .foregroundStyle(didSaveToPhotos ? VeloPalette.statusGreen : VeloPalette.primaryText)
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
@@ -478,7 +477,7 @@ struct RideShareStudioView: View {
                         Text("分享")
                     }
                 }
-                .font(.system(size: 15, weight: .semibold))
+                .font(VeloTypography.body(size: 15, weight: .semibold))
                 .foregroundStyle(VeloPalette.accentForeground)
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
@@ -893,7 +892,7 @@ private struct RideShareInteractivePosterStageView: View {
                             .controlSize(.mini)
                             .tint(.white)
                         Text("加载底图")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(VeloTypography.caption(size: 11, weight: .medium))
                             .foregroundStyle(Color.white.opacity(0.9))
                     }
                     .padding(.horizontal, 11)
@@ -1084,7 +1083,7 @@ private struct RideShareTemplateStripView: View, Equatable {
                                 }
 
                                 Text(template.displayName)
-                                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                    .font(VeloTypography.caption(size: 11, weight: isSelected ? .semibold : .medium))
                                     .foregroundStyle(
                                         isSelected ? VeloPalette.primaryText : VeloPalette.secondaryText
                                     )
@@ -1124,11 +1123,11 @@ private struct RideShareMetricsPickerSheet: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("展示数据")
-                        .font(.system(size: 17, weight: .bold))
+                        .font(VeloTypography.sectionTitle(size: 17))
                         .foregroundStyle(VeloPalette.primaryText)
 
                     Text("最多展示 \(template.maxDisplayedMetrics) 项")
-                        .font(.system(size: 12, weight: .regular))
+                        .font(VeloTypography.caption(size: 12, weight: .regular))
                         .foregroundStyle(VeloPalette.secondaryText)
                 }
 
@@ -1139,7 +1138,7 @@ private struct RideShareMetricsPickerSheet: View {
                         HapticFeedback.light()
                         selectedMetrics = payload.defaultSelectedMetrics
                     }
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(VeloTypography.body(size: 13.5, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .buttonStyle(.plain)
                     .padding(.trailing, 8)
@@ -1148,7 +1147,7 @@ private struct RideShareMetricsPickerSheet: View {
                 Button("完成") {
                     dismiss()
                 }
-                .font(.system(size: 15, weight: .semibold))
+                .font(VeloTypography.body(size: 15, weight: .semibold))
                 .foregroundStyle(VeloPalette.accent)
                 .buttonStyle(.plain)
             }
@@ -1198,21 +1197,19 @@ private struct RideShareMetricsPickerSheet: View {
         } label: {
             HStack(spacing: 12) {
                 Text(kind.displayName)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(VeloTypography.body(size: 15, weight: .medium))
                     .foregroundStyle(VeloPalette.primaryText)
 
                 if let selectedIndex, !isDisplayedOnCurrentTemplate {
                     Text("第 \(selectedIndex + 1) 项")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(VeloTypography.caption(size: 11, weight: .medium))
                         .foregroundStyle(VeloPalette.secondaryText)
                 }
 
                 Spacer(minLength: 8)
 
                 Text(formattedPickerValue(for: kind))
-                    .font(.system(size: 15, weight: .semibold))
-                    .fontWidth(.condensed)
-                    .monospacedDigit()
+                    .font(VeloTypography.body(size: 15, weight: .semibold))
                     .foregroundStyle(VeloPalette.secondaryText)
 
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
@@ -1291,7 +1288,7 @@ private struct RideSharePhotoPickerLabelView: View {
                     .font(.system(size: 13, weight: .semibold))
             }
             Text(hasSelectedPhoto ? "换照片" : "选照片")
-                .font(.system(size: 13, weight: .medium))
+                .font(VeloTypography.body(size: 13, weight: .medium))
         }
         .foregroundStyle(VeloPalette.primaryText)
         .rideShareCapsuleChrome(horizontalPadding: 13, height: 36)

@@ -532,20 +532,19 @@ struct RideCropView: View {
     ) -> some View {
         VStack(alignment: .center, spacing: 4) {
             Text(label)
-                .font(.system(size: 11, weight: .medium))
+                .font(VeloTypography.metricLabel(size: 11.5, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(value)
-                    .font(.system(size: 22, weight: .bold))
-                    .monospacedDigit()
+                    .font(VeloTypography.heroMetric(size: 22))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
 
                 if let unit {
                     Text(unit)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(VeloTypography.metricUnit(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -614,22 +613,21 @@ struct RideCropView: View {
                     .frame(width: 8, height: 8)
 
                 Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(VeloTypography.metricLabel(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
 
                 Spacer(minLength: 0)
 
                 Text(timestamp, format: .dateTime.hour().minute().second())
-                    .font(.system(size: 12, weight: .medium))
-                    .monospacedDigit()
+                    .font(VeloTypography.caption(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
 
                 Text("·")
+                    .font(VeloTypography.caption(size: 12, weight: .regular))
                     .foregroundStyle(.secondary)
 
                 Text("\(RideMetricsFormatter.distanceKm(distanceMeters)) km")
-                    .font(.system(size: 12, weight: .medium))
-                    .monospacedDigit()
+                    .font(VeloTypography.caption(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
             }
 
@@ -651,7 +649,7 @@ struct RideCropView: View {
                         .tint(VeloPalette.accentForeground)
                 }
                 Text(isSaving ? "正在保存" : "保存裁剪")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(VeloTypography.body(size: 16, weight: .semibold))
             }
             .foregroundStyle(VeloPalette.accentForeground)
             .frame(maxWidth: .infinity)

@@ -57,6 +57,15 @@
       ],
     }, {
       "kind": "group",
+      "name": "WidgetFonts",
+      "children": [
+        { "path": "VeloPro/Resources/Fonts/Figtree-Regular.ttf", "target-membership": [ "VeloProWidgetExtension/resources" ] },
+        { "path": "VeloPro/Resources/Fonts/Figtree-Medium.ttf", "target-membership": [ "VeloProWidgetExtension/resources" ] },
+        { "path": "VeloPro/Resources/Fonts/Figtree-SemiBold.ttf", "target-membership": [ "VeloProWidgetExtension/resources" ] },
+        { "path": "VeloPro/Resources/Fonts/Figtree-Bold.ttf", "target-membership": [ "VeloProWidgetExtension/resources" ] },
+      ],
+    }, {
+      "kind": "group",
       "name": "Products",
       "children": [
         { "path": "<PRODUCTS>/VeloPro.app", "id": "9318CB9F30B2BF5900299733", "type": "wrapper.application", "index": false },

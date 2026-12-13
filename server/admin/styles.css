@@ -16,7 +16,7 @@
   --bg-hover: light-dark(#E5E5EA, #2C2C2E);
   --bg-input: light-dark(#FFFFFF, #1C1C1E);
 
-  --text-primary: light-dark(#111111, #FFFFFF);
+  --text-primary: light-dark(#1C1C1E, #FFFFFF);
   --text-secondary: light-dark(#6E6E73, #98989F);
   --text-tertiary: light-dark(#8E8E93, #636366);
 
@@ -45,8 +45,8 @@
   --topbar-h: 62px;
   --page-max-w: 1320px;
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
-  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", sans-serif;
+  --font-sans: "Figtree", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
+  --font-display: "Figtree", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
 }
 
@@ -593,7 +593,7 @@ body {
 .page-title {
   margin: 0;
   font-size: 22px;
-  font-weight: 750;
+  font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.25;
 }
@@ -601,7 +601,7 @@ body {
 .card-title {
   margin: 0;
   font-size: 16.5px;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -0.015em;
   line-height: 1.3;
 }
@@ -766,16 +766,16 @@ body {
 
 .ledger-value {
   font-size: 22px;
-  font-weight: 750;
+  font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.2;
   color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: proportional-nums;
 }
 
 .ledger-value-text {
   font-size: 18px;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.3;
   word-break: break-word;
@@ -834,10 +834,10 @@ body {
 
 .kpi-inline-val {
   font-size: 20px;
-  font-weight: 750;
+  font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.2;
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: proportional-nums;
   white-space: nowrap;
 }
 
@@ -1184,8 +1184,8 @@ body {
 .detail-title {
   margin: 0;
   font-size: 26px;
-  font-weight: 750;
-  letter-spacing: -0.025em;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   line-height: 1.25;
 }
 
@@ -1232,9 +1232,9 @@ body {
 
 .metric-tile-value {
   font-size: 27px;
-  font-weight: 750;
-  letter-spacing: -0.025em;
-  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: proportional-nums;
   line-height: 1.15;
   white-space: nowrap;
 }
@@ -1889,7 +1889,7 @@ body {
 
 .ai-insight-metric-val {
   font-size: 20px;
-  font-weight: 750;
+  font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.2;
   white-space: nowrap;
@@ -2067,9 +2067,9 @@ body {
 
 .ops-kpi-val {
   font-size: 24px;
-  font-weight: 750;
+  font-weight: 600;
   letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: proportional-nums;
 }
 
 .ops-queue-grid {

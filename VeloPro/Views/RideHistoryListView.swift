@@ -294,15 +294,14 @@ struct RideHistoryListView: View {
 
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(section.title)
-                .font(.system(size: 17, weight: .semibold))
+                .font(VeloTypography.sectionTitle(size: 17))
                 .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
 
             Spacer(minLength: 8)
 
             Text("\(distanceText) km · \(section.rides.count) 次")
-                .font(.system(size: 12, weight: .regular))
-                .monospacedDigit()
+                .font(VeloTypography.caption(size: 12.5, weight: .regular))
                 .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
         }
@@ -312,10 +311,10 @@ struct RideHistoryListView: View {
 
     private func rideFeedCard(_ ride: RideRecord) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 标题行：20pt Bold 主标题 + 右侧仅待同步/失败时极低调状态小点
+            // 标题行：19pt Semibold 主标题 + 右侧仅待同步/失败时极低调状态小点
             HStack(alignment: .center, spacing: 8) {
                 Text(ride.title)
-                    .font(.system(size: 20, weight: .bold))
+                    .font(VeloTypography.sectionTitle(size: 19))
                     .foregroundStyle(VeloPalette.primaryText)
                     .lineSpacing(2)
                     .lineLimit(2)
@@ -327,8 +326,7 @@ struct RideHistoryListView: View {
 
             // 副标题行：13pt 次级灰精简日期时间、地名与显著爬升（>= 30 m）
             Text(metaLineText(for: ride))
-                .font(.system(size: 13, weight: .regular))
-                .monospacedDigit()
+                .font(VeloTypography.metricLabel(size: 13, weight: .regular))
                 .foregroundStyle(VeloPalette.secondaryText.opacity(0.92))
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -389,9 +387,10 @@ struct RideHistoryListView: View {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.distanceKm(ride.totalDistance),
                     unit: "km",
-                    unitFontSize: 12.5,
+                    valueFontSize: 20,
+                    unitFontSize: 13,
                     unitColor: VeloPalette.secondaryText.opacity(0.84),
-                    unitSpacing: 3
+                    unitSpacing: 1.5
                 )
             }
 
@@ -399,19 +398,21 @@ struct RideHistoryListView: View {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.speedKmh(ride.averageMovingSpeed),
                     unit: "km/h",
-                    unitFontSize: 12.5,
+                    valueFontSize: 20,
+                    unitFontSize: 13,
                     unitColor: VeloPalette.secondaryText.opacity(0.84),
-                    unitSpacing: 3
+                    unitSpacing: 1.5
                 )
             }
 
             feedMetricColumn(label: "移动时间") {
                 VeloMetricValueText(
                     segments: RideMetricsFormatter.stravaFeedDurationSegments(ride.movingTime),
-                    unitFontSize: 12.5,
+                    valueFontSize: 20,
+                    unitFontSize: 13,
                     unitColor: VeloPalette.secondaryText.opacity(0.84),
-                    unitSpacing: 2.5,
-                    segmentSpacing: 6
+                    unitSpacing: 1.5,
+                    segmentSpacing: 3.5
                 )
             }
         }
@@ -424,7 +425,7 @@ struct RideHistoryListView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(label)
-                .font(.system(size: 12, weight: .regular))
+                .font(VeloTypography.metricLabel(size: 12.5, weight: .regular))
                 .foregroundStyle(VeloPalette.secondaryText.opacity(0.88))
                 .lineLimit(1)
 
@@ -471,7 +472,7 @@ struct RideHistoryListView: View {
                         .foregroundStyle(VeloPalette.secondaryText)
 
                     Text("暂无骑行活动")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(VeloTypography.body(size: 15, weight: .medium))
                         .foregroundStyle(VeloPalette.secondaryText)
 
                     Spacer(minLength: 0)
@@ -493,7 +494,7 @@ struct RideHistoryListView: View {
                 .foregroundStyle(VeloPalette.statusAmber)
 
             Text(message)
-                .font(.system(size: 12, weight: .medium))
+                .font(VeloTypography.caption(size: 12, weight: .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
@@ -502,7 +503,7 @@ struct RideHistoryListView: View {
             Button("关闭") {
                 syncBannerMessage = nil
             }
-            .font(.system(size: 12, weight: .semibold))
+            .font(VeloTypography.caption(size: 12, weight: .semibold))
             .foregroundStyle(.secondary)
             .buttonStyle(.plain)
         }
@@ -704,7 +705,7 @@ struct RideRhythmHeaderCard: View {
         HStack(alignment: .bottom, spacing: 14) {
             VStack(alignment: .leading, spacing: 0) {
                 Text("近 14 天")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(VeloTypography.metricLabel(size: 12.5, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText.opacity(0.92))
                     .lineLimit(1)
 
@@ -712,18 +713,17 @@ struct RideRhythmHeaderCard: View {
                     value: recentDistanceText,
                     unit: "km",
                     valueFontSize: 32,
-                    valueWeight: .bold,
+                    valueWeight: .semibold,
                     unitFontSize: 13.5,
                     unitWeight: .medium,
                     valueColor: VeloPalette.primaryText,
                     unitColor: VeloPalette.secondaryText.opacity(0.84),
-                    unitSpacing: 4
+                    unitSpacing: 3.5
                 )
                 .padding(.top, 5)
 
                 Text(allTimeCaption)
-                    .font(.system(size: 12.5, weight: .regular))
-                    .monospacedDigit()
+                    .font(VeloTypography.metricLabel(size: 12.5, weight: .regular))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
@@ -740,7 +740,7 @@ struct RideRhythmHeaderCard: View {
                 .frame(height: maxBarHeight, alignment: .bottom)
 
                 Text("今")
-                    .font(.system(size: 10, weight: summary.hasRideToday ? .bold : .medium))
+                    .font(VeloTypography.caption(size: 10.5, weight: summary.hasRideToday ? .semibold : .medium))
                     .foregroundStyle(
                         summary.hasRideToday
                             ? VeloPalette.athleticGreen

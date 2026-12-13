@@ -1139,7 +1139,7 @@ struct RideRouteMapView: View {
             ProgressView()
                 .controlSize(.small)
             Text("正在加载轨迹")
-                .font(.system(size: 13, weight: .medium))
+                .font(VeloTypography.body(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1152,7 +1152,7 @@ struct RideRouteMapView: View {
                 .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(.secondary)
             Text("暂无轨迹数据")
-                .font(.system(size: 13, weight: .medium))
+                .font(VeloTypography.body(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -928,8 +928,7 @@ struct ExternalDevicesSettingsView: View {
                         .foregroundStyle(VeloPalette.primaryText)
                     if let liveBpm {
                         Text("实时心率 \(liveBpm) bpm")
-                            .font(.subheadline)
-                            .monospacedDigit()
+                            .font(VeloTypography.body(size: 14, weight: .regular))
                             .foregroundStyle(VeloPalette.secondaryText)
                     }
                 }
@@ -986,8 +985,7 @@ struct ExternalDevicesSettingsView: View {
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             Text(info.subtitle)
-                                .font(.subheadline)
-                                .monospacedDigit()
+                                .font(VeloTypography.body(size: 14, weight: .regular))
                                 .foregroundStyle(VeloPalette.secondaryText)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
@@ -1455,8 +1453,7 @@ private struct ExternalSensorDetailView: View {
                                     .font(.subheadline)
                                     .foregroundStyle(VeloPalette.secondaryText)
                                 Text("\(level)%")
-                                    .font(.subheadline.weight(.semibold))
-                                    .monospacedDigit()
+                                    .font(VeloTypography.body(size: 14, weight: .semibold))
                                     .foregroundStyle(batteryTint(for: level, threshold: kind.lowBatteryWarningThreshold))
                             }
                         }
@@ -1494,8 +1491,7 @@ private struct ExternalSensorDetailView: View {
                         isPlaceholder: false
                     )
                     Text(liveGearSubtitleText(gear: gear, resolved: resolved))
-                        .font(.caption)
-                        .monospacedDigit()
+                        .font(VeloTypography.caption(size: 12, weight: .regular))
                         .foregroundStyle(VeloPalette.secondaryText)
                         .lineLimit(1)
                 } else if let gear = displayedGearState {
@@ -1522,13 +1518,12 @@ private struct ExternalSensorDetailView: View {
     ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 3) {
             Text(value)
-                .font(.system(size: 30, weight: .bold))
-                .monospacedDigit()
+                .font(VeloTypography.heroMetric(size: 30))
                 .foregroundStyle(isPlaceholder ? VeloPalette.secondaryText.opacity(0.6) : VeloPalette.primaryText)
 
             if let unit {
                 Text(unit)
-                    .font(.subheadline.weight(.medium))
+                    .font(VeloTypography.metricUnit(size: 14, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
             }
         }
@@ -1650,8 +1645,7 @@ private struct ExternalSensorDetailView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Text(channel.displayName)
-                                .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                                .monospacedDigit()
+                                .font(VeloTypography.body(size: 14, weight: isSelected ? .semibold : .medium))
                             if hasBinding {
                                 Circle()
                                     .fill(isSelected ? Color.white : VeloPalette.athleticBlue)
@@ -2354,13 +2348,12 @@ private struct DeviceBatteryMetricColumn: View {
 
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(level.map(String.init) ?? "--")
-                    .font(.system(size: 30, weight: .bold))
-                    .monospacedDigit()
+                    .font(VeloTypography.heroMetric(size: 30))
                     .foregroundStyle(valueColor)
 
                 if level != nil {
                     Text("%")
-                        .font(.subheadline.weight(.medium))
+                        .font(VeloTypography.metricUnit(size: 14, weight: .medium))
                         .foregroundStyle(VeloPalette.secondaryText)
                 }
             }
@@ -2369,8 +2362,7 @@ private struct DeviceBatteryMetricColumn: View {
 
             if let syncLabel = Self.syncSubtitle(for: updatedAt) {
                 Text(syncLabel)
-                    .font(.caption)
-                    .monospacedDigit()
+                    .font(VeloTypography.caption(size: 12, weight: .regular))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
             }

@@ -61,12 +61,12 @@ struct HeartRateZoneChartView: View {
 
         return HStack(alignment: .center, spacing: 8) {
             Text(entry.zone.appleFitnessTitle)
-                .font(.system(size: 15, weight: .medium))
+                .font(VeloTypography.body(size: 15, weight: .medium))
                 .foregroundStyle(zoneColor)
                 .lineLimit(1)
                 .frame(width: 48, alignment: .leading)
 
-            // 中段：胶囊进度条（0 时长时显示 8pt 对应色实心圆点）+ 紧贴其后的等宽时长
+            // 中段：胶囊进度条（0 时长时显示 8pt 对应色实心圆点）+ 紧贴其后的时长
             GeometryReader { proxy in
                 let reservedDurationWidth: CGFloat = durationText.count > 5 ? 64 : 52
                 let barSpacing: CGFloat = 8
@@ -86,8 +86,7 @@ struct HeartRateZoneChartView: View {
                     }
 
                     Text(durationText)
-                        .font(.system(size: 15, weight: .medium))
-                        .monospacedDigit()
+                        .font(VeloTypography.body(size: 15, weight: .medium))
                         .foregroundStyle(VeloPalette.primaryText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
@@ -99,8 +98,7 @@ struct HeartRateZoneChartView: View {
             .frame(height: 22)
 
             Text(rangeText)
-                .font(.system(size: 14, weight: .regular))
-                .monospacedDigit()
+                .font(VeloTypography.body(size: 14, weight: .regular))
                 .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)

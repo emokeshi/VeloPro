@@ -213,7 +213,7 @@ struct RideDashboardGridView: View {
             HStack(spacing: 0) {
                 if let pausedStatusText {
                     Text(pausedStatusText)
-                        .font(.system(size: 12, weight: .bold))
+                        .font(VeloTypography.caption(size: 12, weight: .semibold))
                         .foregroundStyle(Color.black)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
@@ -272,9 +272,7 @@ struct RideDashboardGridView: View {
             }
 
             Text(RideMetricsFormatter.duration(liveState.movingTime))
-                .font(.system(size: 28, weight: .bold, design: .default))
-                .fontWidth(.condensed)
-                .monospacedDigit()
+                .font(VeloTypography.liveTimerMetric(size: 28, weight: .semibold))
                 .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
         }
@@ -294,16 +292,14 @@ struct RideDashboardGridView: View {
         } label: {
             VStack(spacing: 5) {
                 Text(RideMetricsFormatter.speedKmh(displayedSpeed))
-                    .font(.system(size: fontSize, weight: .bold, design: .default))
-                    .fontWidth(.condensed)
-                    .monospacedDigit()
-                    .tracking(-1.5)
+                    .font(VeloTypography.liveTimerMetric(size: fontSize, weight: .semibold))
+                    .tracking(-1.0)
                     .foregroundStyle(VeloPalette.primaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
 
                 Text(speedDisplayMode.label)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(VeloTypography.metricLabel(size: 13, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
             }
@@ -329,9 +325,11 @@ struct RideDashboardGridView: View {
             order: .valueAboveLabel,
             alignment: .center,
             valueSize: fontSize,
-            valueTracking: -0.5,
+            valueWeight: .semibold,
+            valueTracking: -0.4,
             labelWeight: .regular,
-            valueColor: VeloPalette.primaryText
+            valueColor: VeloPalette.primaryText,
+            isLiveTicking: true
         )
     }
 
@@ -345,10 +343,12 @@ struct RideDashboardGridView: View {
             order: .valueAboveLabel,
             alignment: .center,
             valueSize: fontSize,
-            valueTracking: -0.5,
+            valueWeight: .semibold,
+            valueTracking: -0.4,
             labelWeight: .regular,
             placeholderDimOpacity: 0.55,
-            leadingDotColor: zoneColor
+            leadingDotColor: zoneColor,
+            isLiveTicking: true
         )
     }
 
@@ -375,9 +375,11 @@ struct RideDashboardGridView: View {
             order: .valueAboveLabel,
             alignment: .center,
             valueSize: fontSize,
+            valueWeight: .semibold,
             labelWeight: isSpeedModeError ? .semibold : .regular,
             labelColor: labelColor,
-            placeholderDimOpacity: 0.55
+            placeholderDimOpacity: 0.55,
+            isLiveTicking: true
         )
     }
 
@@ -388,8 +390,10 @@ struct RideDashboardGridView: View {
             order: .valueAboveLabel,
             alignment: .center,
             valueSize: fontSize,
+            valueWeight: .semibold,
             labelWeight: .regular,
-            placeholderDimOpacity: 0.55
+            placeholderDimOpacity: 0.55,
+            isLiveTicking: true
         )
     }
 }

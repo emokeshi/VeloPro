@@ -40,8 +40,7 @@ struct RideGearUsageCardView: View {
                 Spacer(minLength: 8)
 
                 Text(summary.cassetteLabel)
-                    .font(.system(size: 13, weight: .medium))
-                    .monospacedDigit()
+                    .font(VeloTypography.metricLabel(size: 13, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
             }
@@ -85,7 +84,7 @@ struct RideGearUsageCardView: View {
         HStack(alignment: .top, spacing: 0) {
             VStack(alignment: .center, spacing: 5) {
                 Text("总换挡")
-                    .font(.system(size: 12, weight: .regular))
+                    .font(VeloTypography.metricLabel(size: 12, weight: .regular))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
 
@@ -103,7 +102,7 @@ struct RideGearUsageCardView: View {
 
             VStack(alignment: .center, spacing: 5) {
                 Text("主力齿比")
-                    .font(.system(size: 12, weight: .regular))
+                    .font(VeloTypography.metricLabel(size: 12, weight: .regular))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
 
@@ -120,8 +119,7 @@ struct RideGearUsageCardView: View {
                         )
 
                         Text(String(format: "%.2f", ratio))
-                            .font(.system(size: 11, weight: .medium))
-                            .monospacedDigit()
+                            .font(VeloTypography.caption(size: 11.5, weight: .medium))
                             .foregroundStyle(VeloPalette.secondaryText)
                             .lineLimit(1)
                     } else {
@@ -141,7 +139,7 @@ struct RideGearUsageCardView: View {
 
             VStack(alignment: .center, spacing: 5) {
                 Text("平均齿比")
-                    .font(.system(size: 12, weight: .regular))
+                    .font(VeloTypography.metricLabel(size: 12, weight: .regular))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
 
@@ -163,8 +161,7 @@ struct RideGearUsageCardView: View {
                 .frame(width: 2.5, height: 14)
 
             Text(RideGearDetailFormatter.selectedCogLine(for: cog))
-                .font(.system(size: 12.5, weight: .medium))
-                .monospacedDigit()
+                .font(VeloTypography.metricLabel(size: 12.5, weight: .medium))
                 .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.76)
@@ -182,12 +179,11 @@ struct RideGearUsageCardView: View {
             if !summary.isSingleChainring {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(group.title)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(VeloTypography.metricLabel(size: 12.5, weight: .semibold))
                         .foregroundStyle(VeloPalette.primaryText)
 
                     Text(RideGearDetailFormatter.percentageText(group.usagePercentage))
-                        .font(.system(size: 12, weight: .medium))
-                        .monospacedDigit()
+                        .font(VeloTypography.caption(size: 12, weight: .medium))
                         .foregroundStyle(VeloPalette.secondaryText)
 
                     Spacer(minLength: 0)
@@ -249,8 +245,7 @@ struct RideGearUsageCardView: View {
                 Group {
                     if hasUsage {
                         Text(RideGearDetailFormatter.percentageText(cog.usagePercentage))
-                            .font(.system(size: 9.5, weight: (isMostUsed || isSelected) ? .bold : .medium))
-                            .monospacedDigit()
+                            .font(VeloTypography.caption(size: 9.5, weight: (isMostUsed || isSelected) ? .semibold : .medium))
                             .foregroundStyle(
                                 (isMostUsed || isSelected)
                                     ? VeloPalette.athleticBlue
@@ -260,7 +255,7 @@ struct RideGearUsageCardView: View {
                             .minimumScaleFactor(0.72)
                     } else {
                         Text(" ")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(VeloTypography.caption(size: 9.5, weight: .medium))
                     }
                 }
                 .frame(height: 13)
@@ -287,8 +282,7 @@ struct RideGearUsageCardView: View {
 
                 // 底部飞轮齿数（或越界档位索引）标注
                 Text(cog.cogAxisLabel)
-                    .font(.system(size: 10.5, weight: (isMostUsed || isSelected) ? .bold : .medium))
-                    .monospacedDigit()
+                    .font(VeloTypography.caption(size: 10.5, weight: (isMostUsed || isSelected) ? .semibold : .medium))
                     .foregroundStyle(teethLabelColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.78)
@@ -333,7 +327,7 @@ struct RideGearUsageCardView: View {
             Spacer()
             Text("重 · 小飞轮")
         }
-        .font(.system(size: 10.5, weight: .regular))
+        .font(VeloTypography.caption(size: 10.5, weight: .regular))
         .foregroundStyle(VeloPalette.secondaryText.opacity(0.75))
     }
 }

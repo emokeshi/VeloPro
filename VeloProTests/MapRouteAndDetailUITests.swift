@@ -743,4 +743,23 @@ struct MapRouteAndDetailUITests {
         #expect(ChartScrubCalloutLayout.calloutText(distanceText: "12.30 km", valueText: "32.4 km/h", point: indexOnlyGearPoint) == "12.30 km · 32.4 km/h · 13档")
         #expect(ChartScrubCalloutLayout.calloutText(distanceText: "12.30 km", valueText: "32.4 km/h", point: plainPoint) == "12.30 km · 32.4 km/h")
     }
+
+    @Test("Figtree 4 个静态字重已正确注册且中英同字重级联可用")
+    func figtreeFontsRegisteredAndCascadeConfigured() {
+        #expect(UIFont(name: "Figtree-SemiBold", size: 20) != nil)
+        #expect(VeloFontCascade.isFigtreeRegistered)
+
+        for weight in VeloFontWeight.allCases {
+            let font = UIFont(name: weight.figtreePostScriptName, size: 18)
+            #expect(font != nil)
+
+            let proportional = VeloFontCascade.uiFont(size: 18, weight: weight, tabularNumbers: false)
+            #expect(proportional.fontName == weight.figtreePostScriptName)
+            let cascade = proportional.fontDescriptor.object(forKey: .cascadeList) as? [UIFontDescriptor]
+            #expect(cascade?.first?.postscriptName == weight.pingFangPostScriptName)
+
+            let tabular = VeloFontCascade.uiFont(size: 18, weight: weight, tabularNumbers: true)
+            #expect(tabular.fontName == weight.figtreePostScriptName)
+        }
+    }
 }

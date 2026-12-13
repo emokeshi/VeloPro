@@ -197,7 +197,7 @@ struct RideScreenView: View {
                 .foregroundStyle(VeloPalette.destructiveRed)
 
             Text(message)
-                .font(.system(size: 13, weight: .medium))
+                .font(VeloTypography.body(size: 13, weight: .medium))
                 .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(2)
 
@@ -208,7 +208,7 @@ struct RideScreenView: View {
                     sessionManager.clearErrorMessage()
                 }
             }
-            .font(.system(size: 13, weight: .semibold))
+            .font(VeloTypography.body(size: 13, weight: .semibold))
             .foregroundStyle(VeloPalette.accent)
             .buttonStyle(.plain)
         }
@@ -373,7 +373,7 @@ struct RideScreenView: View {
                 }
 
                 Text(isStartingRide ? "启动中" : "开始骑行")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(VeloTypography.sectionTitle(size: 17))
                     .foregroundStyle(.white)
                     .lineLimit(1)
             }
@@ -428,7 +428,7 @@ struct RideScreenView: View {
                     .frame(width: 86, height: 86)
 
                 Text("暂停")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(VeloTypography.custom(size: 13, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
             }
         }
@@ -457,7 +457,7 @@ struct RideScreenView: View {
                         .frame(width: 86, height: 86)
 
                     Text("继续")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(VeloTypography.custom(size: 13, weight: .semibold))
                         .foregroundStyle(VeloPalette.primaryText)
                 }
             }
@@ -551,7 +551,7 @@ struct RideScreenView: View {
                 .frame(width: 24)
 
             Text(title)
-                .font(.system(size: 15, weight: .medium))
+                .font(VeloTypography.body(size: 15, weight: .medium))
                 .foregroundStyle(VeloPalette.primaryText)
 
             Spacer(minLength: 8)
@@ -577,14 +577,13 @@ struct RideScreenView: View {
                 .frame(width: 24)
 
             Text(title)
-                .font(.system(size: 15, weight: .medium))
+                .font(VeloTypography.body(size: 15, weight: .medium))
                 .foregroundStyle(.primary)
 
             Spacer(minLength: 8)
 
             Text(detail)
-                .font(.system(size: 14, weight: .medium))
-                .monospacedDigit()
+                .font(VeloTypography.body(size: 14, weight: .medium))
                 .foregroundStyle(detailColor)
                 .lineLimit(1)
         }
@@ -798,14 +797,14 @@ private struct FloatingRideMetricsContentView: View {
             pauseStatusBadge("已暂停")
         case .idle, .riding, .finished:
             Text("骑行")
-                .font(.system(size: 13, weight: .semibold))
+                .font(VeloTypography.metricLabel(size: 13, weight: .semibold))
                 .foregroundStyle(VeloPalette.secondaryText)
         }
     }
 
     private func pauseStatusBadge(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 12, weight: .bold))
+            .font(VeloTypography.caption(size: 12, weight: .semibold))
             .foregroundStyle(Color.black)
             .padding(.horizontal, 10)
             .padding(.vertical, 3)
@@ -825,8 +824,14 @@ private struct FloatingRideMetricsContentView: View {
         size: CGFloat,
         tracking: CGFloat = 0
     ) -> some View {
-        VeloCondensedValueText(text: value, size: size, tracking: tracking)
-            .frame(maxWidth: .infinity)
+        VeloCondensedValueText(
+            text: value,
+            size: size,
+            weight: .semibold,
+            tracking: tracking,
+            isLiveTicking: true
+        )
+        .frame(maxWidth: .infinity)
     }
 
     private func floatingCardLabelText(_ label: String) -> some View {
@@ -863,14 +868,13 @@ private struct HeartRateQuickStatusRowView: View {
                 .frame(width: 24)
 
             Text("心率传感器")
-                .font(.system(size: 15, weight: .medium))
+                .font(VeloTypography.body(size: 15, weight: .medium))
                 .foregroundStyle(.primary)
 
             Spacer(minLength: 8)
 
             Text(status.text)
-                .font(.system(size: 14, weight: .medium))
-                .monospacedDigit()
+                .font(VeloTypography.body(size: 14, weight: .medium))
                 .foregroundStyle(status.textTint)
                 .lineLimit(1)
         }
@@ -904,28 +908,27 @@ private struct LiveCadenceCompactStripView: View {
 
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text("踏频")
-                .font(.system(size: 12, weight: .medium))
+                .font(VeloTypography.metricLabel(size: 12, weight: .medium))
                 .foregroundStyle(VeloPalette.secondaryText)
 
             VeloMetricValueText(
                 value: RideMetricsFormatter.cadence(liveState.currentCadence),
                 unit: "RPM",
                 valueFontSize: 20,
-                valueWeight: .bold,
-                unitFontSize: 11,
+                valueWeight: .semibold,
+                unitFontSize: 11.5,
                 unitWeight: .medium,
                 valueColor: liveState.currentCadence == nil
                     ? VeloPalette.secondaryText.opacity(0.6)
                     : VeloPalette.primaryText,
-                unitSpacing: 2
+                unitSpacing: 2,
+                isLiveTicking: true
             )
 
             Spacer(minLength: 8)
 
             Text(status.text)
-                .font(.system(size: 12, weight: .medium))
-                .fontWidth(.condensed)
-                .monospacedDigit()
+                .font(VeloTypography.liveTimerMetric(size: 12, weight: .medium))
                 .foregroundStyle(status.color)
                 .lineLimit(1)
         }
@@ -971,14 +974,13 @@ private struct CadenceQuickStatusRowView: View {
                 .frame(width: 24)
 
             Text("踏频传感器")
-                .font(.system(size: 15, weight: .medium))
+                .font(VeloTypography.body(size: 15, weight: .medium))
                 .foregroundStyle(.primary)
 
             Spacer(minLength: 8)
 
             Text(status.text)
-                .font(.system(size: 14, weight: .medium))
-                .monospacedDigit()
+                .font(VeloTypography.body(size: 14, weight: .medium))
                 .foregroundStyle(status.textTint)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -1095,14 +1097,13 @@ private struct Di2QuickStatusRowView: View {
                 .frame(width: 24)
 
             Text("电变状态")
-                .font(.system(size: 15, weight: .medium))
+                .font(VeloTypography.body(size: 15, weight: .medium))
                 .foregroundStyle(.primary)
 
             Spacer(minLength: 8)
 
             Text(status.text)
-                .font(.system(size: 14, weight: .medium))
-                .monospacedDigit()
+                .font(VeloTypography.body(size: 14, weight: .medium))
                 .foregroundStyle(status.textTint)
                 .lineLimit(1)
                 .truncationMode(.tail)

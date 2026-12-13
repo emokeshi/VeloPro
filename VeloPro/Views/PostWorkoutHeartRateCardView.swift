@@ -93,8 +93,7 @@ struct PostWorkoutHeartRateCardView: View {
                         HStack {
                             Spacer()
                             Text("\(recovery.peakHeartRate)")
-                                .font(.system(size: 13, weight: .medium))
-                                .monospacedDigit()
+                                .font(VeloTypography.metricLabel(size: 13, weight: .medium))
                                 .foregroundStyle(.secondary)
                         }
                         .padding(.bottom, -6)
@@ -158,8 +157,7 @@ struct PostWorkoutHeartRateCardView: View {
                 AxisValueLabel(anchor: axisLabelAnchor(for: value.as(Double.self) ?? 0)) {
                     if let sec = value.as(Double.self) {
                         Text(xAxisLabel(for: sec))
-                            .font(.system(size: 11, weight: .regular))
-                            .monospacedDigit()
+                            .font(VeloTypography.caption(size: 11, weight: .regular))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -177,18 +175,17 @@ struct PostWorkoutHeartRateCardView: View {
             let badgeColor = statusColor(for: status)
             HStack(alignment: .center, spacing: 10) {
                 Text("1 分钟心率回落")
-                    .font(.system(size: 14, weight: .regular))
+                    .font(VeloTypography.body(size: 14, weight: .regular))
                     .foregroundStyle(.secondary)
 
                 Spacer(minLength: 8)
 
                 Text("-\(drop) 次/分")
-                    .font(.system(size: 16, weight: .bold))
-                    .monospacedDigit()
+                    .font(VeloTypography.custom(size: 16, weight: .semibold))
                     .foregroundStyle(VeloPalette.semanticHeartRate)
 
                 Text(status.displayName)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(VeloTypography.caption(size: 12, weight: .semibold))
                     .foregroundStyle(badgeColor)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -200,14 +197,13 @@ struct PostWorkoutHeartRateCardView: View {
         } else {
             HStack(alignment: .center, spacing: 10) {
                 Text("3 分钟心率变化")
-                    .font(.system(size: 14, weight: .regular))
+                    .font(VeloTypography.body(size: 14, weight: .regular))
                     .foregroundStyle(.secondary)
 
                 Spacer(minLength: 8)
 
                 Text("\(recovery.startHeartRate) → \(recovery.endHeartRate) 次/分")
-                    .font(.system(size: 15, weight: .semibold))
-                    .monospacedDigit()
+                    .font(VeloTypography.body(size: 15, weight: .semibold))
                     .foregroundStyle(VeloPalette.semanticHeartRate)
             }
         }

@@ -251,8 +251,7 @@ struct RideAnalysisChartView: View {
                     HStack {
                         Spacer()
                         Text("\(maxHR)")
-                            .font(.system(size: 13, weight: .medium))
-                            .monospacedDigit()
+                            .font(VeloTypography.metricLabel(size: 13, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.bottom, 4)
@@ -270,8 +269,7 @@ struct RideAnalysisChartView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         if let avgHR = effectiveAverageHeartRate {
                             Text("平均 \(avgHR) 次/分")
-                                .font(.system(size: 15, weight: .semibold))
-                                .monospacedDigit()
+                                .font(VeloTypography.body(size: 15, weight: .semibold))
                                 .foregroundStyle(VeloPalette.semanticHeartRate)
                         }
 
@@ -279,8 +277,7 @@ struct RideAnalysisChartView: View {
 
                         if let maxHR = effectiveMaxHeartRate {
                             Text("峰值 \(maxHR) 次/分")
-                                .font(.system(size: 13, weight: .medium))
-                                .monospacedDigit()
+                                .font(VeloTypography.metricLabel(size: 13, weight: .medium))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -355,14 +352,13 @@ struct RideAnalysisChartView: View {
     private func metricSummaryRow(label: String, value: String) -> some View {
         HStack(alignment: .firstTextBaseline) {
             Text(label)
-                .font(.system(size: 15, weight: .regular))
+                .font(VeloTypography.body(size: 15, weight: .regular))
                 .foregroundStyle(.secondary)
 
             Spacer(minLength: 12)
 
             Text(value)
-                .font(.system(size: 16, weight: .bold))
-                .monospacedDigit()
+                .font(VeloTypography.custom(size: 16, weight: .semibold))
                 .foregroundStyle(.primary)
         }
         .frame(minHeight: 22)
@@ -568,8 +564,7 @@ private struct StravaSolidAreaChart: View {
                        km > 1e-4,
                        abs(km - maxKm) > 1e-4 {
                         Text(ChartAxisTicks.formatDistanceTick(km, step: model.xTickStep))
-                            .font(.system(size: 11, weight: .regular))
-                            .monospacedDigit()
+                            .font(VeloTypography.caption(size: 11, weight: .regular))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -583,12 +578,11 @@ private struct StravaSolidAreaChart: View {
                     if let num = value.as(Double.self) {
                         if abs(num - domain.lowerBound) < 1e-4 {
                             Text(yAxisUnitLabel)
-                                .font(.system(size: 11, weight: .regular))
+                                .font(VeloTypography.caption(size: 11, weight: .regular))
                                 .foregroundStyle(.secondary)
                         } else if abs(num - domain.upperBound) >= 1e-4 {
                             Text(formatYAxisValue(num, for: metric))
-                                .font(.system(size: 11, weight: .regular))
-                                .monospacedDigit()
+                                .font(VeloTypography.caption(size: 11, weight: .regular))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -700,8 +694,7 @@ private struct ChartScrubOverlayView: View {
         )
 
         return Text(labelText)
-            .font(.system(size: 12, weight: .semibold))
-            .monospacedDigit()
+            .font(VeloTypography.caption(size: 12, weight: .semibold))
             .foregroundStyle(VeloPalette.accentForeground)
             .lineLimit(1)
             .padding(.horizontal, 10)

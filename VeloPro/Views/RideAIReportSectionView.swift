@@ -153,7 +153,7 @@ struct RideAIReportSectionView: View {
                         .frame(width: 6, height: 6)
 
                     Text(headline)
-                        .font(.system(size: 17, weight: .bold))
+                        .font(VeloTypography.sectionTitle(size: 17))
                         .foregroundStyle(VeloPalette.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -166,10 +166,9 @@ struct RideAIReportSectionView: View {
                     .padding(.bottom, 12)
             }
 
-            // 3. 核心总评（2 句精炼干货，15pt Regular 等宽数字）
+            // 3. 核心总评（2 句精炼干货，15pt Regular 级联）
             Text(report.summary)
-                .font(.system(size: 15, weight: .regular))
-                .monospacedDigit()
+                .font(VeloTypography.body(size: 15, weight: .regular))
                 .foregroundStyle(VeloPalette.primaryText.opacity(0.88))
                 .lineSpacing(5.5)
                 .fixedSize(horizontal: false, vertical: true)
@@ -188,7 +187,7 @@ struct RideAIReportSectionView: View {
             if let refreshFailedMessage {
                 HStack(spacing: 10) {
                     Text(refreshFailedMessage)
-                        .font(.system(size: 12, weight: .regular))
+                        .font(VeloTypography.caption(size: 12, weight: .regular))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
 
@@ -200,7 +199,7 @@ struct RideAIReportSectionView: View {
                             await loadReport(forceRefresh: true, shouldRefreshRecoveryIfNil: true)
                         }
                     }
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(VeloTypography.caption(size: 12, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
                     .buttonStyle(.plain)
                 }
@@ -245,7 +244,7 @@ struct RideAIReportSectionView: View {
                 } label: {
                     HStack(alignment: .center, spacing: 8) {
                         Text(isExpanded ? "收起" : "展开详情")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(VeloTypography.body(size: 14, weight: .medium))
                             .foregroundStyle(VeloPalette.secondaryText)
 
                         Spacer(minLength: 8)
@@ -306,13 +305,12 @@ struct RideAIReportSectionView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(stat.label)
-                        .font(.system(size: 11, weight: .regular))
+                        .font(VeloTypography.caption(size: 11.5, weight: .regular))
                         .foregroundStyle(VeloPalette.secondaryText)
                         .lineLimit(1)
 
                     Text(stat.value)
-                        .font(.system(size: 15, weight: .semibold))
-                        .monospacedDigit()
+                        .font(VeloTypography.custom(size: 15.5, weight: .semibold))
                         .foregroundStyle(VeloPalette.primaryText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
@@ -334,7 +332,7 @@ struct RideAIReportSectionView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             Text("较近 30 天")
-                .font(.system(size: 12, weight: .medium))
+                .font(VeloTypography.metricLabel(size: 12, weight: .medium))
                 .foregroundStyle(VeloPalette.secondaryText)
 
             VStack(alignment: .leading, spacing: 7) {
@@ -349,7 +347,7 @@ struct RideAIReportSectionView: View {
 
                     HStack(alignment: .center, spacing: 10) {
                         Text(delta.label)
-                            .font(.system(size: 13, weight: .regular))
+                            .font(VeloTypography.metricLabel(size: 13, weight: .regular))
                             .foregroundStyle(VeloPalette.secondaryText)
                             .lineLimit(1)
                             .frame(width: 34, alignment: .leading)
@@ -392,8 +390,7 @@ struct RideAIReportSectionView: View {
                         .frame(height: 14)
 
                         Text(delta.valueText)
-                            .font(.system(size: 13, weight: .medium))
-                            .monospacedDigit()
+                            .font(VeloTypography.custom(size: 13, weight: .medium))
                             .foregroundStyle(
                                 direction == .positive
                                     ? positiveColor
@@ -463,7 +460,7 @@ struct RideAIReportSectionView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             Text("强度分布")
-                .font(.system(size: 12, weight: .medium))
+                .font(VeloTypography.metricLabel(size: 12, weight: .medium))
                 .foregroundStyle(VeloPalette.secondaryText)
 
             GeometryReader { proxy in
@@ -494,15 +491,13 @@ struct RideAIReportSectionView: View {
 
                         if let minText = RideAnalysisVisualGeometry.formattedMinutesLabel(seg.minutes) {
                             Text("\(seg.title) \(seg.percent)% · \(minText)")
-                                .font(.system(size: 12, weight: .regular))
-                                .monospacedDigit()
+                                .font(VeloTypography.caption(size: 12, weight: .regular))
                                 .foregroundStyle(VeloPalette.secondaryText)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                         } else {
                             Text("\(seg.title) \(seg.percent)%")
-                                .font(.system(size: 12, weight: .regular))
-                                .monospacedDigit()
+                                .font(VeloTypography.caption(size: 12, weight: .regular))
                                 .foregroundStyle(VeloPalette.secondaryText)
                                 .lineLimit(1)
                         }
@@ -555,13 +550,12 @@ struct RideAIReportSectionView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         if let subtitle = item.title {
                             Text(subtitle)
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(VeloTypography.metricLabel(size: 12.5, weight: .semibold))
                                 .foregroundStyle(VeloPalette.secondaryText)
                         }
 
                         Text(item.body)
-                            .font(.system(size: 14, weight: .regular))
-                            .monospacedDigit()
+                            .font(VeloTypography.body(size: 14, weight: .regular))
                             .foregroundStyle(VeloPalette.primaryText.opacity(0.78))
                             .lineSpacing(5.5)
                             .fixedSize(horizontal: false, vertical: true)
@@ -604,14 +598,14 @@ struct RideAIReportSectionView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("前后半程")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(VeloTypography.metricLabel(size: 12, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
 
                 Spacer(minLength: 8)
 
                 if !pace.label.isEmpty {
                     Text(pace.label)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(VeloTypography.metricLabel(size: 12, weight: .medium))
                         .foregroundStyle(VeloPalette.secondaryText)
                         .lineLimit(1)
                 }
@@ -646,7 +640,7 @@ struct RideAIReportSectionView: View {
     ) -> some View {
         HStack(alignment: .center, spacing: 10) {
             Text(title)
-                .font(.system(size: 12.5, weight: .regular))
+                .font(VeloTypography.metricLabel(size: 12.5, weight: .regular))
                 .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
                 .frame(width: 42, alignment: .leading)
@@ -667,8 +661,7 @@ struct RideAIReportSectionView: View {
             .frame(height: 14)
 
             Text(valueText)
-                .font(.system(size: 12.5, weight: .medium))
-                .monospacedDigit()
+                .font(VeloTypography.custom(size: 12.5, weight: .medium))
                 .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.84)
@@ -710,15 +703,14 @@ struct RideAIReportSectionView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("踏频效率")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(VeloTypography.metricLabel(size: 12, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
 
                 Spacer(minLength: 8)
 
                 if !summaryParts.isEmpty {
                     Text(summaryParts.joined(separator: " · "))
-                        .font(.system(size: 12, weight: .medium))
-                        .monospacedDigit()
+                        .font(VeloTypography.metricLabel(size: 12, weight: .medium))
                         .foregroundStyle(VeloPalette.secondaryText)
                         .lineLimit(1)
                 }
@@ -783,8 +775,7 @@ struct RideAIReportSectionView: View {
                 .frame(width: 6, height: 6)
 
             Text("\(label) \(percent)%")
-                .font(.system(size: 11.5, weight: .regular))
-                .monospacedDigit()
+                .font(VeloTypography.caption(size: 11.5, weight: .regular))
                 .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
@@ -799,12 +790,12 @@ struct RideAIReportSectionView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     if !insight.category.isEmpty {
                         Text(insight.category)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(VeloTypography.caption(size: 11.5, weight: .medium))
                             .foregroundStyle(VeloPalette.secondaryText)
                     }
 
                     Text(insight.headline)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(VeloTypography.body(size: 15, weight: .semibold))
                         .foregroundStyle(VeloPalette.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -813,15 +804,14 @@ struct RideAIReportSectionView: View {
 
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(insight.metric)
-                        .font(.system(size: 17, weight: .bold))
-                        .monospacedDigit()
+                        .font(VeloTypography.sectionTitle(size: 17))
                         .foregroundStyle(toneColor(insight.tone, neutralFallback: VeloPalette.primaryText))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
 
                     if !insight.metricLabel.isEmpty {
                         Text(insight.metricLabel)
-                            .font(.system(size: 11, weight: .regular))
+                            .font(VeloTypography.caption(size: 11, weight: .regular))
                             .foregroundStyle(VeloPalette.secondaryText)
                             .lineLimit(1)
                     }
@@ -831,8 +821,7 @@ struct RideAIReportSectionView: View {
 
             if !insight.detail.isEmpty {
                 Text(insight.detail)
-                    .font(.system(size: 14, weight: .regular))
-                    .monospacedDigit()
+                    .font(VeloTypography.body(size: 14, weight: .regular))
                     .foregroundStyle(VeloPalette.primaryText.opacity(0.76))
                     .lineSpacing(5.5)
                     .fixedSize(horizontal: false, vertical: true)
@@ -854,7 +843,7 @@ struct RideAIReportSectionView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             Text(badgeTitle)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(VeloTypography.caption(size: 11.5, weight: .semibold))
                 .foregroundStyle(VeloPalette.athleticBlue)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3.5)
@@ -862,8 +851,7 @@ struct RideAIReportSectionView: View {
 
             if let nextTarget, hasTarget {
                 Text(nextTarget.target)
-                    .font(.system(size: 15, weight: .semibold))
-                    .monospacedDigit()
+                    .font(VeloTypography.body(size: 15, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
                     .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
@@ -871,8 +859,7 @@ struct RideAIReportSectionView: View {
 
             if !advice.isEmpty {
                 Text(advice)
-                    .font(.system(size: 14, weight: .regular))
-                    .monospacedDigit()
+                    .font(VeloTypography.body(size: 14, weight: .regular))
                     .foregroundStyle(VeloPalette.primaryText.opacity(0.78))
                     .lineSpacing(5.5)
                     .fixedSize(horizontal: false, vertical: true)
@@ -964,7 +951,7 @@ struct RideAIReportSectionView: View {
                     .controlSize(.mini)
 
                 Text("分析生成中")
-                    .font(.system(size: 12, weight: .regular))
+                    .font(VeloTypography.caption(size: 12, weight: .regular))
                     .foregroundStyle(.secondary)
             }
             .padding(.top, 12)
@@ -995,7 +982,7 @@ struct RideAIReportSectionView: View {
     private func inlineErrorRow(message: String) -> some View {
         HStack(alignment: .center, spacing: 12) {
             Text(message)
-                .font(.system(size: 14, weight: .regular))
+                .font(VeloTypography.body(size: 14, weight: .regular))
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
 
@@ -1007,7 +994,7 @@ struct RideAIReportSectionView: View {
                     await loadReport(forceRefresh: false, shouldRefreshRecoveryIfNil: true)
                 }
             }
-            .font(.system(size: 14, weight: .semibold))
+            .font(VeloTypography.body(size: 14, weight: .semibold))
             .foregroundStyle(VeloPalette.primaryText)
             .buttonStyle(.plain)
         }

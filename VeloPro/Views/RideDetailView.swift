@@ -1237,7 +1237,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
         VStack(spacing: 0) {
             ZStack {
                 Text("骑行")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(VeloTypography.sectionTitle(size: 17))
                     .foregroundStyle(VeloPalette.primaryText)
 
                 HStack(alignment: .center) {
@@ -1342,7 +1342,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                 } label: {
                     floatingCircleSurface(diameter: buttonDiameter) {
                         Text("3D")
-                            .font(.system(size: 13, weight: .bold))
+                            .font(VeloTypography.custom(size: 13, weight: .semibold))
                             .foregroundStyle(is3DEnabled ? VeloPalette.mapRouteBlue : VeloPalette.primaryText)
                     }
                 }
@@ -1489,13 +1489,13 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                 .foregroundStyle(VeloPalette.secondaryText)
 
             Text("轨迹加载失败")
-                .font(.system(size: 13, weight: .medium))
+                .font(VeloTypography.body(size: 13, weight: .medium))
                 .foregroundStyle(VeloPalette.secondaryText)
 
             Button("重试") {
                 onRetryTrackLoad()
             }
-            .font(.system(size: 13, weight: .semibold))
+            .font(VeloTypography.body(size: 13, weight: .semibold))
             .foregroundStyle(VeloPalette.accentForeground)
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
@@ -1646,17 +1646,15 @@ private struct RideDetailPlaybackTelemetryPillView: View {
                     .frame(width: 7, height: 7)
 
                 Text("\(RideMetricsFormatter.distanceKm(metrics.distanceMeters)) km")
-                    .font(.system(size: 13, weight: .semibold))
-                    .monospacedDigit()
+                    .font(VeloTypography.liveTimerMetric(size: 13, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
 
                 Text("·")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(VeloTypography.caption(size: 13, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
 
                 Text("\(RideMetricsFormatter.speedKmh(metrics.speedMps)) km/h")
-                    .font(.system(size: 13, weight: .semibold))
-                    .monospacedDigit()
+                    .font(VeloTypography.liveTimerMetric(size: 13, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
             }
             .padding(.horizontal, 13)
@@ -1777,8 +1775,7 @@ private struct RideDetailSheetContentView: View {
     private var editorialSummarySection: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(metaLineText)
-                .font(.system(size: 13, weight: .regular))
-                .monospacedDigit()
+                .font(VeloTypography.metricLabel(size: 13, weight: .regular))
                 .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -1825,14 +1822,19 @@ private struct RideDetailSheetContentView: View {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.distanceKm(ride.totalDistance),
                     unit: "km",
-                    valueFontSize: 24
+                    valueFontSize: 24,
+                    unitFontSize: 13.5,
+                    unitSpacing: 2
                 )
             }
 
             coreMetricCell(label: "移动时间") {
                 VeloMetricValueText(
                     segments: RideMetricsFormatter.stravaFeedDurationSegments(ride.movingTime),
-                    valueFontSize: 24
+                    valueFontSize: 24,
+                    unitFontSize: 13.5,
+                    unitSpacing: 1.5,
+                    segmentSpacing: 3.5
                 )
             }
 
@@ -1841,7 +1843,9 @@ private struct RideDetailSheetContentView: View {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.speedKmh(displayMetrics.averageMovingSpeed),
                     unit: "km/h",
-                    valueFontSize: 24
+                    valueFontSize: 24,
+                    unitFontSize: 13.5,
+                    unitSpacing: 2
                 )
             }
 
@@ -1850,7 +1854,9 @@ private struct RideDetailSheetContentView: View {
                     VeloMetricValueText(
                         value: "\(avgHeartRate)",
                         unit: "bpm",
-                        valueFontSize: 24
+                        valueFontSize: 24,
+                        unitFontSize: 13.5,
+                        unitSpacing: 2
                     )
                 }
             } else {
@@ -1858,7 +1864,9 @@ private struct RideDetailSheetContentView: View {
                     VeloMetricValueText(
                         value: RideMetricsFormatter.speedKmh(displayMetrics.maxSpeed),
                         unit: "km/h",
-                        valueFontSize: 24
+                        valueFontSize: 24,
+                        unitFontSize: 13.5,
+                        unitSpacing: 2
                     )
                 }
             }
@@ -1868,7 +1876,9 @@ private struct RideDetailSheetContentView: View {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.elevationMeters(ride.totalElevationGain),
                     unit: "m",
-                    valueFontSize: 24
+                    valueFontSize: 24,
+                    unitFontSize: 13.5,
+                    unitSpacing: 2
                 )
             }
 
@@ -1876,7 +1886,9 @@ private struct RideDetailSheetContentView: View {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.calories(ride.activeCalories),
                     unit: "千卡",
-                    valueFontSize: 24
+                    valueFontSize: 24,
+                    unitFontSize: 13.5,
+                    unitSpacing: 2
                 )
             }
 
@@ -1890,7 +1902,9 @@ private struct RideDetailSheetContentView: View {
                         VeloMetricValueText(
                             value: validPowerWatts,
                             unit: "W",
-                            valueFontSize: 24
+                            valueFontSize: 24,
+                            unitFontSize: 13.5,
+                            unitSpacing: 2
                         )
                     } else {
                         VeloMetricValueText(
@@ -1906,7 +1920,9 @@ private struct RideDetailSheetContentView: View {
                         VeloMetricValueText(
                             value: "\(avgCadence)",
                             unit: "RPM",
-                            valueFontSize: 24
+                            valueFontSize: 24,
+                            unitFontSize: 13.5,
+                            unitSpacing: 2
                         )
                     }
                 } else {
@@ -1914,7 +1930,9 @@ private struct RideDetailSheetContentView: View {
                         VeloMetricValueText(
                             value: RideMetricsFormatter.speedKmh(displayMetrics.maxSpeed),
                             unit: "km/h",
-                            valueFontSize: 24
+                            valueFontSize: 24,
+                            unitFontSize: 13.5,
+                            unitSpacing: 2
                         )
                     }
                 }
@@ -1928,7 +1946,7 @@ private struct RideDetailSheetContentView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(label)
-                .font(.system(size: 12, weight: .regular))
+                .font(VeloTypography.metricLabel(size: 12.5, weight: .regular))
                 .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
 
@@ -1960,7 +1978,7 @@ private struct RideDetailTitleRowView: View {
             if isEditingTitle {
                 HStack(spacing: 10) {
                     TextField("骑行标题", text: $draftTitle)
-                        .font(.system(size: 24, weight: .bold))
+                        .veloPageTitleStyle(size: 24)
                         .foregroundStyle(VeloPalette.primaryText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -1981,14 +1999,14 @@ private struct RideDetailTitleRowView: View {
                     Button("完成") {
                         commitTitleEdit()
                     }
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(VeloTypography.body(size: 15, weight: .semibold))
                     .foregroundStyle(VeloPalette.accent)
                     .buttonStyle(.plain)
 
                     Button("取消") {
                         cancelTitleEdit()
                     }
-                    .font(.system(size: 15, weight: .medium))
+                    .font(VeloTypography.body(size: 15, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .buttonStyle(.plain)
                 }
@@ -1996,7 +2014,7 @@ private struct RideDetailTitleRowView: View {
                 // 标题正文纯展示不绑点击，避免抽屉高频上下拖拽误触；右侧保留克制独立的单色编辑图标按钮
                 HStack(alignment: .center, spacing: 8) {
                     Text(ride.title)
-                        .font(.system(size: 26, weight: .bold))
+                        .veloPageTitleStyle(size: 26)
                         .foregroundStyle(VeloPalette.primaryText)
                         .multilineTextAlignment(.leading)
                         .lineLimit(2)

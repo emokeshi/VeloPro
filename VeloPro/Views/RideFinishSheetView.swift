@@ -475,7 +475,7 @@ struct RideFinishSheetView: View {
                         .font(.system(size: 26, weight: .light))
                         .foregroundStyle(VeloPalette.secondaryText)
                     Text("暂无轨迹")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(VeloTypography.metricLabel(size: 13, weight: .medium))
                         .foregroundStyle(VeloPalette.secondaryText)
                 }
                 .frame(maxWidth: .infinity)
@@ -548,13 +548,12 @@ struct RideFinishSheetView: View {
     private var titleEditorSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(formattedStartMetadata)
-                .font(.system(size: 13, weight: .medium))
-                .monospacedDigit()
+                .font(VeloTypography.metricLabel(size: 13, weight: .medium))
                 .foregroundStyle(VeloPalette.secondaryText)
 
             HStack(spacing: 10) {
                 TextField(defaultRideTitle, text: $rideTitle)
-                    .font(.system(size: 20, weight: .bold))
+                    .font(VeloTypography.sectionTitle(size: 20))
                     .foregroundStyle(VeloPalette.primaryText)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -682,7 +681,8 @@ struct RideFinishSheetView: View {
             order: .labelAboveValue,
             alignment: .leading,
             valueSize: valueSize,
-            valueTracking: -0.5,
+            valueWeight: .semibold,
+            valueTracking: -0.3,
             unitSize: 14,
             labelSize: 13,
             labelWeight: .medium,
@@ -701,8 +701,9 @@ struct RideFinishSheetView: View {
             unit: unit,
             order: .labelAboveValue,
             alignment: .leading,
-            valueSize: 26,
-            unitSize: 13,
+            valueSize: 24,
+            valueWeight: .semibold,
+            unitSize: 13.5,
             labelSize: 13,
             labelWeight: .medium,
             placeholderDimOpacity: 0.60
@@ -714,7 +715,7 @@ struct RideFinishSheetView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 14, weight: .semibold))
             Text(message)
-                .font(.system(size: 14, weight: .medium))
+                .font(VeloTypography.body(size: 14, weight: .medium))
             Spacer()
         }
         .foregroundStyle(VeloPalette.destructiveRed)
@@ -740,7 +741,7 @@ struct RideFinishSheetView: View {
                             .tint(.white)
                     }
                     Text(isSaving ? "保存中" : "保存骑行")
-                        .font(.system(size: 17, weight: .bold))
+                        .font(VeloTypography.sectionTitle(size: 17))
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)

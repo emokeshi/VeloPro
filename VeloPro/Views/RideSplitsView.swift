@@ -36,7 +36,7 @@ struct RideSplitsView: View {
             } else if splits.isEmpty {
                 RideDetailCard {
                     Text("暂无分段数据")
-                        .font(.system(size: 14, weight: .regular))
+                        .font(VeloTypography.body(size: 14, weight: .regular))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -106,7 +106,7 @@ struct RideSplitsView: View {
                 Text("心率")
                     .frame(width: 92, alignment: .leading)
             }
-            .font(.system(size: 12, weight: .medium))
+            .font(VeloTypography.metricLabel(size: 12, weight: .medium))
             .foregroundStyle(VeloPalette.secondaryText)
             .padding(.bottom, 2)
 
@@ -138,32 +138,28 @@ struct RideSplitsView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(indexText)
-                    .font(.system(size: 15, weight: .medium))
-                    .monospacedDigit()
+                    .font(VeloTypography.body(size: 15, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                     .frame(width: 26, alignment: .leading)
 
                 Text(durationText)
-                    .font(.system(size: 16, weight: .semibold))
-                    .monospacedDigit()
+                    .font(VeloTypography.custom(size: 16, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                     .frame(width: 68, alignment: .leading)
 
                 Text(speedText)
-                    .font(.system(size: 16, weight: .semibold))
-                    .monospacedDigit()
+                    .font(VeloTypography.custom(size: 16, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(hrText)
-                    .font(.system(size: 16, weight: .semibold))
-                    .monospacedDigit()
+                    .font(VeloTypography.custom(size: 16, weight: .semibold))
                     .foregroundStyle(split.averageHeartRate == nil ? VeloPalette.secondaryText : VeloPalette.semanticHeartRate)
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
@@ -262,7 +258,7 @@ struct AllRideSplitsSheetView: View {
             VStack(alignment: .trailing, spacing: 1) {
                 Text("均速")
                 Text("km/h")
-                    .font(.system(size: 10, weight: .regular))
+                    .font(VeloTypography.caption(size: 10, weight: .regular))
                     .foregroundStyle(.secondary.opacity(0.8))
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -270,7 +266,7 @@ struct AllRideSplitsSheetView: View {
             VStack(alignment: .trailing, spacing: 1) {
                 Text("心率")
                 Text("次/分")
-                    .font(.system(size: 10, weight: .regular))
+                    .font(VeloTypography.caption(size: 10, weight: .regular))
                     .foregroundStyle(.secondary.opacity(0.8))
             }
             .frame(width: 46, alignment: .trailing)
@@ -278,7 +274,7 @@ struct AllRideSplitsSheetView: View {
             VStack(alignment: .trailing, spacing: 1) {
                 Text("功率")
                 Text("W")
-                    .font(.system(size: 10, weight: .regular))
+                    .font(VeloTypography.caption(size: 10, weight: .regular))
                     .foregroundStyle(.secondary.opacity(0.8))
             }
             .frame(width: 46, alignment: .trailing)
@@ -286,12 +282,12 @@ struct AllRideSplitsSheetView: View {
             VStack(alignment: .trailing, spacing: 1) {
                 Text("海拔")
                 Text("m")
-                    .font(.system(size: 10, weight: .regular))
+                    .font(VeloTypography.caption(size: 10, weight: .regular))
                     .foregroundStyle(.secondary.opacity(0.8))
             }
             .frame(width: 46, alignment: .trailing)
         }
-        .font(.system(size: 12, weight: .medium))
+        .font(VeloTypography.metricLabel(size: 12, weight: .medium))
         .foregroundStyle(.secondary)
     }
 
@@ -314,53 +310,47 @@ struct AllRideSplitsSheetView: View {
         return HStack(alignment: .center, spacing: 6) {
             HStack(spacing: 2) {
                 Text(kmText)
-                    .font(.system(size: 14, weight: .semibold))
-                    .monospacedDigit()
+                    .font(VeloTypography.custom(size: 14, weight: .semibold))
                     .foregroundStyle(Color.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
 
                 if split.isPartial {
                     Text("余")
-                        .font(.system(size: 9, weight: .medium))
+                        .font(VeloTypography.caption(size: 9.5, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
             }
             .frame(width: 34, alignment: .leading)
 
             Text(durationText)
-                .font(.system(size: 14, weight: .semibold))
-                .monospacedDigit()
+                .font(VeloTypography.custom(size: 14, weight: .semibold))
                 .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .frame(width: 48, alignment: .leading)
 
             Text(speedText)
-                .font(.system(size: 14, weight: .semibold))
-                .monospacedDigit()
+                .font(VeloTypography.custom(size: 14, weight: .semibold))
                 .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .frame(maxWidth: .infinity, alignment: .trailing)
 
             Text(hrText)
-                .font(.system(size: 14, weight: .semibold))
-                .monospacedDigit()
+                .font(VeloTypography.custom(size: 14, weight: .semibold))
                 .foregroundStyle(split.averageHeartRate == nil ? VeloPalette.secondaryText : VeloPalette.semanticHeartRate)
                 .lineLimit(1)
                 .frame(width: 46, alignment: .trailing)
 
             Text(powerText)
-                .font(.system(size: 14, weight: .medium))
-                .monospacedDigit()
+                .font(VeloTypography.custom(size: 14, weight: .medium))
                 .foregroundStyle(powerText == "--" ? Color.secondary : Color.primary)
                 .lineLimit(1)
                 .frame(width: 46, alignment: .trailing)
 
             Text(elevationText)
-                .font(.system(size: 14, weight: .medium))
-                .monospacedDigit()
+                .font(VeloTypography.custom(size: 14, weight: .medium))
                 .foregroundStyle(Int(split.elevationDelta.rounded()) == 0 ? Color.secondary : Color.primary)
                 .lineLimit(1)
                 .frame(width: 46, alignment: .trailing)

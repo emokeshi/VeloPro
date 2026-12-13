@@ -491,14 +491,13 @@ private struct PaperPrintPosterView: View {
 
                     HStack {
                         Text("海拔剖面")
-                            .font(.system(size: 9, weight: .medium))
+                            .font(VeloTypography.caption(size: 9, weight: .medium))
                             .foregroundStyle(secondary)
 
                         Spacer(minLength: 8)
 
                         Text("爬升 \(Int(payload.elevationGainMeters.rounded())) m")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .monospacedDigit()
+                            .font(VeloTypography.caption(size: 9.5, weight: .semibold))
                             .foregroundStyle(secondary)
                     }
                 }
@@ -523,9 +522,8 @@ private struct PaperPrintPosterView: View {
                 // 极简底部版权与时间归档行
                 HStack {
                     Text("\(payload.dateText) · \(payload.timeText)")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .monospacedDigit()
-                        .tracking(0.8)
+                        .font(VeloTypography.caption(size: 9.5, weight: .medium))
+                        .tracking(0.6)
                         .foregroundStyle(secondary.opacity(0.82))
 
                     Spacer(minLength: 8)
@@ -637,9 +635,8 @@ private struct TrackPosterView: View {
                             .fill(PosterPalette.lightPrimary)
                             .frame(width: 24, height: 2.5)
                         Text(payload.timeText)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .monospacedDigit()
-                            .tracking(0.9)
+                            .font(VeloTypography.caption(size: 10.5, weight: .semibold))
+                            .tracking(0.6)
                             .foregroundStyle(PosterPalette.lightSecondary)
                     }
 
@@ -701,7 +698,7 @@ private struct EditorialReceiptPosterView: View {
                         PosterBrandWordmark(color: primary, accentDot: true)
                     } else {
                         Text("骑行记录")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(VeloTypography.caption(size: 11, weight: .semibold))
                             .foregroundStyle(primary)
                     }
 
@@ -762,7 +759,7 @@ private struct EditorialReceiptPosterView: View {
                     ForEach(metrics) { item in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(item.label)
-                                .font(.system(size: isStory ? 12.5 : 12, weight: .medium))
+                                .font(VeloTypography.metricLabel(size: isStory ? 12.5 : 12, weight: .medium))
                                 .foregroundStyle(secondary)
                                 .fixedSize(horizontal: true, vertical: false)
 
@@ -770,9 +767,7 @@ private struct EditorialReceiptPosterView: View {
                                 .alignmentGuide(.firstTextBaseline) { d in d[.bottom] + 2 }
 
                             Text(item.formattedInline)
-                                .font(.system(size: isStory ? 16 : 15, weight: .bold))
-                                .fontWidth(.condensed)
-                                .monospacedDigit()
+                                .font(VeloTypography.custom(size: isStory ? 16 : 15, weight: .semibold))
                                 .foregroundStyle(primary)
                                 .fixedSize(horizontal: true, vertical: false)
                         }
@@ -795,8 +790,7 @@ private struct EditorialReceiptPosterView: View {
 
                     if configuration.showsWatermark {
                         Text("VELOPRO")
-                            .font(.system(size: 10, weight: .bold))
-                            .fontWidth(.condensed)
+                            .font(VeloTypography.custom(size: 10, weight: .bold))
                             .tracking(2.2)
                             .foregroundStyle(primary.opacity(0.75))
                     }
@@ -1044,7 +1038,8 @@ private struct PosterTitleText: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: size, weight: .bold))
+            .font(VeloTypography.pageTitle(size: size, weight: .semibold))
+            .tracking(-0.2)
             .foregroundStyle(color)
             .lineLimit(1)
             .minimumScaleFactor(minimumScaleFactor)
@@ -1061,8 +1056,7 @@ private struct PosterMetaLineText: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: size, weight: weight))
-            .monospacedDigit()
+            .font(VeloTypography.custom(size: size, weight: VeloFontWeight(swiftUIWeight: weight)))
             .tracking(tracking)
             .foregroundStyle(color)
             .lineLimit(1)
@@ -1155,8 +1149,7 @@ private struct PosterBrandWordmark: View {
                     .frame(width: 4.5, height: 4.5)
             }
             Text("VELOPRO")
-                .font(.system(size: 11.5, weight: .heavy))
-                .fontWidth(.condensed)
+                .font(VeloTypography.custom(size: 11.5, weight: .bold))
                 .tracking(2.8)
                 .foregroundStyle(color)
         }
@@ -1177,20 +1170,18 @@ private struct PosterMetricColumn: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(useCompactLabel ? item.compactLabel : item.label)
-                .font(.system(size: labelSize, weight: .medium))
+                .font(VeloTypography.metricLabel(size: labelSize, weight: .medium))
                 .foregroundStyle(labelColor)
                 .lineLimit(1)
 
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(item.value)
-                    .font(.system(size: valueSize, weight: .bold))
-                    .fontWidth(.condensed)
-                    .monospacedDigit()
+                    .font(VeloTypography.custom(size: valueSize, weight: .semibold))
                     .foregroundStyle(valueColor)
 
                 if let unit = item.unit, !unit.isEmpty {
                     Text(unit)
-                        .font(.system(size: unitSize, weight: .medium))
+                        .font(VeloTypography.metricUnit(size: unitSize, weight: .medium))
                         .foregroundStyle(unitColor)
                 }
             }
