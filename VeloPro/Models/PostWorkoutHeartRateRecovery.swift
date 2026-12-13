@@ -51,6 +51,8 @@ nonisolated enum HeartRateRecoveryStatus: String, Sendable, Equatable {
 /// 体能训练后 3 分钟心率恢复快照。
 nonisolated struct PostWorkoutHeartRateRecovery: Sendable, Equatable {
     static let windowDurationSeconds: TimeInterval = 180.0
+    /// 允许结束瞬间跨越 `endDate` 边界的起始基线样本微幅前移容差（秒），安全钳位至 `0.0s`。
+    static let preEndToleranceSeconds: TimeInterval = 5.0
     static let startWindowUpperSeconds: TimeInterval = 35.0
     static let oneMinuteWindowLowerSeconds: TimeInterval = 50.0
     static let oneMinuteWindowUpperSeconds: TimeInterval = 85.0
@@ -75,24 +77,49 @@ nonisolated struct PostWorkoutHeartRateRecovery: Sendable, Equatable {
         oneMinuteDropBpm.map(HeartRateRecoveryStatus.classify(dropBpm:))
     }
 
-    /// 纯逻辑构建器：基于 `[endDate, endDate + 180s]` 原始心率样本与可选官方 1 分钟回落值生成快照。
-    /// 当 3 分钟窗口内无任何有效心率样本时返回 `nil`。
+    /// 纯逻辑构建器：基于 `[endDate - 5s, endDate + 180s]` 原始心率样本与可选官方 1 分钟回落值生成快照。
+    /// 只要存在有效心率样本或有效的官方 `heartRateRecoveryOneMinute` 指标即可构建；两者皆无时返回 `nil`。
     static func build(
         endDate: Date,
         rawSamples: [(timestamp: Date, bpm: Double)],
         officialOneMinuteDropBpm: Double? = nil
     ) -> PostWorkoutHeartRateRecovery? {
+        let validOfficialDrop: Int? = if let official = officialOneMinuteDropBpm,
+                                         official.isFinite,
+                                         official >= Double(PhysiologyBounds.validRecoveryDropRange.lowerBound),
+                                         official <= Double(PhysiologyBounds.validRecoveryDropRange.upperBound) {
+            max(0, Int(official.rounded()))
+        } else {
+            nil
+        }
+
         let filtered: [(offset: TimeInterval, timestamp: Date, bpm: Double)] = rawSamples
             .compactMap { item in
                 guard PhysiologyBounds.isValidHeartRateSample(item.bpm) else { return nil }
-                let offset = item.timestamp.timeIntervalSince(endDate)
-                guard offset.isFinite, offset >= 0.0, offset <= windowDurationSeconds else { return nil }
-                return (offset, item.timestamp, item.bpm)
+                let rawOffset = item.timestamp.timeIntervalSince(endDate)
+                guard rawOffset.isFinite,
+                      rawOffset >= -preEndToleranceSeconds,
+                      rawOffset <= windowDurationSeconds else {
+                    return nil
+                }
+                let clampedOffset = max(0.0, rawOffset)
+                return (clampedOffset, item.timestamp, item.bpm)
             }
             .sorted { $0.offset < $1.offset }
 
         guard !filtered.isEmpty else {
-            return nil
+            guard let validOfficialDrop else {
+                return nil
+            }
+            return PostWorkoutHeartRateRecovery(
+                workoutEndDate: endDate,
+                samples: [],
+                startHeartRate: 0,
+                endHeartRate: 0,
+                peakHeartRate: 0,
+                oneMinuteDropBpm: validOfficialDrop,
+                isOfficialOneMinuteMetric: true
+            )
         }
 
         // 合并完全相同时间戳的重复采样（取均值）
@@ -132,11 +159,8 @@ nonisolated struct PostWorkoutHeartRateRecovery: Sendable, Equatable {
         let resolvedDrop: Int?
         let isOfficial: Bool
 
-        if let official = officialOneMinuteDropBpm,
-           official.isFinite,
-           official >= Double(PhysiologyBounds.validRecoveryDropRange.lowerBound),
-           official <= Double(PhysiologyBounds.validRecoveryDropRange.upperBound) {
-            resolvedDrop = max(0, Int(official.rounded()))
+        if let validOfficialDrop {
+            resolvedDrop = validOfficialDrop
             isOfficial = true
         } else {
             let earlySample = mergedSamples.first { $0.offsetSeconds <= startWindowUpperSeconds }

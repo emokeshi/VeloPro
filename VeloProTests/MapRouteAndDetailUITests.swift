@@ -654,12 +654,12 @@ struct MapRouteAndDetailUITests {
         #expect(region != nil && region!.span.latitudeDelta >= 0.004)
     }
 
-    @Test("RideRouteSnapshotStore 内存警告清空 LRU 并保留 crisp_v8 磁盘、updatedAt 清理旧文件、云端补轨与无负缓存")
+    @Test("RideRouteSnapshotStore 内存警告清空 LRU 并保留 crisp_v9 磁盘、updatedAt 清理旧文件、云端补轨与无负缓存")
     func snapshotStoreMemoryWarningLRUStaleCleanupBackfillAndNoNegativeCache() async throws {
         let tempDir = try TestSupport.makeTempDirectory(prefix: "SnapshotStore")
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        // 1. 内存警告清空内存缓存但保留 crisp_v8 磁盘缓存，且命中磁盘恢复
+        // 1. 内存警告清空内存缓存但保留 crisp_v9 磁盘缓存，且命中磁盘恢复
         let center = NotificationCenter()
         let store = RideRouteSnapshotStore(notificationCenter: center, snapshotsDirectory: tempDir, maxMemoryEntries: 2)
         let rideID = UUID()
@@ -693,7 +693,7 @@ struct MapRouteAndDetailUITests {
         let newDate = Date(timeIntervalSince1970: 1_764_300_125.9)
         let oldName = RideRouteSnapshotStore.cacheFilename(for: id2, updatedAt: oldDate, isDarkMode: false)
         let newName = RideRouteSnapshotStore.cacheFilename(for: id2, updatedAt: newDate, isDarkMode: false)
-        let legacyName = "\(id2.uuidString)_crisp_v7.png"
+        let legacyName = "\(id2.uuidString)_crisp_v8.png"
         let otherName = RideRouteSnapshotStore.cacheFilename(for: id3, updatedAt: oldDate, isDarkMode: false)
         for name in [oldName, newName, legacyName, otherName] {
             try Data([0x89, 0x50]).write(to: tempDir.appending(path: name))

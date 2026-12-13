@@ -88,20 +88,22 @@ struct PostWorkoutHeartRateCardView: View {
 
             RideDetailCard {
                 VStack(alignment: .leading, spacing: 14) {
-                    // 右上角初始/窗口峰值标注（如 139）
-                    HStack {
-                        Spacer()
-                        Text("\(recovery.peakHeartRate)")
-                            .font(.system(size: 13, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                    if !chartBins.isEmpty {
+                        // 右上角初始/窗口峰值标注（如 139）
+                        HStack {
+                            Spacer()
+                            Text("\(recovery.peakHeartRate)")
+                                .font(.system(size: 13, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.bottom, -6)
+
+                        recoveryChart
+
+                        HairlineDivider(axis: .horizontal)
+                            .opacity(0.45)
                     }
-                    .padding(.bottom, -6)
-
-                    recoveryChart
-
-                    HairlineDivider(axis: .horizontal)
-                        .opacity(0.45)
 
                     summaryFooterRow
                 }
@@ -244,7 +246,10 @@ struct PostWorkoutHeartRateCardView: View {
 
     private var accessibilityChartSummary: String {
         if let drop = recovery.oneMinuteDropBpm, let status = recovery.recoveryStatus {
-            return "体能训练后心率峰值 \(recovery.peakHeartRate) 次/分，1 分钟心率回落 \(drop) 次/分，\(status.displayName)"
+            if recovery.peakHeartRate > 0 {
+                return "体能训练后心率峰值 \(recovery.peakHeartRate) 次/分，1 分钟心率回落 \(drop) 次/分，\(status.displayName)"
+            }
+            return "体能训练后 1 分钟心率回落 \(drop) 次/分，\(status.displayName)"
         }
         return "体能训练后心率从 \(recovery.startHeartRate) 回落至 \(recovery.endHeartRate) 次/分"
     }

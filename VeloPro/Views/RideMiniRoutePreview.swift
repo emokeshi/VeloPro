@@ -3,8 +3,8 @@
 //  VeloPro
 //
 //  活动动态流对齐圆角路线快照：
-//  - 后台基于 MKMapSnapshotter 渲染清透默认标准底图（零 POI / 零路况 / 零建筑遮挡），并使用 CoreGraphics 绘制 Apple Maps 经典蓝丝滑主线（3.0pt）与精致起终点标
-//  - 内置内存 + 磁盘二级缓存（Caches/VeloPro/Snapshots/<id>_crisp_v8.png），保障列表 120Hz 丝滑滑动
+//  - 后台基于 MKMapSnapshotter 渲染清透默认标准底图（零 POI / 零路况 / 零建筑遮挡），并使用 CoreGraphics 复用 `RouteColorizer` 速度色阶绘制丝滑彩色轨迹（3.0pt）与精致起终点标
+//  - 内置内存 + 磁盘二级缓存（Caches/VeloPro/Snapshots/<id>_crisp_v9.png），保障列表 120Hz 丝滑滑动
 //  - 无有效轨迹点时自动隐藏预览区，不占位、不闪白
 //
 
@@ -108,13 +108,13 @@ private actor AsyncConcurrencyGate {
 
 /// 轨迹快照内存与磁盘缓存管理器（Swift 6 严格并发安全）。
 /// - 监听 `UIApplication.didReceiveMemoryWarningNotification`，收到内存警告时立即清空内存位图 LRU 缓存，
-///   同时完整保留 `crisp_v8` 磁盘缓存，防止长途骑行或浏览历史列表时被系统因内存峰值杀后台。
+///   同时完整保留 `crisp_v9` 磁盘缓存，防止长途骑行或浏览历史列表时被系统因内存峰值杀后台。
 /// - 内置云端补轨与 `MKMapSnapshotter` 双有界并发门控、按等待者计数的取消清理与瞬时失败重试，杜绝列表缩略图永久灰屏。
 actor RideRouteSnapshotStore {
     typealias RouteSnapshotRenderer = @Sendable (ColoredRouteGradient, CGSize, CGFloat, Bool) async -> UIImage?
 
     static let shared = RideRouteSnapshotStore()
-    nonisolated static let diskCacheVersionTag = "crisp_v8"
+    nonisolated static let diskCacheVersionTag = "crisp_v9"
 
     private struct InFlightEntry {
         let token: UUID
@@ -197,7 +197,7 @@ actor RideRouteSnapshotStore {
         return "\(rideID.uuidString)_u\(stamp)_\(diskCacheVersionTag).png"
     }
 
-    /// 清理快照目录中所有旧版本（如 `crisp_v7` 及更早代际）磁盘残留文件，仅保留当前 `crisp_v8` 快照。
+    /// 清理快照目录中所有旧版本（如 `crisp_v8` 及更早代际）磁盘残留文件，仅保留当前 `crisp_v9` 快照。
     nonisolated static func cleanupLegacyVersionSnapshots(in directoryURL: URL? = snapshotsDirectoryURL()) {
         guard let directoryURL else { return }
         let fileManager = FileManager.default
@@ -367,7 +367,7 @@ actor RideRouteSnapshotStore {
 
                 let gradient = RouteColorizer.buildGradient(
                     from: validPoints,
-                    mode: .classicOrange,
+                    mode: .speed,
                     maxRoutePoints: 420
                 )
                 guard !Task.isCancelled, gradient.samples.count >= 2 else {

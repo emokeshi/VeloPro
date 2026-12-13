@@ -896,19 +896,20 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         )
     }
 
-    /// 查询体能训练结束后 `[endDate, endDate + 180s]` 窗口内的心率样本与官方 `heartRateRecoveryOneMinute` 恢复指标。
-    /// 若设备不支持 HealthKit、未授权或 3 分钟窗口内无任何有效心率样本，优雅返回 `nil`。
+    /// 查询体能训练结束后 `[endDate - 5s, endDate + 180s]` 窗口内的心率样本与官方 `heartRateRecoveryOneMinute` 恢复指标。
+    /// 只要存在有效心率样本或官方 1 分钟恢复指标即可构建；若设备不支持 HealthKit、未授权或两者皆无，优雅返回 `nil`。
     func fetchPostWorkoutHeartRateRecovery(endDate: Date) async -> PostWorkoutHeartRateRecovery? {
         guard isHealthDataAvailable,
               let store = ensureHealthStore() else {
             return nil
         }
 
+        let windowStart = endDate.addingTimeInterval(-PostWorkoutHeartRateRecovery.preEndToleranceSeconds)
         let windowEnd = endDate.addingTimeInterval(PostWorkoutHeartRateRecovery.windowDurationSeconds)
         let bpmUnit = HKUnit.count().unitDivided(by: .minute())
 
         let hrPredicate = HKQuery.predicateForSamples(
-            withStart: endDate,
+            withStart: windowStart,
             end: windowEnd,
             options: []
         )
@@ -930,11 +931,7 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         async let hrSamplesResult = try? hrDescriptor.result(for: store)
         async let recoverySamplesResult = try? recoveryDescriptor.result(for: store)
 
-        guard let hrSamples = await hrSamplesResult,
-              !hrSamples.isEmpty else {
-            return nil
-        }
-
+        let hrSamples = await hrSamplesResult ?? []
         let rawSamples: [(timestamp: Date, bpm: Double)] = hrSamples.map { sample in
             (
                 timestamp: sample.startDate,
@@ -951,6 +948,10 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
             if value.isFinite, value >= 0 {
                 officialDropBpm = value
             }
+        }
+
+        guard !rawSamples.isEmpty || officialDropBpm != nil else {
+            return nil
         }
 
         return PostWorkoutHeartRateRecovery.build(

@@ -386,6 +386,19 @@ struct HeartRateAndHealthKitTests {
             rawSamples: [(date(at: 10), 120), (date(at: 60), 124), (date(at: 150), 115)]
         )
         #expect(fallbackSlow?.oneMinuteDropBpm == 0 && fallbackSlow?.recoveryStatus == .slow)
+
+        let officialOnly = PostWorkoutHeartRateRecovery.build(
+            endDate: baseDate,
+            rawSamples: [],
+            officialOneMinuteDropBpm: 19.6
+        )
+        #expect(officialOnly != nil && officialOnly?.samples.isEmpty == true && officialOnly?.oneMinuteDropBpm == 20 && officialOnly?.isOfficialOneMinuteMetric == true)
+
+        let boundaryClamped = PostWorkoutHeartRateRecovery.build(
+            endDate: baseDate,
+            rawSamples: [(date(at: -4), 146), (date(at: 60), 121)]
+        )
+        #expect(boundaryClamped?.samples.first?.offsetSeconds == 0 && boundaryClamped?.oneMinuteDropBpm == 25)
     }
 
     // MARK: - Apple 健康外部骑行 v3 导入与墓碑防复活

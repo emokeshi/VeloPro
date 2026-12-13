@@ -16,7 +16,7 @@ enum RideDisplayMode: Equatable {
 
 /// 骑行主页面：
 /// - 待命态（`.idle`）与骑行态（`.riding` / `.autoPaused` / `.manualPaused`）的地图视图中均在底部操控底座上方 12pt 处保留独立悬浮白色圆角“骑行”数据方格（时间 ｜ 速度 ｜ 距离，右上角 `↗↙` 展开全屏码表）；
-/// - 待命态底部底座保留车型 ｜ 开始骑行 ｜ 设置及可点击/上拉展开的 3 行快捷选项（自动暂停 / 声音提示 / 心率传感器）；
+/// - 待命态底部底座采用极简 2 键布局（左留白平衡 ｜ 居中开始骑行 ｜ 右侧设置）及可点击/上拉展开的快捷选项（自动暂停 / 声音提示 / 心率传感器）；
 /// - 骑行态底部底座保持简洁低矮（仅保留暂停或继续 + 长按结束，禁用上拉抽屉），全屏码表态在无缝画布上直接承接操控按钮。
 struct RideScreenView: View {
     @Environment(CyclingSessionManager.self) private var sessionManager
@@ -267,7 +267,7 @@ struct RideScreenView: View {
             // 顶部短横条（仅待命态可用，轻点或上下滑动展开/收起 3 行快捷开关）
             dockGrabberArea
 
-            // 主操控按钮区（车型 ｜ 开始 ｜ 设置）
+            // 主操控按钮区（左留白平衡 ｜ 居中开始 ｜ 右侧设置）
             idleControlsRow
                 .padding(.horizontal, 24)
                 .padding(.top, 4)
@@ -332,12 +332,14 @@ struct RideScreenView: View {
             }
     }
 
-    // MARK: - 未开始（.idle）：左车型按钮 ｜ 中央高反差开始 ｜ 右快捷设置圆按钮
+    // MARK: - 未开始（.idle）：左透明等宽占位 ｜ 中央严格居中开始 ｜ 右快捷设置圆按钮
 
     private var idleControlsRow: some View {
         HStack(alignment: .center, spacing: 0) {
-            bikeTypeQuickButton
+            Color.clear
                 .frame(maxWidth: .infinity)
+                .frame(height: 1)
+                .accessibilityHidden(true)
 
             startCircularButton
                 .frame(maxWidth: .infinity)
@@ -345,58 +347,6 @@ struct RideScreenView: View {
             quickSettingsButton
                 .frame(maxWidth: .infinity)
         }
-    }
-
-    private var bikeTypeQuickButton: some View {
-        Menu {
-            ForEach(BikeType.allCases) { bikeType in
-                Button {
-                    HapticFeedback.light()
-                    settingsStore.settings.applyBikeTypeDefaults(bikeType)
-                } label: {
-                    if settingsStore.settings.bikeType == bikeType {
-                        Label(bikeType.displayName, systemImage: "checkmark")
-                    } else {
-                        Text(bikeType.displayName)
-                    }
-                }
-            }
-        } label: {
-            VStack(spacing: 8) {
-                ZStack(alignment: .topTrailing) {
-                    Circle()
-                        .fill(VeloPalette.secondarySurface)
-                        .frame(width: 58, height: 58)
-                        .overlay {
-                            Image(systemName: "bicycle")
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(VeloPalette.primaryText)
-                        }
-
-                    Circle()
-                        .fill(VeloPalette.accent)
-                        .frame(width: 19, height: 19)
-                        .overlay {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(VeloPalette.accentForeground)
-                        }
-                        .overlay {
-                            Circle()
-                                .strokeBorder(VeloPalette.cardSurface, lineWidth: 1.5)
-                        }
-                        .offset(x: 2, y: -1)
-                }
-                .frame(width: 74, height: 74)
-
-                Text(settingsStore.settings.bikeType.displayName)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(VeloPalette.primaryText)
-                    .lineLimit(1)
-            }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("切换当前车型：\(settingsStore.settings.bikeType.displayName)")
     }
 
     private var startCircularButton: some View {

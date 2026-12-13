@@ -129,7 +129,6 @@ struct SettingsView: View {
     private let identityStore: any RideUserIdentityStoreProtocol
     private let voiceService: any VoiceAnnouncementServiceProtocol
 
-    @State private var isHeartRateAuthorized = false
     @State private var pendingUploadCount = 0
     @State private var isAudioCueSheetPresented = false
     @State private var isCloudSyncSheetPresented = false
@@ -300,66 +299,19 @@ struct SettingsView: View {
     // MARK: - 2. 设备与档案分组
 
     private var externalDevicesRow: some View {
-        let pairedCadence = settingsStore.settings.pairedCadenceSensor
-        let pairedDi2 = settingsStore.settings.pairedDi2Device
-        let isRiding = sessionManager.liveState.state.isActiveSession
-        let isHeartRateActive = sessionManager.liveState.heartRateSignalStatus == .active
-
-        let cadenceBattery: Int? = if isRiding {
-            sessionManager.liveState.cadenceBatteryLevel ?? pairedCadence?.lastBatteryLevel
-        } else {
-            pairedCadence?.lastBatteryLevel
-        }
-
-        let di2Battery: Int? = if isRiding {
-            sessionManager.liveState.di2BatteryLevel ?? pairedDi2?.lastBatteryLevel
-        } else {
-            pairedDi2?.lastBatteryLevel
-        }
-
-        let summary = ExternalDevicesEntrySummary.resolve(
-            isHeartRateActive: isHeartRateActive,
-            isHeartRateAuthorized: isHeartRateAuthorized,
-            pairedCadence: pairedCadence,
-            cadenceBattery: cadenceBattery,
-            cadenceState: sessionManager.liveState.cadenceConnectionState,
-            pairedDi2: pairedDi2,
-            di2Battery: di2Battery,
-            di2State: sessionManager.liveState.di2ConnectionState,
-            isRidingSessionActive: isRiding
-        )
-
-        return NavigationLink {
+        NavigationLink {
             ExternalDevicesSettingsView(healthKitService: healthKitService)
         } label: {
-            HStack(spacing: 12) {
-                settingsRowLabel(title: "外接设备", systemImage: "sensor.tag.radiowaves.forward")
-                Spacer(minLength: 8)
-                Text(summary.subtitle)
-                    .font(.subheadline)
-                    .monospacedDigit()
-                    .foregroundStyle(VeloPalette.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
+            settingsRowLabel(title: "外接设备", systemImage: "sensor.tag.radiowaves.forward")
         }
         .listRowBackground(VeloPalette.cardSurface)
     }
 
     private var bodyAndBikeRow: some View {
-        let summaryText = "\(settingsStore.settings.bikeType.displayName) · \(settingsStore.settings.maxHeartRate) bpm"
-        return NavigationLink {
+        NavigationLink {
             BodyAndBikeSettingsView(healthKitService: healthKitService)
         } label: {
-            HStack(spacing: 12) {
-                settingsRowLabel(title: "身体与车辆", systemImage: "bicycle")
-                Spacer(minLength: 8)
-                Text(summaryText)
-                    .font(.subheadline)
-                    .monospacedDigit()
-                    .foregroundStyle(VeloPalette.secondaryText)
-                    .lineLimit(1)
-            }
+            settingsRowLabel(title: "身体与车辆", systemImage: "bicycle")
         }
         .listRowBackground(VeloPalette.cardSurface)
     }
@@ -572,85 +524,29 @@ struct SettingsView: View {
                     }
                     .listRowBackground(VeloPalette.cardSurface)
 
-                    Button {
-                        copySyncUserID(displayUserID)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Text("同步 ID")
-                                .font(.body)
-                                .foregroundStyle(VeloPalette.primaryText)
-                            Spacer(minLength: 8)
-                            Text(displayUserID)
-                                .font(.system(.subheadline, design: .monospaced))
-                                .foregroundStyle(VeloPalette.secondaryText)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if hasCopiedSyncUserID {
-                                Text("已复制")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(VeloPalette.statusGreen)
-                            } else {
-                                Image(systemName: "doc.on.doc")
-                                    .font(.caption)
-                                    .foregroundStyle(VeloPalette.secondaryText)
+                    Button(action: performTwoWayCloudSync) {
+                        HStack(spacing: 12) {
+                            Text(isSyncingNow ? "同步中" : "立即同步")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(
+                                    isBusy
+                                        ? VeloPalette.athleticBlue.opacity(0.45)
+                                        : VeloPalette.athleticBlue
+                                )
+                            Spacer()
+                            if isSyncingNow {
+                                ProgressView()
+                                    .tint(VeloPalette.athleticBlue)
                             }
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("复制同步 ID \(displayUserID)")
-                    .listRowBackground(VeloPalette.cardSurface)
-
-                    Button {
-                        triggerLightHaptic()
-                        switchUserIDInput = displayUserID
-                        isSwitchUserIDAlertPresented = true
-                    } label: {
-                        HStack {
-                            Text("切换同步 ID")
-                                .font(.body)
-                                .foregroundStyle(
-                                    isRideActive
-                                        ? VeloPalette.secondaryText.opacity(0.45)
-                                        : VeloPalette.primaryText
-                                )
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy || isRideActive)
+                    .disabled(isBusy)
                     .listRowBackground(VeloPalette.cardSurface)
                 }
 
                 Section {
-                    Button(action: performTwoWayCloudSync) {
-                        HStack(spacing: 8) {
-                            Spacer()
-                            if isSyncingNow {
-                                ProgressView()
-                                    .tint(VeloPalette.accentForeground)
-                            } else {
-                                Image(systemName: "icloud.and.arrow.up")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("立即同步")
-                                    .font(.body.weight(.semibold))
-                            }
-                            Spacer()
-                        }
-                        .foregroundStyle(VeloPalette.accentForeground)
-                        .padding(.vertical, 12)
-                        .background(VeloPalette.brandAccent, in: Capsule())
-                        .opacity(isBusy ? 0.55 : 1.0)
-                    }
-                    .buttonStyle(.veloTactilePress(scale: 0.98, opacity: 0.9))
-                    .disabled(isBusy)
-                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                    .listRowBackground(VeloPalette.cardSurface)
-
                     Button(action: reimportHealthKitRides) {
                         HStack(spacing: 12) {
                             Image(systemName: "arrow.counterclockwise")
@@ -669,6 +565,25 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isBusy)
+                    .listRowBackground(VeloPalette.cardSurface)
+
+                    NavigationLink {
+                        backupCodeDetailView(
+                            displayUserID: displayUserID,
+                            isBusy: isBusy,
+                            isRideActive: isRideActive
+                        )
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "key")
+                                .font(.system(size: 16, weight: .regular))
+                                .foregroundStyle(VeloPalette.primaryText)
+                                .frame(width: 24)
+                            Text("换机备份码")
+                                .font(.body)
+                                .foregroundStyle(VeloPalette.primaryText)
+                        }
+                    }
                     .listRowBackground(VeloPalette.cardSurface)
                 }
 
@@ -706,10 +621,10 @@ struct SettingsView: View {
                         isCloudSyncSheetPresented = false
                     }
                     .fontWeight(.semibold)
-                    .foregroundStyle(VeloPalette.primaryText)
+                    .foregroundStyle(VeloPalette.athleticBlue)
                 }
             }
-            .alert("切换同步 ID", isPresented: $isSwitchUserIDAlertPresented) {
+            .alert("切换备份码", isPresented: $isSwitchUserIDAlertPresented) {
                 TextField("u_xxxxxxxxxxxx", text: $switchUserIDInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -718,9 +633,9 @@ struct SettingsView: View {
                     prepareImportedSyncUserIDSwitch()
                 }
             } message: {
-                Text("输入 u_ 开头的同步 ID")
+                Text("输入 u_ 开头的换机备份码")
             }
-            .alert("确认切换账号", isPresented: $isSwitchUserIDConfirmAlertPresented) {
+            .alert("确认切换备份码", isPresented: $isSwitchUserIDConfirmAlertPresented) {
                 Button("取消", role: .cancel) {
                     pendingSwitchUserID = ""
                 }
@@ -739,6 +654,81 @@ struct SettingsView: View {
                 Text("仅清空云端，保留本地记录")
             }
         }
+    }
+
+    private func backupCodeDetailView(
+        displayUserID: String,
+        isBusy: Bool,
+        isRideActive: Bool
+    ) -> some View {
+        List {
+            Section {
+                HStack(spacing: 10) {
+                    Text(displayUserID)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(VeloPalette.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Button {
+                        copySyncUserID(displayUserID)
+                    } label: {
+                        if hasCopiedSyncUserID {
+                            Text("已复制")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(VeloPalette.statusGreen)
+                        } else {
+                            Text("复制")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(VeloPalette.athleticBlue)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("复制换机备份码 \(displayUserID)")
+                }
+                .listRowBackground(VeloPalette.cardSurface)
+            } header: {
+                Text("当前备份码")
+            } footer: {
+                Text("更换设备时输入此备份码即可拉取云端骑行记录。")
+                    .font(.footnote)
+                    .foregroundStyle(VeloPalette.secondaryText)
+            }
+
+            Section {
+                Button {
+                    triggerLightHaptic()
+                    switchUserIDInput = displayUserID
+                    isSwitchUserIDAlertPresented = true
+                } label: {
+                    HStack {
+                        Text("切换备份码")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(
+                                (isBusy || isRideActive)
+                                    ? VeloPalette.secondaryText.opacity(0.45)
+                                    : VeloPalette.athleticBlue
+                            )
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusy || isRideActive)
+                .listRowBackground(VeloPalette.cardSurface)
+            } footer: {
+                if isRideActive {
+                    Text("骑行进行中无法切换备份码。")
+                        .font(.footnote)
+                        .foregroundStyle(VeloPalette.secondaryText)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(VeloPalette.canvasBackground.ignoresSafeArea())
+        .navigationTitle("换机备份码")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     nonisolated static func formattedAppVersion(bundle: Bundle = .main) -> String {
@@ -767,7 +757,6 @@ struct SettingsView: View {
     }
 
     private func refreshHealthKitStatusAndProfile() async {
-        isHeartRateAuthorized = await healthKitService.isWorkoutAuthorized()
         let profile = await healthKitService.fetchBodyProfile()
         settingsStore.applyHealthKitBodyProfile(profile)
     }
@@ -994,19 +983,36 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - 轻量二级页面：身体与车辆（车型 / 体重与车重 / 传动规格 / 心率基准 / 心率区间）
+// MARK: - 轻量二级页面：身体与车辆（车辆与身体 / 条件传动规格 / 心率基准 / 心率区间）
 
 private struct BodyAndBikeSettingsView: View {
+    private enum WheelMetricEditor: String, Identifiable {
+        case riderWeight
+        case bikeWeight
+        case maxHeartRate
+        case restingHeartRate
+
+        var id: String { rawValue }
+    }
+
+    @Environment(\.modelContext) private var modelContext
     @Environment(RideSettingsStore.self) private var settingsStore
     let healthKitService: HealthKitWorkoutService
 
+    @State private var activeWheelEditor: WheelMetricEditor?
     @State private var isChainringSheetPresented = false
     @State private var isCassetteSheetPresented = false
+    @State private var isResettingHeartRateCalibration = false
 
     private enum WeightLimits {
         static let riderRange: ClosedRange<Double> = PhysiologyBounds.validRiderWeightKgRange
         static let bikeRange: ClosedRange<Double> = PhysiologyBounds.validBikeWeightKgRange
         static let step: Double = 0.5
+    }
+
+    private enum HeartRateLimits {
+        static let maxRange: ClosedRange<Int> = PhysiologyBounds.validMaxHeartRateRange
+        static let restingRange: ClosedRange<Int> = PhysiologyBounds.validRestingHeartRateRange
     }
 
     private var drivetrainConfig: Di2DrivetrainConfig {
@@ -1019,87 +1025,130 @@ private struct BodyAndBikeSettingsView: View {
             : "双盘 \(drivetrainConfig.chainring.displayLabel)"
     }
 
+    private var hasManualHeartRateLock: Bool {
+        settingsStore.settings.isMaxHeartRateLockedManually
+            || settingsStore.settings.isRestingHeartRateLockedManually
+    }
+
+    private var bikeTypeBinding: Binding<BikeType> {
+        Binding(
+            get: { settingsStore.settings.bikeType },
+            set: { newType in
+                guard newType != settingsStore.settings.bikeType else { return }
+                HapticFeedback.selection()
+                settingsStore.settings.applyBikeTypeDefaults(newType)
+            }
+        )
+    }
+
     var body: some View {
         List {
-            Section("车型") {
-                ForEach(BikeType.allCases) { bikeType in
-                    Button {
-                        HapticFeedback.light()
-                        settingsStore.settings.applyBikeTypeDefaults(bikeType)
-                    } label: {
+            Section("车辆与身体") {
+                Picker(selection: bikeTypeBinding) {
+                    ForEach(BikeType.allCases) { bikeType in
+                        Text(bikeType.displayName).tag(bikeType)
+                    }
+                } label: {
+                    Text("车型")
+                        .font(.body)
+                        .foregroundStyle(VeloPalette.primaryText)
+                }
+                .pickerStyle(.menu)
+                .tint(VeloPalette.athleticBlue)
+                .listRowBackground(VeloPalette.cardSurface)
+
+                metricPickerRow(
+                    title: "体重",
+                    valueText: formatWeight(settingsStore.settings.riderWeightKg),
+                    unit: "kg"
+                ) {
+                    activeWheelEditor = .riderWeight
+                }
+                .listRowBackground(VeloPalette.cardSurface)
+
+                metricPickerRow(
+                    title: "车重",
+                    valueText: formatWeight(settingsStore.settings.bikeWeightKg),
+                    unit: "kg"
+                ) {
+                    activeWheelEditor = .bikeWeight
+                }
+                .listRowBackground(VeloPalette.cardSurface)
+            }
+
+            if settingsStore.settings.pairedDi2Device != nil {
+                Section("传动规格") {
+                    drivetrainNavigationRow(title: "牙盘", summary: chainringSummaryText) {
+                        isChainringSheetPresented = true
+                    }
+                    .listRowBackground(VeloPalette.cardSurface)
+
+                    drivetrainNavigationRow(title: "飞轮", summary: drivetrainConfig.cassetteDisplayLabel) {
+                        isCassetteSheetPresented = true
+                    }
+                    .listRowBackground(VeloPalette.cardSurface)
+                }
+            }
+
+            Section("心率基准") {
+                metricPickerRow(
+                    title: "最大心率",
+                    subtitle: settingsStore.settings.isMaxHeartRateLockedManually ? "手动锁定" : "自动校准",
+                    subtitleHighlighted: settingsStore.settings.isMaxHeartRateLockedManually,
+                    valueText: "\(settingsStore.settings.maxHeartRate)",
+                    unit: "bpm"
+                ) {
+                    activeWheelEditor = .maxHeartRate
+                }
+                .listRowBackground(VeloPalette.cardSurface)
+
+                metricPickerRow(
+                    title: "静息心率",
+                    subtitle: settingsStore.settings.isRestingHeartRateLockedManually ? "手动锁定" : "自动校准",
+                    subtitleHighlighted: settingsStore.settings.isRestingHeartRateLockedManually,
+                    valueText: "\(settingsStore.settings.restingHeartRate)",
+                    unit: "bpm"
+                ) {
+                    activeWheelEditor = .restingHeartRate
+                }
+                .listRowBackground(VeloPalette.cardSurface)
+
+                if hasManualHeartRateLock {
+                    Button(action: restoreAutomaticHeartRateCalibration) {
                         HStack {
-                            Text(bikeType.displayName)
-                                .font(.body)
-                                .foregroundStyle(VeloPalette.primaryText)
-
+                            Text("恢复自动校准")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(VeloPalette.athleticBlue)
                             Spacer()
-
-                            if settingsStore.settings.bikeType == bikeType {
-                                Image(systemName: "checkmark")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(VeloPalette.primaryText)
+                            if isResettingHeartRateCalibration {
+                                ProgressView()
+                                    .tint(VeloPalette.athleticBlue)
                             }
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(isResettingHeartRateCalibration)
                     .listRowBackground(VeloPalette.cardSurface)
                 }
             }
 
-            Section("体重与车重") {
-                VeloStepperSettingRow(
-                    title: "体重",
-                    valueText: formatWeight(settingsStore.settings.riderWeightKg),
-                    unit: "kg",
-                    value: riderWeightBinding,
-                    range: WeightLimits.riderRange,
-                    step: WeightLimits.step
-                )
-                .listRowBackground(VeloPalette.cardSurface)
-
-                VeloStepperSettingRow(
-                    title: "车重",
-                    valueText: formatWeight(settingsStore.settings.bikeWeightKg),
-                    unit: "kg",
-                    value: bikeWeightBinding,
-                    range: WeightLimits.bikeRange,
-                    step: WeightLimits.step
-                )
-                .listRowBackground(VeloPalette.cardSurface)
-            }
-
-            Section("传动规格") {
-                drivetrainNavigationRow(title: "牙盘", summary: chainringSummaryText) {
-                    isChainringSheetPresented = true
-                }
-                .listRowBackground(VeloPalette.cardSurface)
-
-                drivetrainNavigationRow(title: "飞轮", summary: drivetrainConfig.cassetteDisplayLabel) {
-                    isCassetteSheetPresented = true
-                }
-                .listRowBackground(VeloPalette.cardSurface)
-            }
-
-            Section("心率基准") {
-                HeartRateBaselineSectionRows(healthKitService: healthKitService)
-            }
-
             Section("心率区间") {
                 ForEach(HeartRateZone.allCases) { zone in
-                    HStack(spacing: 10) {
+                    HStack(spacing: 12) {
                         Circle()
                             .fill(VeloPalette.heartRateZoneColor(zone))
-                            .frame(width: 8, height: 8)
+                            .frame(width: 9, height: 9)
                         Text(zone.displayName)
                             .font(.body)
                             .foregroundStyle(VeloPalette.primaryText)
                         Spacer(minLength: 8)
                         Text(zone.bpmRangeText(for: settingsStore.settings))
-                            .font(.subheadline)
+                            .font(.subheadline.weight(.medium))
                             .monospacedDigit()
                             .foregroundStyle(VeloPalette.secondaryText)
                     }
+                    .padding(.vertical, 2)
                     .listRowBackground(VeloPalette.cardSurface)
                 }
             }
@@ -1112,6 +1161,12 @@ private struct BodyAndBikeSettingsView: View {
         .task {
             let profile = await healthKitService.fetchBodyProfile()
             settingsStore.applyHealthKitBodyProfile(profile)
+        }
+        .sheet(item: $activeWheelEditor) { editor in
+            wheelEditorSheet(for: editor)
+                .presentationDetents([.height(328)])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(VeloPalette.canvasBackground)
         }
         .sheet(isPresented: $isChainringSheetPresented) {
             DrivetrainChainringEditorSheet(
@@ -1126,6 +1181,147 @@ private struct BodyAndBikeSettingsView: View {
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
                 .presentationBackground(VeloPalette.canvasBackground)
+        }
+    }
+
+    private func metricPickerRow(
+        title: String,
+        subtitle: String? = nil,
+        subtitleHighlighted: Bool = false,
+        valueText: String,
+        unit: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            HapticFeedback.light()
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.body)
+                        .foregroundStyle(VeloPalette.primaryText)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(subtitleHighlighted ? VeloPalette.athleticBlue : VeloPalette.secondaryText)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text(valueText)
+                        .font(.body.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(VeloPalette.athleticBlue)
+                    Text(unit)
+                        .font(.subheadline)
+                        .foregroundStyle(VeloPalette.secondaryText)
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func wheelEditorSheet(for editor: WheelMetricEditor) -> some View {
+        switch editor {
+        case .riderWeight:
+            let minTicks = Int((WeightLimits.riderRange.lowerBound / WeightLimits.step).rounded())
+            let maxTicks = Int((WeightLimits.riderRange.upperBound / WeightLimits.step).rounded())
+            let currentTicks = Int((clamp(settingsStore.settings.riderWeightKg, to: WeightLimits.riderRange) / WeightLimits.step).rounded())
+            VeloNumericWheelPickerSheet(
+                title: "体重",
+                unit: "kg",
+                initialIndex: currentTicks,
+                range: minTicks...maxTicks,
+                formatIndex: { formatWeight(Double($0) * WeightLimits.step) },
+                onCommit: { selectedTicks in
+                    let rounded = Double(selectedTicks) * WeightLimits.step
+                    var updated = settingsStore.settings
+                    updated.riderWeightKg = rounded
+                    updated.hasCustomRiderWeight = true
+                    settingsStore.settings = updated
+                }
+            )
+
+        case .bikeWeight:
+            let minTicks = Int((WeightLimits.bikeRange.lowerBound / WeightLimits.step).rounded())
+            let maxTicks = Int((WeightLimits.bikeRange.upperBound / WeightLimits.step).rounded())
+            let currentTicks = Int((clamp(settingsStore.settings.bikeWeightKg, to: WeightLimits.bikeRange) / WeightLimits.step).rounded())
+            VeloNumericWheelPickerSheet(
+                title: "车重",
+                unit: "kg",
+                initialIndex: currentTicks,
+                range: minTicks...maxTicks,
+                formatIndex: { formatWeight(Double($0) * WeightLimits.step) },
+                onCommit: { selectedTicks in
+                    settingsStore.settings.bikeWeightKg = Double(selectedTicks) * WeightLimits.step
+                }
+            )
+
+        case .maxHeartRate:
+            let current = min(max(settingsStore.settings.maxHeartRate, HeartRateLimits.maxRange.lowerBound), HeartRateLimits.maxRange.upperBound)
+            VeloNumericWheelPickerSheet(
+                title: "最大心率",
+                unit: "bpm",
+                initialIndex: current,
+                range: HeartRateLimits.maxRange,
+                formatIndex: { "\($0)" },
+                onCommit: { clamped in
+                    var updated = settingsStore.settings
+                    updated.maxHeartRate = clamped
+                    updated.isMaxHeartRateLockedManually = true
+                    if updated.restingHeartRate > clamped - PhysiologyBounds.minHeartRateReserveSpread {
+                        updated.restingHeartRate = max(
+                            HeartRateLimits.restingRange.lowerBound,
+                            clamped - PhysiologyBounds.minHeartRateReserveSpread
+                        )
+                    }
+                    settingsStore.settings = updated
+                }
+            )
+
+        case .restingHeartRate:
+            let upper = min(
+                HeartRateLimits.restingRange.upperBound,
+                max(HeartRateLimits.restingRange.lowerBound, settingsStore.settings.maxHeartRate - PhysiologyBounds.minHeartRateReserveSpread)
+            )
+            let effectiveRange = HeartRateLimits.restingRange.lowerBound...upper
+            let current = min(max(settingsStore.settings.restingHeartRate, effectiveRange.lowerBound), effectiveRange.upperBound)
+            VeloNumericWheelPickerSheet(
+                title: "静息心率",
+                unit: "bpm",
+                initialIndex: current,
+                range: effectiveRange,
+                formatIndex: { "\($0)" },
+                onCommit: { clamped in
+                    var updated = settingsStore.settings
+                    updated.restingHeartRate = clamped
+                    updated.isRestingHeartRateLockedManually = true
+                    settingsStore.settings = updated
+                }
+            )
+        }
+    }
+
+    private func restoreAutomaticHeartRateCalibration() {
+        guard !isResettingHeartRateCalibration else { return }
+        HapticFeedback.light()
+        isResettingHeartRateCalibration = true
+        let service = healthKitService
+        Task { @MainActor in
+            let profile = await service.fetchBodyProfile()
+            settingsStore.resetHeartRateCalibrationToAutomatic(bodyProfile: profile)
+            _ = await settingsStore.runHistoricalHeartRateCalibrationIfNeeded(modelContext: modelContext, force: true)
+            isResettingHeartRateCalibration = false
         }
     }
 
@@ -1156,35 +1352,123 @@ private struct BodyAndBikeSettingsView: View {
         .buttonStyle(.plain)
     }
 
-    private var riderWeightBinding: Binding<Double> {
-        Binding(
-            get: { clamp(settingsStore.settings.riderWeightKg, to: WeightLimits.riderRange) },
-            set: { newValue in
-                let rounded = (clamp(newValue, to: WeightLimits.riderRange) * 2.0).rounded() / 2.0
-                var updated = settingsStore.settings
-                updated.riderWeightKg = rounded
-                updated.hasCustomRiderWeight = true
-                settingsStore.settings = updated
-            }
-        )
-    }
-
-    private var bikeWeightBinding: Binding<Double> {
-        Binding(
-            get: { clamp(settingsStore.settings.bikeWeightKg, to: WeightLimits.bikeRange) },
-            set: { newValue in
-                let rounded = (clamp(newValue, to: WeightLimits.bikeRange) * 2.0).rounded() / 2.0
-                settingsStore.settings.bikeWeightKg = rounded
-            }
-        )
-    }
-
     private func clamp(_ value: Double, to range: ClosedRange<Double>) -> Double {
         min(max(value, range.lowerBound), range.upperBound)
     }
 
     private func formatWeight(_ value: Double) -> String {
         String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+}
+
+// MARK: - 原生滚轮数值选择器 Sheet（支持快速滑动直选 + 步进微调）
+
+private struct VeloNumericWheelPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let title: String
+    let unit: String
+    let range: ClosedRange<Int>
+    let formatIndex: (Int) -> String
+    let onCommit: (Int) -> Void
+
+    @State private var selectedIndex: Int
+
+    init(
+        title: String,
+        unit: String,
+        initialIndex: Int,
+        range: ClosedRange<Int>,
+        formatIndex: @escaping (Int) -> String,
+        onCommit: @escaping (Int) -> Void
+    ) {
+        self.title = title
+        self.unit = unit
+        self.range = range
+        self.formatIndex = formatIndex
+        self.onCommit = onCommit
+        self._selectedIndex = State(initialValue: min(max(initialIndex, range.lowerBound), range.upperBound))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 10) {
+                HStack(spacing: 24) {
+                    stepButton(systemImage: "minus", disabled: selectedIndex <= range.lowerBound) {
+                        selectedIndex = max(range.lowerBound, selectedIndex - 1)
+                    }
+
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(formatIndex(selectedIndex))
+                            .font(.system(size: 32, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(VeloPalette.primaryText)
+                            .contentTransition(.numericText())
+                        Text(unit)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(VeloPalette.secondaryText)
+                    }
+                    .frame(minWidth: 112)
+
+                    stepButton(systemImage: "plus", disabled: selectedIndex >= range.upperBound) {
+                        selectedIndex = min(range.upperBound, selectedIndex + 1)
+                    }
+                }
+                .padding(.top, 12)
+
+                Picker(title, selection: $selectedIndex) {
+                    ForEach(range, id: \.self) { index in
+                        Text("\(formatIndex(index)) \(unit)")
+                            .font(.body)
+                            .monospacedDigit()
+                            .tag(index)
+                    }
+                }
+                .pickerStyle(.wheel)
+                .labelsHidden()
+                .frame(height: 180)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(VeloPalette.canvasBackground.ignoresSafeArea())
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        dismiss()
+                    }
+                    .foregroundStyle(VeloPalette.secondaryText)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        HapticFeedback.light()
+                        onCommit(selectedIndex)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .foregroundStyle(VeloPalette.athleticBlue)
+                }
+            }
+        }
+    }
+
+    private func stepButton(
+        systemImage: String,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            HapticFeedback.selection()
+            action()
+        } label: {
+            Image(systemName: systemImage)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(disabled ? VeloPalette.secondaryText.opacity(0.35) : VeloPalette.athleticBlue)
+                .frame(width: 36, height: 36)
+                .background(VeloPalette.cardSurface, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
     }
 }
 
@@ -1382,11 +1666,11 @@ private struct DrivetrainChainringEditorSheet: View {
             Text(title)
                 .font(.subheadline.weight(isSelected ? .semibold : .medium))
                 .monospacedDigit()
-                .foregroundStyle(isSelected ? VeloPalette.accentForeground : VeloPalette.primaryText)
+                .foregroundStyle(isSelected ? .white : VeloPalette.primaryText)
                 .frame(maxWidth: .infinity)
                 .frame(height: 36)
                 .background(
-                    isSelected ? VeloPalette.brandAccent : VeloPalette.secondarySurface,
+                    isSelected ? VeloPalette.athleticBlue : VeloPalette.secondarySurface,
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                 )
         }
@@ -1454,7 +1738,7 @@ private struct DrivetrainCassetteEditorSheet: View {
                                 if isSelected {
                                     Image(systemName: "checkmark")
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(VeloPalette.primaryText)
+                                        .foregroundStyle(VeloPalette.athleticBlue)
                                 }
                             }
                             .contentShape(Rectangle())
@@ -1500,11 +1784,11 @@ private struct DrivetrainCassetteEditorSheet: View {
                         } label: {
                             Text("应用序列")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(canApply ? VeloPalette.accentForeground : VeloPalette.secondaryText)
+                                .foregroundStyle(canApply ? .white : VeloPalette.secondaryText)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 7)
                                 .background(
-                                    canApply ? VeloPalette.brandAccent : VeloPalette.secondarySurface,
+                                    canApply ? VeloPalette.athleticBlue : VeloPalette.secondarySurface,
                                     in: Capsule()
                                 )
                         }
@@ -1561,131 +1845,6 @@ private struct DrivetrainCassetteEditorSheet: View {
         }
         settingsStore.settings.di2DrivetrainConfig = updated
         customCogsInput = updated.effectiveCassetteCogs.map(String.init).joined(separator: ", ")
-    }
-}
-
-// MARK: - 心率基准设置组（唯一收口于「身体与车辆」）
-
-private struct HeartRateBaselineSectionRows: View {
-    @Environment(\.modelContext) private var modelContext
-    @Environment(RideSettingsStore.self) private var settingsStore
-    let healthKitService: HealthKitWorkoutService
-
-    @State private var isResettingHeartRateCalibration = false
-
-    private enum HeartRateLimits {
-        static let maxRange: ClosedRange<Int> = PhysiologyBounds.validMaxHeartRateRange
-        static let restingRange: ClosedRange<Int> = PhysiologyBounds.validRestingHeartRateRange
-    }
-
-    private var hasManualHeartRateLock: Bool {
-        settingsStore.settings.isMaxHeartRateLockedManually
-            || settingsStore.settings.isRestingHeartRateLockedManually
-    }
-
-    var body: some View {
-        heartRateStepperRow(
-            title: "最大心率",
-            isManual: settingsStore.settings.isMaxHeartRateLockedManually,
-            value: settingsStore.settings.maxHeartRate,
-            range: HeartRateLimits.maxRange,
-            binding: maxHeartRateBinding
-        )
-        .listRowBackground(VeloPalette.cardSurface)
-
-        heartRateStepperRow(
-            title: "静息心率",
-            isManual: settingsStore.settings.isRestingHeartRateLockedManually,
-            value: settingsStore.settings.restingHeartRate,
-            range: HeartRateLimits.restingRange,
-            binding: restingHeartRateBinding
-        )
-        .listRowBackground(VeloPalette.cardSurface)
-
-        if hasManualHeartRateLock {
-            Button(action: restoreAutomaticHeartRateCalibration) {
-                HStack {
-                    Text("恢复自动校准")
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(VeloPalette.primaryText)
-                    Spacer()
-                    if isResettingHeartRateCalibration {
-                        ProgressView()
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(isResettingHeartRateCalibration)
-            .listRowBackground(VeloPalette.cardSurface)
-        }
-    }
-
-    private func heartRateStepperRow(
-        title: String,
-        isManual: Bool,
-        value: Int,
-        range: ClosedRange<Int>,
-        binding: Binding<Int>
-    ) -> some View {
-        VeloStepperSettingRow(
-            title: title,
-            subtitle: isManual ? "手动锁定" : "自动校准",
-            subtitleHighlighted: isManual,
-            valueText: "\(value)",
-            unit: "bpm",
-            value: binding,
-            range: range,
-            step: 1
-        )
-    }
-
-    private var maxHeartRateBinding: Binding<Int> {
-        Binding(
-            get: { min(max(settingsStore.settings.maxHeartRate, HeartRateLimits.maxRange.lowerBound), HeartRateLimits.maxRange.upperBound) },
-            set: { newValue in
-                let clamped = min(max(newValue, HeartRateLimits.maxRange.lowerBound), HeartRateLimits.maxRange.upperBound)
-                var updated = settingsStore.settings
-                updated.maxHeartRate = clamped
-                updated.isMaxHeartRateLockedManually = true
-                if updated.restingHeartRate > clamped - PhysiologyBounds.minHeartRateReserveSpread {
-                    updated.restingHeartRate = max(
-                        HeartRateLimits.restingRange.lowerBound,
-                        clamped - PhysiologyBounds.minHeartRateReserveSpread
-                    )
-                }
-                settingsStore.settings = updated
-            }
-        )
-    }
-
-    private var restingHeartRateBinding: Binding<Int> {
-        Binding(
-            get: { min(max(settingsStore.settings.restingHeartRate, HeartRateLimits.restingRange.lowerBound), HeartRateLimits.restingRange.upperBound) },
-            set: { newValue in
-                let clamped = min(max(newValue, HeartRateLimits.restingRange.lowerBound), HeartRateLimits.restingRange.upperBound)
-                var updated = settingsStore.settings
-                updated.restingHeartRate = min(
-                    clamped,
-                    max(HeartRateLimits.restingRange.lowerBound, updated.maxHeartRate - PhysiologyBounds.minHeartRateReserveSpread)
-                )
-                updated.isRestingHeartRateLockedManually = true
-                settingsStore.settings = updated
-            }
-        )
-    }
-
-    private func restoreAutomaticHeartRateCalibration() {
-        guard !isResettingHeartRateCalibration else { return }
-        HapticFeedback.light()
-        isResettingHeartRateCalibration = true
-        let service = healthKitService
-        Task { @MainActor in
-            let profile = await service.fetchBodyProfile()
-            settingsStore.resetHeartRateCalibrationToAutomatic(bodyProfile: profile)
-            _ = await settingsStore.runHistoricalHeartRateCalibrationIfNeeded(modelContext: modelContext, force: true)
-            isResettingHeartRateCalibration = false
-        }
     }
 }
 

@@ -892,16 +892,32 @@ struct RideDetailView: View {
     }
 
     /// 异步读取骑行结束后 0~3 分钟的 HealthKit 心率恢复数据（无数据或未授权时静默为 `nil`）。
+    /// 若骑行刚结束不久（4 分钟内）且初次未查到样本，在安全时机自动延迟复查一次，无需反复退出重进。
     private func loadPostWorkoutHeartRateRecovery() async {
         hasResolvedPostWorkoutRecovery = false
         postWorkoutRecovery = nil
 
+        let rideEndDate = ride.endDate
         let fetched = await postWorkoutHeartRateFetcher.fetchPostWorkoutHeartRateRecovery(
-            endDate: ride.endDate
+            endDate: rideEndDate
         )
         guard !Task.isCancelled else { return }
         postWorkoutRecovery = fetched
         hasResolvedPostWorkoutRecovery = true
+
+        guard fetched == nil else { return }
+        let elapsedSinceEnd = Date().timeIntervalSince(rideEndDate)
+        guard elapsedSinceEnd >= -30.0, elapsedSinceEnd < 240.0 else { return }
+
+        let retryDelaySeconds = max(15.0, min(65.0, 70.0 - max(0.0, elapsedSinceEnd)))
+        try? await Task.sleep(for: .seconds(retryDelaySeconds))
+        guard !Task.isCancelled, postWorkoutRecovery == nil else { return }
+
+        let retried = await postWorkoutHeartRateFetcher.fetchPostWorkoutHeartRateRecovery(
+            endDate: rideEndDate
+        )
+        guard !Task.isCancelled, let retried else { return }
+        postWorkoutRecovery = retried
     }
 
     /// 供骑行分析“重试”或手动刷新在 `postWorkoutRecovery == nil` 时重新查询一次 HealthKit 训练后恢复心率。

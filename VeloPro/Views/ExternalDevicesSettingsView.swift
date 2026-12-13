@@ -2,11 +2,11 @@
 //  ExternalDevicesSettingsView.swift
 //  VeloPro
 //
-//  外接设备管理中心（对标 Garmin / Wahoo / Hammerhead 专业码表信息架构）：
-//  - 一级总览页：心率系统通道状态行 + 统一「我的传感器」卡片流（含启用开关）+ 克制添加入口；
+//  外接设备管理中心：
+//  - 一级总览页：心率系统通道状态行 + 已配对「我的传感器」列表 + 未配对传感器直接添加入口；
 //  - 统一扫描配对弹窗：广播名 + UUID 末 4 位短 ID + 信号格 + 15s 自动停扫 + 实连协议握手验证防误绑；
 //  - 统一传感器详情页：共享 `ExternalSensorDetailSessionController` 消除双份状态机，完整呈现主/次级电池、
-//    语义准确的连接/断开/刷新操作、别名/启停管理，以及同页内嵌不断连的「握把按键」全通道实时检测配置。
+//    原生列表连接/断开/刷新操作、别名/启停管理，以及同页内嵌不断连的「握把按键」全通道实时检测配置。
 //
 
 import Foundation
@@ -811,10 +811,12 @@ struct ExternalDevicesSettingsView: View {
         List {
             heartRateChannelSection
 
-            if pairedKinds.isEmpty {
-                addSensorsSection
-            } else {
+            if !pairedKinds.isEmpty {
                 mySensorsSection
+            }
+
+            if !unconfiguredKinds.isEmpty {
+                addSensorsSection
             }
         }
         .listStyle(.insetGrouped)
@@ -1003,9 +1005,9 @@ struct ExternalDevicesSettingsView: View {
     // MARK: - 3. 添加传感器入口
 
     private var addSensorsSection: some View {
-        Section("我的传感器") {
+        Section(pairedKinds.isEmpty ? "我的传感器" : "添加传感器") {
             ForEach(unconfiguredKinds) { kind in
-                let tint = isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.primaryText
+                let tint = isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.athleticBlue
                 Button {
                     HapticFeedback.light()
                     activeScanner = ScannerPresentation(kind: kind, isReplacing: false)
@@ -1013,11 +1015,11 @@ struct ExternalDevicesSettingsView: View {
                     HStack(spacing: 12) {
                         Image(systemName: kind.systemImage)
                             .font(.system(size: 17, weight: .regular))
-                            .foregroundStyle(tint)
+                            .foregroundStyle(isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.primaryText)
                             .frame(width: 24)
                         Text(kind.addActionTitle)
                             .font(.body)
-                            .foregroundStyle(tint)
+                            .foregroundStyle(isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.primaryText)
                         Spacer()
                         Image(systemName: "plus")
                             .font(.subheadline.weight(.semibold))
@@ -1561,10 +1563,11 @@ private struct ExternalSensorDetailView: View {
                     HStack {
                         Text("刷新读数")
                             .font(.body.weight(.medium))
-                            .foregroundStyle(VeloPalette.primaryText)
+                            .foregroundStyle(VeloPalette.athleticBlue)
                         Spacer()
                         if controller.isRefreshingTelemetry {
                             ProgressView()
+                                .tint(VeloPalette.athleticBlue)
                         }
                     }
                     .contentShape(Rectangle())
@@ -1583,7 +1586,11 @@ private struct ExternalSensorDetailView: View {
                 .listRowBackground(VeloPalette.cardSurface)
 
             case .disconnected, .awaitingWakeup, .wrongModeSpeedOnly, .bluetoothUnavailable, .disabled:
-                Button {
+                actionButtonRow(
+                    title: "连接",
+                    color: VeloPalette.athleticBlue,
+                    fontWeight: .medium
+                ) {
                     HapticFeedback.light()
                     controller.startVerificationIfEligible(
                         for: kind,
@@ -1591,19 +1598,7 @@ private struct ExternalSensorDetailView: View {
                         isRidingSessionActive: isRidingSessionActive,
                         forceManualConnect: true
                     )
-                } label: {
-                    HStack {
-                        Spacer()
-                        Text("连接")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(VeloPalette.accentForeground)
-                        Spacer()
-                    }
-                    .padding(.vertical, 12)
-                    .background(VeloPalette.brandAccent, in: Capsule())
                 }
-                .buttonStyle(.veloTactilePress(scale: 0.98, opacity: 0.9))
-                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                 .listRowBackground(VeloPalette.cardSurface)
             }
         }
@@ -1644,17 +1639,38 @@ private struct ExternalSensorDetailView: View {
             }
             .listRowBackground(VeloPalette.cardSurface)
 
-            Picker("按键通道", selection: $selectedDi2Channel) {
+            HStack(spacing: 8) {
                 ForEach(Di2Channel.allCases) { channel in
+                    let isSelected = selectedDi2Channel == channel
                     let hasBinding = actionMap.hasActiveAction(on: channel)
-                    Text(hasBinding ? "\(channel.rawValue)·" : "\(channel.rawValue)")
-                        .tag(channel)
+                    Button {
+                        guard selectedDi2Channel != channel else { return }
+                        HapticFeedback.selection()
+                        selectedDi2Channel = channel
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(channel.displayName)
+                                .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                .monospacedDigit()
+                            if hasBinding {
+                                Circle()
+                                    .fill(isSelected ? Color.white : VeloPalette.athleticBlue)
+                                    .frame(width: 5, height: 5)
+                            }
+                        }
+                        .foregroundStyle(isSelected ? .white : VeloPalette.primaryText)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(
+                            isSelected ? VeloPalette.athleticBlue : VeloPalette.secondarySurface,
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(hasBinding ? "\(channel.displayName)，已绑定动作" : channel.displayName)
                 }
             }
-            .pickerStyle(.segmented)
-            .onChange(of: selectedDi2Channel) { _, _ in
-                HapticFeedback.selection()
-            }
+            .padding(.vertical, 2)
             .listRowBackground(VeloPalette.cardSurface)
 
             ForEach(pressOrder) { pressType in
@@ -1797,10 +1813,15 @@ private struct ExternalSensorDetailView: View {
                 HapticFeedback.light()
                 isRemoveAlertPresented = true
             } label: {
-                Text("移除设备")
-                    .font(.body)
-                    .foregroundStyle(isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.destructiveRed)
+                HStack {
+                    Text("移除设备")
+                        .font(.body)
+                        .foregroundStyle(isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.destructiveRed)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .disabled(isRidingSessionActive)
             .listRowBackground(VeloPalette.cardSurface)
         }
@@ -1883,13 +1904,14 @@ private struct ExternalSensorDetailView: View {
     private func actionButtonRow(
         title: String,
         color: Color,
+        fontWeight: Font.Weight = .regular,
         disabled: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack {
                 Text(title)
-                    .font(.body)
+                    .font(.body.weight(fontWeight))
                     .foregroundStyle(color)
                 Spacer()
             }
@@ -2090,21 +2112,32 @@ private struct BLEDeviceScannerSheet: View {
 
                 Section {
                     if items.isEmpty {
-                        HStack(spacing: 8) {
+                        VStack(spacing: 10) {
                             if bluetoothOff {
                                 Image(systemName: "exclamationmark.circle")
-                                    .font(.subheadline.weight(.semibold))
+                                    .font(.system(size: 24, weight: .regular))
                                     .foregroundStyle(VeloPalette.statusAmber)
                                 Text("请开启蓝牙")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(VeloPalette.secondaryText)
+                            } else if isScanning {
+                                ProgressView()
+                                    .controlSize(.regular)
+                                    .tint(VeloPalette.athleticBlue)
+                                Text("正在搜索附近设备…")
                                     .font(.subheadline)
                                     .foregroundStyle(VeloPalette.secondaryText)
                             } else {
-                                Text(isScanning ? "搜索中…" : "未发现设备")
+                                Image(systemName: kind.systemImage)
+                                    .font(.system(size: 24, weight: .light))
+                                    .foregroundStyle(VeloPalette.secondaryText.opacity(0.7))
+                                Text("未发现附近设备")
                                     .font(.subheadline)
                                     .foregroundStyle(VeloPalette.secondaryText)
                             }
-                            Spacer(minLength: 0)
                         }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
                         .listRowBackground(VeloPalette.cardSurface)
                     } else {
                         ForEach(items) { item in
