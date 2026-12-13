@@ -1751,15 +1751,6 @@ private struct RideDetailSheetContentView: View {
                 )
             }
 
-            RideSplitsView(
-                splits: analytics.splits,
-                isLoading: isLoadingTrack
-            )
-
-            if let gearUsageSummary {
-                RideGearUsageCardView(summary: gearUsageSummary)
-            }
-
             RideAnalysisChartView(
                 ride: ride,
                 analytics: analytics,
@@ -1768,8 +1759,14 @@ private struct RideDetailSheetContentView: View {
                 heartRateZoneSeconds: heartRateZoneSeconds,
                 settings: settings,
                 postWorkoutRecovery: postWorkoutRecovery,
+                gearUsageSummary: gearUsageSummary,
                 isLoading: isLoadingTrack,
                 onSelectPoint: onSelectPoint
+            )
+
+            RideSplitsView(
+                splits: analytics.splits,
+                isLoading: isLoadingTrack
             )
         }
         .padding(.horizontal, 16)
@@ -1797,7 +1794,7 @@ private struct RideDetailSheetContentView: View {
             .padding(.horizontal, 4)
             .padding(.top, 10)
 
-            RideDetailCard(innerPadding: 18) {
+            RideDetailCard(innerPadding: 20) {
                 coreMetricsGrid
             }
             .padding(.top, 18)
@@ -1806,17 +1803,25 @@ private struct RideDetailSheetContentView: View {
 
     private var coreMetricsGrid: some View {
         let columns = [
-            GridItem(.flexible(), spacing: 16, alignment: .center),
-            GridItem(.flexible(), spacing: 16, alignment: .center),
+            GridItem(.flexible(), spacing: 20, alignment: .leading),
+            GridItem(.flexible(), spacing: 20, alignment: .leading),
         ]
 
+        let validAverageHeartRate: Int? = displayMetrics.averageHeartRate.flatMap {
+            PhysiologyBounds.isValidHeartRateSample($0) ? $0 : nil
+        }
+        let validAverageCadence: Int? = displayMetrics.averageCadence.flatMap {
+            PhysiologyBounds.isValidCadenceRPM($0, allowZero: false) ? $0 : nil
+        }
         let validPowerWatts: String? = {
             guard let power = displayMetrics.averagePower, power.isFinite, power > 0 else { return nil }
             return RideMetricsFormatter.powerWatts(power)
         }()
+        let showsFourthRow = validAverageCadence != nil || validAverageHeartRate != nil
 
-        return LazyVGrid(columns: columns, alignment: .center, spacing: 24) {
-            centeredCoreMetricCell(label: "距离") {
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
+            // 第 1 行（核心）：距离 ｜ 移动时间
+            coreMetricCell(label: "距离") {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.distanceKm(ride.totalDistance),
                     unit: "km",
@@ -1824,7 +1829,42 @@ private struct RideDetailSheetContentView: View {
                 )
             }
 
-            centeredCoreMetricCell(label: "爬升海拔") {
+            coreMetricCell(label: "移动时间") {
+                VeloMetricValueText(
+                    segments: RideMetricsFormatter.stravaFeedDurationSegments(ride.movingTime),
+                    valueFontSize: 24
+                )
+            }
+
+            // 第 2 行（速度与心率）：平均速度 ｜ 平均心率（无有效心率时由最高速度替补）
+            coreMetricCell(label: "平均速度") {
+                VeloMetricValueText(
+                    value: RideMetricsFormatter.speedKmh(displayMetrics.averageMovingSpeed),
+                    unit: "km/h",
+                    valueFontSize: 24
+                )
+            }
+
+            if let avgHeartRate = validAverageHeartRate {
+                coreMetricCell(label: "平均心率") {
+                    VeloMetricValueText(
+                        value: "\(avgHeartRate)",
+                        unit: "bpm",
+                        valueFontSize: 24
+                    )
+                }
+            } else {
+                coreMetricCell(label: "最高速度") {
+                    VeloMetricValueText(
+                        value: RideMetricsFormatter.speedKmh(displayMetrics.maxSpeed),
+                        unit: "km/h",
+                        valueFontSize: 24
+                    )
+                }
+            }
+
+            // 第 3 行（爬升与消耗）：爬升海拔 ｜ 卡路里
+            coreMetricCell(label: "爬升海拔") {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.elevationMeters(ride.totalElevationGain),
                     unit: "m",
@@ -1832,38 +1872,7 @@ private struct RideDetailSheetContentView: View {
                 )
             }
 
-            centeredCoreMetricCell(label: "移动时间") {
-                VeloMetricValueText(
-                    segments: RideMetricsFormatter.stravaFeedDurationSegments(ride.movingTime),
-                    valueFontSize: 24
-                )
-            }
-
-            centeredCoreMetricCell(label: "平均功率") {
-                if let validPowerWatts {
-                    VeloMetricValueText(
-                        value: validPowerWatts,
-                        unit: "W",
-                        valueFontSize: 24
-                    )
-                } else {
-                    VeloMetricValueText(
-                        value: "--",
-                        valueFontSize: 24,
-                        valueColor: VeloPalette.secondaryText.opacity(0.55)
-                    )
-                }
-            }
-
-            centeredCoreMetricCell(label: "平均速度") {
-                VeloMetricValueText(
-                    value: RideMetricsFormatter.speedKmh(ride.averageMovingSpeed),
-                    unit: "km/h",
-                    valueFontSize: 24
-                )
-            }
-
-            centeredCoreMetricCell(label: "卡路里") {
+            coreMetricCell(label: "卡路里") {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.calories(ride.activeCalories),
                     unit: "千卡",
@@ -1871,14 +1880,16 @@ private struct RideDetailSheetContentView: View {
                 )
             }
 
-            if displayMetrics.averageCadence != nil
-                || displayMetrics.maxCadence != nil
-                || analytics.hasCadenceData {
-                centeredCoreMetricCell(label: "平均踏频") {
-                    if let avgCadence = displayMetrics.averageCadence {
+            // 第 4 行（进阶输出，保证永不出现孤立单格）：
+            // 有有效平均踏频时显示「平均功率 ｜ 平均踏频」；
+            // 无踏频且第 2 行已展示平均心率时，显示「平均功率 ｜ 最高速度」满格对称；
+            // 无心率且无踏频时收口为干净的 3×2 网格。
+            if showsFourthRow {
+                coreMetricCell(label: "平均功率") {
+                    if let validPowerWatts {
                         VeloMetricValueText(
-                            value: "\(avgCadence)",
-                            unit: "RPM",
+                            value: validPowerWatts,
+                            unit: "W",
                             valueFontSize: 24
                         )
                     } else {
@@ -1890,18 +1901,20 @@ private struct RideDetailSheetContentView: View {
                     }
                 }
 
-                centeredCoreMetricCell(label: "峰值踏频") {
-                    if let maxCadence = displayMetrics.maxCadence {
+                if let avgCadence = validAverageCadence {
+                    coreMetricCell(label: "平均踏频") {
                         VeloMetricValueText(
-                            value: "\(maxCadence)",
+                            value: "\(avgCadence)",
                             unit: "RPM",
                             valueFontSize: 24
                         )
-                    } else {
+                    }
+                } else {
+                    coreMetricCell(label: "最高速度") {
                         VeloMetricValueText(
-                            value: "--",
-                            valueFontSize: 24,
-                            valueColor: VeloPalette.secondaryText.opacity(0.55)
+                            value: RideMetricsFormatter.speedKmh(displayMetrics.maxSpeed),
+                            unit: "km/h",
+                            valueFontSize: 24
                         )
                     }
                 }
@@ -1909,19 +1922,21 @@ private struct RideDetailSheetContentView: View {
         }
     }
 
-    private func centeredCoreMetricCell<ValueContent: View>(
+    private func coreMetricCell<ValueContent: View>(
         label: String,
         @ViewBuilder value: () -> ValueContent
     ) -> some View {
-        VStack(spacing: 5) {
+        VStack(alignment: .leading, spacing: 5) {
             Text(label)
                 .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
 
             value()
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
-        .frame(maxWidth: .infinity, alignment: .center)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

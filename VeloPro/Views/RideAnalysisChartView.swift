@@ -2,11 +2,11 @@
 //  RideAnalysisChartView.swift
 //  VeloPro
 //
-//  统一苹果健身圆角卡片风格图表群组（心率 + 体能训练后心率 + 速度 + 功率 + 踏频 + 海拔）：
+//  统一苹果健身圆角卡片风格图表群组（心率 + 体能训练后心率 + 速度 + 踏频 + 功率 + 档位与齿比 + 海拔）：
 //  - 全部装入统一 16pt 圆角卡片，区块标题 20pt Bold 置于各自卡片上方左对齐
-//  - 心率卡片合并顺滑心率曲线、峰值标、红字“平均 xxx 次/分”与苹果五色精确 5 区间分布
+//  - 心率卡片先呈现苹果五色精确 5 区间分布，紧接着呈现顺滑心率曲线、峰值标与红字“平均 xxx 次/分”
 //  - 体能训练后心率卡片（若有有效恢复数据）紧贴心率卡片正下方展示
-//  - 速度 / 功率 / 海拔保留实心平滑面积图、手指拖动十字准星与地图游标联动及左标右值汇总行
+//  - 速度 / 踏频 / 功率 / 海拔保留实心平滑面积图、手指拖动十字准星与地图游标联动及左标右值汇总行
 //
 
 import Charts
@@ -21,6 +21,7 @@ struct RideAnalysisChartView: View {
     let heartRateZoneSeconds: [String: TimeInterval]
     let settings: RideSettings
     let postWorkoutRecovery: PostWorkoutHeartRateRecovery?
+    let gearUsageSummary: RideGearUsageSummary?
     let isLoading: Bool
     let onSelectPoint: @MainActor (TrackPoint?) -> Void
 
@@ -32,6 +33,7 @@ struct RideAnalysisChartView: View {
         heartRateZoneSeconds: [String: TimeInterval],
         settings: RideSettings = .default,
         postWorkoutRecovery: PostWorkoutHeartRateRecovery? = nil,
+        gearUsageSummary: RideGearUsageSummary? = nil,
         isLoading: Bool,
         onSelectPoint: @escaping @MainActor (TrackPoint?) -> Void
     ) {
@@ -42,6 +44,7 @@ struct RideAnalysisChartView: View {
         self.heartRateZoneSeconds = heartRateZoneSeconds
         self.settings = settings
         self.postWorkoutRecovery = postWorkoutRecovery
+        self.gearUsageSummary = gearUsageSummary
         self.isLoading = isLoading
         self.onSelectPoint = onSelectPoint
     }
@@ -180,6 +183,17 @@ struct RideAnalysisChartView: View {
                 summaryRows: speedSummaryRows
             )
 
+            if shouldShowCadenceSection {
+                metricChartCardSection(
+                    title: "踏频",
+                    metric: .cadence,
+                    fillColor: VeloPalette.chartCadenceFill,
+                    showElevationSilhouette: analytics.hasMeaningfulElevation,
+                    hasMetricData: analytics.hasCadenceData,
+                    summaryRows: cadenceSummaryRows
+                )
+            }
+
             if shouldShowPowerSection {
                 metricChartCardSection(
                     title: "功率",
@@ -191,15 +205,8 @@ struct RideAnalysisChartView: View {
                 )
             }
 
-            if shouldShowCadenceSection {
-                metricChartCardSection(
-                    title: "踏频",
-                    metric: .cadence,
-                    fillColor: VeloPalette.chartCadenceFill,
-                    showElevationSilhouette: analytics.hasMeaningfulElevation,
-                    hasMetricData: analytics.hasCadenceData,
-                    summaryRows: cadenceSummaryRows
-                )
+            if let gearUsageSummary {
+                RideGearUsageCardView(summary: gearUsageSummary)
             }
 
             if analytics.hasValidAltitude {
@@ -216,11 +223,30 @@ struct RideAnalysisChartView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - 卡片 1：统一苹果健身“心率”圆角卡片（上半区曲线+峰值+红字平均 / 下半区五色精确 5 区间）
+    // MARK: - 卡片 1：统一苹果健身“心率”圆角卡片（上半区五色精确 5 区间 / 下半区顺滑心率曲线+峰值+红字平均）
 
     private var heartRateSection: some View {
-        MetricChartCardContainer(title: "心率") {
+        let hasZoneSection = totalHeartRateZoneDuration > 0
+        let hasCurveOrSummarySection = isLoading
+            || (analytics.hasHeartRateData && analytics.preparedChart(for: .heartRate) != nil)
+            || effectiveAverageHeartRate != nil
+            || effectiveMaxHeartRate != nil
+
+        return MetricChartCardContainer(title: "心率") {
             VStack(alignment: .leading, spacing: 0) {
+                if hasZoneSection {
+                    HeartRateZoneChartView(
+                        heartRateZoneSeconds: heartRateZoneSeconds,
+                        settings: settings
+                    )
+
+                    if hasCurveOrSummarySection {
+                        HairlineDivider(axis: .horizontal)
+                            .opacity(0.45)
+                            .padding(.vertical, 16)
+                    }
+                }
+
                 if let maxHR = effectiveMaxHeartRate, !isLoading {
                     HStack {
                         Spacer()
@@ -259,18 +285,6 @@ struct RideAnalysisChartView: View {
                         }
                     }
                     .padding(.top, analytics.hasHeartRateData && !isLoading ? 12 : 4)
-                }
-
-                if totalHeartRateZoneDuration > 0 {
-                    HairlineDivider(axis: .horizontal)
-                        .opacity(0.45)
-                        .padding(.top, 16)
-
-                    HeartRateZoneChartView(
-                        heartRateZoneSeconds: heartRateZoneSeconds,
-                        settings: settings
-                    )
-                    .padding(.top, 16)
                 }
             }
         }
