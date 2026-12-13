@@ -850,24 +850,12 @@ private struct FloatingRideMetricsCardView: View {
         size: CGFloat,
         tracking: CGFloat = 0
     ) -> some View {
-        Text(value)
-            .font(.system(size: size, weight: .bold, design: .default))
-            .fontWidth(.condensed)
-            .monospacedDigit()
-            .tracking(tracking)
-            .foregroundStyle(VeloPalette.primaryText)
-            .lineLimit(1)
-            .minimumScaleFactor(0.65)
+        VeloCondensedValueText(text: value, size: size, tracking: tracking)
             .frame(maxWidth: .infinity)
     }
 
     private func floatingCardLabelText(_ label: String) -> some View {
-        Text(label)
-            .font(.system(size: 12, weight: .regular))
-            .tracking(0.6)
-            .foregroundStyle(VeloPalette.secondaryText)
-            .lineLimit(1)
-            .minimumScaleFactor(0.85)
+        VeloMetricCaptionText(text: label, size: 12)
             .frame(maxWidth: .infinity)
     }
 }

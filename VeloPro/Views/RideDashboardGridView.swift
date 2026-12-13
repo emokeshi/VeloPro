@@ -295,60 +295,33 @@ struct RideDashboardGridView: View {
         label: String,
         fontSize: CGFloat
     ) -> some View {
-        VStack(spacing: 5) {
-            Text(value)
-                .font(.system(size: fontSize, weight: .bold, design: .default))
-                .fontWidth(.condensed)
-                .monospacedDigit()
-                .tracking(-0.5)
-                .foregroundStyle(VeloPalette.primaryText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.65)
-
-            Text(label)
-                .font(.system(size: 13, weight: .regular))
-                .tracking(0.6)
-                .foregroundStyle(VeloPalette.secondaryText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-        }
-        .frame(maxWidth: .infinity)
+        VeloLabeledMetricBlock(
+            label: label,
+            value: value,
+            order: .valueAboveLabel,
+            alignment: .center,
+            valueSize: fontSize,
+            valueTracking: -0.5,
+            labelWeight: .regular,
+            valueColor: VeloPalette.primaryText
+        )
     }
 
     private func heartRateMetricColumn(fontSize: CGFloat) -> some View {
         let displayHR: Int? = liveState.heartRateSignalStatus == .active ? liveState.currentHeartRate : nil
         let zoneColor = currentHeartRateZone.map { VeloPalette.heartRateZoneColor($0) }
 
-        return VStack(spacing: 5) {
-            HStack(alignment: .center, spacing: 6) {
-                if let zoneColor {
-                    Circle()
-                        .fill(zoneColor)
-                        .frame(width: 6, height: 6)
-                }
-
-                Text(RideMetricsFormatter.heartRate(displayHR))
-                    .font(.system(size: fontSize, weight: .bold, design: .default))
-                    .fontWidth(.condensed)
-                    .monospacedDigit()
-                    .tracking(-0.5)
-                    .foregroundStyle(
-                        displayHR == nil
-                            ? VeloPalette.secondaryText.opacity(0.55)
-                            : VeloPalette.primaryText
-                    )
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.65)
-            }
-
-            Text("心率 次/分")
-                .font(.system(size: 13, weight: .regular))
-                .tracking(0.6)
-                .foregroundStyle(VeloPalette.secondaryText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-        }
-        .frame(maxWidth: .infinity)
+        return VeloLabeledMetricBlock(
+            label: "心率 次/分",
+            value: RideMetricsFormatter.heartRate(displayHR),
+            order: .valueAboveLabel,
+            alignment: .center,
+            valueSize: fontSize,
+            valueTracking: -0.5,
+            labelWeight: .regular,
+            placeholderDimOpacity: 0.55,
+            leadingDotColor: zoneColor
+        )
     }
 
     private func cadenceMetricColumn(fontSize: CGFloat) -> some View {
@@ -368,49 +341,28 @@ struct RideDashboardGridView: View {
             ? VeloPalette.statusAmber
             : VeloPalette.secondaryText
 
-        return VStack(spacing: 5) {
-            VeloMetricValueText(
-                value: RideMetricsFormatter.cadence(cadenceValue),
-                unit: nil,
-                valueFontSize: fontSize,
-                valueWeight: .bold,
-                valueColor: cadenceValue == nil
-                    ? VeloPalette.secondaryText.opacity(0.55)
-                    : VeloPalette.primaryText
-            )
-
-            Text(labelText)
-                .font(.system(size: 13, weight: isSpeedModeError ? .semibold : .regular))
-                .tracking(0.6)
-                .foregroundStyle(labelColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-        }
-        .frame(maxWidth: .infinity)
+        return VeloLabeledMetricBlock(
+            label: labelText,
+            value: RideMetricsFormatter.cadence(cadenceValue),
+            order: .valueAboveLabel,
+            alignment: .center,
+            valueSize: fontSize,
+            labelWeight: isSpeedModeError ? .semibold : .regular,
+            labelColor: labelColor,
+            placeholderDimOpacity: 0.55
+        )
     }
 
     private func averageCadenceMetricColumn(fontSize: CGFloat) -> some View {
-        let avgCadence = liveState.averageCadence
-
-        return VStack(spacing: 5) {
-            VeloMetricValueText(
-                value: RideMetricsFormatter.cadence(avgCadence),
-                unit: nil,
-                valueFontSize: fontSize,
-                valueWeight: .bold,
-                valueColor: avgCadence == nil
-                    ? VeloPalette.secondaryText.opacity(0.55)
-                    : VeloPalette.primaryText
-            )
-
-            Text("平均踏频 RPM")
-                .font(.system(size: 13, weight: .regular))
-                .tracking(0.6)
-                .foregroundStyle(VeloPalette.secondaryText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-        }
-        .frame(maxWidth: .infinity)
+        VeloLabeledMetricBlock(
+            label: "平均踏频 RPM",
+            value: RideMetricsFormatter.cadence(liveState.averageCadence),
+            order: .valueAboveLabel,
+            alignment: .center,
+            valueSize: fontSize,
+            labelWeight: .regular,
+            placeholderDimOpacity: 0.55
+        )
     }
 }
 

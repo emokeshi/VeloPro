@@ -196,68 +196,50 @@ private struct SatelliteEditorialPosterView: View {
 
         ZStack {
             // 1. 全出血无文字纯卫星底图（离线或无轨迹时降级为碳黑精密矢量轨迹底）
-            if let mapImage {
-                Image(uiImage: mapImage)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: canvasSize.width, height: canvasSize.height)
-                    .clipped()
-            } else {
-                PosterDarkFallbackBackdrop(
-                    geometry: payload.routeGeometry,
-                    routeInsets: EdgeInsets(
-                        top: isStory ? 96 : 68,
-                        leading: 34,
-                        bottom: isStory ? 224 : 176,
-                        trailing: 34
-                    )
+            PosterMapOrFallbackBackdrop(
+                mapImage: mapImage,
+                canvasSize: canvasSize,
+                geometry: payload.routeGeometry,
+                fallbackRouteInsets: EdgeInsets(
+                    top: isStory ? 96 : 68,
+                    leading: 34,
+                    bottom: isStory ? 224 : 176,
+                    trailing: 34
                 )
-            }
+            )
 
             // 2. 顶部轻压暗 + 底部丝滑杂志暗角蒙版
-            VStack(spacing: 0) {
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(0.42),
-                        Color.black.opacity(0.0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: canvasSize.height * 0.18)
-
-                Spacer(minLength: 0)
-
-                LinearGradient(
-                    stops: [
-                        .init(color: Color.black.opacity(0.0), location: 0.0),
-                        .init(color: Color.black.opacity(0.48), location: 0.42),
-                        .init(color: Color.black.opacity(0.86), location: 1.0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: canvasSize.height * (isStory ? 0.44 : 0.48))
-            }
+            PosterVignetteOverlay(
+                canvasSize: canvasSize,
+                topColor: .black,
+                topOpacity: 0.42,
+                topHeightRatio: 0.18,
+                bottomColor: .black,
+                bottomMidOpacity: 0.48,
+                bottomMidLocation: 0.42,
+                bottomEndOpacity: 0.86,
+                bottomHeightRatio: isStory ? 0.44 : 0.48
+            )
 
             // 3. 排版层：右上极简字标 + 左下标题/区县日期 + 三列凝缩大数字
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .center) {
+                PosterHeaderRow(
+                    showsWatermark: configuration.showsWatermark,
+                    watermarkColor: Color.white.opacity(0.92),
+                    accentDot: true
+                ) {
                     HStack(spacing: 6) {
                         Rectangle()
                             .fill(PosterPalette.cyclingOrange)
                             .frame(width: 2.5, height: 11)
-                        Text(payload.dateText)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .monospacedDigit()
-                            .tracking(1.1)
-                            .foregroundStyle(Color.white.opacity(0.82))
-                    }
-
-                    Spacer(minLength: 8)
-
-                    if configuration.showsWatermark {
-                        PosterBrandWordmark(color: Color.white.opacity(0.92), accentDot: true)
+                        PosterMetaLineText(
+                            text: payload.dateText,
+                            size: 10.5,
+                            weight: .semibold,
+                            tracking: 1.1,
+                            color: Color.white.opacity(0.82),
+                            minimumScaleFactor: 1.0
+                        )
                     }
                 }
                 .padding(.top, isStory ? 30 : 22)
@@ -267,38 +249,34 @@ private struct SatelliteEditorialPosterView: View {
 
                 VStack(alignment: .leading, spacing: isStory ? 12 : 10) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(payload.title)
-                            .font(.system(size: isStory ? 24 : 25, weight: .bold))
-                            .foregroundStyle(PosterPalette.lightPrimary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.68)
+                        PosterTitleText(
+                            text: payload.title,
+                            size: isStory ? 24 : 25,
+                            color: PosterPalette.lightPrimary,
+                            minimumScaleFactor: 0.68
+                        )
 
-                        Text(payload.metaLine)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .tracking(0.6)
-                            .foregroundStyle(Color.white.opacity(0.72))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
+                        PosterMetaLineText(
+                            text: payload.metaLine,
+                            size: 11.5,
+                            weight: .medium,
+                            tracking: 0.6,
+                            color: Color.white.opacity(0.72),
+                            minimumScaleFactor: 0.82
+                        )
                     }
 
-                    Rectangle()
-                        .fill(Color.white.opacity(0.18))
-                        .frame(height: 0.5)
+                    PosterHorizontalRule(color: Color.white.opacity(0.18))
 
-                    HStack(alignment: .firstTextBaseline, spacing: 12) {
-                        ForEach(metrics) { item in
-                            PosterMetricColumn(
-                                item: item,
-                                valueSize: isStory ? 25 : 27,
-                                unitSize: 11.5,
-                                labelSize: 9.5,
-                                valueColor: PosterPalette.lightPrimary,
-                                unitColor: Color.white.opacity(0.68),
-                                labelColor: Color.white.opacity(0.62)
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
+                    PosterMetricsRow(
+                        metrics: metrics,
+                        valueSize: isStory ? 25 : 27,
+                        unitSize: 11.5,
+                        labelSize: 9.5,
+                        valueColor: PosterPalette.lightPrimary,
+                        unitColor: Color.white.opacity(0.68),
+                        labelColor: Color.white.opacity(0.62)
+                    )
                 }
                 .padding(.horizontal, horizontalPadding)
                 .padding(.bottom, isStory ? 34 : 24)
@@ -324,66 +302,49 @@ private struct MidnightMinimalMapPosterView: View {
         let horizontalPadding: CGFloat = isStory ? 20 : 22
 
         ZStack {
-            if let mapImage {
-                Image(uiImage: mapImage)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: canvasSize.width, height: canvasSize.height)
-                    .clipped()
-            } else {
-                PosterDarkFallbackBackdrop(
-                    geometry: payload.routeGeometry,
-                    routeInsets: EdgeInsets(
-                        top: isStory ? 114 : 88,
-                        leading: 32,
-                        bottom: isStory ? 176 : 138,
-                        trailing: 32
-                    )
+            PosterMapOrFallbackBackdrop(
+                mapImage: mapImage,
+                canvasSize: canvasSize,
+                geometry: payload.routeGeometry,
+                fallbackRouteInsets: EdgeInsets(
+                    top: isStory ? 114 : 88,
+                    leading: 32,
+                    bottom: isStory ? 176 : 138,
+                    trailing: 32
                 )
-            }
+            )
 
-            VStack(spacing: 0) {
-                LinearGradient(
-                    colors: [
-                        PosterPalette.carbonCanvas.opacity(0.82),
-                        PosterPalette.carbonCanvas.opacity(0.0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: canvasSize.height * 0.24)
-
-                Spacer(minLength: 0)
-
-                LinearGradient(
-                    stops: [
-                        .init(color: PosterPalette.carbonCanvas.opacity(0.0), location: 0.0),
-                        .init(color: PosterPalette.carbonCanvas.opacity(0.84), location: 0.45),
-                        .init(color: PosterPalette.carbonCanvas.opacity(0.96), location: 1.0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: canvasSize.height * (isStory ? 0.30 : 0.34))
-            }
+            PosterVignetteOverlay(
+                canvasSize: canvasSize,
+                topColor: PosterPalette.carbonCanvas,
+                topOpacity: 0.82,
+                topHeightRatio: 0.24,
+                bottomColor: PosterPalette.carbonCanvas,
+                bottomMidOpacity: 0.84,
+                bottomMidLocation: 0.45,
+                bottomEndOpacity: 0.96,
+                bottomHeightRatio: isStory ? 0.30 : 0.34
+            )
 
             VStack(alignment: .leading, spacing: 0) {
                 // 顶部极简标题与日期字标
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(payload.metaLine)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .monospacedDigit()
-                            .tracking(0.8)
-                            .foregroundStyle(PosterPalette.lightSecondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
+                        PosterMetaLineText(
+                            text: payload.metaLine,
+                            size: 10.5,
+                            weight: .medium,
+                            tracking: 0.8,
+                            color: PosterPalette.lightSecondary,
+                            minimumScaleFactor: 0.82
+                        )
 
-                        Text(payload.title)
-                            .font(.system(size: isStory ? 18 : 19, weight: .bold))
-                            .foregroundStyle(PosterPalette.lightPrimary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.72)
+                        PosterTitleText(
+                            text: payload.title,
+                            size: isStory ? 18 : 19,
+                            color: PosterPalette.lightPrimary,
+                            minimumScaleFactor: 0.72
+                        )
                     }
 
                     Spacer(minLength: 8)
@@ -400,31 +361,19 @@ private struct MidnightMinimalMapPosterView: View {
 
                 // 底部四项紧凑等宽指标条
                 VStack(spacing: isStory ? 12 : 10) {
-                    Rectangle()
-                        .fill(Color.white.opacity(0.16))
-                        .frame(height: 0.5)
+                    PosterHorizontalRule(color: Color.white.opacity(0.16))
 
-                    HStack(alignment: .center, spacing: 0) {
-                        ForEach(Array(metrics.enumerated()), id: \.element.id) { index, item in
-                            if index > 0 {
-                                Rectangle()
-                                    .fill(Color.white.opacity(0.12))
-                                    .frame(width: 0.5, height: 30)
-                                    .padding(.horizontal, 6)
-                            }
-                            PosterMetricColumn(
-                                item: item,
-                                useCompactLabel: true,
-                                valueSize: isStory ? 20 : 22,
-                                unitSize: 10,
-                                labelSize: 9,
-                                valueColor: PosterPalette.lightPrimary,
-                                unitColor: PosterPalette.lightSecondary,
-                                labelColor: PosterPalette.lightSecondary
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
+                    PosterMetricsRow(
+                        metrics: metrics,
+                        useCompactLabel: true,
+                        showsVerticalDividers: true,
+                        valueSize: isStory ? 20 : 22,
+                        unitSize: 10,
+                        labelSize: 9,
+                        valueColor: PosterPalette.lightPrimary,
+                        unitColor: PosterPalette.lightSecondary,
+                        labelColor: PosterPalette.lightSecondary
+                    )
                 }
                 .padding(.horizontal, horizontalPadding)
                 .padding(.bottom, isStory ? 32 : 22)
@@ -460,34 +409,32 @@ private struct PaperPrintPosterView: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 // 顶部杂志页眉
-                HStack(alignment: .center) {
-                    Text(payload.metaLine)
-                        .font(.system(size: 10, weight: .medium))
-                        .monospacedDigit()
-                        .tracking(0.8)
-                        .foregroundStyle(secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-
-                    Spacer(minLength: 8)
-
-                    if configuration.showsWatermark {
-                        PosterBrandWordmark(color: primary, accentDot: true)
-                    }
+                PosterHeaderRow(
+                    showsWatermark: configuration.showsWatermark,
+                    watermarkColor: primary,
+                    accentDot: true
+                ) {
+                    PosterMetaLineText(
+                        text: payload.metaLine,
+                        size: 10,
+                        weight: .medium,
+                        tracking: 0.8,
+                        color: secondary,
+                        minimumScaleFactor: 0.8
+                    )
                 }
 
-                Rectangle()
-                    .fill(hairline)
-                    .frame(height: 0.5)
+                PosterHorizontalRule(color: hairline)
                     .padding(.top, 10)
                     .padding(.bottom, isStory ? 14 : 11)
 
                 // 骑行主标题
-                Text(payload.title)
-                    .font(.system(size: isStory ? 22 : 21, weight: .bold))
-                    .foregroundStyle(primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.70)
+                PosterTitleText(
+                    text: payload.title,
+                    size: isStory ? 22 : 21,
+                    color: primary,
+                    minimumScaleFactor: 0.70
+                )
 
                 // 超大留白锐利矢量轨迹（完全零地图干扰）
                 PosterVectorRouteView(
@@ -529,26 +476,19 @@ private struct PaperPrintPosterView: View {
                 }
                 .padding(.bottom, isStory ? 18 : 14)
 
-                Rectangle()
-                    .fill(hairline)
-                    .frame(height: 0.5)
+                PosterHorizontalRule(color: hairline)
                     .padding(.bottom, isStory ? 16 : 12)
 
                 // 底部三列杂志大号核心数字
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    ForEach(metrics) { item in
-                        PosterMetricColumn(
-                            item: item,
-                            valueSize: isStory ? 26 : 27,
-                            unitSize: 11.5,
-                            labelSize: 9.5,
-                            valueColor: primary,
-                            unitColor: secondary,
-                            labelColor: secondary
-                        )
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
+                PosterMetricsRow(
+                    metrics: metrics,
+                    valueSize: isStory ? 26 : 27,
+                    unitSize: 11.5,
+                    labelSize: 9.5,
+                    valueColor: primary,
+                    unitColor: secondary,
+                    labelColor: secondary
+                )
 
                 Spacer(minLength: 0)
 
@@ -604,33 +544,32 @@ private struct TrackPosterView: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 // 顶栏
-                HStack(alignment: .center) {
-                    Text(payload.metaLine)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .monospacedDigit()
-                        .tracking(0.8)
-                        .foregroundStyle(PosterPalette.lightPrimary.opacity(0.82))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.80)
-
-                    Spacer(minLength: 8)
-
-                    if configuration.showsWatermark {
-                        PosterBrandWordmark(color: PosterPalette.lightPrimary, accentDot: false)
-                    }
+                PosterHeaderRow(
+                    showsWatermark: configuration.showsWatermark,
+                    watermarkColor: PosterPalette.lightPrimary,
+                    accentDot: false
+                ) {
+                    PosterMetaLineText(
+                        text: payload.metaLine,
+                        size: 10.5,
+                        weight: .semibold,
+                        tracking: 0.8,
+                        color: PosterPalette.lightPrimary.opacity(0.82),
+                        minimumScaleFactor: 0.80
+                    )
                 }
                 .padding(.top, isStory ? 30 : 22)
 
                 Spacer(minLength: isStory ? 20 : 14)
 
                 // 居中大圆角无字地图卡（无地图时优雅展示深石墨矢量轨迹卡）
+                let cardWidth = canvasSize.width - horizontalPadding * 2
                 ZStack {
                     if let mapImage {
-                        Image(uiImage: mapImage)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: canvasSize.width - horizontalPadding * 2, height: cardHeight)
-                            .clipped()
+                        PosterFullBleedImageView(
+                            image: mapImage,
+                            targetSize: CGSize(width: cardWidth, height: cardHeight)
+                        )
                     } else {
                         ZStack {
                             PosterPalette.graphiteCard
@@ -647,10 +586,10 @@ private struct TrackPosterView: View {
                             )
                             .padding(24)
                         }
-                        .frame(width: canvasSize.width - horizontalPadding * 2, height: cardHeight)
+                        .frame(width: cardWidth, height: cardHeight)
                     }
                 }
-                .frame(width: canvasSize.width - horizontalPadding * 2, height: cardHeight)
+                .frame(width: cardWidth, height: cardHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -672,30 +611,24 @@ private struct TrackPosterView: View {
                             .foregroundStyle(PosterPalette.lightSecondary)
                     }
 
-                    Text(payload.title)
-                        .font(.system(size: isStory ? 23 : 22, weight: .bold))
-                        .foregroundStyle(PosterPalette.lightPrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.70)
+                    PosterTitleText(
+                        text: payload.title,
+                        size: isStory ? 23 : 22,
+                        color: PosterPalette.lightPrimary,
+                        minimumScaleFactor: 0.70
+                    )
 
-                    Rectangle()
-                        .fill(Color.white.opacity(0.12))
-                        .frame(height: 0.5)
+                    PosterHorizontalRule(color: Color.white.opacity(0.12))
 
-                    HStack(alignment: .firstTextBaseline, spacing: 12) {
-                        ForEach(metrics) { item in
-                            PosterMetricColumn(
-                                item: item,
-                                valueSize: isStory ? 25 : 26,
-                                unitSize: 11,
-                                labelSize: 9.5,
-                                valueColor: PosterPalette.lightPrimary,
-                                unitColor: PosterPalette.lightSecondary,
-                                labelColor: PosterPalette.lightSecondary
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
+                    PosterMetricsRow(
+                        metrics: metrics,
+                        valueSize: isStory ? 25 : 26,
+                        unitSize: 11,
+                        labelSize: 9.5,
+                        valueColor: PosterPalette.lightPrimary,
+                        unitColor: PosterPalette.lightSecondary,
+                        labelColor: PosterPalette.lightSecondary
+                    )
                 }
                 .padding(.bottom, isStory ? 34 : 24)
             }
@@ -759,19 +692,21 @@ private struct EditorialReceiptPosterView: View {
 
                 // 标题与日期地名
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(payload.title)
-                        .font(.system(size: isStory ? 19 : 18, weight: .bold))
-                        .foregroundStyle(primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.72)
+                    PosterTitleText(
+                        text: payload.title,
+                        size: isStory ? 19 : 18,
+                        color: primary,
+                        minimumScaleFactor: 0.72
+                    )
 
-                    Text(payload.metaLine)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .monospacedDigit()
-                        .tracking(0.6)
-                        .foregroundStyle(secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
+                    PosterMetaLineText(
+                        text: payload.metaLine,
+                        size: 10.5,
+                        weight: .medium,
+                        tracking: 0.6,
+                        color: secondary,
+                        minimumScaleFactor: 0.82
+                    )
                 }
 
                 // 居中橙色矢量路线印记
@@ -788,12 +723,7 @@ private struct EditorialReceiptPosterView: View {
                 .frame(height: isStory ? 174 : 114)
                 .padding(.vertical, isStory ? 20 : 12)
 
-                PosterDottedLineShape()
-                    .stroke(
-                        secondary.opacity(0.42),
-                        style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [1.0, 3.6])
-                    )
-                    .frame(height: 1)
+                PosterDottedDivider(color: secondary.opacity(0.42), lineWidth: 0.9, dashGap: 3.6)
                     .padding(.bottom, isStory ? 18 : 12)
 
                 // 复古等宽点状引导线指标清单（最多 6 项）
@@ -806,12 +736,7 @@ private struct EditorialReceiptPosterView: View {
                                 .foregroundStyle(secondary)
                                 .fixedSize(horizontal: true, vertical: false)
 
-                            PosterDottedLineShape()
-                                .stroke(
-                                    secondary.opacity(0.35),
-                                    style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [1.0, 4.0])
-                                )
-                                .frame(height: 1)
+                            PosterDottedDivider(color: secondary.opacity(0.35), lineWidth: 1.0, dashGap: 4.0)
                                 .alignmentGuide(.firstTextBaseline) { d in d[.bottom] + 2 }
 
                             Text(item.formattedInline)
@@ -827,12 +752,7 @@ private struct EditorialReceiptPosterView: View {
                 Spacer(minLength: 12)
 
                 // 小票底栏
-                PosterDottedLineShape()
-                    .stroke(
-                        secondary.opacity(0.42),
-                        style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [1.0, 3.6])
-                    )
-                    .frame(height: 1)
+                PosterDottedDivider(color: secondary.opacity(0.42), lineWidth: 0.9, dashGap: 3.6)
                     .padding(.bottom, 10)
 
                 HStack(alignment: .center) {
@@ -878,14 +798,12 @@ private struct PhotoStoryPosterView: View {
         ZStack {
             // 1. 实拍骑行照（未选图时优雅回落深邃哑光碳黑暗房底）
             if let userPhoto {
-                Image(uiImage: userPhoto)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: canvasSize.width, height: canvasSize.height)
-                    .scaleEffect(configuration.clampedPhotoScale)
-                    .offset(configuration.safePhotoOffset)
-                    .frame(width: canvasSize.width, height: canvasSize.height)
-                    .clipped()
+                PosterFullBleedImageView(
+                    image: userPhoto,
+                    targetSize: canvasSize,
+                    scale: configuration.clampedPhotoScale,
+                    offset: configuration.safePhotoOffset
+                )
             } else {
                 ZStack {
                     PosterPalette.carbonCanvas
@@ -904,47 +822,33 @@ private struct PhotoStoryPosterView: View {
             }
 
             // 2. 上轻下重电影感暗角蒙版
-            VStack(spacing: 0) {
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(0.45),
-                        Color.black.opacity(0.0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: canvasSize.height * 0.18)
-
-                Spacer(minLength: 0)
-
-                LinearGradient(
-                    stops: [
-                        .init(color: Color.black.opacity(0.0), location: 0.0),
-                        .init(color: Color.black.opacity(0.48), location: 0.42),
-                        .init(color: Color.black.opacity(0.88), location: 1.0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: canvasSize.height * (isStory ? 0.44 : 0.48))
-            }
+            PosterVignetteOverlay(
+                canvasSize: canvasSize,
+                topColor: .black,
+                topOpacity: 0.45,
+                topHeightRatio: 0.18,
+                bottomColor: .black,
+                bottomMidOpacity: 0.48,
+                bottomMidLocation: 0.42,
+                bottomEndOpacity: 0.88,
+                bottomHeightRatio: isStory ? 0.44 : 0.48
+            )
 
             // 3. 排版层：顶部极简日期与字标 + 底部左侧大数字 / 右侧悬浮精巧橙色轨迹
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .center) {
-                    Text(payload.metaLine)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .monospacedDigit()
-                        .tracking(0.8)
-                        .foregroundStyle(Color.white.opacity(0.84))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.80)
-
-                    Spacer(minLength: 8)
-
-                    if configuration.showsWatermark {
-                        PosterBrandWordmark(color: Color.white.opacity(0.94), accentDot: true)
-                    }
+                PosterHeaderRow(
+                    showsWatermark: configuration.showsWatermark,
+                    watermarkColor: Color.white.opacity(0.94),
+                    accentDot: true
+                ) {
+                    PosterMetaLineText(
+                        text: payload.metaLine,
+                        size: 10.5,
+                        weight: .semibold,
+                        tracking: 0.8,
+                        color: Color.white.opacity(0.84),
+                        minimumScaleFactor: 0.80
+                    )
                 }
                 .padding(.top, isStory ? 30 : 22)
                 .padding(.horizontal, horizontalPadding)
@@ -954,26 +858,24 @@ private struct PhotoStoryPosterView: View {
                 HStack(alignment: .bottom, spacing: 14) {
                     // 左侧标题与三项凝缩大数字
                     VStack(alignment: .leading, spacing: isStory ? 12 : 10) {
-                        Text(payload.title)
-                            .font(.system(size: isStory ? 22 : 21, weight: .bold))
-                            .foregroundStyle(PosterPalette.lightPrimary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.70)
+                        PosterTitleText(
+                            text: payload.title,
+                            size: isStory ? 22 : 21,
+                            color: PosterPalette.lightPrimary,
+                            minimumScaleFactor: 0.70
+                        )
 
-                        HStack(alignment: .firstTextBaseline, spacing: 12) {
-                            ForEach(metrics) { item in
-                                PosterMetricColumn(
-                                    item: item,
-                                    useCompactLabel: true,
-                                    valueSize: isStory ? 23 : 24,
-                                    unitSize: 10.5,
-                                    labelSize: 9,
-                                    valueColor: PosterPalette.lightPrimary,
-                                    unitColor: Color.white.opacity(0.70),
-                                    labelColor: Color.white.opacity(0.62)
-                                )
-                            }
-                        }
+                        PosterMetricsRow(
+                            metrics: metrics,
+                            useCompactLabel: true,
+                            expandsColumns: false,
+                            valueSize: isStory ? 23 : 24,
+                            unitSize: 10.5,
+                            labelSize: 9,
+                            valueColor: PosterPalette.lightPrimary,
+                            unitColor: Color.white.opacity(0.70),
+                            labelColor: Color.white.opacity(0.62)
+                        )
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -999,7 +901,213 @@ private struct PhotoStoryPosterView: View {
     }
 }
 
-// MARK: - 共享视觉构件（纯字母字标、凝缩大数字列、矢量轨迹与海拔剪影）
+// MARK: - 共享海报骨架与视觉构件（背景裁剪、暗角蒙版、页眉/标题/指标栏、纯字母字标与矢量轨迹）
+
+private struct PosterFullBleedImageView: View {
+    let image: UIImage
+    let targetSize: CGSize
+    var scale: CGFloat = 1.0
+    var offset: CGSize = .zero
+
+    var body: some View {
+        let base = Image(uiImage: image)
+            .resizable()
+            .scaledToFill()
+            .frame(width: targetSize.width, height: targetSize.height)
+
+        if scale != 1.0 || offset != .zero {
+            base
+                .scaleEffect(scale)
+                .offset(offset)
+                .frame(width: targetSize.width, height: targetSize.height)
+                .clipped()
+        } else {
+            base
+                .clipped()
+        }
+    }
+}
+
+private struct PosterMapOrFallbackBackdrop: View {
+    let mapImage: UIImage?
+    let canvasSize: CGSize
+    let geometry: RideShareRouteGeometry
+    let fallbackRouteInsets: EdgeInsets
+
+    var body: some View {
+        if let mapImage {
+            PosterFullBleedImageView(image: mapImage, targetSize: canvasSize)
+        } else {
+            PosterDarkFallbackBackdrop(
+                geometry: geometry,
+                routeInsets: fallbackRouteInsets
+            )
+        }
+    }
+}
+
+private struct PosterVignetteOverlay: View {
+    let canvasSize: CGSize
+    let topColor: Color
+    let topOpacity: Double
+    let topHeightRatio: CGFloat
+    let bottomColor: Color
+    let bottomMidOpacity: Double
+    let bottomMidLocation: Double
+    let bottomEndOpacity: Double
+    let bottomHeightRatio: CGFloat
+
+    var body: some View {
+        VStack(spacing: 0) {
+            LinearGradient(
+                colors: [
+                    topColor.opacity(topOpacity),
+                    topColor.opacity(0.0),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: canvasSize.height * topHeightRatio)
+
+            Spacer(minLength: 0)
+
+            LinearGradient(
+                stops: [
+                    .init(color: bottomColor.opacity(0.0), location: 0.0),
+                    .init(color: bottomColor.opacity(bottomMidOpacity), location: bottomMidLocation),
+                    .init(color: bottomColor.opacity(bottomEndOpacity), location: 1.0),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: canvasSize.height * bottomHeightRatio)
+        }
+    }
+}
+
+private struct PosterHeaderRow<Leading: View>: View {
+    let showsWatermark: Bool
+    let watermarkColor: Color
+    let accentDot: Bool
+    @ViewBuilder let leading: () -> Leading
+
+    var body: some View {
+        HStack(alignment: .center) {
+            leading()
+
+            Spacer(minLength: 8)
+
+            if showsWatermark {
+                PosterBrandWordmark(color: watermarkColor, accentDot: accentDot)
+            }
+        }
+    }
+}
+
+private struct PosterTitleText: View {
+    let text: String
+    let size: CGFloat
+    let color: Color
+    let minimumScaleFactor: CGFloat
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: size, weight: .bold))
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .minimumScaleFactor(minimumScaleFactor)
+    }
+}
+
+private struct PosterMetaLineText: View {
+    let text: String
+    let size: CGFloat
+    let weight: Font.Weight
+    let tracking: CGFloat
+    let color: Color
+    let minimumScaleFactor: CGFloat
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: size, weight: weight))
+            .monospacedDigit()
+            .tracking(tracking)
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .minimumScaleFactor(minimumScaleFactor)
+    }
+}
+
+private struct PosterHorizontalRule: View {
+    let color: Color
+
+    var body: some View {
+        Rectangle()
+            .fill(color)
+            .frame(height: 0.5)
+    }
+}
+
+private struct PosterDottedDivider: View {
+    let color: Color
+    let lineWidth: CGFloat
+    let dashGap: CGFloat
+
+    var body: some View {
+        PosterDottedLineShape()
+            .stroke(
+                color,
+                style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, dash: [1.0, dashGap])
+            )
+            .frame(height: 1)
+    }
+}
+
+private struct PosterMetricsRow: View {
+    let metrics: [RideShareMetricItem]
+    var useCompactLabel: Bool = false
+    var showsVerticalDividers: Bool = false
+    var expandsColumns: Bool = true
+    let valueSize: CGFloat
+    let unitSize: CGFloat
+    let labelSize: CGFloat
+    let valueColor: Color
+    let unitColor: Color
+    let labelColor: Color
+
+    var body: some View {
+        HStack(
+            alignment: showsVerticalDividers ? .center : .firstTextBaseline,
+            spacing: showsVerticalDividers ? 0 : 12
+        ) {
+            ForEach(Array(metrics.enumerated()), id: \.element.id) { index, item in
+                if showsVerticalDividers && index > 0 {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.12))
+                        .frame(width: 0.5, height: 30)
+                        .padding(.horizontal, 6)
+                }
+
+                let column = PosterMetricColumn(
+                    item: item,
+                    useCompactLabel: useCompactLabel,
+                    valueSize: valueSize,
+                    unitSize: unitSize,
+                    labelSize: labelSize,
+                    valueColor: valueColor,
+                    unitColor: unitColor,
+                    labelColor: labelColor
+                )
+
+                if expandsColumns {
+                    column.frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    column
+                }
+            }
+        }
+    }
+}
 
 /// 凝缩大字距纯字母 `VELOPRO` 字标。
 private struct PosterBrandWordmark: View {

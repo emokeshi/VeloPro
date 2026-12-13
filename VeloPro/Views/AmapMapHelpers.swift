@@ -14,6 +14,211 @@ import UIKit
 @preconcurrency import MAMapKit
 #endif
 
+// MARK: - 共享 CoreGraphics 矢量徽标绘制器（3x 离屏图标与后台快照共用，strict concurrency nonisolated）
+
+nonisolated enum VeloRouteBadgeRenderer: Sendable {
+    static func drawDot(
+        in cg: CGContext,
+        center: CGPoint,
+        outerRadius: CGFloat,
+        innerRadius: CGFloat,
+        innerColor: UIColor,
+        halo: (radius: CGFloat, alpha: CGFloat)? = nil,
+        shadow: (blur: CGFloat, offsetY: CGFloat, alpha: CGFloat)? = nil
+    ) {
+        if let halo {
+            let haloRect = CGRect(
+                x: center.x - halo.radius,
+                y: center.y - halo.radius,
+                width: halo.radius * 2,
+                height: halo.radius * 2
+            )
+            cg.setFillColor(innerColor.withAlphaComponent(halo.alpha).cgColor)
+            cg.fillEllipse(in: haloRect)
+        }
+
+        let outerRect = CGRect(
+            x: center.x - outerRadius,
+            y: center.y - outerRadius,
+            width: outerRadius * 2,
+            height: outerRadius * 2
+        )
+        cg.saveGState()
+        if let shadow {
+            cg.setShadow(
+                offset: CGSize(width: 0, height: shadow.offsetY),
+                blur: shadow.blur,
+                color: UIColor.black.withAlphaComponent(shadow.alpha).cgColor
+            )
+        }
+        cg.setFillColor(UIColor.white.cgColor)
+        cg.fillEllipse(in: outerRect)
+        cg.restoreGState()
+
+        let innerRect = CGRect(
+            x: center.x - innerRadius,
+            y: center.y - innerRadius,
+            width: innerRadius * 2,
+            height: innerRadius * 2
+        )
+        cg.setFillColor(innerColor.cgColor)
+        cg.fillEllipse(in: innerRect)
+    }
+
+    static func drawCheckeredFinishBadge(
+        in cg: CGContext,
+        center: CGPoint,
+        outerRadius: CGFloat,
+        innerRadius: CGFloat,
+        shadowBlur: CGFloat,
+        shadowOffsetY: CGFloat = 1.0,
+        shadowAlpha: CGFloat,
+        strokeAlpha: CGFloat
+    ) {
+        let outerRect = CGRect(
+            x: center.x - outerRadius,
+            y: center.y - outerRadius,
+            width: outerRadius * 2,
+            height: outerRadius * 2
+        )
+
+        cg.saveGState()
+        cg.setShadow(
+            offset: CGSize(width: 0, height: shadowOffsetY),
+            blur: shadowBlur,
+            color: UIColor.black.withAlphaComponent(shadowAlpha).cgColor
+        )
+        cg.setFillColor(UIColor.white.cgColor)
+        cg.fillEllipse(in: outerRect)
+        cg.restoreGState()
+
+        let innerRect = CGRect(
+            x: center.x - innerRadius,
+            y: center.y - innerRadius,
+            width: innerRadius * 2,
+            height: innerRadius * 2
+        )
+        cg.saveGState()
+        cg.addEllipse(in: innerRect)
+        cg.clip()
+
+        let grid = 4
+        let cell = innerRect.width / CGFloat(grid)
+        let darkColor = UIColor(white: 0.08, alpha: 1.0).cgColor
+        let lightColor = UIColor.white.cgColor
+        for row in 0..<grid {
+            for col in 0..<grid {
+                let isDark = (row + col).isMultiple(of: 2)
+                cg.setFillColor(isDark ? darkColor : lightColor)
+                cg.fill(
+                    CGRect(
+                        x: innerRect.minX + CGFloat(col) * cell,
+                        y: innerRect.minY + CGFloat(row) * cell,
+                        width: cell,
+                        height: cell
+                    )
+                )
+            }
+        }
+        cg.restoreGState()
+
+        cg.saveGState()
+        cg.setStrokeColor(UIColor.black.withAlphaComponent(strokeAlpha).cgColor)
+        cg.setLineWidth(0.5)
+        cg.strokeEllipse(in: innerRect.insetBy(dx: 0.25, dy: 0.25))
+        cg.restoreGState()
+    }
+}
+
+// MARK: - 统一坐标包围盒与 MKCoordinateRegion 拟合器
+
+import MapKit
+
+nonisolated enum CoordinateRegionFitter: Sendable {
+    struct BoundingBox: Sendable {
+        let minLat: Double
+        let maxLat: Double
+        let minLon: Double
+        let maxLon: Double
+
+        var centerLatitude: Double { (minLat + maxLat) * 0.5 }
+        var centerLongitude: Double { (minLon + maxLon) * 0.5 }
+        var latSpan: Double { maxLat - minLat }
+        var lonSpan: Double { maxLon - minLon }
+    }
+
+    static func boundingBox(for coordinates: [CLLocationCoordinate2D]) -> BoundingBox? {
+        var minLat = Double.infinity
+        var maxLat = -Double.infinity
+        var minLon = Double.infinity
+        var maxLon = -Double.infinity
+
+        for coord in coordinates where coord.latitude.isFinite && coord.longitude.isFinite {
+            minLat = min(minLat, coord.latitude)
+            maxLat = max(maxLat, coord.latitude)
+            minLon = min(minLon, coord.longitude)
+            maxLon = max(maxLon, coord.longitude)
+        }
+
+        guard minLat.isFinite, maxLat.isFinite, minLon.isFinite, maxLon.isFinite else {
+            return nil
+        }
+        return BoundingBox(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
+    }
+
+    static func boundingBoxForDisplay(trackPoints: [TrackPoint]) -> BoundingBox? {
+        var minLat = Double.infinity
+        var maxLat = -Double.infinity
+        var minLon = Double.infinity
+        var maxLon = -Double.infinity
+
+        for point in trackPoints where point.latitude.isFinite && point.longitude.isFinite {
+            let display = ChinaCoordinateConverter.wgs84ToGcj02(
+                latitude: point.latitude,
+                longitude: point.longitude
+            )
+            if display.latitude.isFinite, display.longitude.isFinite {
+                minLat = min(minLat, display.latitude)
+                maxLat = max(maxLat, display.latitude)
+                minLon = min(minLon, display.longitude)
+                maxLon = max(maxLon, display.longitude)
+            }
+        }
+
+        guard minLat.isFinite, maxLat.isFinite, minLon.isFinite, maxLon.isFinite else {
+            return nil
+        }
+        return BoundingBox(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
+    }
+
+    static func fittedRegion(
+        for displayCoordinates: [CLLocationCoordinate2D],
+        spanMultiplier: Double,
+        minSpanDegrees: Double
+    ) -> MKCoordinateRegion? {
+        guard let box = boundingBox(for: displayCoordinates) else { return nil }
+        return MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: box.centerLatitude, longitude: box.centerLongitude),
+            span: MKCoordinateSpan(
+                latitudeDelta: max(box.latSpan * spanMultiplier, minSpanDegrees),
+                longitudeDelta: max(box.lonSpan * spanMultiplier, minSpanDegrees)
+            )
+        )
+    }
+}
+
+#if !canImport(MAMapKit)
+enum VeloSimulatorMapStyleHelper {
+    static func mapStyle(isSatelliteEnabled: Bool, is3DEnabled: Bool) -> MapStyle {
+        let elevation: MapStyle.Elevation = is3DEnabled ? .realistic : .flat
+        if isSatelliteEnabled {
+            return .hybrid(elevation: elevation, pointsOfInterest: .excludingAll, showsTraffic: false)
+        }
+        return .standard(elevation: elevation, emphasis: .automatic, pointsOfInterest: .excludingAll, showsTraffic: false)
+    }
+}
+#endif
+
 // MARK: - 共享矢量标注图标缓存（3x 离屏矢量绘制）
 
 @MainActor
@@ -80,11 +285,9 @@ enum VeloAmapMarkerImages {
 
     static let radarHeadingCone: UIImage = renderRadarHeadingCone(radius: 46, spreadDegrees: 65)
 
-    private static func renderEndpointDot(
+    private static func renderBadgeImage(
         canvasSize: CGFloat,
-        outerDiameter: CGFloat,
-        innerDiameter: CGFloat,
-        fillColor: UIColor
+        draw: (CGContext, CGPoint) -> Void
     ) -> UIImage {
         let size = CGSize(width: canvasSize, height: canvasSize)
         let format = UIGraphicsImageRendererFormat()
@@ -92,33 +295,25 @@ enum VeloAmapMarkerImages {
         format.opaque = false
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { ctx in
-            let cg = ctx.cgContext
-            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-            let outerRect = CGRect(
-                x: center.x - outerDiameter * 0.5,
-                y: center.y - outerDiameter * 0.5,
-                width: outerDiameter,
-                height: outerDiameter
-            )
+            draw(ctx.cgContext, CGPoint(x: size.width * 0.5, y: size.height * 0.5))
+        }
+    }
 
-            cg.saveGState()
-            cg.setShadow(
-                offset: CGSize(width: 0, height: 1.2),
-                blur: 3.0,
-                color: UIColor.black.withAlphaComponent(0.26).cgColor
+    private static func renderEndpointDot(
+        canvasSize: CGFloat,
+        outerDiameter: CGFloat,
+        innerDiameter: CGFloat,
+        fillColor: UIColor
+    ) -> UIImage {
+        renderBadgeImage(canvasSize: canvasSize) { cg, center in
+            VeloRouteBadgeRenderer.drawDot(
+                in: cg,
+                center: center,
+                outerRadius: outerDiameter * 0.5,
+                innerRadius: innerDiameter * 0.5,
+                innerColor: fillColor,
+                shadow: (blur: 3.0, offsetY: 1.2, alpha: 0.26)
             )
-            cg.setFillColor(UIColor.white.cgColor)
-            cg.fillEllipse(in: outerRect)
-            cg.restoreGState()
-
-            let innerRect = CGRect(
-                x: center.x - innerDiameter * 0.5,
-                y: center.y - innerDiameter * 0.5,
-                width: innerDiameter,
-                height: innerDiameter
-            )
-            cg.setFillColor(fillColor.cgColor)
-            cg.fillEllipse(in: innerRect)
         }
     }
 
@@ -130,99 +325,31 @@ enum VeloAmapMarkerImages {
         innerDiameter: CGFloat,
         fillColor: UIColor
     ) -> UIImage {
-        let size = CGSize(width: canvasSize, height: canvasSize)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 3.0
-        format.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        return renderer.image { ctx in
-            let cg = ctx.cgContext
-            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-
-            let haloRect = CGRect(
-                x: center.x - haloDiameter * 0.5,
-                y: center.y - haloDiameter * 0.5,
-                width: haloDiameter,
-                height: haloDiameter
+        renderBadgeImage(canvasSize: canvasSize) { cg, center in
+            VeloRouteBadgeRenderer.drawDot(
+                in: cg,
+                center: center,
+                outerRadius: outerDiameter * 0.5,
+                innerRadius: innerDiameter * 0.5,
+                innerColor: fillColor,
+                halo: (radius: haloDiameter * 0.5, alpha: haloAlpha),
+                shadow: (blur: 3.0, offsetY: 1.0, alpha: 0.28)
             )
-            cg.setFillColor(fillColor.withAlphaComponent(haloAlpha).cgColor)
-            cg.fillEllipse(in: haloRect)
-
-            let outerRect = CGRect(
-                x: center.x - outerDiameter * 0.5,
-                y: center.y - outerDiameter * 0.5,
-                width: outerDiameter,
-                height: outerDiameter
-            )
-            cg.saveGState()
-            cg.setShadow(
-                offset: CGSize(width: 0, height: 1.0),
-                blur: 3.0,
-                color: UIColor.black.withAlphaComponent(0.28).cgColor
-            )
-            cg.setFillColor(UIColor.white.cgColor)
-            cg.fillEllipse(in: outerRect)
-            cg.restoreGState()
-
-            let innerRect = CGRect(
-                x: center.x - innerDiameter * 0.5,
-                y: center.y - innerDiameter * 0.5,
-                width: innerDiameter,
-                height: innerDiameter
-            )
-            cg.setFillColor(fillColor.cgColor)
-            cg.fillEllipse(in: innerRect)
         }
     }
 
     private static func renderCheckeredFinishBadge() -> UIImage {
-        let size = CGSize(width: 24, height: 24)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 3.0
-        format.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        return renderer.image { ctx in
-            let cg = ctx.cgContext
-            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-            let outerRect = CGRect(x: center.x - 9, y: center.y - 9, width: 18, height: 18)
-
-            cg.saveGState()
-            cg.setShadow(
-                offset: CGSize(width: 0, height: 1.0),
-                blur: 2.5,
-                color: UIColor.black.withAlphaComponent(0.28).cgColor
+        renderBadgeImage(canvasSize: 24) { cg, center in
+            VeloRouteBadgeRenderer.drawCheckeredFinishBadge(
+                in: cg,
+                center: center,
+                outerRadius: 9,
+                innerRadius: 7,
+                shadowBlur: 2.5,
+                shadowOffsetY: 1.0,
+                shadowAlpha: 0.28,
+                strokeAlpha: 0.20
             )
-            cg.setFillColor(UIColor.white.cgColor)
-            cg.fillEllipse(in: outerRect)
-            cg.restoreGState()
-
-            let innerRect = CGRect(x: center.x - 7, y: center.y - 7, width: 14, height: 14)
-            cg.saveGState()
-            cg.addEllipse(in: innerRect)
-            cg.clip()
-
-            let grid = 4
-            let cell = innerRect.width / CGFloat(grid)
-            let darkColor = UIColor(white: 0.08, alpha: 1.0).cgColor
-            let lightColor = UIColor.white.cgColor
-            for row in 0..<grid {
-                for col in 0..<grid {
-                    let isDark = (row + col).isMultiple(of: 2)
-                    cg.setFillColor(isDark ? darkColor : lightColor)
-                    let cellRect = CGRect(
-                        x: innerRect.minX + CGFloat(col) * cell,
-                        y: innerRect.minY + CGFloat(row) * cell,
-                        width: cell,
-                        height: cell
-                    )
-                    cg.fill(cellRect)
-                }
-            }
-            cg.restoreGState()
-
-            cg.setStrokeColor(UIColor.black.withAlphaComponent(0.20).cgColor)
-            cg.setLineWidth(0.5)
-            cg.strokeEllipse(in: innerRect.insetBy(dx: 0.25, dy: 0.25))
         }
     }
 
@@ -668,6 +795,143 @@ enum AmapMapStyleHelper {
         }
         if let annotations = mapView.annotations, !annotations.isEmpty {
             mapView.removeAnnotations(annotations)
+        }
+    }
+
+    static func upsertPointAnnotation(
+        _ slot: inout VeloAmapPointAnnotation?,
+        kind: VeloAmapAnnotationKind,
+        coordinate: CLLocationCoordinate2D?,
+        on mapView: MAMapView
+    ) {
+        if let coordinate {
+            if let existing = slot {
+                existing.coordinate = coordinate
+            } else {
+                let ann = VeloAmapPointAnnotation(kind: kind, coordinate: coordinate)
+                slot = ann
+                mapView.addAnnotation(ann)
+            }
+        } else if let existing = slot {
+            mapView.removeAnnotation(existing)
+            slot = nil
+        }
+    }
+
+    static func removeAnnotation(
+        _ slot: inout VeloAmapPointAnnotation?,
+        on mapView: MAMapView
+    ) {
+        if let existing = slot {
+            mapView.removeAnnotation(existing)
+            slot = nil
+        }
+    }
+
+    static func upsertStyledPolyline(
+        _ slot: inout VeloStyledPolyline?,
+        coordinates: ArraySlice<CLLocationCoordinate2D>,
+        strokeColor: UIColor,
+        lineWidth: CGFloat,
+        on mapView: MAMapView
+    ) {
+        guard coordinates.count >= 2 else {
+            if let existing = slot {
+                mapView.remove(existing)
+                slot = nil
+            }
+            return
+        }
+        var buffer = Array(coordinates)
+        if let existing = slot {
+            existing.setPolylineWithCoordinates(&buffer, count: buffer.count)
+            return
+        }
+        if let created = VeloStyledPolyline.make(
+            coordinates: buffer,
+            strokeColor: strokeColor,
+            lineWidth: lineWidth
+        ) {
+            slot = created
+            mapView.add(created, level: .aboveLabels)
+        }
+    }
+
+    static func removeOverlay<Overlay: MAOverlay>(
+        _ slot: inout Overlay?,
+        on mapView: MAMapView
+    ) {
+        if let existing = slot {
+            mapView.remove(existing)
+            slot = nil
+        }
+    }
+
+    static func removeAnyOverlay(
+        _ slot: inout (any MAOverlay)?,
+        on mapView: MAMapView
+    ) {
+        if let existing = slot {
+            mapView.remove(existing)
+            slot = nil
+        }
+    }
+
+    static func fitMapRectWhenReady(
+        on mapView: MAMapView,
+        coordinates: [CLLocationCoordinate2D],
+        edgePadding: @escaping (CGSize) -> UIEdgeInsets,
+        animated: Bool,
+        onStateChange: @escaping @MainActor (_ didFit: Bool) -> Void
+    ) {
+        guard let mapRect = boundingMapRect(for: coordinates) else { return }
+
+        let apply: @MainActor (MAMapView) -> Void = { view in
+            guard view.bounds.width > 20, view.bounds.height > 20 else {
+                onStateChange(false)
+                return
+            }
+            onStateChange(true)
+            view.setVisibleMapRect(
+                mapRect,
+                edgePadding: edgePadding(view.bounds.size),
+                animated: animated
+            )
+        }
+
+        if mapView.bounds.width > 20, mapView.bounds.height > 20 {
+            apply(mapView)
+        } else {
+            onStateChange(false)
+            DispatchQueue.main.async { [weak mapView] in
+                guard let mapView else { return }
+                apply(mapView)
+            }
+        }
+    }
+}
+
+/// 高德地图共享 `MAMapViewDelegate` 基座：统一 `rendererFor overlay` 与默认矢量徽标标注分发，消除各视图重复样板。
+@MainActor
+class VeloAmapBaseCoordinator: NSObject, MAMapViewDelegate {
+    nonisolated func mapView(_ mapView: MAMapView!, rendererFor overlay: (any MAOverlay)!) -> MAOverlayRenderer! {
+        guard let overlay else { return nil }
+        return MainActor.assumeIsolated {
+            AmapMapStyleHelper.makeOverlayRenderer(for: overlay)
+        }
+    }
+
+    @MainActor
+    func badgeAnnotationView(on mapView: MAMapView, for annotation: VeloAmapPointAnnotation) -> MAAnnotationView? {
+        AmapMapStyleHelper.makeBadgeAnnotationView(on: mapView, for: annotation)
+    }
+
+    nonisolated func mapView(_ mapView: MAMapView!, viewFor annotation: (any MAAnnotation)!) -> MAAnnotationView! {
+        guard let mapView, let veloAnnotation = annotation as? VeloAmapPointAnnotation else {
+            return nil
+        }
+        return MainActor.assumeIsolated {
+            self.badgeAnnotationView(on: mapView, for: veloAnnotation)
         }
     }
 }

@@ -614,35 +614,11 @@ actor RideRouteSnapshotStore {
     }
 
     private nonisolated static func fittedRegion(for displayCoordinates: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
-        var minLat = Double.infinity
-        var maxLat = -Double.infinity
-        var minLon = Double.infinity
-        var maxLon = -Double.infinity
-
-        for display in displayCoordinates {
-            if display.latitude.isFinite, display.longitude.isFinite {
-                minLat = min(minLat, display.latitude)
-                maxLat = max(maxLat, display.latitude)
-                minLon = min(minLon, display.longitude)
-                maxLon = max(maxLon, display.longitude)
-            }
-        }
-
-        guard minLat.isFinite, maxLat.isFinite, minLon.isFinite, maxLon.isFinite else {
-            return nil
-        }
-
-        let center = CLLocationCoordinate2D(
-            latitude: (minLat + maxLat) * 0.5,
-            longitude: (minLon + maxLon) * 0.5
-        )
         // 四周保留约 16% 舒展留白（1 / (1 - 2 * 0.16) ≈ 1.47），让路线更饱满醒目且不贴边
-        let spanMultiplier = 1.47
-        let latDelta = max((maxLat - minLat) * spanMultiplier, 0.0038)
-        let lonDelta = max((maxLon - minLon) * spanMultiplier, 0.0038)
-        return MKCoordinateRegion(
-            center: center,
-            span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)
+        CoordinateRegionFitter.fittedRegion(
+            for: displayCoordinates,
+            spanMultiplier: 1.47,
+            minSpanDegrees: 0.0038
         )
     }
 
@@ -780,109 +756,28 @@ actor RideRouteSnapshotStore {
 
             // 第三遍：绘制 3.5pt 鲜绿起点小圆点与迷你黑白格终点小圆标
             if let startPoint = projectedPoints.first {
-                drawStartDot(in: cg, center: startPoint)
+                VeloRouteBadgeRenderer.drawDot(
+                    in: cg,
+                    center: startPoint,
+                    outerRadius: 5.0,
+                    innerRadius: 3.5,
+                    innerColor: UIColor(red: 0.16, green: 0.74, blue: 0.30, alpha: 1.0),
+                    shadow: (blur: 2.0, offsetY: 1.0, alpha: 0.22)
+                )
             }
             if let endPoint = projectedPoints.last {
-                drawFinishBadge(in: cg, center: endPoint)
-            }
-        }
-    }
-
-    private nonisolated static func drawStartDot(
-        in cg: CGContext,
-        center: CGPoint
-    ) {
-        let outerRadius: CGFloat = 5.0
-        let innerRadius: CGFloat = 3.5
-
-        cg.saveGState()
-        cg.setShadow(
-            offset: CGSize(width: 0, height: 1),
-            blur: 2.0,
-            color: UIColor.black.withAlphaComponent(0.22).cgColor
-        )
-        cg.setFillColor(UIColor.white.cgColor)
-        cg.fillEllipse(
-            in: CGRect(
-                x: center.x - outerRadius,
-                y: center.y - outerRadius,
-                width: outerRadius * 2,
-                height: outerRadius * 2
-            )
-        )
-        cg.restoreGState()
-
-        cg.setFillColor(UIColor(red: 0.16, green: 0.74, blue: 0.30, alpha: 1.0).cgColor)
-        cg.fillEllipse(
-            in: CGRect(
-                x: center.x - innerRadius,
-                y: center.y - innerRadius,
-                width: innerRadius * 2,
-                height: innerRadius * 2
-            )
-        )
-    }
-
-    private nonisolated static func drawFinishBadge(
-        in cg: CGContext,
-        center: CGPoint
-    ) {
-        let outerRadius: CGFloat = 6.0
-        let innerRadius: CGFloat = 4.6
-
-        cg.saveGState()
-        cg.setShadow(
-            offset: CGSize(width: 0, height: 1),
-            blur: 2.2,
-            color: UIColor.black.withAlphaComponent(0.24).cgColor
-        )
-        cg.setFillColor(UIColor.white.cgColor)
-        cg.fillEllipse(
-            in: CGRect(
-                x: center.x - outerRadius,
-                y: center.y - outerRadius,
-                width: outerRadius * 2,
-                height: outerRadius * 2
-            )
-        )
-        cg.restoreGState()
-
-        let innerRect = CGRect(
-            x: center.x - innerRadius,
-            y: center.y - innerRadius,
-            width: innerRadius * 2,
-            height: innerRadius * 2
-        )
-
-        cg.saveGState()
-        cg.addEllipse(in: innerRect)
-        cg.clip()
-
-        let grid = 4
-        let cellSize = innerRect.width / CGFloat(grid)
-        let darkCellColor = UIColor(white: 0.08, alpha: 1.0).cgColor
-        let lightCellColor = UIColor.white.cgColor
-
-        for row in 0..<grid {
-            for col in 0..<grid {
-                let isDark = (row + col).isMultiple(of: 2)
-                cg.setFillColor(isDark ? darkCellColor : lightCellColor)
-                let cellRect = CGRect(
-                    x: innerRect.minX + CGFloat(col) * cellSize,
-                    y: innerRect.minY + CGFloat(row) * cellSize,
-                    width: cellSize,
-                    height: cellSize
+                VeloRouteBadgeRenderer.drawCheckeredFinishBadge(
+                    in: cg,
+                    center: endPoint,
+                    outerRadius: 6.0,
+                    innerRadius: 4.6,
+                    shadowBlur: 2.2,
+                    shadowOffsetY: 1.0,
+                    shadowAlpha: 0.24,
+                    strokeAlpha: 0.22
                 )
-                cg.fill(cellRect)
             }
         }
-        cg.restoreGState()
-
-        cg.saveGState()
-        cg.setStrokeColor(UIColor.black.withAlphaComponent(0.22).cgColor)
-        cg.setLineWidth(0.5)
-        cg.strokeEllipse(in: innerRect.insetBy(dx: 0.25, dy: 0.25))
-        cg.restoreGState()
     }
 }
 

@@ -741,7 +741,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, MAMapViewDelegate {
+    final class Coordinator: VeloAmapBaseCoordinator {
         private static let frozenChunkSegmentSize = 240
 
         weak var mapView: MAMapView?
@@ -861,13 +861,12 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             animated: Bool
         ) {
             guard coordinate.latitude.isFinite, coordinate.longitude.isFinite else { return }
-            if let existing = userAnnotation {
-                existing.coordinate = coordinate
-            } else {
-                let annotation = VeloAmapPointAnnotation(kind: .userRadar, coordinate: coordinate)
-                userAnnotation = annotation
-                mapView.addAnnotation(annotation)
-            }
+            AmapMapStyleHelper.upsertPointAnnotation(
+                &userAnnotation,
+                kind: .userRadar,
+                coordinate: coordinate,
+                on: mapView
+            )
             updateRadarHeading(on: mapView, userHeadingDegrees: headingDegrees, animated: animated)
         }
 
@@ -890,10 +889,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
                 mapView.removeOverlays(frozenRoutePolylines)
                 frozenRoutePolylines.removeAll(keepingCapacity: false)
             }
-            if let existingTail = activeTailPolyline {
-                mapView.remove(existingTail)
-                activeTailPolyline = nil
-            }
+            AmapMapStyleHelper.removeOverlay(&activeTailPolyline, on: mapView)
             frozenPointStartIndex = 0
         }
 
@@ -937,25 +933,14 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
                 frozenPointStartIndex = chunkEnd
             }
 
-            var tailCoords = Array(coordinates[frozenPointStartIndex..<coordinates.count])
-            guard tailCoords.count >= 2 else {
-                if let existingTail = activeTailPolyline {
-                    mapView.remove(existingTail)
-                    activeTailPolyline = nil
-                }
-                return
-            }
-
-            if let existingTail = activeTailPolyline {
-                existingTail.setPolylineWithCoordinates(&tailCoords, count: tailCoords.count)
-            } else if let created = VeloStyledPolyline.make(
+            let tailCoords = coordinates[frozenPointStartIndex..<coordinates.count]
+            AmapMapStyleHelper.upsertStyledPolyline(
+                &activeTailPolyline,
                 coordinates: tailCoords,
                 strokeColor: VeloAmapMarkerImages.cyclingOrangeUI,
-                lineWidth: 3.8
-            ) {
-                activeTailPolyline = created
-                mapView.add(created, level: .aboveLabels)
-            }
+                lineWidth: 3.8,
+                on: mapView
+            )
         }
 
         func executeCommand(
@@ -1048,37 +1033,25 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
 
         // MARK: - MAMapViewDelegate（严格并发隔离）
 
-        nonisolated func mapView(_ mapView: MAMapView!, rendererFor overlay: (any MAOverlay)!) -> MAOverlayRenderer! {
-            guard let overlay else { return nil }
-            return MainActor.assumeIsolated {
-                AmapMapStyleHelper.makeOverlayRenderer(for: overlay)
-            }
-        }
-
-        nonisolated func mapView(_ mapView: MAMapView!, viewFor annotation: (any MAAnnotation)!) -> MAAnnotationView! {
-            guard let mapView, let veloAnnotation = annotation as? VeloAmapPointAnnotation else {
-                return nil
-            }
-            return MainActor.assumeIsolated {
-                if veloAnnotation.kind == .userRadar {
-                    let reuseID = VeloAmapAnnotationKind.userRadar.rawValue
-                    let radarView: VeloUserRadarAnnotationView
-                    if let dequeued = mapView.dequeueReusableAnnotationView(withIdentifier: reuseID) as? VeloUserRadarAnnotationView {
-                        radarView = dequeued
-                        radarView.annotation = veloAnnotation
-                    } else {
-                        radarView = VeloUserRadarAnnotationView(annotation: veloAnnotation, reuseIdentifier: reuseID)
-                    }
-                    self.userAnnotationView = radarView
-                    self.updateRadarHeading(
-                        on: mapView,
-                        userHeadingDegrees: self.latestHeadingDegrees,
-                        animated: false
-                    )
-                    return radarView
+        override func badgeAnnotationView(on mapView: MAMapView, for annotation: VeloAmapPointAnnotation) -> MAAnnotationView? {
+            if annotation.kind == .userRadar {
+                let reuseID = VeloAmapAnnotationKind.userRadar.rawValue
+                let radarView: VeloUserRadarAnnotationView
+                if let dequeued = mapView.dequeueReusableAnnotationView(withIdentifier: reuseID) as? VeloUserRadarAnnotationView {
+                    radarView = dequeued
+                    radarView.annotation = annotation
+                } else {
+                    radarView = VeloUserRadarAnnotationView(annotation: annotation, reuseIdentifier: reuseID)
                 }
-                return AmapMapStyleHelper.makeBadgeAnnotationView(on: mapView, for: veloAnnotation)
+                userAnnotationView = radarView
+                updateRadarHeading(
+                    on: mapView,
+                    userHeadingDegrees: latestHeadingDegrees,
+                    animated: false
+                )
+                return radarView
             }
+            return super.badgeAnnotationView(on: mapView, for: annotation)
         }
 
         nonisolated func mapViewRegionChanged(_ mapView: MAMapView!) {
@@ -1237,7 +1210,7 @@ struct LiveRideMapView: View {
             mapEngineLayer
 
             // 顶部状态栏防撞车极轻柔渐隐遮罩（约 64pt，不拦截交互）
-            topStatusBarScrim
+            MapTopStatusBarScrim()
 
             // 左上角极简浮层（独立子视图收敛 1Hz gpsHorizontalAccuracy 观测）
             TopLeftLiveMapOverlayView(
@@ -1435,11 +1408,10 @@ struct LiveRideMapView: View {
     }
 
     private var currentMapStyle: MapStyle {
-        let elevation: MapStyle.Elevation = is3DEnabled ? .realistic : .flat
-        if isSatelliteEnabled {
-            return .hybrid(elevation: elevation, pointsOfInterest: .excludingAll, showsTraffic: false)
-        }
-        return .standard(elevation: elevation, emphasis: .automatic, pointsOfInterest: .excludingAll, showsTraffic: false)
+        VeloSimulatorMapStyleHelper.mapStyle(
+            isSatelliteEnabled: isSatelliteEnabled,
+            is3DEnabled: is3DEnabled
+        )
     }
 
     private var simulatorFallbackMapLayer: some View {
@@ -1518,30 +1490,6 @@ struct LiveRideMapView: View {
     }
     #endif
 
-    // MARK: - 顶部状态栏防撞车渐隐遮罩
-
-    private var topStatusBarScrim: some View {
-        let baseColor = colorScheme == .dark ? Color.black : Color.white
-        let peakOpacity = colorScheme == .dark ? 0.65 : 0.75
-
-        return VStack(spacing: 0) {
-            LinearGradient(
-                stops: [
-                    .init(color: baseColor.opacity(peakOpacity), location: 0.0),
-                    .init(color: baseColor.opacity(peakOpacity * 0.52), location: 0.55),
-                    .init(color: baseColor.opacity(0.0), location: 1.0),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: 64)
-
-            Spacer(minLength: 0)
-        }
-        .ignoresSafeArea(edges: .top)
-        .allowsHitTesting(false)
-    }
-
     // MARK: - 右侧圆形悬浮控制按钮（标准/卫星图层切换、3D、定位三态）
 
     private var floatingMapControls: some View {
@@ -1585,13 +1533,7 @@ struct LiveRideMapView: View {
             action()
         } label: {
             label()
-                .frame(width: 44, height: 44)
-                .background(VeloPalette.mapControlFill, in: Circle())
-                .overlay {
-                    Circle()
-                        .strokeBorder(VeloPalette.mapControlHighlightBorder, lineWidth: 0.5)
-                }
-                .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
+                .veloFloatingMapCircle(diameter: 44)
         }
         .buttonStyle(.veloTactilePress)
         .disabled(isScreenLocked)
@@ -1819,13 +1761,7 @@ private struct TopLeftLiveMapOverlayView: View {
             Image(systemName: "gearshape")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(Color.primary)
-                .frame(width: 40, height: 40)
-                .background(VeloPalette.mapControlFill, in: Circle())
-                .overlay {
-                    Circle()
-                        .strokeBorder(VeloPalette.mapControlHighlightBorder, lineWidth: 0.5)
-                }
-                .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
+                .veloFloatingMapCircle(diameter: 40)
         }
         .buttonStyle(.veloTactilePress)
         .accessibilityLabel("打开设置")
@@ -1839,13 +1775,7 @@ private struct TopLeftLiveMapOverlayView: View {
             Image(systemName: isScreenLocked ? "lock.fill" : "lock.open")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(isScreenLocked ? VeloPalette.cyclingOrange : Color.primary)
-                .frame(width: 40, height: 40)
-                .background(VeloPalette.mapControlFill, in: Circle())
-                .overlay {
-                    Circle()
-                        .strokeBorder(VeloPalette.mapControlHighlightBorder, lineWidth: 0.5)
-                }
-                .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
+                .veloFloatingMapCircle(diameter: 40)
         }
         .buttonStyle(.veloTactilePress)
         .disabled(isScreenLocked)
@@ -1864,12 +1794,7 @@ private struct TopLeftLiveMapOverlayView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(VeloPalette.mapControlFill, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(VeloPalette.mapControlHighlightBorder, lineWidth: 0.5)
-        }
-        .shadow(color: VeloPalette.softShadow, radius: 10, x: 0, y: 3)
+        .veloFloatingMapCapsule()
         .allowsHitTesting(false)
     }
 }

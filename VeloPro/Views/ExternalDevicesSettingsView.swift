@@ -207,45 +207,19 @@ nonisolated enum ExternalSensorPairingVerifier: Sendable {
     ) async -> ExternalSensorPairingResult {
         let token = UUID()
         let candidate = CadenceSensorBinding(peripheralUUID: peripheralUUID, name: name)
-        guard let stream = try? await service.connect(to: candidate, sessionToken: token) else {
-            return .failed
-        }
-        defer {
-            Task { await service.disconnectSettingsVerification(sessionToken: token) }
-        }
-
-        let effectiveTimeout = max(0.2, timeoutSeconds)
-        return await withTaskGroup(of: ExternalSensorPairingResult?.self) { group in
-            group.addTask {
-                var latestBattery: Int?
-                for await sample in stream {
-                    if let level = sample.batteryLevel {
-                        latestBattery = level
-                    }
-                    switch sample.connectionState {
-                    case .wrongModeSpeedOnly:
-                        return .wrongModeSpeedOnly
-                    case .bluetoothUnavailable:
-                        return .bluetoothUnavailable
-                    case .connected:
-                        if sample.isProtocolVerified || sample.crankMeasurement != nil {
-                            return .verified(batteryLevel: latestBattery)
-                        }
-                    case .disconnected, .connecting, .scanning:
-                        break
-                    }
-                }
-                return .failed
+        return await verifyCandidate(
+            timeoutSeconds: timeoutSeconds,
+            connect: { try await service.connect(to: candidate, sessionToken: token) },
+            disconnect: { await service.disconnectSettingsVerification(sessionToken: token) },
+            inspect: { sample in
+                (
+                    connectionState: sample.connectionState.unifiedState,
+                    batteryLevel: sample.batteryLevel,
+                    isProtocolVerified: sample.isProtocolVerified || sample.crankMeasurement != nil,
+                    isWrongModeSpeedOnly: sample.connectionState == .wrongModeSpeedOnly
+                )
             }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(effectiveTimeout))
-                return .timedOut
-            }
-
-            let first = await group.next() ?? .timedOut
-            group.cancelAll()
-            return first ?? .timedOut
-        }
+        )
     }
 
     static func verifyDi2(
@@ -256,11 +230,37 @@ nonisolated enum ExternalSensorPairingVerifier: Sendable {
     ) async -> ExternalSensorPairingResult {
         let token = UUID()
         let candidate = Di2DeviceBinding(peripheralUUID: peripheralUUID, name: name)
-        guard let stream = try? await service.connect(to: candidate, sessionToken: token) else {
+        return await verifyCandidate(
+            timeoutSeconds: timeoutSeconds,
+            connect: { try await service.connect(to: candidate, sessionToken: token) },
+            disconnect: { await service.disconnectSettingsVerification(sessionToken: token) },
+            inspect: { sample in
+                (
+                    connectionState: sample.connectionState.unifiedState,
+                    batteryLevel: sample.batteryLevel,
+                    isProtocolVerified: sample.isProtocolVerified || sample.gearState != nil || !sample.buttonEvents.isEmpty,
+                    isWrongModeSpeedOnly: false
+                )
+            }
+        )
+    }
+
+    private static func verifyCandidate<Sample: Sendable>(
+        timeoutSeconds: TimeInterval,
+        connect: () async throws -> AsyncStream<Sample>,
+        disconnect: @escaping @Sendable () async -> Void,
+        inspect: @escaping @Sendable (Sample) -> (
+            connectionState: ExternalSensorConnectionState,
+            batteryLevel: Int?,
+            isProtocolVerified: Bool,
+            isWrongModeSpeedOnly: Bool
+        )
+    ) async -> ExternalSensorPairingResult {
+        guard let stream = try? await connect() else {
             return .failed
         }
         defer {
-            Task { await service.disconnectSettingsVerification(sessionToken: token) }
+            Task { await disconnect() }
         }
 
         let effectiveTimeout = max(0.2, timeoutSeconds)
@@ -268,14 +268,20 @@ nonisolated enum ExternalSensorPairingVerifier: Sendable {
             group.addTask {
                 var latestBattery: Int?
                 for await sample in stream {
-                    if let level = sample.batteryLevel {
+                    let info = inspect(sample)
+                    if let level = info.batteryLevel {
                         latestBattery = level
                     }
-                    switch sample.connectionState {
+                    if info.isWrongModeSpeedOnly {
+                        return .wrongModeSpeedOnly
+                    }
+                    switch info.connectionState {
+                    case .wrongModeSpeedOnly:
+                        return .wrongModeSpeedOnly
                     case .bluetoothUnavailable:
                         return .bluetoothUnavailable
                     case .connected:
-                        if sample.isProtocolVerified || sample.gearState != nil || !sample.buttonEvents.isEmpty {
+                        if info.isProtocolVerified {
                             return .verified(batteryLevel: latestBattery)
                         }
                     case .disconnected, .connecting, .scanning:
@@ -912,7 +918,7 @@ struct ExternalDevicesSettingsView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 8) {
-            DeviceSectionEyebrow(title: "心率通道")
+            VeloSectionEyebrow("心率通道")
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     Image(systemName: "heart")
@@ -969,7 +975,7 @@ struct ExternalDevicesSettingsView: View {
     private var mySensorsSection: some View {
         if !pairedKinds.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                DeviceSectionEyebrow(title: "我的传感器")
+                VeloSectionEyebrow("我的传感器")
 
                 ForEach(pairedKinds) { kind in
                     sensorOverviewCard(for: kind)
@@ -1028,7 +1034,7 @@ struct ExternalDevicesSettingsView: View {
 
     private var addSensorsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            DeviceSectionEyebrow(title: pairedKinds.isEmpty ? "我的传感器" : "添加传感器")
+            VeloSectionEyebrow(pairedKinds.isEmpty ? "我的传感器" : "添加传感器")
 
             VStack(spacing: 0) {
                 ForEach(Array(unconfiguredKinds.enumerated()), id: \.element.id) { index, kind in
@@ -1180,114 +1186,17 @@ struct ExternalDevicesSettingsView: View {
     }
 
     private func scannerSheet(for kind: ExternalSensorKind, isReplacing: Bool) -> some View {
-        let cadenceSvc = cadenceService
-        let di2Svc = di2Service
-        let boundUUID: String? = switch kind {
-        case .cadence: settingsStore.settings.pairedCadenceSensor?.peripheralUUID
-        case .electronicShifting: settingsStore.settings.pairedDi2Device?.peripheralUUID
-        }
-
-        return BLEDeviceScannerSheet(
+        ExternalSensorScannerAdapterSheet(
             kind: kind,
-            title: isReplacing ? kind.replaceActionTitle : kind.addActionTitle,
-            boundPeripheralUUID: boundUUID,
+            isReplacing: isReplacing,
             isDisabled: isRidingSessionActive,
-            startScanning: {
-                switch kind {
-                case .cadence:
-                    let stream = await cadenceSvc.startScanning()
-                    return Self.mapScanStream(stream) {
-                        ScannedBLEDeviceItem(
-                            peripheralUUID: $0.peripheralUUID,
-                            name: $0.name,
-                            normalizedRSSI: BLEDeviceConnectionGuard.normalizedRSSI($0.rssi)
-                        )
-                    }
-                case .electronicShifting:
-                    let stream = await di2Svc.startScanning()
-                    return Self.mapScanStream(stream) {
-                        ScannedBLEDeviceItem(
-                            peripheralUUID: $0.peripheralUUID,
-                            name: $0.name,
-                            normalizedRSSI: BLEDeviceConnectionGuard.normalizedRSSI($0.rssi)
-                        )
-                    }
-                }
-            },
-            stopScanning: {
-                switch kind {
-                case .cadence: await cadenceSvc.stopScanning()
-                case .electronicShifting: await di2Svc.stopScanning()
-                }
-            },
-            isBluetoothUnavailable: {
-                switch kind {
-                case .cadence: return await cadenceSvc.currentConnectionState() == .bluetoothUnavailable
-                case .electronicShifting: return await di2Svc.currentConnectionState() == .bluetoothUnavailable
-                }
-            },
-            verifyCandidate: { item in
-                switch kind {
-                case .cadence:
-                    return await ExternalSensorPairingVerifier.verifyCadence(
-                        peripheralUUID: item.peripheralUUID,
-                        name: item.name,
-                        service: cadenceSvc
-                    )
-                case .electronicShifting:
-                    return await ExternalSensorPairingVerifier.verifyDi2(
-                        peripheralUUID: item.peripheralUUID,
-                        name: item.name,
-                        service: di2Svc
-                    )
-                }
-            },
-            onVerifiedSelect: { item, verifiedBattery in
-                guard !isRidingSessionActive else { return }
-                let now = Date()
-                switch kind {
-                case .cadence:
-                    let existing = settingsStore.settings.pairedCadenceSensor
-                    let isSame = existing?.peripheralUUID == item.peripheralUUID
-                    settingsStore.settings.pairedCadenceSensor = CadenceSensorBinding(
-                        peripheralUUID: item.peripheralUUID,
-                        name: item.name,
-                        alias: isSame ? existing?.alias : nil,
-                        isEnabled: true,
-                        lastBatteryLevel: verifiedBattery ?? (isSame ? existing?.lastBatteryLevel : nil),
-                        lastBatteryUpdatedAt: verifiedBattery != nil ? now : (isSame ? existing?.lastBatteryUpdatedAt : nil)
-                    )
-                case .electronicShifting:
-                    let existing = settingsStore.settings.pairedDi2Device
-                    let isSame = existing?.peripheralUUID == item.peripheralUUID
-                    settingsStore.settings.pairedDi2Device = Di2DeviceBinding(
-                        peripheralUUID: item.peripheralUUID,
-                        name: item.name,
-                        alias: isSame ? existing?.alias : nil,
-                        isEnabled: true,
-                        lastBatteryLevel: verifiedBattery ?? (isSame ? existing?.lastBatteryLevel : nil),
-                        lastBatteryUpdatedAt: verifiedBattery != nil ? now : (isSame ? existing?.lastBatteryUpdatedAt : nil)
-                    )
-                }
+            cadenceService: cadenceService,
+            di2Service: di2Service,
+            onPaired: { pairedKind in
                 activeScanner = nil
-                detailNavigationKindAfterPairing = kind
+                detailNavigationKindAfterPairing = pairedKind
             }
         )
-    }
-
-    fileprivate static func mapScanStream<Element: Sendable>(
-        _ stream: AsyncStream<[Element]>,
-        transform: @escaping @Sendable (Element) -> ScannedBLEDeviceItem
-    ) -> AsyncStream<[ScannedBLEDeviceItem]> {
-        AsyncStream { continuation in
-            let task = Task {
-                for await list in stream {
-                    continuation.yield(list.map(transform))
-                }
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
     }
 }
 
@@ -1746,7 +1655,7 @@ private struct ExternalSensorDetailView: View {
         let pressOrder: [Di2PressType] = [.single, .double, .long]
 
         return VStack(alignment: .leading, spacing: 8) {
-            DeviceSectionEyebrow(title: "握把按键")
+            VeloSectionEyebrow("握把按键")
 
             VStack(spacing: 0) {
                 // 实时通道检测状态条
@@ -1877,7 +1786,7 @@ private struct ExternalSensorDetailView: View {
         )
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            DeviceSectionEyebrow(title: "设备管理")
+            VeloSectionEyebrow("设备管理")
 
             VStack(spacing: 0) {
                 Button {
@@ -1963,93 +1872,16 @@ private struct ExternalSensorDetailView: View {
     // MARK: - 更换设备扫描弹窗
 
     private var replaceScannerSheet: some View {
-        let cadenceSvc = cadenceService
-        let di2Svc = di2Service
-        return BLEDeviceScannerSheet(
+        ExternalSensorScannerAdapterSheet(
             kind: kind,
-            title: kind.replaceActionTitle,
-            boundPeripheralUUID: currentSensorInfo?.peripheralUUID,
+            isReplacing: true,
             isDisabled: isRidingSessionActive,
-            startScanning: {
-                switch kind {
-                case .cadence:
-                    let stream = await cadenceSvc.startScanning()
-                    return ExternalDevicesSettingsView.mapScanStream(stream) {
-                        ScannedBLEDeviceItem(
-                            peripheralUUID: $0.peripheralUUID,
-                            name: $0.name,
-                            normalizedRSSI: BLEDeviceConnectionGuard.normalizedRSSI($0.rssi)
-                        )
-                    }
-                case .electronicShifting:
-                    let stream = await di2Svc.startScanning()
-                    return ExternalDevicesSettingsView.mapScanStream(stream) {
-                        ScannedBLEDeviceItem(
-                            peripheralUUID: $0.peripheralUUID,
-                            name: $0.name,
-                            normalizedRSSI: BLEDeviceConnectionGuard.normalizedRSSI($0.rssi)
-                        )
-                    }
-                }
-            },
-            stopScanning: {
-                switch kind {
-                case .cadence: await cadenceSvc.stopScanning()
-                case .electronicShifting: await di2Svc.stopScanning()
-                }
-            },
-            isBluetoothUnavailable: {
-                switch kind {
-                case .cadence: return await cadenceSvc.currentConnectionState() == .bluetoothUnavailable
-                case .electronicShifting: return await di2Svc.currentConnectionState() == .bluetoothUnavailable
-                }
-            },
-            verifyCandidate: { item in
-                switch kind {
-                case .cadence:
-                    return await ExternalSensorPairingVerifier.verifyCadence(
-                        peripheralUUID: item.peripheralUUID,
-                        name: item.name,
-                        service: cadenceSvc
-                    )
-                case .electronicShifting:
-                    return await ExternalSensorPairingVerifier.verifyDi2(
-                        peripheralUUID: item.peripheralUUID,
-                        name: item.name,
-                        service: di2Svc
-                    )
-                }
-            },
-            onVerifiedSelect: { item, verifiedBattery in
-                guard !isRidingSessionActive else { return }
-                let now = Date()
-                switch kind {
-                case .cadence:
-                    let existing = settingsStore.settings.pairedCadenceSensor
-                    let isSame = existing?.peripheralUUID == item.peripheralUUID
-                    settingsStore.settings.pairedCadenceSensor = CadenceSensorBinding(
-                        peripheralUUID: item.peripheralUUID,
-                        name: item.name,
-                        alias: isSame ? existing?.alias : nil,
-                        isEnabled: true,
-                        lastBatteryLevel: verifiedBattery ?? (isSame ? existing?.lastBatteryLevel : nil),
-                        lastBatteryUpdatedAt: verifiedBattery != nil ? now : (isSame ? existing?.lastBatteryUpdatedAt : nil)
-                    )
-                case .electronicShifting:
-                    let existing = settingsStore.settings.pairedDi2Device
-                    let isSame = existing?.peripheralUUID == item.peripheralUUID
-                    settingsStore.settings.pairedDi2Device = Di2DeviceBinding(
-                        peripheralUUID: item.peripheralUUID,
-                        name: item.name,
-                        alias: isSame ? existing?.alias : nil,
-                        isEnabled: true,
-                        lastBatteryLevel: verifiedBattery ?? (isSame ? existing?.lastBatteryLevel : nil),
-                        lastBatteryUpdatedAt: verifiedBattery != nil ? now : (isSame ? existing?.lastBatteryUpdatedAt : nil)
-                    )
-                }
+            cadenceService: cadenceService,
+            di2Service: di2Service,
+            onPaired: { pairedKind in
                 isScannerPresented = false
                 controller.startVerificationIfEligible(
-                    for: kind,
+                    for: pairedKind,
                     settingsStore: settingsStore,
                     isRidingSessionActive: false,
                     forceManualConnect: true
@@ -2147,7 +1979,7 @@ private struct ExternalSensorDetailView: View {
     }
 }
 
-// MARK: - 通用 BLE 扫描配对弹窗（短 ID + 信号格 + 15s 自动超时 + 实连握手确认 + 唤醒指引）
+// MARK: - 通用 BLE 扫描配对弹窗与统一策略适配器（短 ID + 信号格 + 15s 自动超时 + 实连握手确认）
 
 struct ScannedBLEDeviceItem: Identifiable, Sendable {
     let peripheralUUID: String
@@ -2157,6 +1989,129 @@ struct ScannedBLEDeviceItem: Identifiable, Sendable {
     var id: String { peripheralUUID }
     var shortIdentifier: String {
         BLEDeviceConnectionGuard.shortIdentifier(for: peripheralUUID)
+    }
+}
+
+private struct ExternalSensorScannerAdapterSheet: View {
+    @Environment(RideSettingsStore.self) private var settingsStore
+
+    let kind: ExternalSensorKind
+    let isReplacing: Bool
+    let isDisabled: Bool
+    let cadenceService: any CadenceSensorServiceProtocol
+    let di2Service: any Di2ControllerServiceProtocol
+    let onPaired: (ExternalSensorKind) -> Void
+
+    private var boundPeripheralUUID: String? {
+        switch kind {
+        case .cadence: settingsStore.settings.pairedCadenceSensor?.peripheralUUID
+        case .electronicShifting: settingsStore.settings.pairedDi2Device?.peripheralUUID
+        }
+    }
+
+    var body: some View {
+        let cadenceSvc = cadenceService
+        let di2Svc = di2Service
+
+        BLEDeviceScannerSheet(
+            kind: kind,
+            title: isReplacing ? kind.replaceActionTitle : kind.addActionTitle,
+            boundPeripheralUUID: boundPeripheralUUID,
+            isDisabled: isDisabled,
+            startScanning: {
+                switch kind {
+                case .cadence:
+                    return Self.mapScanStream(await cadenceSvc.startScanning()) {
+                        ($0.peripheralUUID, $0.name, $0.rssi)
+                    }
+                case .electronicShifting:
+                    return Self.mapScanStream(await di2Svc.startScanning()) {
+                        ($0.peripheralUUID, $0.name, $0.rssi)
+                    }
+                }
+            },
+            stopScanning: {
+                switch kind {
+                case .cadence: await cadenceSvc.stopScanning()
+                case .electronicShifting: await di2Svc.stopScanning()
+                }
+            },
+            isBluetoothUnavailable: {
+                switch kind {
+                case .cadence: return await cadenceSvc.currentConnectionState() == .bluetoothUnavailable
+                case .electronicShifting: return await di2Svc.currentConnectionState() == .bluetoothUnavailable
+                }
+            },
+            verifyCandidate: { item in
+                switch kind {
+                case .cadence:
+                    return await ExternalSensorPairingVerifier.verifyCadence(
+                        peripheralUUID: item.peripheralUUID,
+                        name: item.name,
+                        service: cadenceSvc
+                    )
+                case .electronicShifting:
+                    return await ExternalSensorPairingVerifier.verifyDi2(
+                        peripheralUUID: item.peripheralUUID,
+                        name: item.name,
+                        service: di2Svc
+                    )
+                }
+            },
+            onVerifiedSelect: { item, verifiedBattery in
+                guard !isDisabled else { return }
+                let now = Date()
+                switch kind {
+                case .cadence:
+                    let existing = settingsStore.settings.pairedCadenceSensor
+                    let isSame = existing?.peripheralUUID == item.peripheralUUID
+                    settingsStore.settings.pairedCadenceSensor = CadenceSensorBinding(
+                        peripheralUUID: item.peripheralUUID,
+                        name: item.name,
+                        alias: isSame ? existing?.alias : nil,
+                        isEnabled: true,
+                        lastBatteryLevel: verifiedBattery ?? (isSame ? existing?.lastBatteryLevel : nil),
+                        lastBatteryUpdatedAt: verifiedBattery != nil ? now : (isSame ? existing?.lastBatteryUpdatedAt : nil)
+                    )
+                case .electronicShifting:
+                    let existing = settingsStore.settings.pairedDi2Device
+                    let isSame = existing?.peripheralUUID == item.peripheralUUID
+                    settingsStore.settings.pairedDi2Device = Di2DeviceBinding(
+                        peripheralUUID: item.peripheralUUID,
+                        name: item.name,
+                        alias: isSame ? existing?.alias : nil,
+                        isEnabled: true,
+                        lastBatteryLevel: verifiedBattery ?? (isSame ? existing?.lastBatteryLevel : nil),
+                        lastBatteryUpdatedAt: verifiedBattery != nil ? now : (isSame ? existing?.lastBatteryUpdatedAt : nil)
+                    )
+                }
+                onPaired(kind)
+            }
+        )
+    }
+
+    private static func mapScanStream<Element: Sendable>(
+        _ stream: AsyncStream<[Element]>,
+        extract: @escaping @Sendable (Element) -> (peripheralUUID: String, name: String, rssi: Int)
+    ) -> AsyncStream<[ScannedBLEDeviceItem]> {
+        AsyncStream { continuation in
+            let task = Task {
+                for await list in stream {
+                    continuation.yield(
+                        list.map { item in
+                            let fields = extract(item)
+                            return ScannedBLEDeviceItem(
+                                peripheralUUID: fields.peripheralUUID,
+                                name: fields.name,
+                                normalizedRSSI: BLEDeviceConnectionGuard.normalizedRSSI(fields.rssi)
+                            )
+                        }
+                    )
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 }
 
@@ -2392,17 +2347,6 @@ private struct DeviceBadgeStyle {
         case .disabled, .disconnected:
             .init(label: badge.label, showsSpinner: false, dotColor: VeloPalette.secondaryText.opacity(0.45), textColor: VeloPalette.secondaryText)
         }
-    }
-}
-
-private struct DeviceSectionEyebrow: View {
-    let title: String
-    var body: some View {
-        Text(title)
-            .font(.system(size: 13, weight: .semibold))
-            .tracking(0.6)
-            .foregroundStyle(VeloPalette.secondaryText)
-            .padding(.horizontal, 4)
     }
 }
 

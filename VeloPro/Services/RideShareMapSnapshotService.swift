@@ -180,38 +180,18 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
         guard targetSize.width > 10, targetSize.height > 10 else {
             return nil
         }
-
-        var minLat = Double.infinity
-        var maxLat = -Double.infinity
-        var minLon = Double.infinity
-        var maxLon = -Double.infinity
-
-        for point in trackPoints {
-            guard point.latitude.isFinite, point.longitude.isFinite else { continue }
-            let display = ChinaCoordinateConverter.wgs84ToGcj02(
-                latitude: point.latitude,
-                longitude: point.longitude
-            )
-            if display.latitude.isFinite, display.longitude.isFinite {
-                minLat = min(minLat, display.latitude)
-                maxLat = max(maxLat, display.latitude)
-                minLon = min(minLon, display.longitude)
-                maxLon = max(maxLon, display.longitude)
-            }
-        }
-
-        guard minLat.isFinite, maxLat.isFinite, minLon.isFinite, maxLon.isFinite else {
+        guard let box = CoordinateRegionFitter.boundingBoxForDisplay(trackPoints: trackPoints) else {
             return nil
         }
 
-        let routeCenterLat = (minLat + maxLat) * 0.5
-        let routeCenterLon = (minLon + maxLon) * 0.5
+        let routeCenterLat = box.centerLatitude
+        let routeCenterLon = box.centerLongitude
 
         let availableVerticalFraction = max(0.25, 1.0 - framing.topInsetFraction - framing.bottomInsetFraction)
         let availableHorizontalFraction = max(0.25, 1.0 - framing.horizontalInsetFraction * 2.0)
 
-        let rawLatSpan = max(maxLat - minLat, 0.0022)
-        let rawLonSpan = max(maxLon - minLon, 0.0022)
+        let rawLatSpan = max(box.latSpan, 0.0022)
+        let rawLonSpan = max(box.lonSpan, 0.0022)
 
         let cosLat = max(cos(routeCenterLat * .pi / 180.0), 0.08)
         let aspect = max(Double(targetSize.width / targetSize.height), 0.25)
@@ -386,7 +366,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
 
             // 5. 极简起终点圆点（起点白环深心，终点白环橙心）
             if let startPoint = projectedPoints.first {
-                drawEndpointDot(
+                VeloRouteBadgeRenderer.drawDot(
                     in: cg,
                     center: startPoint,
                     outerRadius: 4.6,
@@ -395,7 +375,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
                 )
             }
             if let endPoint = projectedPoints.last {
-                drawEndpointDot(
+                VeloRouteBadgeRenderer.drawDot(
                     in: cg,
                     center: endPoint,
                     outerRadius: 5.2,
@@ -404,34 +384,5 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
                 )
             }
         }
-    }
-
-    private static func drawEndpointDot(
-        in cg: CGContext,
-        center: CGPoint,
-        outerRadius: CGFloat,
-        innerRadius: CGFloat,
-        innerColor: UIColor
-    ) {
-        cg.saveGState()
-        cg.setFillColor(UIColor.white.cgColor)
-        cg.fillEllipse(
-            in: CGRect(
-                x: center.x - outerRadius,
-                y: center.y - outerRadius,
-                width: outerRadius * 2,
-                height: outerRadius * 2
-            )
-        )
-        cg.setFillColor(innerColor.cgColor)
-        cg.fillEllipse(
-            in: CGRect(
-                x: center.x - innerRadius,
-                y: center.y - innerRadius,
-                width: innerRadius * 2,
-                height: innerRadius * 2
-            )
-        )
-        cg.restoreGState()
     }
 }

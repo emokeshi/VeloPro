@@ -94,7 +94,7 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, MAMapViewDelegate {
+    final class Coordinator: VeloAmapBaseCoordinator {
         var lastSliceKey: String = ""
         var lastCoordinatesCount: Int = -1
         var lastDisplayStartIndex: Int = -1
@@ -126,12 +126,12 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
                 let leading: ArraySlice<CLLocationCoordinate2D> = (displayStartIndex > 0 && displayStartIndex < count)
                     ? fullCoordinates[0...displayStartIndex]
                     : fullCoordinates[0..<0]
-                leadingPolyline = updatePolyline(
-                    existing: leadingPolyline,
-                    on: mapView,
+                AmapMapStyleHelper.upsertStyledPolyline(
+                    &leadingPolyline,
                     coordinates: leading,
-                    color: trimmedGrayColor,
-                    lineWidth: 2.5
+                    strokeColor: trimmedGrayColor,
+                    lineWidth: 2.5,
+                    on: mapView
                 )
             }
 
@@ -139,12 +139,12 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
                 let trailing: ArraySlice<CLLocationCoordinate2D> = (displayEndIndex >= 0 && displayEndIndex < count - 1)
                     ? fullCoordinates[displayEndIndex..<count]
                     : fullCoordinates[0..<0]
-                trailingPolyline = updatePolyline(
-                    existing: trailingPolyline,
-                    on: mapView,
+                AmapMapStyleHelper.upsertStyledPolyline(
+                    &trailingPolyline,
                     coordinates: trailing,
-                    color: trimmedGrayColor,
-                    lineWidth: 2.5
+                    strokeColor: trimmedGrayColor,
+                    lineWidth: 2.5,
+                    on: mapView
                 )
             }
 
@@ -152,12 +152,12 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
                 let kept: ArraySlice<CLLocationCoordinate2D> = (displayStartIndex >= 0 && displayStartIndex < displayEndIndex && displayEndIndex < count)
                     ? fullCoordinates[displayStartIndex...displayEndIndex]
                     : fullCoordinates[0..<0]
-                keptPolyline = updatePolyline(
-                    existing: keptPolyline,
-                    on: mapView,
+                AmapMapStyleHelper.upsertStyledPolyline(
+                    &keptPolyline,
                     coordinates: kept,
-                    color: VeloAmapMarkerImages.cyclingOrangeUI,
-                    lineWidth: 3.8
+                    strokeColor: VeloAmapMarkerImages.cyclingOrangeUI,
+                    lineWidth: 3.8,
+                    on: mapView
                 )
             }
 
@@ -166,65 +166,23 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
             lastDisplayEndIndex = displayEndIndex
         }
 
-        private func updatePolyline(
-            existing: VeloStyledPolyline?,
-            on mapView: MAMapView,
-            coordinates: ArraySlice<CLLocationCoordinate2D>,
-            color: UIColor,
-            lineWidth: CGFloat
-        ) -> VeloStyledPolyline? {
-            guard coordinates.count >= 2 else {
-                if let existing {
-                    mapView.remove(existing)
-                }
-                return nil
-            }
-            var buffer = Array(coordinates)
-            if let existing {
-                existing.setPolylineWithCoordinates(&buffer, count: buffer.count)
-                return existing
-            }
-            guard let created = VeloStyledPolyline.make(
-                coordinates: buffer,
-                strokeColor: color,
-                lineWidth: lineWidth
-            ) else {
-                return nil
-            }
-            mapView.add(created, level: .aboveLabels)
-            return created
-        }
-
         func syncEndpoints(
             on mapView: MAMapView,
             start: CLLocationCoordinate2D?,
             end: CLLocationCoordinate2D?
         ) {
-            if let start {
-                if let existing = startAnnotation {
-                    existing.coordinate = start
-                } else {
-                    let ann = VeloAmapPointAnnotation(kind: .cropStartDot, coordinate: start)
-                    startAnnotation = ann
-                    mapView.addAnnotation(ann)
-                }
-            } else if let existing = startAnnotation {
-                mapView.removeAnnotation(existing)
-                startAnnotation = nil
-            }
-
-            if let end {
-                if let existing = endAnnotation {
-                    existing.coordinate = end
-                } else {
-                    let ann = VeloAmapPointAnnotation(kind: .cropEndDot, coordinate: end)
-                    endAnnotation = ann
-                    mapView.addAnnotation(ann)
-                }
-            } else if let existing = endAnnotation {
-                mapView.removeAnnotation(existing)
-                endAnnotation = nil
-            }
+            AmapMapStyleHelper.upsertPointAnnotation(
+                &startAnnotation,
+                kind: .cropStartDot,
+                coordinate: start,
+                on: mapView
+            )
+            AmapMapStyleHelper.upsertPointAnnotation(
+                &endAnnotation,
+                kind: .cropEndDot,
+                coordinate: end,
+                on: mapView
+            )
         }
 
         func fitFullRoute(
@@ -232,47 +190,17 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
             coordinates: [CLLocationCoordinate2D],
             animated: Bool
         ) {
-            guard let mapRect = AmapMapStyleHelper.boundingMapRect(for: coordinates) else { return }
-
-            let apply: (MAMapView) -> Void = { [weak self] view in
+            AmapMapStyleHelper.fitMapRectWhenReady(
+                on: mapView,
+                coordinates: coordinates,
+                edgePadding: { _ in UIEdgeInsets(top: 26, left: 26, bottom: 26, right: 26) },
+                animated: animated
+            ) { [weak self] didFit in
                 guard let self else { return }
-                guard view.bounds.width > 20, view.bounds.height > 20 else {
-                    self.pendingInitialFit = true
-                    return
+                self.pendingInitialFit = !didFit
+                if didFit {
+                    self.hasFittedInitially = true
                 }
-                self.pendingInitialFit = false
-                self.hasFittedInitially = true
-                view.setVisibleMapRect(
-                    mapRect,
-                    edgePadding: UIEdgeInsets(top: 26, left: 26, bottom: 26, right: 26),
-                    animated: animated
-                )
-            }
-
-            if mapView.bounds.width > 20, mapView.bounds.height > 20 {
-                apply(mapView)
-            } else {
-                pendingInitialFit = true
-                DispatchQueue.main.async { [weak mapView] in
-                    guard let mapView else { return }
-                    apply(mapView)
-                }
-            }
-        }
-
-        nonisolated func mapView(_ mapView: MAMapView!, rendererFor overlay: (any MAOverlay)!) -> MAOverlayRenderer! {
-            guard let overlay else { return nil }
-            return MainActor.assumeIsolated {
-                AmapMapStyleHelper.makeOverlayRenderer(for: overlay)
-            }
-        }
-
-        nonisolated func mapView(_ mapView: MAMapView!, viewFor annotation: (any MAAnnotation)!) -> MAAnnotationView! {
-            guard let mapView, let veloAnnotation = annotation as? VeloAmapPointAnnotation else {
-                return nil
-            }
-            return MainActor.assumeIsolated {
-                AmapMapStyleHelper.makeBadgeAnnotationView(on: mapView, for: veloAnnotation)
             }
         }
     }
@@ -763,61 +691,24 @@ struct RideCropView: View {
     nonisolated private static func buildPreDeduplicatedDisplayCoordinates(
         from points: [TrackPoint]
     ) -> ([CLLocationCoordinate2D], Double) {
-        let maxDisplayPoints = 900
-        let total = points.count
-        let sampled: [TrackPoint]
-
-        if total <= maxDisplayPoints {
-            sampled = points
-        } else {
-            let step = Double(total - 1) / Double(maxDisplayPoints - 1)
-            var items: [TrackPoint] = []
-            items.reserveCapacity(maxDisplayPoints)
-            for i in 0..<maxDisplayPoints {
-                let idx = min(total - 1, Int((Double(i) * step).rounded()))
-                items.append(points[idx])
-            }
-            sampled = items
-        }
-
+        let sampled = RouteUniformSampler.sample(points, maxCount: 900)
         let gcjCoords = sampled.map { ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate) }
         let smoothed = RouteSmoothing.smooth(gcjCoords)
         let deduped = AmapMapConfiguration.deduplicateConsecutiveCoordinates(smoothed)
-        let scale = Double(max(0, deduped.count - 1)) / Double(max(1, total - 1))
+        let scale = Double(max(0, deduped.count - 1)) / Double(max(1, points.count - 1))
         return (deduped, scale)
     }
 
     private func resetCamera() {
         refitTrigger &+= 1
         #if !canImport(MAMapKit)
-        guard !displayCoordinates.isEmpty else { return }
-        var minLat = Double.infinity
-        var maxLat = -Double.infinity
-        var minLon = Double.infinity
-        var maxLon = -Double.infinity
-
-        for coord in displayCoordinates {
-            guard coord.latitude.isFinite, coord.longitude.isFinite else { continue }
-            minLat = min(minLat, coord.latitude)
-            maxLat = max(maxLat, coord.latitude)
-            minLon = min(minLon, coord.longitude)
-            maxLon = max(maxLon, coord.longitude)
+        if let region = CoordinateRegionFitter.fittedRegion(
+            for: displayCoordinates,
+            spanMultiplier: 1.38,
+            minSpanDegrees: 0.004
+        ) {
+            cameraPosition = .region(region)
         }
-
-        guard minLat.isFinite, maxLat.isFinite, minLon.isFinite, maxLon.isFinite else { return }
-
-        let center = CLLocationCoordinate2D(
-            latitude: (minLat + maxLat) * 0.5,
-            longitude: (minLon + maxLon) * 0.5
-        )
-        let latDelta = max((maxLat - minLat) * 1.38, 0.004)
-        let lonDelta = max((maxLon - minLon) * 1.38, 0.004)
-        cameraPosition = .region(
-            MKCoordinateRegion(
-                center: center,
-                span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)
-            )
-        )
         #endif
     }
 

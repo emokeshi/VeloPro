@@ -251,13 +251,7 @@ struct RideShareStudioView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(VeloPalette.primaryText)
-                            .frame(minWidth: 44, minHeight: 32)
-                            .padding(.horizontal, 10)
-                            .background(VeloPalette.cardBackground, in: Capsule())
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
-                            }
+                            .rideShareCapsuleChrome(horizontalPadding: 10, minWidth: 44, height: 32)
                     }
                     .buttonStyle(.veloTactilePress)
                     .accessibilityLabel("切换海报画幅，当前 \(configuration.aspectRatio.displayName)")
@@ -277,13 +271,7 @@ struct RideShareStudioView: View {
                                         : VeloPalette.secondaryText
                                 )
                         }
-                        .frame(minHeight: 32)
-                        .padding(.horizontal, 10)
-                        .background(VeloPalette.cardBackground, in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
-                        }
+                        .rideShareCapsuleChrome(horizontalPadding: 10, height: 32)
                     }
                     .buttonStyle(.veloTactilePress)
                     .accessibilityLabel(configuration.showsWatermark ? "隐藏品牌水印" : "显示品牌水印")
@@ -337,111 +325,99 @@ struct RideShareStudioView: View {
             }
             .disabled(isLoadingPhoto)
 
-                if selectedPhoto != nil {
-                    Button {
-                        clearSelectedPhoto()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text("清除")
-                                .font(.system(size: 13, weight: .medium))
-                        }
-                        .foregroundStyle(VeloPalette.secondaryText)
-                        .padding(.horizontal, 11)
-                        .frame(height: 36)
-                        .background(VeloPalette.cardBackground, in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
-                        }
+            if selectedPhoto != nil {
+                pillToolbarButton(
+                    horizontalPadding: 11,
+                    accessibilityLabel: "清除已选照片",
+                    action: clearSelectedPhoto
+                ) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("清除")
+                            .font(.system(size: 13, weight: .medium))
                     }
-                    .buttonStyle(.veloTactilePress)
-                    .accessibilityLabel("清除已选照片")
+                    .foregroundStyle(VeloPalette.secondaryText)
                 }
+            }
 
-                if isPhotoFramingEnabled && hasCustomPhotoFraming {
-                    Button {
-                        resetPhotoFramingWithAnimation()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.counterclockwise")
-                                .font(.system(size: 11.5, weight: .semibold))
-                            Text("复位")
-                                .font(.system(size: 13, weight: .medium))
-                        }
-                        .foregroundStyle(VeloPalette.primaryText)
-                        .padding(.horizontal, 11)
-                        .frame(height: 36)
-                        .background(VeloPalette.cardBackground, in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
-                        }
-                    }
-                    .buttonStyle(.veloTactilePress)
-                    .accessibilityLabel("复位照片构图")
-                }
-
-                if configuration.template.supportsSurfaceTone {
-                    Button {
-                        toggleSurfaceTone()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(
-                                    preferredSurfaceTone == .paperLight
-                                        ? Color(red: 244.0 / 255.0, green: 243.0 / 255.0, blue: 238.0 / 255.0)
-                                        : Color(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0)
-                                )
-                                .frame(width: 13, height: 13)
-                                .overlay {
-                                    Circle()
-                                        .strokeBorder(
-                                            preferredSurfaceTone == .paperLight
-                                                ? Color.black.opacity(0.22)
-                                                : Color.white.opacity(0.35),
-                                            lineWidth: 0.75
-                                        )
-                                }
-                            Text(preferredSurfaceTone == .paperLight ? "纸白" : "碳黑")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(VeloPalette.primaryText)
-                        }
-                        .padding(.horizontal, 13)
-                        .frame(height: 36)
-                        .background(VeloPalette.cardBackground, in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
-                        }
-                    }
-                    .buttonStyle(.veloTactilePress)
-                    .accessibilityLabel("切换纸白与碳黑画布，当前 \(preferredSurfaceTone.displayName)")
-                }
-
-                Button {
-                    HapticFeedback.light()
-                    isPresentingMetricsSheet = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 12.5, weight: .semibold))
-                        Text("数据项")
+            if isPhotoFramingEnabled && hasCustomPhotoFraming {
+                pillToolbarButton(
+                    horizontalPadding: 11,
+                    accessibilityLabel: "复位照片构图",
+                    action: resetPhotoFramingWithAnimation
+                ) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("复位")
                             .font(.system(size: 13, weight: .medium))
                     }
                     .foregroundStyle(VeloPalette.primaryText)
-                    .padding(.horizontal, 13)
-                    .frame(height: 36)
-                    .background(VeloPalette.cardBackground, in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
+                }
+            }
+
+            if configuration.template.supportsSurfaceTone {
+                pillToolbarButton(
+                    horizontalPadding: 13,
+                    accessibilityLabel: "切换纸白与碳黑画布，当前 \(preferredSurfaceTone.displayName)",
+                    action: toggleSurfaceTone
+                ) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(
+                                preferredSurfaceTone == .paperLight
+                                    ? Color(red: 244.0 / 255.0, green: 243.0 / 255.0, blue: 238.0 / 255.0)
+                                    : Color(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0)
+                            )
+                            .frame(width: 13, height: 13)
+                            .overlay {
+                                Circle()
+                                    .strokeBorder(
+                                        preferredSurfaceTone == .paperLight
+                                            ? Color.black.opacity(0.22)
+                                            : Color.white.opacity(0.35),
+                                        lineWidth: 0.75
+                                    )
+                            }
+                        Text(preferredSurfaceTone == .paperLight ? "纸白" : "碳黑")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(VeloPalette.primaryText)
                     }
                 }
-                .buttonStyle(.veloTactilePress)
-                .accessibilityLabel("选择海报展示的数据项")
             }
+
+            pillToolbarButton(
+                horizontalPadding: 13,
+                accessibilityLabel: "选择海报展示的数据项",
+                action: {
+                    HapticFeedback.light()
+                    isPresentingMetricsSheet = true
+                }
+            ) {
+                HStack(spacing: 6) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("数据项")
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .foregroundStyle(VeloPalette.primaryText)
+            }
+        }
+    }
+
+    private func pillToolbarButton<Label: View>(
+        horizontalPadding: CGFloat,
+        accessibilityLabel: String,
+        action: @escaping () -> Void,
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        Button(action: action) {
+            label()
+                .rideShareCapsuleChrome(horizontalPadding: horizontalPadding, height: 36)
+        }
+        .buttonStyle(.veloTactilePress)
+        .accessibilityLabel(accessibilityLabel)
     }
 
     // MARK: - 4. 底部双主操作按钮
@@ -1271,7 +1247,40 @@ private struct RideShareMetricsPickerSheet: View {
     }
 }
 
-// MARK: - PhotosPicker 并发安全标签视图
+// MARK: - 共享胶囊样式修饰器与 PhotosPicker 标签视图
+
+private struct RideShareCapsuleChromeModifier: ViewModifier {
+    let horizontalPadding: CGFloat
+    let minWidth: CGFloat?
+    let height: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, horizontalPadding)
+            .frame(minWidth: minWidth, minHeight: height)
+            .background(VeloPalette.cardBackground, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
+            }
+    }
+}
+
+private extension View {
+    func rideShareCapsuleChrome(
+        horizontalPadding: CGFloat,
+        minWidth: CGFloat? = nil,
+        height: CGFloat
+    ) -> some View {
+        modifier(
+            RideShareCapsuleChromeModifier(
+                horizontalPadding: horizontalPadding,
+                minWidth: minWidth,
+                height: height
+            )
+        )
+    }
+}
 
 private struct RideSharePhotoPickerLabelView: View {
     let isLoading: Bool
@@ -1290,12 +1299,6 @@ private struct RideSharePhotoPickerLabelView: View {
                 .font(.system(size: 13, weight: .medium))
         }
         .foregroundStyle(VeloPalette.primaryText)
-        .padding(.horizontal, 13)
-        .frame(height: 36)
-        .background(VeloPalette.cardBackground, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(VeloPalette.hairline, lineWidth: 0.75)
-        }
+        .rideShareCapsuleChrome(horizontalPadding: 13, height: 36)
     }
 }

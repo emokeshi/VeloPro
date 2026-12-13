@@ -1371,21 +1371,16 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
         isHighlighted: Bool = false,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        ZStack {
-            Circle()
-                .fill(floatingSurfaceFill)
-                .frame(width: diameter, height: diameter)
-                .overlay(
-                    Circle()
-                        .strokeBorder(
-                            isHighlighted ? VeloPalette.cyclingOrange.opacity(0.65) : floatingSurfaceStroke,
-                            lineWidth: isHighlighted ? 1.25 : 0.5
-                        )
-                )
-                .shadow(color: floatingShadowColor, radius: 8, x: 0, y: 2)
-
-            content()
-        }
+        content()
+            .veloFloatingMapCircle(
+                diameter: diameter,
+                fillColor: floatingSurfaceFill,
+                borderColor: isHighlighted ? VeloPalette.cyclingOrange.opacity(0.65) : floatingSurfaceStroke,
+                borderWidth: isHighlighted ? 1.25 : 0.5,
+                shadowColor: floatingShadowColor,
+                shadowRadius: 8,
+                shadowY: 2
+            )
     }
 
     private var floatingSurfaceFill: Color {

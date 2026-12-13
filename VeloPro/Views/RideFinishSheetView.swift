@@ -62,7 +62,7 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, MAMapViewDelegate {
+    final class Coordinator: VeloAmapBaseCoordinator {
         var lastRouteKey: String = ""
         var pendingFit: Bool = false
         var polyline: VeloStyledPolyline?
@@ -70,18 +70,7 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
         var endAnnotation: VeloAmapPointAnnotation?
 
         func rebuildContent(on mapView: MAMapView, coordinates: [CLLocationCoordinate2D]) {
-            if let existing = polyline {
-                mapView.remove(existing)
-                polyline = nil
-            }
-            if let existing = startAnnotation {
-                mapView.removeAnnotation(existing)
-                startAnnotation = nil
-            }
-            if let existing = endAnnotation {
-                mapView.removeAnnotation(existing)
-                endAnnotation = nil
-            }
+            AmapMapStyleHelper.removeOverlay(&polyline, on: mapView)
 
             if coordinates.count >= 2,
                let line = VeloStyledPolyline.make(
@@ -93,67 +82,37 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
                 mapView.add(line, level: .aboveLabels)
             }
 
-            if let start = coordinates.first {
-                let ann = VeloAmapPointAnnotation(kind: .cropStartDot, coordinate: start)
-                startAnnotation = ann
-                mapView.addAnnotation(ann)
-            }
-
-            if coordinates.count >= 2, let end = coordinates.last {
-                let ann = VeloAmapPointAnnotation(kind: .finishPreviewEndDot, coordinate: end)
-                endAnnotation = ann
-                mapView.addAnnotation(ann)
-            }
+            AmapMapStyleHelper.upsertPointAnnotation(
+                &startAnnotation,
+                kind: .cropStartDot,
+                coordinate: coordinates.first,
+                on: mapView
+            )
+            AmapMapStyleHelper.upsertPointAnnotation(
+                &endAnnotation,
+                kind: .finishPreviewEndDot,
+                coordinate: coordinates.count >= 2 ? coordinates.last : nil,
+                on: mapView
+            )
         }
 
         func fitRoute(on mapView: MAMapView, coordinates: [CLLocationCoordinate2D]) {
-            guard let mapRect = AmapMapStyleHelper.boundingMapRect(for: coordinates) else { return }
-
-            let apply: (MAMapView) -> Void = { [weak self] view in
-                guard let self else { return }
-                guard view.bounds.width > 20, view.bounds.height > 20 else {
-                    self.pendingFit = true
-                    return
-                }
-                self.pendingFit = false
-                let verticalInset = min(24, view.bounds.height * 0.375)
-                let horizontalInset = min(24, view.bounds.width * 0.375)
-                view.setVisibleMapRect(
-                    mapRect,
-                    edgePadding: UIEdgeInsets(
+            AmapMapStyleHelper.fitMapRectWhenReady(
+                on: mapView,
+                coordinates: coordinates,
+                edgePadding: { size in
+                    let verticalInset = min(24, size.height * 0.375)
+                    let horizontalInset = min(24, size.width * 0.375)
+                    return UIEdgeInsets(
                         top: verticalInset,
                         left: horizontalInset,
                         bottom: verticalInset,
                         right: horizontalInset
-                    ),
-                    animated: false
-                )
-            }
-
-            if mapView.bounds.width > 20, mapView.bounds.height > 20 {
-                apply(mapView)
-            } else {
-                pendingFit = true
-                DispatchQueue.main.async { [weak mapView] in
-                    guard let mapView else { return }
-                    apply(mapView)
-                }
-            }
-        }
-
-        nonisolated func mapView(_ mapView: MAMapView!, rendererFor overlay: (any MAOverlay)!) -> MAOverlayRenderer! {
-            guard let overlay else { return nil }
-            return MainActor.assumeIsolated {
-                AmapMapStyleHelper.makeOverlayRenderer(for: overlay)
-            }
-        }
-
-        nonisolated func mapView(_ mapView: MAMapView!, viewFor annotation: (any MAAnnotation)!) -> MAAnnotationView! {
-            guard let mapView, let veloAnnotation = annotation as? VeloAmapPointAnnotation else {
-                return nil
-            }
-            return MainActor.assumeIsolated {
-                AmapMapStyleHelper.makeBadgeAnnotationView(on: mapView, for: veloAnnotation)
+                    )
+                },
+                animated: false
+            ) { [weak self] didFit in
+                self?.pendingFit = !didFit
             }
         }
     }
@@ -171,59 +130,16 @@ nonisolated enum RideFinishRoutePreviewBuilder: Sendable {
         guard !points.isEmpty else { return [] }
 
         let limit = max(2, maxRenderedPoints)
-        let coords: [CLLocationCoordinate2D]
-        if points.count <= limit {
-            coords = points.map { ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate) }
-        } else {
-            let step = max(1, points.count / limit)
-            var sampled: [CLLocationCoordinate2D] = []
-            sampled.reserveCapacity(limit + 2)
-            var index = 0
-            while index < points.count {
-                sampled.append(ChinaCoordinateConverter.wgs84ToGcj02(points[index].coordinate))
-                index += step
-            }
-            if let last = points.last {
-                let lastDisplay = ChinaCoordinateConverter.wgs84ToGcj02(last.coordinate)
-                if sampled.last?.latitude != lastDisplay.latitude || sampled.last?.longitude != lastDisplay.longitude {
-                    sampled.append(lastDisplay)
-                }
-            }
-            coords = sampled
-        }
+        let sampled = RouteUniformSampler.sample(points, maxCount: limit)
+        let coords = sampled.map { ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate) }
         return RouteSmoothing.smooth(coords)
     }
 
     static func fittedRegion(for displayCoordinates: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
-        guard !displayCoordinates.isEmpty else { return nil }
-
-        var minLat = Double.infinity
-        var maxLat = -Double.infinity
-        var minLon = Double.infinity
-        var maxLon = -Double.infinity
-
-        for coord in displayCoordinates {
-            if coord.latitude.isFinite, coord.longitude.isFinite {
-                minLat = min(minLat, coord.latitude)
-                maxLat = max(maxLat, coord.latitude)
-                minLon = min(minLon, coord.longitude)
-                maxLon = max(maxLon, coord.longitude)
-            }
-        }
-
-        guard minLat.isFinite, maxLat.isFinite, minLon.isFinite, maxLon.isFinite else {
-            return nil
-        }
-
-        let center = CLLocationCoordinate2D(
-            latitude: (minLat + maxLat) * 0.5,
-            longitude: (minLon + maxLon) * 0.5
-        )
-        let latSpan = max((maxLat - minLat) * 1.4, 0.004)
-        let lonSpan = max((maxLon - minLon) * 1.4, 0.004)
-        return MKCoordinateRegion(
-            center: center,
-            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan)
+        CoordinateRegionFitter.fittedRegion(
+            for: displayCoordinates,
+            spanMultiplier: 1.4,
+            minSpanDegrees: 0.004
         )
     }
 }
@@ -739,30 +655,19 @@ struct RideFinishSheetView: View {
         unit: String?,
         valueSize: CGFloat
     ) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label)
-                .font(.system(size: 13, weight: .medium))
-                .tracking(0.6)
-                .foregroundStyle(VeloPalette.secondaryText)
-
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(value)
-                    .font(.system(size: valueSize, weight: .bold))
-                    .fontWidth(.condensed)
-                    .monospacedDigit()
-                    .tracking(-0.5)
-                    .foregroundStyle(VeloPalette.primaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.68)
-
-                if let unit {
-                    Text(unit)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(VeloPalette.secondaryText)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        VeloLabeledMetricBlock(
+            label: label,
+            value: value,
+            unit: unit,
+            order: .labelAboveValue,
+            alignment: .leading,
+            valueSize: valueSize,
+            valueTracking: -0.5,
+            unitSize: 14,
+            labelSize: 13,
+            labelWeight: .medium,
+            valueColor: VeloPalette.primaryText
+        )
     }
 
     private func secondaryMetricBlock(
@@ -770,33 +675,18 @@ struct RideFinishSheetView: View {
         value: String,
         unit: String?
     ) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label)
-                .font(.system(size: 13, weight: .medium))
-                .tracking(0.6)
-                .foregroundStyle(VeloPalette.secondaryText)
-
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(value)
-                    .font(.system(size: 26, weight: .bold))
-                    .fontWidth(.condensed)
-                    .monospacedDigit()
-                    .foregroundStyle(
-                        value == "--"
-                            ? VeloPalette.secondaryText.opacity(0.60)
-                            : VeloPalette.primaryText
-                    )
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.72)
-
-                if let unit {
-                    Text(unit)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(VeloPalette.secondaryText)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        VeloLabeledMetricBlock(
+            label: label,
+            value: value,
+            unit: unit,
+            order: .labelAboveValue,
+            alignment: .leading,
+            valueSize: 26,
+            unitSize: 13,
+            labelSize: 13,
+            labelWeight: .medium,
+            placeholderDimOpacity: 0.60
+        )
     }
 
     private func errorNoticeBanner(message: String) -> some View {

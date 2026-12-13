@@ -114,6 +114,53 @@ struct RideAnalysisChartView: View {
             || effectiveMaxCadence != nil
     }
 
+    private var speedSummaryRows: [(String, String)] {
+        [
+            ("平均速度", "\(RideMetricsFormatter.speedKmh(displayMetrics.averageMovingSpeed)) km/h"),
+            ("最大速度", "\(RideMetricsFormatter.speedKmh(displayMetrics.maxSpeed)) km/h"),
+            ("移动时间", RideMetricsFormatter.detailDuration(ride.movingTime)),
+            ("全程耗时", RideMetricsFormatter.detailDuration(ride.elapsedTime)),
+        ]
+    }
+
+    private var powerSummaryRows: [(String, String)] {
+        var rows: [(String, String)] = []
+        if let avgPower = effectiveAveragePower {
+            rows.append(("平均功率", "\(RideMetricsFormatter.powerWatts(avgPower)) W"))
+        }
+        if let np = effectiveNormalizedPower {
+            rows.append(("标准化功率", "\(RideMetricsFormatter.powerWatts(np)) W"))
+        }
+        if let maxPower = effectiveMaxPower {
+            rows.append(("最大功率", "\(RideMetricsFormatter.powerWatts(maxPower)) W"))
+        }
+        return rows
+    }
+
+    private var cadenceSummaryRows: [(String, String)] {
+        var rows: [(String, String)] = []
+        if let avgCadence = effectiveAverageCadence {
+            rows.append(("平均踏频", "\(avgCadence) RPM"))
+        }
+        if let maxCadence = effectiveMaxCadence {
+            rows.append(("峰值踏频", "\(maxCadence) RPM"))
+        }
+        return rows
+    }
+
+    private var elevationSummaryRows: [(String, String)] {
+        var rows: [(String, String)] = [
+            ("爬升海拔", "\(RideMetricsFormatter.elevationMeters(ride.totalElevationGain)) m"),
+        ]
+        if let maxAltitude = displayMetrics.maxAltitude {
+            rows.append(("最高海拔", "\(RideMetricsFormatter.altitudeMeters(maxAltitude)) m"))
+        }
+        if let minAltitude = displayMetrics.minAltitude {
+            rows.append(("最低海拔", "\(RideMetricsFormatter.altitudeMeters(minAltitude)) m"))
+        }
+        return rows
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             if shouldShowHeartRateSection {
@@ -124,18 +171,46 @@ struct RideAnalysisChartView: View {
                 PostWorkoutHeartRateCardView(recovery: postWorkoutRecovery)
             }
 
-            speedSection
+            metricChartCardSection(
+                title: "速度",
+                metric: .speed,
+                fillColor: VeloPalette.semanticSpeed,
+                showElevationSilhouette: analytics.hasMeaningfulElevation,
+                hasMetricData: true,
+                summaryRows: speedSummaryRows
+            )
 
             if shouldShowPowerSection {
-                powerSection
+                metricChartCardSection(
+                    title: "功率",
+                    metric: .power,
+                    fillColor: VeloPalette.stravaPowerFill,
+                    showElevationSilhouette: analytics.hasMeaningfulElevation,
+                    hasMetricData: analytics.hasPowerData,
+                    summaryRows: powerSummaryRows
+                )
             }
 
             if shouldShowCadenceSection {
-                cadenceSection
+                metricChartCardSection(
+                    title: "踏频",
+                    metric: .cadence,
+                    fillColor: VeloPalette.semanticCadence,
+                    showElevationSilhouette: analytics.hasMeaningfulElevation,
+                    hasMetricData: analytics.hasCadenceData,
+                    summaryRows: cadenceSummaryRows
+                )
             }
 
             if analytics.hasValidAltitude {
-                elevationSection
+                metricChartCardSection(
+                    title: "海拔",
+                    metric: .altitude,
+                    fillColor: VeloPalette.stravaElevationFill,
+                    showElevationSilhouette: false,
+                    hasMetricData: true,
+                    summaryRows: elevationSummaryRows
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -144,272 +219,120 @@ struct RideAnalysisChartView: View {
     // MARK: - 卡片 1：统一苹果健身“心率”圆角卡片（上半区曲线+峰值+红字平均 / 下半区五色精确 5 区间）
 
     private var heartRateSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            RideDetailSectionHeader("心率")
+        MetricChartCardContainer(title: "心率") {
+            VStack(alignment: .leading, spacing: 0) {
+                if let maxHR = effectiveMaxHeartRate, !isLoading {
+                    HStack {
+                        Spacer()
+                        Text("\(maxHR)")
+                            .font(.system(size: 13, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.bottom, 4)
+                }
 
-            RideDetailCard {
-                VStack(alignment: .leading, spacing: 0) {
-                    if let maxHR = effectiveMaxHeartRate, !isLoading {
-                        HStack {
-                            Spacer()
-                            Text("\(maxHR)")
+                metricChartArea(
+                    metric: .heartRate,
+                    fillColor: VeloPalette.semanticHeartRate,
+                    showElevationSilhouette: analytics.hasMeaningfulElevation,
+                    hasMetricData: analytics.hasHeartRateData,
+                    chartHeight: 176
+                )
+
+                if effectiveAverageHeartRate != nil || effectiveMaxHeartRate != nil {
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        if let avgHR = effectiveAverageHeartRate {
+                            Text("平均 \(avgHR) 次/分")
+                                .font(.system(size: 15, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(VeloPalette.semanticHeartRate)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if let maxHR = effectiveMaxHeartRate {
+                            Text("峰值 \(maxHR) 次/分")
                                 .font(.system(size: 13, weight: .medium))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(.bottom, 4)
                     }
+                    .padding(.top, analytics.hasHeartRateData && !isLoading ? 12 : 4)
+                }
 
-                    if isLoading {
-                        chartLoadingPlaceholder
-                    } else if analytics.hasHeartRateData,
-                              let preparedModel = analytics.preparedChart(for: .heartRate) {
-                        StravaSolidAreaChart(
-                            metric: .heartRate,
-                            dataVersion: analyticsVersion,
-                            preparedModel: preparedModel,
-                            fillColor: VeloPalette.semanticHeartRate,
-                            showElevationSilhouette: analytics.hasMeaningfulElevation,
-                            chartHeight: 176,
-                            onSelectPoint: onSelectPoint
-                        )
-                    }
-
-                    if effectiveAverageHeartRate != nil || effectiveMaxHeartRate != nil {
-                        HStack(alignment: .firstTextBaseline, spacing: 12) {
-                            if let avgHR = effectiveAverageHeartRate {
-                                Text("平均 \(avgHR) 次/分")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(VeloPalette.semanticHeartRate)
-                            }
-
-                            Spacer(minLength: 8)
-
-                            if let maxHR = effectiveMaxHeartRate {
-                                Text("峰值 \(maxHR) 次/分")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.top, analytics.hasHeartRateData && !isLoading ? 12 : 4)
-                    }
-
-                    if totalHeartRateZoneDuration > 0 {
-                        HairlineDivider(axis: .horizontal)
-                            .opacity(0.45)
-                            .padding(.top, 16)
-
-                        HeartRateZoneChartView(
-                            heartRateZoneSeconds: heartRateZoneSeconds,
-                            settings: settings
-                        )
+                if totalHeartRateZoneDuration > 0 {
+                    HairlineDivider(axis: .horizontal)
+                        .opacity(0.45)
                         .padding(.top, 16)
-                    }
+
+                    HeartRateZoneChartView(
+                        heartRateZoneSeconds: heartRateZoneSeconds,
+                        settings: settings
+                    )
+                    .padding(.top, 16)
                 }
             }
         }
     }
 
-    // MARK: - 卡片 2：速度（统一圆角卡片 + 实心平滑面积图 + 左标右值行）
+    // MARK: - 统一标准图表卡片构建器（速度 / 功率 / 踏频 / 海拔）
 
-    private var speedSection: some View {
-        let showsSpeedChart = isLoading || analytics.chartPoints(for: .speed).count >= 2
-        return VStack(alignment: .leading, spacing: 10) {
-            RideDetailSectionHeader("速度")
+    private func metricChartCardSection(
+        title: String,
+        metric: RideChartMetric,
+        fillColor: Color,
+        showElevationSilhouette: Bool,
+        hasMetricData: Bool,
+        summaryRows: [(String, String)]
+    ) -> some View {
+        let showsChart = isLoading || (hasMetricData && analytics.chartPoints(for: metric).count >= 2)
+        return MetricChartCardContainer(title: title) {
+            VStack(alignment: .leading, spacing: 0) {
+                metricChartArea(
+                    metric: metric,
+                    fillColor: fillColor,
+                    showElevationSilhouette: showElevationSilhouette,
+                    hasMetricData: hasMetricData,
+                    chartHeight: 195
+                )
 
-            RideDetailCard {
-                VStack(alignment: .leading, spacing: 0) {
-                    if isLoading {
-                        chartLoadingPlaceholder
-                    } else if let preparedModel = analytics.preparedChart(for: .speed) {
-                        StravaSolidAreaChart(
-                            metric: .speed,
-                            dataVersion: analyticsVersion,
-                            preparedModel: preparedModel,
-                            fillColor: VeloPalette.semanticSpeed,
-                            showElevationSilhouette: analytics.hasMeaningfulElevation,
-                            onSelectPoint: onSelectPoint
-                        )
-                    }
-
+                if !summaryRows.isEmpty {
                     VStack(spacing: 14) {
-                        metricSummaryRow(
-                            label: "平均速度",
-                            value: "\(RideMetricsFormatter.speedKmh(displayMetrics.averageMovingSpeed)) km/h"
-                        )
-                        HairlineDivider(axis: .horizontal).opacity(0.32)
-                        metricSummaryRow(
-                            label: "最大速度",
-                            value: "\(RideMetricsFormatter.speedKmh(displayMetrics.maxSpeed)) km/h"
-                        )
-                        HairlineDivider(axis: .horizontal).opacity(0.32)
-                        metricSummaryRow(
-                            label: "移动时间",
-                            value: RideMetricsFormatter.detailDuration(ride.movingTime)
-                        )
-                        HairlineDivider(axis: .horizontal).opacity(0.32)
-                        metricSummaryRow(
-                            label: "全程耗时",
-                            value: RideMetricsFormatter.detailDuration(ride.elapsedTime)
-                        )
-                    }
-                    .padding(.top, showsSpeedChart ? 18 : 0)
-                }
-            }
-        }
-    }
-
-    // MARK: - 卡片 3：功率（统一圆角卡片 + 实心平滑面积图 + 左标右值行）
-
-    private var powerSection: some View {
-        let showsPowerChart = isLoading || (analytics.hasPowerData && analytics.chartPoints(for: .power).count >= 2)
-        return VStack(alignment: .leading, spacing: 10) {
-            RideDetailSectionHeader("功率")
-
-            RideDetailCard {
-                VStack(alignment: .leading, spacing: 0) {
-                    if isLoading {
-                        chartLoadingPlaceholder
-                    } else if analytics.hasPowerData,
-                              let preparedModel = analytics.preparedChart(for: .power) {
-                        StravaSolidAreaChart(
-                            metric: .power,
-                            dataVersion: analyticsVersion,
-                            preparedModel: preparedModel,
-                            fillColor: VeloPalette.stravaPowerFill,
-                            showElevationSilhouette: analytics.hasMeaningfulElevation,
-                            onSelectPoint: onSelectPoint
-                        )
-                    }
-
-                    let powerRows: [(String, String)] = {
-                        var rows: [(String, String)] = []
-                        if let avgPower = effectiveAveragePower {
-                            rows.append(("平均功率", "\(RideMetricsFormatter.powerWatts(avgPower)) W"))
-                        }
-                        if let np = effectiveNormalizedPower {
-                            rows.append(("标准化功率", "\(RideMetricsFormatter.powerWatts(np)) W"))
-                        }
-                        if let maxPower = effectiveMaxPower {
-                            rows.append(("最大功率", "\(RideMetricsFormatter.powerWatts(maxPower)) W"))
-                        }
-                        return rows
-                    }()
-
-                    if !powerRows.isEmpty {
-                        VStack(spacing: 14) {
-                            ForEach(Array(powerRows.enumerated()), id: \.offset) { idx, row in
-                                if idx > 0 {
-                                    HairlineDivider(axis: .horizontal).opacity(0.32)
-                                }
-                                metricSummaryRow(label: row.0, value: row.1)
-                            }
-                        }
-                        .padding(.top, showsPowerChart ? 18 : 0)
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 卡片 3B：踏频（条件展示，统一圆角卡片 + 实心平滑面积图 + 左标右值行）
-
-    private var cadenceSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            RideDetailSectionHeader("踏频")
-
-            RideDetailCard {
-                VStack(alignment: .leading, spacing: 0) {
-                    let showsCadenceChart = isLoading || (analytics.hasCadenceData && analytics.chartPoints(for: .cadence).count >= 2)
-                    if isLoading {
-                        chartLoadingPlaceholder
-                    } else if analytics.hasCadenceData,
-                              let preparedModel = analytics.preparedChart(for: .cadence) {
-                        StravaSolidAreaChart(
-                            metric: .cadence,
-                            dataVersion: analyticsVersion,
-                            preparedModel: preparedModel,
-                            fillColor: VeloPalette.semanticCadence,
-                            showElevationSilhouette: analytics.hasMeaningfulElevation,
-                            onSelectPoint: onSelectPoint
-                        )
-                    }
-
-                    let cadenceRows: [(String, String)] = {
-                        var rows: [(String, String)] = []
-                        if let avgCadence = effectiveAverageCadence {
-                            rows.append(("平均踏频", "\(avgCadence) RPM"))
-                        }
-                        if let maxCadence = effectiveMaxCadence {
-                            rows.append(("峰值踏频", "\(maxCadence) RPM"))
-                        }
-                        return rows
-                    }()
-
-                    if !cadenceRows.isEmpty {
-                        VStack(spacing: 14) {
-                            ForEach(Array(cadenceRows.enumerated()), id: \.offset) { idx, row in
-                                if idx > 0 {
-                                    HairlineDivider(axis: .horizontal).opacity(0.32)
-                                }
-                                metricSummaryRow(label: row.0, value: row.1)
-                            }
-                        }
-                        .padding(.top, showsCadenceChart ? 18 : 0)
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 卡片 4：海拔（统一圆角卡片 + 实心暖灰面积图 + 爬升/最高/最低海拔）
-
-    private var elevationSection: some View {
-        let showsElevationChart = isLoading || analytics.chartPoints(for: .altitude).count >= 2
-        return VStack(alignment: .leading, spacing: 10) {
-            RideDetailSectionHeader("海拔")
-
-            RideDetailCard {
-                VStack(alignment: .leading, spacing: 0) {
-                    if isLoading {
-                        chartLoadingPlaceholder
-                    } else if let preparedModel = analytics.preparedChart(for: .altitude) {
-                        StravaSolidAreaChart(
-                            metric: .altitude,
-                            dataVersion: analyticsVersion,
-                            preparedModel: preparedModel,
-                            fillColor: VeloPalette.stravaElevationFill,
-                            showElevationSilhouette: false,
-                            onSelectPoint: onSelectPoint
-                        )
-                    }
-
-                    let elevRows: [(String, String)] = {
-                        var rows: [(String, String)] = [
-                            ("爬升海拔", "\(RideMetricsFormatter.elevationMeters(ride.totalElevationGain)) m")
-                        ]
-                        if let maxAltitude = displayMetrics.maxAltitude {
-                            rows.append(("最高海拔", "\(RideMetricsFormatter.altitudeMeters(maxAltitude)) m"))
-                        }
-                        if let minAltitude = displayMetrics.minAltitude {
-                            rows.append(("最低海拔", "\(RideMetricsFormatter.altitudeMeters(minAltitude)) m"))
-                        }
-                        return rows
-                    }()
-
-                    VStack(spacing: 14) {
-                        ForEach(Array(elevRows.enumerated()), id: \.offset) { idx, row in
+                        ForEach(Array(summaryRows.enumerated()), id: \.offset) { idx, row in
                             if idx > 0 {
                                 HairlineDivider(axis: .horizontal).opacity(0.32)
                             }
                             metricSummaryRow(label: row.0, value: row.1)
                         }
                     }
-                    .padding(.top, showsElevationChart ? 18 : 0)
+                    .padding(.top, showsChart ? 18 : 0)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func metricChartArea(
+        metric: RideChartMetric,
+        fillColor: Color,
+        showElevationSilhouette: Bool,
+        hasMetricData: Bool,
+        chartHeight: CGFloat
+    ) -> some View {
+        if isLoading {
+            chartLoadingPlaceholder
+        } else if hasMetricData,
+                  let preparedModel = analytics.preparedChart(for: metric) {
+            StravaSolidAreaChart(
+                metric: metric,
+                dataVersion: analyticsVersion,
+                preparedModel: preparedModel,
+                fillColor: fillColor,
+                showElevationSilhouette: showElevationSilhouette,
+                chartHeight: chartHeight,
+                onSelectPoint: onSelectPoint
+            )
         }
     }
 
@@ -436,6 +359,18 @@ struct RideAnalysisChartView: View {
             .controlSize(.small)
             .frame(maxWidth: .infinity)
             .frame(height: 185)
+    }
+}
+
+private struct MetricChartCardContainer<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            RideDetailSectionHeader(title)
+            RideDetailCard(content: content)
+        }
     }
 }
 

@@ -193,26 +193,14 @@ nonisolated enum RideRouteMapGeometry: Sendable {
             )
         }
 
-        var minLat = Double.infinity
-        var maxLat = -Double.infinity
-        var minLon = Double.infinity
-        var maxLon = -Double.infinity
-
-        for coord in validCoords {
-            minLat = min(minLat, coord.latitude)
-            maxLat = max(maxLat, coord.latitude)
-            minLon = min(minLon, coord.longitude)
-            maxLon = max(maxLon, coord.longitude)
-        }
-
-        guard minLat.isFinite, maxLat.isFinite, minLon.isFinite, maxLon.isFinite else {
+        guard let box = CoordinateRegionFitter.boundingBox(for: validCoords) else {
             return nil
         }
 
-        let midLat = (minLat + maxLat) * 0.5
-        let midLon = (minLon + maxLon) * 0.5
-        let rawLatDelta = max(maxLat - minLat, 0.0004)
-        let rawLonDelta = max(maxLon - minLon, 0.0004)
+        let midLat = box.centerLatitude
+        let midLon = box.centerLongitude
+        let rawLatDelta = max(box.latSpan, 0.0004)
+        let rawLonDelta = max(box.lonSpan, 0.0004)
 
         let cosLat = max(0.2, cos(midLat * .pi / 180.0))
         let paddingFactor = 1.40
@@ -653,7 +641,7 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, MAMapViewDelegate {
+    final class Coordinator: VeloAmapBaseCoordinator {
         weak var mapView: MAMapView?
         var lastOverlayKey: String = ""
         var last3DEnabled: Bool?
@@ -731,14 +719,8 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             colorScheme: ColorScheme,
             isSatelliteEnabled: Bool
         ) {
-            if let existingCasing = casingOverlay {
-                mapView.remove(existingCasing)
-                casingOverlay = nil
-            }
-            if let existingRoute = routeOverlay {
-                mapView.remove(existingRoute)
-                routeOverlay = nil
-            }
+            AmapMapStyleHelper.removeOverlay(&casingOverlay, on: mapView)
+            AmapMapStyleHelper.removeAnyOverlay(&routeOverlay, on: mapView)
 
             if smoothedCoords.count >= 2 {
                 let casingColor: UIColor
@@ -780,31 +762,18 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             }
 
             // 起点 / 终点标注
-            if let startCoord = smoothedCoords.first {
-                if let existing = startAnnotation {
-                    existing.coordinate = startCoord
-                } else {
-                    let ann = VeloAmapPointAnnotation(kind: .startDot, coordinate: startCoord)
-                    startAnnotation = ann
-                    mapView.addAnnotation(ann)
-                }
-            } else if let existing = startAnnotation {
-                mapView.removeAnnotation(existing)
-                startAnnotation = nil
-            }
-
-            if smoothedCoords.count >= 2, let endCoord = smoothedCoords.last {
-                if let existing = endAnnotation {
-                    existing.coordinate = endCoord
-                } else {
-                    let ann = VeloAmapPointAnnotation(kind: .finishFlag, coordinate: endCoord)
-                    endAnnotation = ann
-                    mapView.addAnnotation(ann)
-                }
-            } else if let existing = endAnnotation {
-                mapView.removeAnnotation(existing)
-                endAnnotation = nil
-            }
+            AmapMapStyleHelper.upsertPointAnnotation(
+                &startAnnotation,
+                kind: .startDot,
+                coordinate: smoothedCoords.first,
+                on: mapView
+            )
+            AmapMapStyleHelper.upsertPointAnnotation(
+                &endAnnotation,
+                kind: .finishFlag,
+                coordinate: smoothedCoords.count >= 2 ? smoothedCoords.last : nil,
+                on: mapView
+            )
         }
 
         func syncDynamicMarker(
@@ -813,35 +782,21 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             scrubCoordinate: CLLocationCoordinate2D?
         ) {
             if let playbackCoordinate {
-                if let existingScrub = scrubAnnotation {
-                    mapView.removeAnnotation(existingScrub)
-                    scrubAnnotation = nil
-                }
-                if let existing = playbackAnnotation {
-                    existing.coordinate = playbackCoordinate
-                } else {
-                    let ann = VeloAmapPointAnnotation(kind: .playbackDot, coordinate: playbackCoordinate)
-                    playbackAnnotation = ann
-                    mapView.addAnnotation(ann)
-                }
+                AmapMapStyleHelper.removeAnnotation(&scrubAnnotation, on: mapView)
+                AmapMapStyleHelper.upsertPointAnnotation(
+                    &playbackAnnotation,
+                    kind: .playbackDot,
+                    coordinate: playbackCoordinate,
+                    on: mapView
+                )
             } else {
-                if let existing = playbackAnnotation {
-                    mapView.removeAnnotation(existing)
-                    playbackAnnotation = nil
-                }
-
-                if let scrubCoordinate {
-                    if let existing = scrubAnnotation {
-                        existing.coordinate = scrubCoordinate
-                    } else {
-                        let ann = VeloAmapPointAnnotation(kind: .scrubCursorDot, coordinate: scrubCoordinate)
-                        scrubAnnotation = ann
-                        mapView.addAnnotation(ann)
-                    }
-                } else if let existing = scrubAnnotation {
-                    mapView.removeAnnotation(existing)
-                    scrubAnnotation = nil
-                }
+                AmapMapStyleHelper.removeAnnotation(&playbackAnnotation, on: mapView)
+                AmapMapStyleHelper.upsertPointAnnotation(
+                    &scrubAnnotation,
+                    kind: .scrubCursorDot,
+                    coordinate: scrubCoordinate,
+                    on: mapView
+                )
             }
         }
 
@@ -926,22 +881,6 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             guard wasUserAction else { return }
             MainActor.assumeIsolated {
                 self.fitMachine.userDidInteractWithMap()
-            }
-        }
-
-        nonisolated func mapView(_ mapView: MAMapView!, rendererFor overlay: (any MAOverlay)!) -> MAOverlayRenderer! {
-            guard let overlay else { return nil }
-            return MainActor.assumeIsolated {
-                AmapMapStyleHelper.makeOverlayRenderer(for: overlay)
-            }
-        }
-
-        nonisolated func mapView(_ mapView: MAMapView!, viewFor annotation: (any MAAnnotation)!) -> MAAnnotationView! {
-            guard let mapView, let veloAnnotation = annotation as? VeloAmapPointAnnotation else {
-                return nil
-            }
-            return MainActor.assumeIsolated {
-                AmapMapStyleHelper.makeBadgeAnnotationView(on: mapView, for: veloAnnotation)
             }
         }
     }
@@ -1033,7 +972,7 @@ struct RideRouteMapView: View {
             }
 
             // 顶部状态栏防撞车极轻柔渐隐遮罩（约 64pt，不拦截交互）
-            topStatusBarScrim
+            MapTopStatusBarScrim()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VeloPalette.surface)
@@ -1115,11 +1054,10 @@ struct RideRouteMapView: View {
     }
 
     private var currentMapStyle: MapStyle {
-        let elevation: MapStyle.Elevation = is3DEnabled ? .realistic : .flat
-        if isSatelliteEnabled {
-            return .hybrid(elevation: elevation, pointsOfInterest: .excludingAll, showsTraffic: false)
-        }
-        return .standard(elevation: elevation, emphasis: .automatic, pointsOfInterest: .excludingAll, showsTraffic: false)
+        VeloSimulatorMapStyleHelper.mapStyle(
+            isSatelliteEnabled: isSatelliteEnabled,
+            is3DEnabled: is3DEnabled
+        )
     }
 
     private func fitRoute(animated: Bool) {
@@ -1197,30 +1135,6 @@ struct RideRouteMapView: View {
         return max(480.0, max(latMeters, lonMeters) * 1.38)
     }
     #endif
-
-    // MARK: - 顶部状态栏防撞车渐隐遮罩
-
-    private var topStatusBarScrim: some View {
-        let baseColor = colorScheme == .dark ? Color.black : Color.white
-        let peakOpacity = colorScheme == .dark ? 0.65 : 0.75
-
-        return VStack(spacing: 0) {
-            LinearGradient(
-                stops: [
-                    .init(color: baseColor.opacity(peakOpacity), location: 0.0),
-                    .init(color: baseColor.opacity(peakOpacity * 0.52), location: 0.55),
-                    .init(color: baseColor.opacity(0.0), location: 1.0),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: 64)
-
-            Spacer(minLength: 0)
-        }
-        .ignoresSafeArea(edges: .top)
-        .allowsHitTesting(false)
-    }
 
     // MARK: - 占位状态
 
