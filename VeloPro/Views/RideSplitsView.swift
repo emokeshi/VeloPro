@@ -91,7 +91,7 @@ struct RideSplitsView: View {
 
     private var previewSplitsTable: some View {
         let peakSpeed = maxPreviewSpeed
-        return VStack(alignment: .leading, spacing: 11) {
+        return VStack(alignment: .leading, spacing: 13) {
             // 极简灰字表头：左对齐等宽列
             HStack(alignment: .center, spacing: 8) {
                 Color.clear
@@ -135,7 +135,7 @@ struct RideSplitsView: View {
             0
         }
 
-        return VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(indexText)
                     .font(.system(size: 15, weight: .medium))
@@ -172,19 +172,28 @@ struct RideSplitsView: View {
             .frame(minHeight: 22)
 
             if speedRatio > 0 {
+                let isPeakSplit = speedRatio >= 0.999
+                let barGradient = LinearGradient(
+                    colors: isPeakSplit
+                        ? [VeloPalette.athleticBlue.opacity(0.82), VeloPalette.athleticBlue]
+                        : [VeloPalette.athleticBlue.opacity(0.45), VeloPalette.athleticBlue.opacity(0.78)],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+
                 GeometryReader { proxy in
                     let trackWidth = max(1, proxy.size.width)
                     ZStack(alignment: .leading) {
                         Capsule()
-                            .fill(VeloPalette.secondarySurface)
-                            .frame(height: 3)
+                            .fill(VeloPalette.athleticBlue.opacity(0.11))
+                            .frame(height: 4)
 
                         Capsule()
-                            .fill(VeloPalette.accent.opacity(0.84))
-                            .frame(width: max(6, trackWidth * CGFloat(speedRatio)), height: 3)
+                            .fill(barGradient)
+                            .frame(width: max(8, trackWidth * CGFloat(speedRatio)), height: 4)
                     }
                 }
-                .frame(height: 3)
+                .frame(height: 4)
                 .padding(.leading, 34)
             }
         }

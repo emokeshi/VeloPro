@@ -15,9 +15,9 @@ const CHART_CONFIGS = [
     digits: 1,
     strokeLight: "#007AFF",
     strokeDark: "#0A84FF",
-    fillTopLight: "rgba(0, 122, 255, 0.18)",
-    fillBotLight: "rgba(0, 122, 255, 0.01)",
-    fillTopDark: "rgba(10, 132, 255, 0.24)",
+    fillTopLight: "rgba(0, 122, 255, 0.28)",
+    fillBotLight: "rgba(0, 122, 255, 0.02)",
+    fillTopDark: "rgba(10, 132, 255, 0.28)",
     fillBotDark: "rgba(10, 132, 255, 0.02)",
     extract: (pt) => {
       const v = Number(pt.speed);
@@ -33,9 +33,9 @@ const CHART_CONFIGS = [
     digits: 0,
     strokeLight: "#FF2D55",
     strokeDark: "#FF375F",
-    fillTopLight: "rgba(255, 45, 85, 0.16)",
-    fillBotLight: "rgba(255, 45, 85, 0.01)",
-    fillTopDark: "rgba(255, 55, 95, 0.22)",
+    fillTopLight: "rgba(255, 45, 85, 0.28)",
+    fillBotLight: "rgba(255, 45, 85, 0.02)",
+    fillTopDark: "rgba(255, 55, 95, 0.28)",
     fillBotDark: "rgba(255, 55, 95, 0.02)",
     extract: (pt) =>
       pt.heartRate !== null && pt.heartRate !== undefined && Number(pt.heartRate) > 0
@@ -49,12 +49,12 @@ const CHART_CONFIGS = [
     metaId: "chart-meta-power",
     unit: "W",
     digits: 0,
-    strokeLight: "#404A7A",
-    strokeDark: "#7E8AC2",
-    fillTopLight: "rgba(64, 74, 122, 0.18)",
-    fillBotLight: "rgba(64, 74, 122, 0.01)",
-    fillTopDark: "rgba(126, 138, 194, 0.24)",
-    fillBotDark: "rgba(126, 138, 194, 0.02)",
+    strokeLight: "#5856D6",
+    strokeDark: "#7D7AFF",
+    fillTopLight: "rgba(88, 86, 214, 0.28)",
+    fillBotLight: "rgba(88, 86, 214, 0.02)",
+    fillTopDark: "rgba(125, 122, 255, 0.28)",
+    fillBotDark: "rgba(125, 122, 255, 0.02)",
     extract: effectiveTrackPower,
     minFloor: 0,
   },
@@ -65,12 +65,12 @@ const CHART_CONFIGS = [
     metaId: "chart-meta-cadence",
     unit: "RPM",
     digits: 0,
-    strokeLight: "#2A767E",
-    strokeDark: "#5AB2BA",
-    fillTopLight: "rgba(42, 118, 126, 0.18)",
-    fillBotLight: "rgba(42, 118, 126, 0.01)",
-    fillTopDark: "rgba(90, 178, 186, 0.24)",
-    fillBotDark: "rgba(90, 178, 186, 0.02)",
+    strokeLight: "#00A8B5",
+    strokeDark: "#40CBE0",
+    fillTopLight: "rgba(0, 168, 181, 0.28)",
+    fillBotLight: "rgba(0, 168, 181, 0.02)",
+    fillTopDark: "rgba(64, 203, 224, 0.28)",
+    fillBotDark: "rgba(64, 203, 224, 0.02)",
     optional: true,
     extract: (pt) => {
       if (pt.cadence === null || pt.cadence === undefined) return null;
@@ -85,12 +85,12 @@ const CHART_CONFIGS = [
     metaId: "chart-meta-elev",
     unit: "m",
     digits: 0,
-    strokeLight: "#8E8E93",
-    strokeDark: "#98989F",
-    fillTopLight: "rgba(142, 142, 147, 0.22)",
-    fillBotLight: "rgba(142, 142, 147, 0.03)",
-    fillTopDark: "rgba(152, 152, 159, 0.24)",
-    fillBotDark: "rgba(152, 152, 159, 0.03)",
+    strokeLight: "#6E7F91",
+    strokeDark: "#8E9FAD",
+    fillTopLight: "rgba(110, 127, 145, 0.28)",
+    fillBotLight: "rgba(110, 127, 145, 0.02)",
+    fillTopDark: "rgba(142, 159, 173, 0.28)",
+    fillBotDark: "rgba(142, 159, 173, 0.02)",
     extract: (pt) => {
       const v = Number(pt.altitude);
       return Number.isFinite(v) ? v : null;
@@ -397,7 +397,7 @@ export class TelemetryChartsPanel {
         else ctx.lineTo(px, py);
       }
       ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 2.0;
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
       ctx.stroke();

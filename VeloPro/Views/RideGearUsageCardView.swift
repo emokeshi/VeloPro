@@ -115,7 +115,7 @@ struct RideGearUsageCardView: View {
                             value: "\(frontTeeth)×\(rearTeeth)",
                             unit: "T",
                             valueFontSize: 22,
-                            valueColor: VeloPalette.accent,
+                            valueColor: VeloPalette.athleticBlue,
                             unitColor: VeloPalette.secondaryText
                         )
 
@@ -128,7 +128,7 @@ struct RideGearUsageCardView: View {
                         VeloMetricValueText(
                             value: summary.mostUsedCog.combinationText,
                             valueFontSize: 22,
-                            valueColor: VeloPalette.accent
+                            valueColor: VeloPalette.athleticBlue
                         )
                     }
                 }
@@ -159,7 +159,7 @@ struct RideGearUsageCardView: View {
     private func selectedCogDetailStrip(_ cog: RideGearCogStat) -> some View {
         HStack(spacing: 8) {
             RoundedRectangle(cornerRadius: 1, style: .continuous)
-                .fill(VeloPalette.accent)
+                .fill(VeloPalette.athleticBlue)
                 .frame(width: 2.5, height: 14)
 
             Text(RideGearDetailFormatter.selectedCogLine(for: cog))
@@ -227,11 +227,11 @@ struct RideGearUsageCardView: View {
             hasUsage: hasUsage
         )
         let teethLabelColor: Color = if isSelected || isMostUsed {
-            VeloPalette.accent
+            VeloPalette.athleticBlue
         } else if hasUsage {
             VeloPalette.primaryText
         } else {
-            VeloPalette.secondaryText.opacity(0.55)
+            VeloPalette.secondaryText.opacity(0.50)
         }
 
         return Button {
@@ -253,7 +253,7 @@ struct RideGearUsageCardView: View {
                             .monospacedDigit()
                             .foregroundStyle(
                                 (isMostUsed || isSelected)
-                                    ? VeloPalette.accent
+                                    ? VeloPalette.athleticBlue
                                     : VeloPalette.secondaryText
                             )
                             .lineLimit(1)
@@ -265,9 +265,10 @@ struct RideGearUsageCardView: View {
                 }
                 .frame(height: 13)
 
-                // 固定高度柱槽，确保所有柱底严格齐平
+                // 固定高度柱槽（极淡刻度底槽 + 鲜活电光蓝/通透浅蓝飞轮柱，所有柱底严格齐平）
                 ZStack(alignment: .bottom) {
-                    Color.clear
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(VeloPalette.athleticBlue.opacity(colorScheme == .dark ? 0.06 : 0.04))
                         .frame(height: maxBarHeight)
 
                     RoundedRectangle(cornerRadius: hasUsage ? 4 : 1.5, style: .continuous)
@@ -277,8 +278,8 @@ struct RideGearUsageCardView: View {
                             if isSelected && hasUsage {
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                                     .strokeBorder(
-                                        VeloPalette.accent,
-                                        lineWidth: isMostUsed ? 0 : 1.25
+                                        VeloPalette.athleticBlue,
+                                        lineWidth: isMostUsed ? 0 : 1.4
                                     )
                             }
                         }
@@ -308,21 +309,22 @@ struct RideGearUsageCardView: View {
         hasUsage: Bool
     ) -> Color {
         guard hasUsage else {
-            return VeloPalette.hairline
+            return VeloPalette.athleticBlue.opacity(colorScheme == .dark ? 0.16 : 0.12)
         }
-        let baseColor: Color
+        let normalOpacity: Double = colorScheme == .dark ? 0.48 : 0.38
         if isMostUsed {
-            baseColor = VeloPalette.accent
-        } else if colorScheme == .dark {
-            baseColor = Color(red: 112.0 / 255.0, green: 112.0 / 255.0, blue: 118.0 / 255.0)
-        } else {
-            baseColor = Color(red: 152.0 / 255.0, green: 152.0 / 255.0, blue: 158.0 / 255.0)
+            if hasSelection && !isSelected {
+                return VeloPalette.athleticBlue.opacity(0.42)
+            }
+            return VeloPalette.athleticBlue
         }
-
-        if hasSelection && !isSelected {
-            return baseColor.opacity(0.38)
+        if isSelected {
+            return VeloPalette.athleticBlue.opacity(colorScheme == .dark ? 0.78 : 0.72)
         }
-        return baseColor
+        if hasSelection {
+            return VeloPalette.athleticBlue.opacity(0.20)
+        }
+        return VeloPalette.athleticBlue.opacity(normalOpacity)
     }
 
     private var axisLegendFooter: some View {

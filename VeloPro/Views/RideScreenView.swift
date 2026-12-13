@@ -405,16 +405,16 @@ struct RideScreenView: View {
         } label: {
             VStack(spacing: 8) {
                 Circle()
-                    .fill(VeloPalette.accent)
+                    .fill(VeloPalette.athleticBlue)
                     .frame(width: 74, height: 74)
                     .overlay {
                         if isStartingRide {
                             ProgressView()
-                                .tint(VeloPalette.accentForeground)
+                                .tint(.white)
                         } else {
                             Image(systemName: "play.fill")
                                 .font(.system(size: 28, weight: .bold))
-                                .foregroundStyle(VeloPalette.accentForeground)
+                                .foregroundStyle(.white)
                                 .offset(x: 2)
                         }
                     }
@@ -484,7 +484,7 @@ struct RideScreenView: View {
         .accessibilityLabel("暂停骑行")
     }
 
-    // MARK: - 暂停中（.manualPaused）：左纯黑白高反差继续 ｜ 右系统红环形进度长按结束
+    // MARK: - 暂停中（.manualPaused）：左运动绿继续 ｜ 右系统红环形进度长按结束
 
     private var pausedControlsRow: some View {
         HStack(alignment: .top, spacing: 44) {
@@ -494,12 +494,12 @@ struct RideScreenView: View {
             } label: {
                 VStack(spacing: 8) {
                     Circle()
-                        .fill(VeloPalette.accent)
+                        .fill(VeloPalette.athleticGreen)
                         .frame(width: 72, height: 72)
                         .overlay {
                             Image(systemName: "play.fill")
                                 .font(.system(size: 26, weight: .bold))
-                                .foregroundStyle(VeloPalette.accentForeground)
+                                .foregroundStyle(.white)
                                 .offset(x: 2)
                         }
                         .frame(width: 86, height: 86)

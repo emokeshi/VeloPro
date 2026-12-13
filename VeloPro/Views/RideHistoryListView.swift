@@ -259,8 +259,8 @@ struct RideHistoryListView: View {
                     } label: {
                         rideFeedCard(ride)
                             .padding(.horizontal, 20)
-                            .padding(.top, 6)
-                            .padding(.bottom, isLastOverall ? 20 : 6)
+                            .padding(.top, 7)
+                            .padding(.bottom, isLastOverall ? 22 : 7)
                     }
                     .buttonStyle(.plain)
                     .listRowInsets(EdgeInsets())
@@ -317,6 +317,7 @@ struct RideHistoryListView: View {
                 Text(ride.title)
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(VeloPalette.primaryText)
+                    .lineSpacing(2)
                     .lineLimit(2)
 
                 Spacer(minLength: 8)
@@ -328,14 +329,14 @@ struct RideHistoryListView: View {
             Text(metaLineText(for: ride))
                 .font(.system(size: 13, weight: .regular))
                 .monospacedDigit()
-                .foregroundStyle(VeloPalette.secondaryText)
+                .foregroundStyle(VeloPalette.secondaryText.opacity(0.92))
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .padding(.top, 4)
+                .padding(.top, 6)
 
             // 核心数据三列等宽均分（距离 ｜ 平均速度 ｜ 移动时间）
             feedMetricsRow(for: ride)
-                .padding(.top, 14)
+                .padding(.top, 16)
 
             // 卡片内齐平圆角路线缩略图（无有效轨迹时自动不占位，缺失本地轨迹时受控并发自动云端补拉，随 updatedAt 自动刷新）
             if ride.trackPointCount >= 2 {
@@ -353,10 +354,11 @@ struct RideHistoryListView: View {
                     cornerRadius: 12,
                     height: 184
                 )
-                .padding(.top, 14)
+                .padding(.top, 16)
             }
         }
-        .padding(16)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 17)
         .frame(maxWidth: .infinity, alignment: .leading)
         .veloCardChrome(cornerRadius: 16)
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -382,24 +384,34 @@ struct RideHistoryListView: View {
     }
 
     private func feedMetricsRow(for ride: RideRecord) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 14) {
             feedMetricColumn(label: "距离") {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.distanceKm(ride.totalDistance),
-                    unit: "km"
+                    unit: "km",
+                    unitFontSize: 12.5,
+                    unitColor: VeloPalette.secondaryText.opacity(0.84),
+                    unitSpacing: 3
                 )
             }
 
             feedMetricColumn(label: "平均速度") {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.speedKmh(ride.averageMovingSpeed),
-                    unit: "km/h"
+                    unit: "km/h",
+                    unitFontSize: 12.5,
+                    unitColor: VeloPalette.secondaryText.opacity(0.84),
+                    unitSpacing: 3
                 )
             }
 
             feedMetricColumn(label: "移动时间") {
                 VeloMetricValueText(
-                    segments: RideMetricsFormatter.stravaFeedDurationSegments(ride.movingTime)
+                    segments: RideMetricsFormatter.stravaFeedDurationSegments(ride.movingTime),
+                    unitFontSize: 12.5,
+                    unitColor: VeloPalette.secondaryText.opacity(0.84),
+                    unitSpacing: 2.5,
+                    segmentSpacing: 6
                 )
             }
         }
@@ -410,10 +422,10 @@ struct RideHistoryListView: View {
         label: String,
         @ViewBuilder value: () -> ValueContent
     ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             Text(label)
                 .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(VeloPalette.secondaryText)
+                .foregroundStyle(VeloPalette.secondaryText.opacity(0.88))
                 .lineLimit(1)
 
             value()
@@ -668,13 +680,13 @@ struct RideHistoryListView: View {
 
 // MARK: - 《近 14 天骑行节奏微条》封面主角卡片
 
-/// 置于“活动”页最顶部的极简高对比节奏卡片：
+/// 置于“活动”页最顶部的静默画布 × 鲜活运动绿节奏卡片：
 /// - 左侧展示近 14 天标准等宽主里程与全部历史累计摘要；
-/// - 右侧按自然日从 13 天前排到今天渲染 14 根单色节奏微条（无骑行日为 4pt 淡灰圆点，有骑行日按峰值缩放 12pt~44pt）。
+/// - 右侧按自然日从 13 天前排到今天渲染 14 根鲜活运动绿渐变圆角微条（今日柱满饱和运动绿高亮，无骑行日为 4pt 淡灰圆点）。
 struct RideRhythmHeaderCard: View {
     let summary: RideRhythmSummary
 
-    private let barWidth: CGFloat = 4.5
+    private let barWidth: CGFloat = 5.0
     private let barSpacing: CGFloat = 4.5
     private let minBarHeight: CGFloat = 12.0
     private let maxBarHeight: CGFloat = 44.0
@@ -693,7 +705,7 @@ struct RideRhythmHeaderCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text("近 14 天")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(VeloPalette.secondaryText)
+                    .foregroundStyle(VeloPalette.secondaryText.opacity(0.92))
                     .lineLimit(1)
 
                 VeloMetricValueText(
@@ -701,21 +713,21 @@ struct RideRhythmHeaderCard: View {
                     unit: "km",
                     valueFontSize: 32,
                     valueWeight: .bold,
-                    unitFontSize: 13,
+                    unitFontSize: 13.5,
                     unitWeight: .medium,
                     valueColor: VeloPalette.primaryText,
-                    unitColor: VeloPalette.secondaryText,
-                    unitSpacing: 3
+                    unitColor: VeloPalette.secondaryText.opacity(0.84),
+                    unitSpacing: 4
                 )
-                .padding(.top, 4)
+                .padding(.top, 5)
 
                 Text(allTimeCaption)
-                    .font(.system(size: 12, weight: .regular))
+                    .font(.system(size: 12.5, weight: .regular))
                     .monospacedDigit()
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
-                    .padding(.top, 5)
+                    .padding(.top, 6)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -731,7 +743,7 @@ struct RideRhythmHeaderCard: View {
                     .font(.system(size: 10, weight: summary.hasRideToday ? .bold : .medium))
                     .foregroundStyle(
                         summary.hasRideToday
-                            ? VeloPalette.primaryText
+                            ? VeloPalette.athleticGreen
                             : VeloPalette.secondaryText.opacity(0.68)
                     )
                     .lineLimit(1)
@@ -739,8 +751,8 @@ struct RideRhythmHeaderCard: View {
             .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 16)
-        .frame(minHeight: 100)
+        .padding(.vertical, 17)
+        .frame(minHeight: 102)
         .frame(maxWidth: .infinity, alignment: .leading)
         .veloCardChrome(cornerRadius: 16)
         .accessibilityElement(children: .ignore)
@@ -751,10 +763,22 @@ struct RideRhythmHeaderCard: View {
     private func rhythmColumn(for bucket: RideRhythmDayBucket) -> some View {
         ZStack(alignment: .bottom) {
             if bucket.hasActivity {
+                let topAlpha: Double = bucket.isTodayHighlighted
+                    ? 1.0
+                    : (0.44 + 0.28 * min(1.0, max(0.0, bucket.normalizedHeightRatio)))
+                let bottomAlpha: Double = bucket.isTodayHighlighted
+                    ? 0.78
+                    : (topAlpha * 0.58)
+
                 Capsule(style: .continuous)
                     .fill(
-                        VeloPalette.accent.opacity(
-                            bucket.isTodayHighlighted ? 1.0 : 0.48
+                        LinearGradient(
+                            colors: [
+                                VeloPalette.athleticGreen.opacity(topAlpha),
+                                VeloPalette.athleticGreen.opacity(bottomAlpha),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
                         )
                     )
                     .frame(

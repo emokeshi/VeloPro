@@ -25,21 +25,21 @@
   --shadow-card: light-dark(0 1px 3px rgba(0, 0, 0, 0.03), none);
   --shadow-dialog: light-dark(0 16px 40px rgba(0, 0, 0, 0.12), 0 18px 44px rgba(0, 0, 0, 0.64));
 
-  --status-green: light-dark(#248A3D, #30D158);
-  --status-red: light-dark(#D70015, #FF453A);
-  --status-red-bg: light-dark(rgba(215, 0, 21, 0.08), rgba(255, 69, 58, 0.16));
+  --status-green: light-dark(#18A957, #30D158);
+  --status-red: light-dark(#FF2D55, #FF375F);
+  --status-red-bg: light-dark(rgba(255, 45, 85, 0.09), rgba(255, 55, 95, 0.16));
 
-  /* 曲线与强度冷静数据色（与 iOS VeloPalette 同源） */
+  /* 静默画布 × 鲜活遥测色（与 iOS VeloPalette 同源） */
   --chart-speed: light-dark(#007AFF, #0A84FF);
   --chart-hr: light-dark(#FF2D55, #FF375F);
-  --chart-power: light-dark(#404A7A, #7E8AC2);
-  --chart-cadence: light-dark(#2A767E, #5AB2BA);
-  --chart-elev: light-dark(#8E8E93, #98989F);
+  --chart-power: light-dark(#5856D6, #7D7AFF);
+  --chart-cadence: light-dark(#00A8B5, #40CBE0);
+  --chart-elev: light-dark(#6E7F91, #8E9FAD);
 
-  --zone-recovery: light-dark(#C7C7CC, #48484A);
-  --zone-aerobic: light-dark(#8E8E93, #76767C);
-  --zone-tempo: light-dark(#525258, #B6B6BC);
-  --zone-anaerobic: light-dark(#111111, #FFFFFF);
+  --zone-recovery: light-dark(#5AC8FA, #64D2FF);
+  --zone-aerobic: light-dark(#18A957, #30D158);
+  --zone-tempo: light-dark(#FF9500, #FF9F0A);
+  --zone-anaerobic: light-dark(#FF2D55, #FF375F);
 
   --radius-card: 16px;
   --topbar-h: 62px;
@@ -865,6 +865,12 @@ body {
   display: block;
   width: 100%;
   height: 36px;
+  color: var(--status-green);
+}
+
+.user-spark-svg rect[fill-opacity="0.14"] {
+  fill: var(--text-tertiary);
+  fill-opacity: 0.22;
 }
 
 /* 骑行记录卡片与筛选栏 */
@@ -1632,7 +1638,7 @@ body {
 
 .gear-bar-col.is-most-used .gear-bar-pct,
 .gear-bar-col.is-selected .gear-bar-pct {
-  color: var(--brand);
+  color: var(--accent-blue);
   font-weight: 700;
 }
 
@@ -1643,26 +1649,29 @@ body {
   display: flex;
   align-items: flex-end;
   justify-content: center;
+  border-radius: 5px;
+  background: light-dark(rgba(0, 122, 255, 0.045), rgba(10, 132, 255, 0.06));
 }
 
 .gear-bar-fill {
   width: 100%;
   border-radius: 5px;
-  background: light-dark(#98989E, #707076);
+  background: light-dark(rgba(0, 122, 255, 0.38), rgba(10, 132, 255, 0.46));
   transition: background-color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .gear-bar-col.is-unused .gear-bar-fill {
   border-radius: 2px;
-  background: var(--border-card);
+  background: light-dark(rgba(0, 122, 255, 0.12), rgba(10, 132, 255, 0.16));
 }
 
 .gear-bar-col.is-most-used .gear-bar-fill {
-  background: var(--brand);
+  background: var(--accent-blue);
 }
 
 .gear-bar-col.is-selected.has-usage:not(.is-most-used) .gear-bar-fill {
-  box-shadow: inset 0 0 0 1.5px var(--brand);
+  background: light-dark(rgba(0, 122, 255, 0.72), rgba(10, 132, 255, 0.78));
+  box-shadow: inset 0 0 0 1.5px var(--accent-blue);
 }
 
 .gear-bar-teeth {
@@ -1678,7 +1687,7 @@ body {
 
 .gear-bar-col.is-most-used .gear-bar-teeth,
 .gear-bar-col.is-selected .gear-bar-teeth {
-  color: var(--brand);
+  color: var(--accent-blue);
   font-weight: 700;
 }
 

@@ -399,7 +399,7 @@ struct RideFinishSheetView: View {
                         isTitleFocused = false
                     }
                     .fontWeight(.semibold)
-                    .tint(VeloPalette.accent)
+                    .tint(VeloPalette.athleticBlue)
                 }
             }
             .interactiveDismissDisabled(isSaving || sessionManager.hasPendingFinalizedRide)
@@ -724,7 +724,7 @@ struct RideFinishSheetView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    // MARK: - 底部固定纯黑白高反差“保存骑行”胶囊主按钮
+    // MARK: - 底部固定电光苹果蓝“保存骑行”胶囊主按钮
 
     private var stickySaveButtonBar: some View {
         VStack(spacing: 0) {
@@ -737,15 +737,15 @@ struct RideFinishSheetView: View {
                 HStack(spacing: 8) {
                     if isSaving {
                         ProgressView()
-                            .tint(VeloPalette.accentForeground)
+                            .tint(.white)
                     }
                     Text(isSaving ? "保存中" : "保存骑行")
                         .font(.system(size: 17, weight: .bold))
                 }
-                .foregroundStyle(VeloPalette.accentForeground)
+                .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: 54)
-                .background(VeloPalette.accent, in: Capsule())
+                .background(VeloPalette.athleticBlue, in: Capsule())
             }
             .buttonStyle(.veloTactilePress)
             .disabled(isSaving || sessionManager.isSaving)

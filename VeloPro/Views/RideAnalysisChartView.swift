@@ -174,7 +174,7 @@ struct RideAnalysisChartView: View {
             metricChartCardSection(
                 title: "速度",
                 metric: .speed,
-                fillColor: VeloPalette.mapRouteBlue,
+                fillColor: VeloPalette.chartSpeedFill,
                 showElevationSilhouette: analytics.hasMeaningfulElevation,
                 hasMetricData: true,
                 summaryRows: speedSummaryRows
@@ -234,7 +234,7 @@ struct RideAnalysisChartView: View {
 
                 metricChartArea(
                     metric: .heartRate,
-                    fillColor: VeloPalette.semanticHeartRate,
+                    fillColor: VeloPalette.chartHeartRateFill,
                     showElevationSilhouette: analytics.hasMeaningfulElevation,
                     hasMetricData: analytics.hasHeartRateData,
                     chartHeight: 176
@@ -479,6 +479,12 @@ private struct StravaSolidAreaChart: View {
         let domain = model.domain
         let maxKm = model.maxDistanceKm
 
+        let areaGradient = LinearGradient(
+            colors: [fillColor.opacity(0.28), fillColor.opacity(0.02)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+
         Chart {
             // 1. 底层浅灰海拔山影轮廓（仅在心率/速度/功率图且海拔极差 >= 1m 时显示）
             if showElevationSilhouette && model.hasMeaningfulElevation {
@@ -489,12 +495,12 @@ private struct StravaSolidAreaChart: View {
                         yEnd: .value("海拔山影", item.mappedAlt),
                         series: .value("图层", "elevation_silhouette")
                     )
-                    .foregroundStyle(VeloPalette.stravaElevationSilhouette)
+                    .foregroundStyle(VeloPalette.stravaElevationSilhouette.opacity(0.5))
                     .interpolationMethod(.monotone)
                 }
             }
 
-            // 2. 饱满实心高饱和色主面积图（纯静态图层，零搓擦 Mark 依赖，120Hz 搓擦不触发重 diff）
+            // 2. 通透线性渐变面积 + 顶部 2pt 清晰实线描边（纯静态图层，零搓擦 Mark 依赖，120Hz 搓擦不触发重 diff）
             if model.validMetricSeries.count == 1, let single = model.validMetricSeries.first {
                 PointMark(
                     x: .value("距离", single.distanceKm),
@@ -508,9 +514,20 @@ private struct StravaSolidAreaChart: View {
                         x: .value("距离", item.distanceKm),
                         yStart: .value("基线", domain.lowerBound),
                         yEnd: .value(metric.title, item.value),
-                        series: .value("图层", metric.rawValue)
+                        series: .value("图层", "\(metric.rawValue)_area")
+                    )
+                    .foregroundStyle(areaGradient)
+                    .interpolationMethod(.monotone)
+                }
+
+                ForEach(model.validMetricSeries, id: \.offset) { item in
+                    LineMark(
+                        x: .value("距离", item.distanceKm),
+                        y: .value(metric.title, item.value),
+                        series: .value("图层", "\(metric.rawValue)_line")
                     )
                     .foregroundStyle(fillColor)
+                    .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
                     .interpolationMethod(.monotone)
                 }
             }
@@ -636,7 +653,7 @@ private struct ChartScrubOverlayView: View {
                                 .frame(width: 10, height: 10)
                                 .overlay {
                                     Circle()
-                                        .fill(VeloPalette.accent)
+                                        .fill(fillColor)
                                         .frame(width: 6.0, height: 6.0)
                                 }
                                 .position(x: anchorX, y: dotY)

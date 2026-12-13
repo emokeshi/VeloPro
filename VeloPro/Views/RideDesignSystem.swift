@@ -8,7 +8,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// VeloPro 全局设计色彩系统（Apple 原生通透 × 纯黑白高反差）。
+/// VeloPro 全局设计色彩系统（静默苹果画布 × 鲜活遥测色板）。
 enum VeloPalette {
     private static func rgb(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat, _ alpha: CGFloat = 1.0) -> UIColor {
         UIColor(red: red / 255.0, green: green / 255.0, blue: blue / 255.0, alpha: alpha)
@@ -35,8 +35,13 @@ enum VeloPalette {
     /// 主色按钮与高反差选中胶囊内的反色文本（浅色 `#FFFFFF` / 深色 `#000000`）。
     static let accentForeground = adaptiveRGB(light: (255, 255, 255, 1), dark: (0, 0, 0, 1))
 
-    /// Apple 原生蓝（供地图路线、定位点与数据语义复用：`#007AFF` / `#0A84FF`）。
-    static let mapRouteBlue = adaptiveRGB(light: (0, 122, 255, 1), dark: (10, 132, 255, 1))
+    /// 主运动蓝 / Apple 原生蓝（浅 `#007AFF` / 深 `#0A84FF`，用于地图路线、核心操作按钮、分段进度与主力齿比）。
+    static let athleticBlue = adaptiveRGB(light: (0, 122, 255, 1), dark: (10, 132, 255, 1))
+    static let mapRouteBlue = athleticBlue
+
+    /// 运动活力绿（浅 `#18A957` / 深 `#30D158`，用于 14 天活跃节奏柱、继续骑行、正向提升对比与连接就绪态）。
+    static let athleticGreen = adaptiveRGB(light: (24, 169, 87, 1), dark: (48, 209, 88, 1))
+    static let statusGreen = athleticGreen
 
     /// 主文字色（浅色 `#111111` / 深色 `#FFFFFF`）。
     static let primaryText = adaptiveRGB(light: (17, 17, 17, 1), dark: (255, 255, 255, 1))
@@ -101,46 +106,35 @@ enum VeloPalette {
     static let statusAmber = adaptiveRGB(light: (196, 138, 0, 1), dark: (255, 214, 10, 1))
     /// 高对比暂停亮黄（`#FFD000`，配合纯黑字/条用于暂停态徽标与指示）。
     static let pausedYellow = Color(red: 1.0, green: 208.0 / 255.0, blue: 0.0)
-    /// 原生系统绿（就绪 / 已连接）。
-    static let statusGreen = Color(uiColor: .systemGreen)
     /// 原生系统红（删除 / 结束 / 危险状态）。
     static let destructiveRed = Color(uiColor: .systemRed)
 
-    /// 实心面积图饱和色规范（功率紫 / 海拔中性灰 / 地形山影）。
-    static let stravaPowerFill = Color(red: 122.0 / 255.0, green: 70.0 / 255.0, blue: 212.0 / 255.0)
-    static let stravaElevationFill = adaptiveRGB(light: (174, 174, 178, 1), dark: (142, 142, 147, 1))
+    /// 面积图山影轮廓与网格参考线。
     static let stravaElevationSilhouette = adaptiveRGB(light: (229, 229, 234, 1), dark: (44, 44, 46, 1))
-    static let stravaChartGridLine = Color(uiColor: .separator)
-
-    /// Apple 健身克制数据图色阶（功率石墨靛 / 踏频冷静青灰 / 海拔中性灰）。
-    static let chartPowerFill = adaptiveRGB(light: (64, 74, 122, 1), dark: (126, 138, 194, 1))
-    static let chartCadenceFill = adaptiveRGB(light: (42, 118, 126, 1), dark: (90, 178, 186, 1))
-    static let chartElevationFill = stravaElevationFill
     static let chartGridLine = Color(uiColor: .separator)
 
-    /// 骑行分析 4 层强度分布冷静黑白灰阶（恢复 → 无氧由浅入深）。
-    static let intensityRecoverySlate = adaptiveRGB(light: (199, 199, 204, 1), dark: (72, 72, 74, 1))
-    static let intensityAerobicSlate = adaptiveRGB(light: (142, 142, 147, 1), dark: (118, 118, 124, 1))
-    static let intensityTempoSlate = adaptiveRGB(light: (82, 82, 88, 1), dark: (182, 182, 188, 1))
-    static let intensityAnaerobicInk = brandAccent
+    /// Apple Health 心率珊瑚红（浅 `#FF2D55` / 深 `#FF375F`）。
+    static let semanticHeartRate = adaptiveRGB(light: (255, 45, 85, 1), dark: (255, 55, 95, 1))
+    /// 踏频语义色（对齐运动活力绿）。
+    static let semanticCadence = athleticGreen
 
-    /// 踏频效率 3 段冷静灰阶（<70 偏低 / 70–95 高效主区 / >95 高踏频）。
-    static let cadenceLowSlate = adaptiveRGB(light: (188, 188, 194, 1), dark: (82, 82, 86, 1))
-    static let cadenceEfficientInk = brandAccent
-    static let cadenceHighSlate = adaptiveRGB(light: (116, 116, 122, 1), dark: (162, 162, 168, 1))
+    /// 面积图 5 通道鲜活遥测色（速度电光蓝 / 心率珊瑚红 / 功率苹果靛蓝 / 踏频湖水青 / 海拔山岚蓝灰）。
+    static let chartSpeedFill = athleticBlue
+    static let chartHeartRateFill = semanticHeartRate
+    static let chartPowerFill = adaptiveRGB(light: (88, 86, 214, 1), dark: (125, 122, 255, 1))
+    static let chartCadenceFill = adaptiveRGB(light: (0, 168, 181, 1), dark: (64, 203, 224, 1))
+    static let chartElevationFill = adaptiveRGB(light: (110, 127, 145, 1), dark: (142, 159, 173, 1))
 
-    /// 深浅双色自适应语义调色板（浅色压深保证白底高对比度）。
-    /// 速度语义色：深色 `#38D4D8` / 浅色 `#00789E`。
-    static let semanticSpeed = adaptiveRGB(light: (0, 120, 158, 1), dark: (56, 212, 216, 1))
-    /// 心率语义色：深色 `#FF453A` / 浅色 `#D62828`。
-    static let semanticHeartRate = adaptiveRGB(light: (214, 40, 40, 1), dark: (255, 69, 58, 1))
-    /// 踏频语义色：深色 `#30D158` / 浅色 `#188A44`。
-    static let semanticCadence = adaptiveRGB(light: (24, 138, 68, 1), dark: (48, 209, 88, 1))
+    /// 生理强度 4 色阶（恢复冰蓝 / 有氧运动绿 / 节奏琥珀 / 无氧阈值珊瑚红）。
+    static let intensityRecovery = adaptiveRGB(light: (90, 200, 250, 1), dark: (100, 210, 255, 1))
+    static let intensityAerobic = athleticGreen
+    static let intensityTempo = adaptiveRGB(light: (255, 149, 0, 1), dark: (255, 159, 10, 1))
+    static let intensityAnaerobic = semanticHeartRate
 
-    /// 分段表格自适应文字色（深色亮色系 / 浅色墨黑与沉稳暗红）。
-    static let splitTimeText = adaptiveRGB(light: (17, 17, 17, 1), dark: (255, 214, 10, 1))
-    static let splitSpeedText = adaptiveRGB(light: (17, 17, 17, 1), dark: (56, 212, 216, 1))
-    static let splitHeartRateText = adaptiveRGB(light: (186, 36, 40, 1), dark: (255, 69, 58, 1))
+    /// 踏频效率 3 段湖水青阶梯（<70 淡雾青灰 / 70–95 活力湖水青 / >95 亮电光蓝）。
+    static let cadenceLowMist = adaptiveRGB(light: (168, 204, 210, 1), dark: (84, 122, 130, 1))
+    static let cadenceEfficientTeal = chartCadenceFill
+    static let cadenceHighBlue = athleticBlue
 
     /// 苹果五色自适应心率区间（供 `心率区间` 与 `骑行分析` 彩条共用，彻底统一）。
     static func heartRateZoneColor(_ zone: HeartRateZone) -> Color {
