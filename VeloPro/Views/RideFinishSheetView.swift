@@ -362,39 +362,24 @@ struct RideFinishSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
+    private let initialTrackPoints: [TrackPoint]?
+
     @State private var rideTitle: String = ""
     @State private var isSaving = false
     @State private var isDiscardConfirmPresented = false
     @State private var saveErrorMessage: String?
-    @State private var cachedRouteCoordinates: [CLLocationCoordinate2D]
-    @State private var hasPreparedRouteCoordinates: Bool
+    @State private var cachedRouteCoordinates: [CLLocationCoordinate2D] = []
+    @State private var hasPreparedRouteCoordinates = false
     @State private var cachedExtraMetricRows: [RideFinishExtraMetricsBuilder.Row] = []
     @State private var hasPreparedExtraMetricRows = false
     @FocusState private var isTitleFocused: Bool
 
     #if !canImport(MAMapKit)
-    @State private var cameraPosition: MapCameraPosition
+    @State private var cameraPosition: MapCameraPosition = .automatic
     #endif
 
     init(initialTrackPoints: [TrackPoint]? = nil) {
-        if let initialTrackPoints {
-            let prepared = RideFinishRoutePreviewBuilder.buildDisplayCoordinates(from: initialTrackPoints)
-            self._cachedRouteCoordinates = State(initialValue: prepared)
-            self._hasPreparedRouteCoordinates = State(initialValue: true)
-            #if !canImport(MAMapKit)
-            if let region = RideFinishRoutePreviewBuilder.fittedRegion(for: prepared) {
-                self._cameraPosition = State(initialValue: .region(region))
-            } else {
-                self._cameraPosition = State(initialValue: .automatic)
-            }
-            #endif
-        } else {
-            self._cachedRouteCoordinates = State(initialValue: [])
-            self._hasPreparedRouteCoordinates = State(initialValue: false)
-            #if !canImport(MAMapKit)
-            self._cameraPosition = State(initialValue: .automatic)
-            #endif
-        }
+        self.initialTrackPoints = initialTrackPoints
     }
 
     private var liveState: LiveRideState {
@@ -487,28 +472,43 @@ struct RideFinishSheetView: View {
             }
             .interactiveDismissDisabled(isSaving || sessionManager.hasPendingFinalizedRide)
             .onAppear {
-                if !hasPreparedRouteCoordinates {
-                    let prepared = RideFinishRoutePreviewBuilder.buildDisplayCoordinates(from: liveState.trackPoints)
-                    cachedRouteCoordinates = prepared
-                    hasPreparedRouteCoordinates = true
-                    #if !canImport(MAMapKit)
-                    if let region = RideFinishRoutePreviewBuilder.fittedRegion(for: prepared) {
-                        cameraPosition = .region(region)
-                    }
-                    #endif
-                }
-                if !hasPreparedExtraMetricRows {
-                    cachedExtraMetricRows = RideFinishExtraMetricsBuilder.buildRows(
-                        averageCadence: liveState.averageCadence,
-                        maxCadence: liveState.maxCadence,
-                        trackPoints: liveState.trackPoints,
-                        fallbackDrivetrain: sessionManager.currentSettings.di2DrivetrainConfig
-                    )
-                    hasPreparedExtraMetricRows = true
-                }
                 if rideTitle.isEmpty {
                     rideTitle = defaultRideTitle
                 }
+            }
+            .task {
+                guard !hasPreparedRouteCoordinates || !hasPreparedExtraMetricRows else { return }
+                let sourcePoints = initialTrackPoints ?? liveState.trackPoints
+                let avgCadence = liveState.averageCadence
+                let maxCadence = liveState.maxCadence
+                let fallbackDrivetrain = sessionManager.currentSettings.di2DrivetrainConfig
+
+                let prepared = await Task.detached(priority: .userInitiated) {
+                    let routeCoords = RideFinishRoutePreviewBuilder.buildDisplayCoordinates(from: sourcePoints)
+                    #if !canImport(MAMapKit)
+                    let fittedRegion = RideFinishRoutePreviewBuilder.fittedRegion(for: routeCoords)
+                    #else
+                    let fittedRegion: MKCoordinateRegion? = nil
+                    #endif
+                    let extraRows = RideFinishExtraMetricsBuilder.buildRows(
+                        averageCadence: avgCadence,
+                        maxCadence: maxCadence,
+                        trackPoints: sourcePoints,
+                        fallbackDrivetrain: fallbackDrivetrain
+                    )
+                    return (routeCoords, fittedRegion, extraRows)
+                }.value
+
+                guard !Task.isCancelled else { return }
+                cachedRouteCoordinates = prepared.0
+                hasPreparedRouteCoordinates = true
+                #if !canImport(MAMapKit)
+                if let region = prepared.1 {
+                    cameraPosition = .region(region)
+                }
+                #endif
+                cachedExtraMetricRows = prepared.2
+                hasPreparedExtraMetricRows = true
             }
             .confirmationDialog(
                 "舍弃本次骑行记录？",
@@ -533,7 +533,11 @@ struct RideFinishSheetView: View {
         let displayCoordinates = cachedRouteCoordinates
 
         return Group {
-            if displayCoordinates.isEmpty {
+            if !hasPreparedRouteCoordinates, !(initialTrackPoints ?? liveState.trackPoints).isEmpty {
+                VeloPalette.detailCardBackground
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 196)
+            } else if displayCoordinates.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "map")
                         .font(.system(size: 26, weight: .light))

@@ -419,14 +419,16 @@ nonisolated struct RideDetailSheetStateMachine: Equatable, Sendable {
     }
 }
 
-/// 图表游标联动轻量状态对象（仅地图游标订阅，图表拖动时不触发外层详情页与其他 3 张图表重绘）。
-@MainActor
-@Observable
-private final class RideDetailScrubState {
-    var selectedPoint: TrackPoint?
+/// 详情页分析重算触发键：仅监听真正影响心率区间或齿比分布的设置字段，屏蔽无关设置变更引起的重算。
+private struct RideDetailAnalysisSettingsKey: Equatable {
+    let maxHeartRate: Int
+    let restingHeartRate: Int
+    let di2DrivetrainConfig: Di2DrivetrainConfig
 
-    var isScrubbing: Bool {
-        selectedPoint != nil
+    init(settings: RideSettings) {
+        self.maxHeartRate = settings.maxHeartRate
+        self.restingHeartRate = settings.restingHeartRate
+        self.di2DrivetrainConfig = settings.di2DrivetrainConfig
     }
 }
 
@@ -707,7 +709,7 @@ struct RideDetailView: View {
                                     await refreshPostWorkoutHeartRateRecoveryIfMissing()
                                 },
                                 onSelectPoint: { point in
-                                    scrubState.selectedPoint = point
+                                    scrubState.update(selectedPoint: point)
                                 }
                             )
                         )
@@ -771,7 +773,8 @@ struct RideDetailView: View {
                 await resolveLocationNameIfNeeded()
                 await recoveryTask
             }
-            .onChange(of: settingsStore.settings) { _, newSettings in
+            .onChange(of: RideDetailAnalysisSettingsKey(settings: settingsStore.settings)) { _, _ in
+                let newSettings = settingsStore.settings
                 Task {
                     await recomputeHeartRateZones(settings: newSettings)
                 }
@@ -783,7 +786,7 @@ struct RideDetailView: View {
     private func loadTrackAnalytics() async {
         isLoadingTrack = true
         trackLoadFailed = false
-        scrubState.selectedPoint = nil
+        scrubState.update(selectedPoint: nil)
         playbackModel.stop()
 
         let relativePath = ride.trackFileRelativePath
@@ -999,7 +1002,7 @@ private struct RideDetailMapLayer: View {
             colorMode: colorMode,
             isSatelliteEnabled: isSatelliteEnabled,
             is3DEnabled: is3DEnabled,
-            selectedPoint: scrubState.selectedPoint,
+            scrubState: scrubState,
             isLoading: isLoading,
             viewportSize: viewportSize,
             visibleTopInset: visibleTopInset,

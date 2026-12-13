@@ -115,8 +115,12 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
     private var hasConnectedOnceInCurrentSession = false
     private var consecutiveConnectFailureCount = 0
 
+    private static let scanBroadcastThrottleIntervalSeconds: TimeInterval = 0.35
+
     private var pendingReconnectWorkItem: DispatchWorkItem?
     private var pendingScanTimeoutWorkItem: DispatchWorkItem?
+    private var pendingScanBroadcastWorkItem: DispatchWorkItem?
+    private var lastScanBroadcastUptimeSeconds: TimeInterval?
     private var backgroundObserver: (any NSObjectProtocol)?
 
     private(set) var activePeripheral: CBPeripheral?
@@ -153,6 +157,7 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
         }
         pendingReconnectWorkItem?.cancel()
         pendingScanTimeoutWorkItem?.cancel()
+        pendingScanBroadcastWorkItem?.cancel()
     }
 
     // MARK: - 供协议处理器在 bleQueue 上读取的状态与队列调度接口
@@ -261,6 +266,25 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
         }
 
         return stream
+    }
+
+    /// 通用领域扫描流适配器：将底层 `BLEDiscoveredPeripheral` 列表自动映射为外设领域类型并绑定生命周期取消。
+    func startMappedScanning<Device: Sendable>(
+        timeoutSeconds: TimeInterval,
+        transform: @escaping @Sendable (BLEDiscoveredPeripheral) -> Device
+    ) -> AsyncStream<[Device]> {
+        let rawStream = startScanning(timeoutSeconds: timeoutSeconds)
+        return AsyncStream { continuation in
+            let task = Task {
+                for await peripherals in rawStream {
+                    continuation.yield(peripherals.map(transform))
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
     }
 
     func stopScanning() {
@@ -470,8 +494,44 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
         pendingScanTimeoutWorkItem = nil
     }
 
+    private func cancelPendingScanBroadcastWorkItemLocked() {
+        pendingScanBroadcastWorkItem?.cancel()
+        pendingScanBroadcastWorkItem = nil
+    }
+
+    private func emitDiscoveredDevicesLocked(forceImmediate: Bool) {
+        guard isUserScanning, let continuation = scanContinuation else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let elapsed = lastScanBroadcastUptimeSeconds.map { nowUptime - $0 } ?? .infinity
+        if forceImmediate || elapsed >= Self.scanBroadcastThrottleIntervalSeconds {
+            cancelPendingScanBroadcastWorkItemLocked()
+            lastScanBroadcastUptimeSeconds = nowUptime
+            continuation.yield(BLEDeviceConnectionGuard.sortDiscovered(Array(discoveredDevices.values)))
+            return
+        }
+
+        guard pendingScanBroadcastWorkItem == nil else { return }
+        let delay = max(0.05, Self.scanBroadcastThrottleIntervalSeconds - elapsed)
+        let expectedToken = scanStreamToken
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingScanBroadcastWorkItem = nil
+            guard self.isUserScanning,
+                  self.scanStreamToken == expectedToken,
+                  let activeContinuation = self.scanContinuation else {
+                return
+            }
+            self.lastScanBroadcastUptimeSeconds = ProcessInfo.processInfo.systemUptime
+            activeContinuation.yield(BLEDeviceConnectionGuard.sortDiscovered(Array(self.discoveredDevices.values)))
+        }
+        pendingScanBroadcastWorkItem = workItem
+        bleQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
     private func stopUserScanLocked() {
         cancelPendingScanTimeoutWorkItemLocked()
+        cancelPendingScanBroadcastWorkItemLocked()
+        lastScanBroadcastUptimeSeconds = nil
         isUserScanning = false
         discoveredDevices.removeAll()
         scanStreamToken = nil
@@ -701,15 +761,13 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
                 existingRSSI: discoveredDevices[uuidString]?.rssi
             )
 
-            let sorted = BLEDeviceConnectionGuard.upsertAndSortDiscovered(
-                BLEDiscoveredPeripheral(
-                    peripheralUUID: uuidString,
-                    name: resolvedName,
-                    rssi: resolvedRSSI
-                ),
-                in: &discoveredDevices
+            let isNewPeripheral = discoveredDevices[uuidString] == nil
+            discoveredDevices[uuidString] = BLEDiscoveredPeripheral(
+                peripheralUUID: uuidString,
+                name: resolvedName,
+                rssi: resolvedRSSI
             )
-            scanContinuation?.yield(sorted)
+            emitDiscoveredDevicesLocked(forceImmediate: isNewPeripheral)
         }
 
         if isTargetReconnectScanning, let targetUUID = connectionMode.targetUUID {
@@ -865,5 +923,143 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
             return
         }
         handler?.coordinator(self, peripheral: peripheral, didUpdateValueFor: characteristic, error: error)
+    }
+}
+
+/// 供 `CoreBluetoothCadenceDriver` 与 `CoreBluetoothDi2Driver` 共享的 `bleQueue` 串行遥测流槽位。
+/// 所有 `Locked` 方法必须在关联 `BLECentralPeripheralCoordinator.bleQueue` 内调用。
+nonisolated final class BLEQueuedTelemetryChannel<Sample: Sendable>: @unchecked Sendable {
+    private var streamToken: UUID?
+    private var continuation: AsyncStream<Sample>.Continuation?
+
+    func makeStreamAndConnect(
+        using coordinator: BLECentralPeripheralCoordinator,
+        targetUUID: UUID,
+        isRideSession: Bool,
+        sessionToken: UUID,
+        prepareOnQueue: @escaping @Sendable () -> Void
+    ) -> AsyncStream<Sample> {
+        let token = UUID()
+        let (stream, cont) = AsyncStream.makeStream(of: Sample.self)
+        cont.onTermination = { [weak self, weak coordinator] _ in
+            guard let channel = self, let coordinator else { return }
+            coordinator.performOnQueue {
+                guard channel.streamToken == token else { return }
+                channel.continuation = nil
+                channel.streamToken = nil
+            }
+        }
+
+        coordinator.startConnection(
+            targetUUID: targetUUID,
+            isRideSession: isRideSession,
+            sessionToken: sessionToken
+        ) { [weak self] in
+            guard let self else { return }
+            self.continuation?.finish()
+            self.streamToken = token
+            self.continuation = cont
+            prepareOnQueue()
+        }
+        return stream
+    }
+
+    func yieldLocked(_ sample: Sample) {
+        continuation?.yield(sample)
+    }
+
+    func finishLocked() {
+        streamToken = nil
+        continuation?.finish()
+        continuation = nil
+    }
+}
+
+/// 供 `CoreBluetoothCadenceDriver` 与 `CoreBluetoothDi2Driver` 共享的 BLE 电量延后避峰读取与超时等待代理。
+/// 所有 `Locked` 方法必须在关联 `BLECentralPeripheralCoordinator.bleQueue` 内调用。
+nonisolated final class BLEBatteryReadBroker: @unchecked Sendable {
+    private var pendingDeferredReadWorkItem: DispatchWorkItem?
+    private var pendingReadWaiters: [(id: UUID, continuation: CheckedContinuation<Int?, Never>)] = []
+
+    deinit {
+        pendingDeferredReadWorkItem?.cancel()
+    }
+
+    func cancelDeferredReadLocked() {
+        pendingDeferredReadWorkItem?.cancel()
+        pendingDeferredReadWorkItem = nil
+    }
+
+    func scheduleDeferredReadLocked(
+        using coordinator: BLECentralPeripheralCoordinator,
+        peripheral: CBPeripheral,
+        characteristicUUID: CBUUID,
+        delaySeconds: TimeInterval,
+        currentCharacteristic: @escaping @Sendable () -> CBCharacteristic?
+    ) {
+        cancelDeferredReadLocked()
+        let expectedScope = coordinator.currentSessionScopeLocked
+        let peripheralUUID = peripheral.identifier
+        let workItem = DispatchWorkItem { [weak self, weak coordinator] in
+            guard let self, let coordinator else { return }
+            self.pendingDeferredReadWorkItem = nil
+            guard coordinator.currentSessionScopeLocked == expectedScope,
+                  coordinator.isCentralPoweredOnLocked,
+                  let active = coordinator.activePeripheral,
+                  active.identifier == peripheralUUID,
+                  active.state == .connected,
+                  let batteryChar = currentCharacteristic(),
+                  batteryChar.uuid == characteristicUUID else {
+                return
+            }
+            active.readValue(for: batteryChar)
+        }
+        pendingDeferredReadWorkItem = workItem
+        coordinator.bleQueue.asyncAfter(deadline: .now() + delaySeconds, execute: workItem)
+    }
+
+    func readBatteryLevel(
+        using coordinator: BLECentralPeripheralCoordinator,
+        timeoutSeconds: TimeInterval,
+        currentCharacteristic: @escaping @Sendable () -> CBCharacteristic?,
+        fallbackLevel: @escaping @Sendable () -> Int?,
+        beforePrimaryRead: (@Sendable (CBPeripheral) -> Void)? = nil
+    ) async -> Int? {
+        let waiterID = UUID()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Int?, Never>) in
+            coordinator.performOnQueue { [weak self] in
+                guard let self,
+                      let peripheral = coordinator.activePeripheral,
+                      peripheral.state == .connected else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                beforePrimaryRead?(peripheral)
+                guard let batteryChar = currentCharacteristic() else {
+                    continuation.resume(returning: fallbackLevel())
+                    return
+                }
+
+                self.pendingReadWaiters.append((id: waiterID, continuation: continuation))
+                peripheral.readValue(for: batteryChar)
+
+                coordinator.bleQueue.asyncAfter(deadline: .now() + timeoutSeconds) { [weak broker = self] in
+                    guard let broker else { return }
+                    if let idx = broker.pendingReadWaiters.firstIndex(where: { $0.id == waiterID }) {
+                        let waiter = broker.pendingReadWaiters.remove(at: idx)
+                        waiter.continuation.resume(returning: fallbackLevel())
+                    }
+                }
+            }
+        }
+    }
+
+    func flushWaitersLocked(with level: Int?) {
+        guard !pendingReadWaiters.isEmpty else { return }
+        let waiters = pendingReadWaiters
+        pendingReadWaiters.removeAll()
+        for waiter in waiters {
+            waiter.continuation.resume(returning: level)
+        }
     }
 }

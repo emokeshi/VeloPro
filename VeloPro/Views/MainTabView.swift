@@ -40,17 +40,15 @@ enum RideStartupSyncCoordinator {
         if syncService.needsUserProfileSync(settings: settings) {
             return true
         }
-        let localRides = (try? modelContext.fetch(FetchDescriptor<RideRecord>())) ?? []
-        return localRides.contains { ride in
-            guard ride.syncStatus == .pendingUpload || ride.syncStatus == .failed else {
-                return false
+        let pendingRaw = RideSyncStatus.pendingUpload.rawValue
+        let failedRaw = RideSyncStatus.failed.rawValue
+        let descriptor = FetchDescriptor<RideRecord>(
+            predicate: #Predicate<RideRecord> { record in
+                (record.syncStatusRaw == pendingRaw || record.syncStatusRaw == failedRaw)
+                    && (record.totalDistance >= 50.0 || (record.movingTime >= 15.0 && record.trackPointCount > 0))
             }
-            return !RideRecord.shouldExcludeFromCloudSync(
-                totalDistance: ride.totalDistance,
-                movingTime: ride.movingTime,
-                trackPointCount: ride.trackPointCount
-            )
-        }
+        )
+        return ((try? modelContext.fetchCount(descriptor)) ?? 0) > 0
     }
 
     /// 重装/空库首启顺序护栏：若已配置服务器且本地 SwiftData 为空，必须先完成一次云端全量拉取
@@ -191,7 +189,7 @@ struct MainTabView: View {
                 await runStartupCloudRestoreAndHealthKitImport()
             }
             if !didRunInitialFlow {
-                await refreshBodyProfile(ignoreCooldown: true)
+                await refreshBodyProfile(ignoreCooldown: false)
                 await runStartupCloudRestoreAndHealthKitImport()
             }
             guard !Task.isCancelled else { return }

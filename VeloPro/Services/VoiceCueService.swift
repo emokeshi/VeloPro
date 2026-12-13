@@ -458,16 +458,7 @@ actor VoiceTTSCacheStore {
     }
 
     private nonisolated func resolveBaseDirectoryURL() throws -> URL {
-        if let customBase = baseDirectoryURL {
-            return customBase
-        }
-        if let appSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first {
-            return appSupport
-        }
-        throw TrackStorageError.applicationSupportUnavailable
+        try VeloAppSupportDirectory.resolve(override: baseDirectoryURL)
     }
 }
 
@@ -520,16 +511,19 @@ nonisolated final class URLSessionNeuralTTSClient: NeuralTTSClientProtocol, Send
             throw NeuralTTSError.unconfiguredServer
         }
 
-        let endpointURL = baseURL.appending(path: "api/tts")
-        var request = URLRequest(url: endpointURL)
-        request.httpMethod = "POST"
-        request.timeoutInterval = max(0.2, timeoutSeconds)
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
-        request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
-        request.setValue(identityStore.currentUserID(), forHTTPHeaderField: "X-User-Id")
-        request.httpBody = try JSONEncoder().encode(
+        let body = try JSONEncoder().encode(
             RequestPayload(text: text, voice: style.rawValue)
+        )
+        let request = VeloAuthenticatedRequestBuilder.makeRequest(
+            baseURL: baseURL,
+            path: "api/tts",
+            method: "POST",
+            apiKey: apiKey,
+            userID: identityStore.currentUserID(),
+            timeoutInterval: timeoutSeconds,
+            accept: "audio/mpeg",
+            contentType: "application/json",
+            body: body
         )
 
         let (data, response) = try await session.data(for: request)

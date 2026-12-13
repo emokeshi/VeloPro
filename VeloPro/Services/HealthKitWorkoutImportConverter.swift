@@ -1404,9 +1404,6 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
             .sorted { $0.timestamp < $1.timestamp }
     }
 
-    /// 轨迹点心率对齐：
-    /// - 当 `targetDate` 位于相邻两条有效心率样本之间且两样本间隔 `<= maxBridgeGapSeconds`（6 分钟）时，按时间戳线性插值，消除阶梯平铺与直角跳变；
-    /// - 当 `targetDate` 位于首尾外侧或超长断流区间内时，仅在 `±edgeWindowSeconds`（20 秒）内匹配，避免凭空伪造传感器断流后的心率。
     private static func matchedHeartRate(
         at targetDate: Date,
         in samples: [HeartRateSamplePoint],
@@ -1414,42 +1411,15 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
         edgeWindowSeconds: TimeInterval,
         maxBridgeGapSeconds: TimeInterval
     ) -> Int? {
-        guard !samples.isEmpty else { return nil }
-
-        // 推进游标使 samples[cursor] 为最后一个 timestamp <= targetDate 的位置（或 0）
-        while cursor + 1 < samples.count && samples[cursor + 1].timestamp <= targetDate {
-            cursor += 1
-        }
-
-        let current = samples[cursor]
-        if targetDate < current.timestamp {
-            let diff = current.timestamp.timeIntervalSince(targetDate)
-            return diff <= edgeWindowSeconds ? Int(current.bpm.rounded()) : nil
-        }
-
-        if cursor + 1 < samples.count {
-            let next = samples[cursor + 1]
-            let leftDiff = targetDate.timeIntervalSince(current.timestamp)
-            let rightDiff = next.timestamp.timeIntervalSince(targetDate)
-            let gap = next.timestamp.timeIntervalSince(current.timestamp)
-
-            if gap <= maxBridgeGapSeconds {
-                guard gap > 1e-6 else {
-                    return Int(((current.bpm + next.bpm) * 0.5).rounded())
-                }
-                let fraction = min(1.0, max(0.0, leftDiff / gap))
-                let interpolated = current.bpm + (next.bpm - current.bpm) * fraction
-                return Int(interpolated.rounded())
-            }
-
-            let minDiff = min(leftDiff, rightDiff)
-            guard minDiff <= edgeWindowSeconds else { return nil }
-            let chosen = leftDiff <= rightDiff ? current : next
-            return Int(chosen.bpm.rounded())
-        }
-
-        let trailingDiff = targetDate.timeIntervalSince(current.timestamp)
-        return trailingDiff <= edgeWindowSeconds ? Int(current.bpm.rounded()) : nil
+        HealthKitTimestampedSampleMatcher.matchedRoundedValue(
+            at: targetDate,
+            in: samples,
+            cursor: &cursor,
+            edgeWindowSeconds: edgeWindowSeconds,
+            maxBridgeGapSeconds: maxBridgeGapSeconds,
+            timestamp: \.timestamp,
+            value: \.bpm
+        )
     }
 
     private struct CadenceSamplePoint {
@@ -1474,41 +1444,15 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
         edgeWindowSeconds: TimeInterval,
         maxBridgeGapSeconds: TimeInterval
     ) -> Int? {
-        guard !samples.isEmpty else { return nil }
-
-        while cursor + 1 < samples.count && samples[cursor + 1].timestamp <= targetDate {
-            cursor += 1
-        }
-
-        let current = samples[cursor]
-        if targetDate < current.timestamp {
-            let diff = current.timestamp.timeIntervalSince(targetDate)
-            return diff <= edgeWindowSeconds ? Int(current.rpm.rounded()) : nil
-        }
-
-        if cursor + 1 < samples.count {
-            let next = samples[cursor + 1]
-            let leftDiff = targetDate.timeIntervalSince(current.timestamp)
-            let rightDiff = next.timestamp.timeIntervalSince(targetDate)
-            let gap = next.timestamp.timeIntervalSince(current.timestamp)
-
-            if gap <= maxBridgeGapSeconds {
-                guard gap > 1e-6 else {
-                    return Int(((current.rpm + next.rpm) * 0.5).rounded())
-                }
-                let fraction = min(1.0, max(0.0, leftDiff / gap))
-                let interpolated = current.rpm + (next.rpm - current.rpm) * fraction
-                return Int(interpolated.rounded())
-            }
-
-            let minDiff = min(leftDiff, rightDiff)
-            guard minDiff <= edgeWindowSeconds else { return nil }
-            let chosen = leftDiff <= rightDiff ? current : next
-            return Int(chosen.rpm.rounded())
-        }
-
-        let trailingDiff = targetDate.timeIntervalSince(current.timestamp)
-        return trailingDiff <= edgeWindowSeconds ? Int(current.rpm.rounded()) : nil
+        HealthKitTimestampedSampleMatcher.matchedRoundedValue(
+            at: targetDate,
+            in: samples,
+            cursor: &cursor,
+            edgeWindowSeconds: edgeWindowSeconds,
+            maxBridgeGapSeconds: maxBridgeGapSeconds,
+            timestamp: \.timestamp,
+            value: \.rpm
+        )
     }
 
     private static func summarizeCadenceSamples(
@@ -1530,6 +1474,60 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
             rawMax ?? resolvedAvg
         }
         return (resolvedAvg, resolvedMax)
+    }
+}
+
+/// HealthKit 时间序列通用线性插值对齐器（统一服务心率导入、踏频导入与赛后心率补捞 3 处对齐）。
+nonisolated enum HealthKitTimestampedSampleMatcher: Sendable {
+    static func matchedRoundedValue<Sample>(
+        at targetDate: Date,
+        in samples: [Sample],
+        cursor: inout Int,
+        edgeWindowSeconds: TimeInterval,
+        maxBridgeGapSeconds: TimeInterval,
+        timestamp: (Sample) -> Date,
+        value: (Sample) -> Double
+    ) -> Int? {
+        guard !samples.isEmpty else { return nil }
+
+        while cursor + 1 < samples.count && timestamp(samples[cursor + 1]) <= targetDate {
+            cursor += 1
+        }
+
+        let current = samples[cursor]
+        let currentTime = timestamp(current)
+        let currentVal = value(current)
+        if targetDate < currentTime {
+            return currentTime.timeIntervalSince(targetDate) <= edgeWindowSeconds
+                ? Int(currentVal.rounded())
+                : nil
+        }
+
+        if cursor + 1 < samples.count {
+            let next = samples[cursor + 1]
+            let nextTime = timestamp(next)
+            let nextVal = value(next)
+            let leftDiff = targetDate.timeIntervalSince(currentTime)
+            let rightDiff = nextTime.timeIntervalSince(targetDate)
+            let gap = nextTime.timeIntervalSince(currentTime)
+
+            if gap <= maxBridgeGapSeconds {
+                guard gap > 1e-6 else {
+                    return Int(((currentVal + nextVal) * 0.5).rounded())
+                }
+                let fraction = min(1.0, max(0.0, leftDiff / gap))
+                let interpolated = currentVal + (nextVal - currentVal) * fraction
+                return Int(interpolated.rounded())
+            }
+
+            guard min(leftDiff, rightDiff) <= edgeWindowSeconds else { return nil }
+            let chosenVal = leftDiff <= rightDiff ? currentVal : nextVal
+            return Int(chosenVal.rounded())
+        }
+
+        return targetDate.timeIntervalSince(currentTime) <= edgeWindowSeconds
+            ? Int(currentVal.rounded())
+            : nil
     }
 }
 
@@ -1559,12 +1557,105 @@ nonisolated struct ExistingRideFingerprint: Sendable, Equatable {
     }
 }
 
+/// 基于哈希集合 + 起止时间分桶的 O(1) 均摊健康导入去重索引，消除批量导入时的 O(N×M) 全表扫描。
+nonisolated struct HealthKitImportDeduplicationIndex: Sendable {
+    private let bucketSpanSeconds: TimeInterval
+    private var workoutUUIDs: Set<UUID>
+    private var timeBuckets: [Int64: [ExistingRideFingerprint]]
+
+    init(
+        existingRides: [ExistingRideFingerprint],
+        startDateToleranceSeconds: TimeInterval = HealthKitImportDeduplicator.defaultStartDateToleranceSeconds
+    ) {
+        self.bucketSpanSeconds = max(1.0, startDateToleranceSeconds)
+        self.workoutUUIDs = Set()
+        self.workoutUUIDs.reserveCapacity(existingRides.count)
+        self.timeBuckets = [:]
+        self.timeBuckets.reserveCapacity(existingRides.count)
+        for fingerprint in existingRides {
+            insert(fingerprint)
+        }
+    }
+
+    mutating func insert(_ fingerprint: ExistingRideFingerprint) {
+        if let uuid = fingerprint.healthKitWorkoutUUID {
+            workoutUUIDs.insert(uuid)
+        }
+        let bucket = Self.bucketIndex(for: fingerprint.startDate, span: bucketSpanSeconds)
+        timeBuckets[bucket, default: []].append(fingerprint)
+    }
+
+    func shouldSkipImport(
+        workoutUUID: UUID,
+        sourceBundleIdentifier: String?,
+        startDate: Date,
+        totalDistanceMeters: Double,
+        appBundleIdentifier: String? = Bundle.main.bundleIdentifier,
+        ignoredWorkoutUUIDs: Set<String> = [],
+        startDateToleranceSeconds: TimeInterval = HealthKitImportDeduplicator.defaultStartDateToleranceSeconds
+    ) -> Bool {
+        if ignoredWorkoutUUIDs.contains(workoutUUID.uuidString.uppercased()) {
+            return true
+        }
+        if let appBundleID = appBundleIdentifier,
+           !appBundleID.isEmpty,
+           let sourceBundleID = sourceBundleIdentifier,
+           sourceBundleID == appBundleID {
+            return true
+        }
+        if workoutUUIDs.contains(workoutUUID) {
+            return true
+        }
+
+        let safeIncomingDistance = totalDistanceMeters.isFinite ? max(0, totalDistanceMeters) : 0
+        let centerBucket = Self.bucketIndex(for: startDate, span: bucketSpanSeconds)
+        let bucketRadius = max(1, Int64(ceil(max(0, startDateToleranceSeconds) / bucketSpanSeconds)))
+
+        for bucket in (centerBucket - bucketRadius)...(centerBucket + bucketRadius) {
+            guard let candidates = timeBuckets[bucket] else { continue }
+            for existing in candidates {
+                if HealthKitImportDeduplicator.matchesApproximateRide(
+                    existing: existing,
+                    startDate: startDate,
+                    safeIncomingDistance: safeIncomingDistance,
+                    startDateToleranceSeconds: startDateToleranceSeconds
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func bucketIndex(for date: Date, span: TimeInterval) -> Int64 {
+        let ts = date.timeIntervalSince1970
+        guard ts.isFinite else { return 0 }
+        return Int64(floor(ts / span))
+    }
+}
+
 /// 三重防重过滤器：
 /// 1. 跳过本应用自己写入 HealthKit 的训练；
 /// 2. 跳过本地已存在相同 `healthKitWorkoutUUID` 的记录；
 /// 3. 跳过与本地已有记录 `startDate` 相差 `<= 30 秒` 且里程误差在合理范围内的近似记录。
 nonisolated enum HealthKitImportDeduplicator: Sendable {
     static let defaultStartDateToleranceSeconds: TimeInterval = 30.0
+
+    static func matchesApproximateRide(
+        existing: ExistingRideFingerprint,
+        startDate: Date,
+        safeIncomingDistance: Double,
+        startDateToleranceSeconds: TimeInterval = defaultStartDateToleranceSeconds
+    ) -> Bool {
+        let timeDiff = abs(existing.startDate.timeIntervalSince(startDate))
+        guard timeDiff <= startDateToleranceSeconds else { return false }
+
+        let safeExistingDistance = existing.totalDistanceMeters.isFinite ? max(0, existing.totalDistanceMeters) : 0
+        let maxDistance = max(safeExistingDistance, safeIncomingDistance)
+        let allowedDistanceDelta = maxDistance < 500.0 ? 100.0 : max(150.0, maxDistance * 0.05)
+
+        return abs(safeExistingDistance - safeIncomingDistance) <= allowedDistanceDelta
+    }
 
     static func shouldSkipImport(
         workoutUUID: UUID,
@@ -1576,39 +1667,18 @@ nonisolated enum HealthKitImportDeduplicator: Sendable {
         ignoredWorkoutUUIDs: Set<String> = [],
         startDateToleranceSeconds: TimeInterval = defaultStartDateToleranceSeconds
     ) -> Bool {
-        // 0. 已删除的 HealthKit 墓碑忽略名单（防僵尸复活）
-        if ignoredWorkoutUUIDs.contains(workoutUUID.uuidString.uppercased()) {
-            return true
-        }
-
-        // ① 本应用写入的记录绝不重复导入
-        if let appBundleID = appBundleIdentifier,
-           !appBundleID.isEmpty,
-           let sourceBundleID = sourceBundleIdentifier,
-           sourceBundleID == appBundleID {
-            return true
-        }
-
-        // ② 相同 HealthKit Workout UUID 去重
-        if existingRides.contains(where: { $0.healthKitWorkoutUUID == workoutUUID }) {
-            return true
-        }
-
-        // ③ 起止时间（<= 30s）与里程误差在合理范围内的近似记录去重（例如从云端恢复后的旧记录）
-        let safeIncomingDistance = totalDistanceMeters.isFinite ? max(0, totalDistanceMeters) : 0
-        for existing in existingRides {
-            let timeDiff = abs(existing.startDate.timeIntervalSince(startDate))
-            guard timeDiff <= startDateToleranceSeconds else { continue }
-
-            let safeExistingDistance = existing.totalDistanceMeters.isFinite ? max(0, existing.totalDistanceMeters) : 0
-            let maxDistance = max(safeExistingDistance, safeIncomingDistance)
-            let allowedDistanceDelta = maxDistance < 500.0 ? 100.0 : max(150.0, maxDistance * 0.05)
-
-            if abs(safeExistingDistance - safeIncomingDistance) <= allowedDistanceDelta {
-                return true
-            }
-        }
-
-        return false
+        let index = HealthKitImportDeduplicationIndex(
+            existingRides: existingRides,
+            startDateToleranceSeconds: startDateToleranceSeconds
+        )
+        return index.shouldSkipImport(
+            workoutUUID: workoutUUID,
+            sourceBundleIdentifier: sourceBundleIdentifier,
+            startDate: startDate,
+            totalDistanceMeters: totalDistanceMeters,
+            appBundleIdentifier: appBundleIdentifier,
+            ignoredWorkoutUUIDs: ignoredWorkoutUUIDs,
+            startDateToleranceSeconds: startDateToleranceSeconds
+        )
     }
 }

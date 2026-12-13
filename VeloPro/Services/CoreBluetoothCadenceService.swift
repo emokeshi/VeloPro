@@ -278,23 +278,17 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
     private var cscMeasurementCharacteristic: CBCharacteristic?
     private var cscFeatureCharacteristic: CBCharacteristic?
     private var batteryLevelCharacteristic: CBCharacteristic?
-    private var pendingBatteryReadWorkItem: DispatchWorkItem?
     private var latestBatteryLevel: Int?
     private var batterySmoother = CadenceBatteryLevelSmoother()
     private var cadenceProcessor = CadenceMetricsProcessor()
 
-    private var telemetryStreamToken: UUID?
-    private var telemetryContinuation: AsyncStream<CadenceTelemetrySample>.Continuation?
+    private let telemetryChannel = BLEQueuedTelemetryChannel<CadenceTelemetrySample>()
+    private let batteryBroker = BLEBatteryReadBroker()
     private var batteryLevelHandler: (@Sendable (Int, Date) -> Void)?
-    private var pendingBatteryReadWaiters: [(id: UUID, continuation: CheckedContinuation<Int?, Never>)] = []
 
     init(batteryLevelHandler: (@Sendable (Int, Date) -> Void)?) {
         self.batteryLevelHandler = batteryLevelHandler
         self.coordinator = BLECentralPeripheralCoordinator(handler: self)
-    }
-
-    deinit {
-        pendingBatteryReadWorkItem?.cancel()
     }
 
     // MARK: - 公开线程安全入口
@@ -306,25 +300,12 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
     }
 
     func startScanning(timeoutSeconds: TimeInterval) -> AsyncStream<[DiscoveredCadenceSensor]> {
-        let rawStream = coordinator.startScanning(timeoutSeconds: timeoutSeconds)
-        return AsyncStream { continuation in
-            let task = Task {
-                for await peripherals in rawStream {
-                    continuation.yield(
-                        peripherals.map {
-                            DiscoveredCadenceSensor(
-                                peripheralUUID: $0.peripheralUUID,
-                                name: $0.name,
-                                rssi: $0.rssi
-                            )
-                        }
-                    )
-                }
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in
-                task.cancel()
-            }
+        coordinator.startMappedScanning(timeoutSeconds: timeoutSeconds) {
+            DiscoveredCadenceSensor(
+                peripheralUUID: $0.peripheralUUID,
+                name: $0.name,
+                rssi: $0.rssi
+            )
         }
     }
 
@@ -338,33 +319,18 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
         isRideSession: Bool,
         sessionToken: UUID
     ) -> AsyncStream<CadenceTelemetrySample> {
-        let streamToken = UUID()
-        let (stream, continuation) = AsyncStream.makeStream(of: CadenceTelemetrySample.self)
-        continuation.onTermination = { [weak self] _ in
-            guard let driver = self else { return }
-            driver.coordinator.performOnQueue {
-                guard driver.telemetryStreamToken == streamToken else { return }
-                driver.telemetryContinuation = nil
-                driver.telemetryStreamToken = nil
-            }
-        }
-
-        coordinator.startConnection(
+        telemetryChannel.makeStreamAndConnect(
+            using: coordinator,
             targetUUID: targetUUID,
             isRideSession: isRideSession,
             sessionToken: sessionToken
         ) { [weak self] in
             guard let self else { return }
-            self.telemetryContinuation?.finish()
-            self.telemetryStreamToken = streamToken
-            self.telemetryContinuation = continuation
             self.latestBatteryLevel = nil
             self.batterySmoother.reset(initialStableLevel: binding.lastBatteryLevel)
             self.cadenceProcessor.reset()
             self.isProtocolVerified = false
         }
-
-        return stream
     }
 
     func disconnect() async {
@@ -388,31 +354,12 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
     }
 
     func readBatteryLevel() async -> Int? {
-        let waiterID = UUID()
-        return await withCheckedContinuation { (continuation: CheckedContinuation<Int?, Never>) in
-            coordinator.performOnQueue {
-                guard let peripheral = self.coordinator.activePeripheral,
-                      peripheral.state == .connected else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                guard let batteryChar = self.batteryLevelCharacteristic else {
-                    continuation.resume(returning: self.latestBatteryLevel)
-                    return
-                }
-
-                self.pendingBatteryReadWaiters.append((id: waiterID, continuation: continuation))
-                peripheral.readValue(for: batteryChar)
-
-                self.coordinator.bleQueue.asyncAfter(deadline: .now() + Self.batteryReadPolicy.readTimeoutSeconds) { [weak driver = self] in
-                    guard let driver else { return }
-                    if let idx = driver.pendingBatteryReadWaiters.firstIndex(where: { $0.id == waiterID }) {
-                        let waiter = driver.pendingBatteryReadWaiters.remove(at: idx)
-                        waiter.continuation.resume(returning: driver.latestBatteryLevel)
-                    }
-                }
-            }
-        }
+        await batteryBroker.readBatteryLevel(
+            using: coordinator,
+            timeoutSeconds: Self.batteryReadPolicy.readTimeoutSeconds,
+            currentCharacteristic: { [weak self] in self?.batteryLevelCharacteristic },
+            fallbackLevel: { [weak self] in self?.latestBatteryLevel }
+        )
     }
 
     func currentConnectionState() async -> CadenceSensorConnectionState {
@@ -525,9 +472,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
             batterySmoother.reset()
             cadenceProcessor.reset()
             domainConnectionState = Self.mapState(coordinator.connectionState)
-            telemetryStreamToken = nil
-            telemetryContinuation?.finish()
-            telemetryContinuation = nil
+            telemetryChannel.finishLocked()
         } else {
             cadenceProcessor.resetAnchorForResumeOrReconnect()
             domainConnectionState = Self.mapState(coordinator.connectionState)
@@ -709,8 +654,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
     }
 
     private func cancelPendingBatteryReadWorkItemLocked() {
-        pendingBatteryReadWorkItem?.cancel()
-        pendingBatteryReadWorkItem = nil
+        batteryBroker.cancelDeferredReadLocked()
     }
 
     private func scheduleDeferredBatteryReadLocked(
@@ -718,35 +662,17 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
         characteristic: CBCharacteristic,
         delaySeconds: TimeInterval = CoreBluetoothCadenceDriver.batteryReadPolicy.initialReadDelaySeconds
     ) {
-        cancelPendingBatteryReadWorkItemLocked()
-        let expectedScope = coordinator.currentSessionScopeLocked
-        let peripheralUUID = peripheral.identifier
-        let characteristicUUID = characteristic.uuid
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.pendingBatteryReadWorkItem = nil
-            guard self.coordinator.currentSessionScopeLocked == expectedScope,
-                  self.coordinator.isCentralPoweredOnLocked,
-                  let active = self.coordinator.activePeripheral,
-                  active.identifier == peripheralUUID,
-                  active.state == .connected,
-                  let batteryChar = self.batteryLevelCharacteristic,
-                  batteryChar.uuid == characteristicUUID else {
-                return
-            }
-            active.readValue(for: batteryChar)
-        }
-        pendingBatteryReadWorkItem = workItem
-        coordinator.bleQueue.asyncAfter(deadline: .now() + delaySeconds, execute: workItem)
+        batteryBroker.scheduleDeferredReadLocked(
+            using: coordinator,
+            peripheral: peripheral,
+            characteristicUUID: characteristic.uuid,
+            delaySeconds: delaySeconds,
+            currentCharacteristic: { [weak self] in self?.batteryLevelCharacteristic }
+        )
     }
 
     private func flushBatteryReadWaitersLocked(with level: Int?) {
-        guard !pendingBatteryReadWaiters.isEmpty else { return }
-        let waiters = pendingBatteryReadWaiters
-        pendingBatteryReadWaiters.removeAll()
-        for waiter in waiters {
-            waiter.continuation.resume(returning: level)
-        }
+        batteryBroker.flushWaitersLocked(with: level)
     }
 
     private func emitTelemetryLocked(
@@ -769,6 +695,6 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
             didReconnect: didReconnect,
             isProtocolVerified: isProtocolVerified
         )
-        telemetryContinuation?.yield(sample)
+        telemetryChannel.yieldLocked(sample)
     }
 }

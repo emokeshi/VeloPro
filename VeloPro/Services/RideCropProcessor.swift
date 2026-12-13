@@ -84,7 +84,6 @@ nonisolated struct RideCropResult: Sendable, Equatable {
 nonisolated enum RideCropProcessor: Sendable {
     static let movingSpeedThresholdMetersPerSecond: Double = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
     static let pauseGapThresholdSeconds: TimeInterval = RideMotionThresholds.offlinePauseGapSeconds
-    private static let maxPowerIntegrationGapSeconds: TimeInterval = PhysiologyBounds.offlinePowerIntegrationMaxGapSeconds
 
     /// 构建供裁剪双滑块 O(1) 实时预览的前缀距离与移动时间数组，与正式 `crop(...)` 共享唯一口径。
     static func buildPreviewPrefix(from trackPoints: [TrackPoint]) -> RideCropPreviewPrefix {
@@ -230,14 +229,12 @@ nonisolated enum RideCropProcessor: Sendable {
     }
 
     private static func horizontalDistance(from a: TrackPoint, to b: TrackPoint) -> Double {
-        guard a.latitude.isFinite, a.longitude.isFinite,
-              b.latitude.isFinite, b.longitude.isFinite else {
-            return 0
-        }
-        let locA = CLLocation(latitude: a.latitude, longitude: a.longitude)
-        let locB = CLLocation(latitude: b.latitude, longitude: b.longitude)
-        let dist = locB.distance(from: locA)
-        return dist.isFinite ? max(0, dist) : 0
+        LocationTelemetryProcessor.horizontalDistanceMeters(
+            fromLatitude: a.latitude,
+            longitude: a.longitude,
+            toLatitude: b.latitude,
+            longitude: b.longitude
+        )
     }
 
     private static func movingSegmentDuration(
@@ -323,86 +320,26 @@ nonisolated enum RideCropProcessor: Sendable {
         return (snapshot.averageHeartRate, snapshot.maxHeartRate, zoneSeconds)
     }
 
-    private static func effectiveEstimatedPower(for point: TrackPoint) -> Double {
-        if point.cadence == 0 {
-            return 0
-        }
-        return point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
-    }
-
-    private static func despikedEffectivePowers(for points: [TrackPoint]) -> [Double] {
-        let gated = points.map(effectiveEstimatedPower(for:))
-        var despiked = PeakPowerTracker.despikePowerSeries(
-            gated,
-            timestamps: points.map(\.timestamp),
-            gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
-        )
-        for idx in points.indices where points[idx].cadence == 0 {
-            despiked[idx] = 0
-        }
-        return despiked
-    }
-
     private static func computePowerAndCalories(
         croppedPoints: [TrackPoint],
         originalPoints: [TrackPoint],
         croppedElapsedTime: TimeInterval,
         originalActiveCalories: Double?
     ) -> (averagePower: Double?, maxPower: Double?, normalizedPowerWatts: Double?, activeCalories: Double) {
-        let despikedCroppedPowers = despikedEffectivePowers(for: croppedPoints)
-        let croppedWork = computeMechanicalWork(from: croppedPoints, powers: despikedCroppedPowers)
-        let hasPowerData = despikedCroppedPowers.contains { $0.isFinite && $0 > 0 }
-
-        let averagePower: Double?
-        let maxPower: Double?
-        let normalizedPowerWatts: Double?
-
-        if hasPowerData {
-            let rawAvg: Double
-            if croppedWork.activeDuration > 0 {
-                rawAvg = croppedWork.joules / croppedWork.activeDuration
-            } else {
-                let validPowers = despikedCroppedPowers.filter { $0.isFinite && $0 >= 0 }
-                rawAvg = validPowers.isEmpty ? 0 : (validPowers.reduce(0, +) / Double(validPowers.count))
-            }
-
-            let sustainedPeak = PeakPowerTracker.computeSustainedPeak(
-                powers: despikedCroppedPowers,
-                timestamps: croppedPoints.map(\.timestamp),
-                gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
-            )
-
-            let perSecondPowers = expandMovingPowersPerSecond(
-                points: croppedPoints,
-                powers: despikedCroppedPowers
-            )
-            let rawNP: Double
-            if !perSecondPowers.isEmpty {
-                rawNP = NormalizedPowerCalculator.calculate(from: perSecondPowers) ?? rawAvg
-            } else {
-                rawNP = NormalizedPowerCalculator.calculate(from: despikedCroppedPowers) ?? rawAvg
-            }
-
-            let enforced = PeakPowerTracker.enforceInvariants(
-                averagePower: rawAvg,
-                normalizedPower: rawNP,
-                maxPower: sustainedPeak
-            )
-            averagePower = enforced.averagePower
-            maxPower = enforced.maxPower
-            normalizedPowerWatts = enforced.normalizedPower
-        } else {
-            averagePower = nil
-            maxPower = nil
-            normalizedPowerWatts = nil
-        }
+        let croppedSummary = OfflinePowerMetricsCalculator.summarize(
+            points: croppedPoints,
+            fallbackAverageUsesPositiveOnly: false
+        )
 
         let activeCalories: Double
         if let origCalories = originalActiveCalories, origCalories.isFinite, origCalories > 0 {
-            let despikedOriginalPowers = despikedEffectivePowers(for: originalPoints)
-            let originalWork = computeMechanicalWork(from: originalPoints, powers: despikedOriginalPowers)
+            let despikedOriginalPowers = OfflinePowerMetricsCalculator.despikedEffectivePowers(for: originalPoints)
+            let originalWork = OfflinePowerMetricsCalculator.mechanicalWork(
+                from: originalPoints,
+                powers: despikedOriginalPowers
+            )
             if originalWork.joules > 0 {
-                let ratio = min(1.0, max(0.0, croppedWork.joules / originalWork.joules))
+                let ratio = min(1.0, max(0.0, croppedSummary.mechanicalWorkJoules / originalWork.joules))
                 activeCalories = origCalories * ratio
             } else {
                 let origStart = originalPoints.first?.timestamp ?? Date()
@@ -412,64 +349,19 @@ nonisolated enum RideCropProcessor: Sendable {
                     let ratio = min(1.0, max(0.0, croppedElapsedTime / originalElapsed))
                     activeCalories = origCalories * ratio
                 } else {
-                    activeCalories = max(0, croppedWork.joules / 1000.0)
+                    activeCalories = max(0, croppedSummary.mechanicalWorkJoules / 1000.0)
                 }
             }
         } else {
-            activeCalories = max(0, croppedWork.joules / 1000.0)
+            activeCalories = max(0, croppedSummary.mechanicalWorkJoules / 1000.0)
         }
 
-        return (averagePower, maxPower, normalizedPowerWatts, activeCalories)
-    }
-
-    private static func computeMechanicalWork(
-        from points: [TrackPoint],
-        powers: [Double]
-    ) -> (joules: Double, activeDuration: TimeInterval) {
-        guard points.count == powers.count else { return (0, 0) }
-        var joules = 0.0
-        var activeDuration: TimeInterval = 0
-
-        for index in 1..<points.count {
-            let prev = points[index - 1]
-            let curr = points[index]
-            let dt = curr.timestamp.timeIntervalSince(prev.timestamp)
-            guard dt.isFinite, dt > 0, dt <= maxPowerIntegrationGapSeconds else { continue }
-
-            let power = powers[index].isFinite ? max(0, powers[index]) : 0
-            joules += power * dt
-            if power > 0 || (curr.speed.isFinite && curr.speed >= movingSpeedThresholdMetersPerSecond) {
-                activeDuration += dt
-            }
-        }
-
-        return (joules, activeDuration)
-    }
-
-    private static func expandMovingPowersPerSecond(
-        points: [TrackPoint],
-        powers: [Double]
-    ) -> [Double] {
-        guard points.count == powers.count, points.count >= 2 else { return [] }
-        var expanded: [Double] = []
-        expanded.reserveCapacity(points.count)
-
-        for index in 1..<points.count {
-            let prev = points[index - 1]
-            let curr = points[index]
-            let dt = curr.timestamp.timeIntervalSince(prev.timestamp)
-            guard dt.isFinite, dt > 0, dt <= maxPowerIntegrationGapSeconds else { continue }
-
-            let power = powers[index].isFinite ? max(0, powers[index]) : 0
-            let isActive = power > 0 || (curr.speed.isFinite && curr.speed >= movingSpeedThresholdMetersPerSecond)
-            guard isActive else { continue }
-
-            let seconds = min(60, max(1, Int(dt.rounded())))
-            for _ in 0..<seconds {
-                expanded.append(power)
-            }
-        }
-        return expanded
+        return (
+            croppedSummary.averagePower,
+            croppedSummary.maxPower,
+            croppedSummary.normalizedPowerWatts,
+            activeCalories
+        )
     }
 }
 

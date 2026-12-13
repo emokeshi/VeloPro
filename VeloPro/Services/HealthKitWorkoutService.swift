@@ -707,41 +707,15 @@ nonisolated enum RideHeartRateBackfillProcessor: Sendable {
         edgeWindowSeconds: TimeInterval,
         maxBridgeGapSeconds: TimeInterval
     ) -> Int? {
-        guard !samples.isEmpty else { return nil }
-
-        while cursor + 1 < samples.count && samples[cursor + 1].timestamp <= targetDate {
-            cursor += 1
-        }
-
-        let current = samples[cursor]
-        if targetDate < current.timestamp {
-            let diff = current.timestamp.timeIntervalSince(targetDate)
-            return diff <= edgeWindowSeconds ? Int(current.bpm.rounded()) : nil
-        }
-
-        if cursor + 1 < samples.count {
-            let next = samples[cursor + 1]
-            let leftDiff = targetDate.timeIntervalSince(current.timestamp)
-            let rightDiff = next.timestamp.timeIntervalSince(targetDate)
-            let gap = next.timestamp.timeIntervalSince(current.timestamp)
-
-            if gap <= maxBridgeGapSeconds {
-                guard gap > 1e-6 else {
-                    return Int(((current.bpm + next.bpm) * 0.5).rounded())
-                }
-                let fraction = min(1.0, max(0.0, leftDiff / gap))
-                let interpolated = current.bpm + (next.bpm - current.bpm) * fraction
-                return Int(interpolated.rounded())
-            }
-
-            let minDiff = min(leftDiff, rightDiff)
-            guard minDiff <= edgeWindowSeconds else { return nil }
-            let chosen = leftDiff <= rightDiff ? current : next
-            return Int(chosen.bpm.rounded())
-        }
-
-        let trailingDiff = targetDate.timeIntervalSince(current.timestamp)
-        return trailingDiff <= edgeWindowSeconds ? Int(current.bpm.rounded()) : nil
+        HealthKitTimestampedSampleMatcher.matchedRoundedValue(
+            at: targetDate,
+            in: samples,
+            cursor: &cursor,
+            edgeWindowSeconds: edgeWindowSeconds,
+            maxBridgeGapSeconds: maxBridgeGapSeconds,
+            timestamp: \.timestamp,
+            value: \.bpm
+        )
     }
 }
 
@@ -860,20 +834,11 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         let dobComponents = try? store.dateOfBirthComponents()
         let ageYears = HealthKitBodyProfile.age(from: dobComponents)
 
-        var bodyMassKg: Double?
-        let descriptor = HKSampleQueryDescriptor(
+        let bodyMassDescriptor = HKSampleQueryDescriptor(
             predicates: [.quantitySample(type: HKQuantityType(.bodyMass))],
             sortDescriptors: [SortDescriptor(\.endDate, order: .reverse)],
             limit: 1
         )
-        if let latestSample = try? await descriptor.result(for: store).first {
-            let rawKg = latestSample.quantity.doubleValue(for: .gramUnit(with: .kilo))
-            if rawKg.isFinite, PhysiologyBounds.validRiderWeightKgRange.contains(rawKg) {
-                bodyMassKg = (rawKg * 2.0).rounded() / 2.0
-            }
-        }
-
-        var restingHeartRate: Int?
         let bpmUnit = HKUnit.count().unitDivided(by: .minute())
         let thirtyDaysAgo = Date().addingTimeInterval(-30.0 * 24.0 * 3600.0)
         let restingHRPredicate = HKQuery.predicateForSamples(
@@ -886,7 +851,20 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
             sortDescriptors: [SortDescriptor(\.endDate, order: .reverse)],
             limit: 14
         )
-        if let recentRestingSamples = try? await restingHRDescriptor.result(for: store),
+
+        async let bodyMassResult = try? bodyMassDescriptor.result(for: store)
+        async let recentRestingResult = try? restingHRDescriptor.result(for: store)
+
+        var bodyMassKg: Double?
+        if let latestSample = (await bodyMassResult)?.first {
+            let rawKg = latestSample.quantity.doubleValue(for: .gramUnit(with: .kilo))
+            if rawKg.isFinite, PhysiologyBounds.validRiderWeightKgRange.contains(rawKg) {
+                bodyMassKg = (rawKg * 2.0).rounded() / 2.0
+            }
+        }
+
+        var restingHeartRate: Int?
+        if let recentRestingSamples = await recentRestingResult,
            !recentRestingSamples.isEmpty {
             let rawValues = recentRestingSamples.map { $0.quantity.doubleValue(for: bpmUnit) }
             restingHeartRate = HealthKitBodyProfile.sanitizedRestingHeartRate(from: rawValues)
@@ -938,7 +916,21 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
             predicates: [.quantitySample(type: HKQuantityType(.heartRate), predicate: hrPredicate)],
             sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
         )
-        guard let hrSamples = try? await hrDescriptor.result(for: store),
+        let recoveryPredicate = HKQuery.predicateForSamples(
+            withStart: endDate.addingTimeInterval(-30.0),
+            end: endDate.addingTimeInterval(300.0),
+            options: []
+        )
+        let recoveryDescriptor = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(type: HKQuantityType(.heartRateRecoveryOneMinute), predicate: recoveryPredicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)],
+            limit: 4
+        )
+
+        async let hrSamplesResult = try? hrDescriptor.result(for: store)
+        async let recoverySamplesResult = try? recoveryDescriptor.result(for: store)
+
+        guard let hrSamples = await hrSamplesResult,
               !hrSamples.isEmpty else {
             return nil
         }
@@ -950,18 +942,8 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
             )
         }
 
-        let recoveryPredicate = HKQuery.predicateForSamples(
-            withStart: endDate.addingTimeInterval(-30.0),
-            end: endDate.addingTimeInterval(300.0),
-            options: []
-        )
-        let recoveryDescriptor = HKSampleQueryDescriptor(
-            predicates: [.quantitySample(type: HKQuantityType(.heartRateRecoveryOneMinute), predicate: recoveryPredicate)],
-            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)],
-            limit: 4
-        )
         var officialDropBpm: Double?
-        if let recoverySamples = try? await recoveryDescriptor.result(for: store),
+        if let recoverySamples = await recoverySamplesResult,
            let nearest = recoverySamples.min(by: {
                abs($0.startDate.timeIntervalSince(endDate)) < abs($1.startDate.timeIntervalSince(endDate))
            }) {

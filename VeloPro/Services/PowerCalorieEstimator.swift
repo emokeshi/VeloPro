@@ -127,134 +127,48 @@ nonisolated struct PowerCheckpointStats: Codable, Sendable, Equatable {
 /// 3 秒持续峰值功率跟踪器。
 /// 维护最近 `windowDuration`（默认 3 秒）滑动窗口内的平均功率，屏蔽单秒瞬时功率毛刺。
 nonisolated struct PeakPowerTracker: Sendable, Equatable {
-    private struct PowerSample: Sendable, Equatable {
-        let elapsedTime: TimeInterval
-        let power: Double
-    }
-
     static let maxReasonablePowerWatts: Double = PhysiologyBounds.maxValidPowerWatts
 
-    let windowDuration: TimeInterval
-    private(set) var peakPower: Double = 0
-    private var samples: [PowerSample] = []
+    private var core: SustainedWindowPeakTracker
+
+    var windowDuration: TimeInterval { core.windowDuration }
+    var peakPower: Double { core.peakValue }
 
     init(windowDuration: TimeInterval = 3.0) {
-        self.windowDuration = max(1.0, windowDuration)
+        self.core = SustainedWindowPeakTracker(
+            windowDuration: windowDuration,
+            overwriteSameTimestamp: true,
+            inclusiveUpperExpiration: true
+        )
     }
 
-    mutating func reset() {
-        peakPower = 0
-        samples.removeAll()
-    }
-
-    /// 暂停或遇到静止/断流间隙时清空活跃窗口，保留历史已达成的最高持续峰值。
-    mutating func clearWindow() {
-        samples.removeAll()
-    }
-
-    /// 从断点恢复历史持续峰值功率。
-    mutating func restore(peakPower: Double) {
-        self.peakPower = peakPower.isFinite ? max(0, peakPower) : 0
-        samples.removeAll()
-    }
+    mutating func reset() { core.reset() }
+    mutating func clearWindow() { core.clearWindow() }
+    mutating func restore(peakPower: Double) { core.restore(peakValue: peakPower) }
 
     /// 记录一条功率样本（按单调递增相对时钟秒数），当窗口覆盖满持续时长时更新持续峰值功率。
     @discardableResult
     mutating func record(power: Double, at elapsedTime: TimeInterval) -> Double {
-        guard power.isFinite, power >= 0, elapsedTime.isFinite else { return peakPower }
-        if let last = samples.last {
-            if elapsedTime < last.elapsedTime {
-                return peakPower
-            }
-            // 同时间戳覆盖最新样本，避免重复计权
-            if abs(elapsedTime - last.elapsedTime) <= 1e-9 {
-                samples[samples.count - 1] = PowerSample(elapsedTime: elapsedTime, power: power)
-            } else {
-                samples.append(PowerSample(elapsedTime: elapsedTime, power: power))
-            }
-        } else {
-            samples.append(PowerSample(elapsedTime: elapsedTime, power: power))
-        }
-
-        // 1 Hz 下 [t=1, 2, 3] 代表连续 3 秒（时间跨度 2.0s < 3.0s）；当新点跨度 >= windowDuration 时滑出旧点
-        while let first = samples.first,
-              (elapsedTime - first.elapsedTime) >= windowDuration - 1e-9 {
-            samples.removeFirst()
-        }
-
-        let minimumSpan = max(0, windowDuration - 1.0)
-        if let first = samples.first,
-           samples.count >= 2,
-           (elapsedTime - first.elapsedTime) >= minimumSpan - 1e-9 {
-            let sum = samples.reduce(0.0) { $0 + $1.power }
-            let windowAverage = sum / Double(samples.count)
-            peakPower = max(peakPower, windowAverage)
-        }
-
-        return peakPower
+        core.record(value: power, at: elapsedTime)
     }
 
-    /// 对离线/稀疏轨迹功率序列执行抗毛刺清洗：
-    /// 1. 钳位/插值剔除 `> 1500 W` 或非有限值异常点；
-    /// 2. 在连续非暂停段内执行 3 点中值滤波，滤除孤立单点尖峰（如 `150 -> 600 -> 150`），同时无损保留 >= 2 点真实冲刺与爬坡平台；
-    /// 3. 对首尾孤立极端尖峰执行邻居钳位保护。
+    /// 对离线/稀疏轨迹功率序列执行抗毛刺清洗：先清洗极端异常点，再通过共享 3 点中值 + 首尾跳变保护去毛刺。
     static func despikePowerSeries(
         _ powers: [Double],
         timestamps: [Date],
         gapThresholdSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds
     ) -> [Double] {
         guard !powers.isEmpty else { return [] }
-        let safeGap = max(1.0, gapThresholdSeconds)
-
-        // Step 1: 清洗非有限值与 > 1500W 极端爆表点
         let finiteSanitized = sanitizeExtremeOutliers(powers)
-        guard finiteSanitized.count >= 3, finiteSanitized.count == timestamps.count else {
-            return finiteSanitized
-        }
-
-        // Step 2: 连续非暂停段内执行 3 点中值去孤立单点毛刺
-        var result = finiteSanitized
-        for idx in 1..<(finiteSanitized.count - 1) {
-            let leftDt = timestamps[idx].timeIntervalSince(timestamps[idx - 1])
-            let rightDt = timestamps[idx + 1].timeIntervalSince(timestamps[idx])
-            if leftDt.isFinite, leftDt > 0, leftDt <= safeGap,
-               rightDt.isFinite, rightDt > 0, rightDt <= safeGap {
-                result[idx] = medianOfThree(
-                    finiteSanitized[idx - 1],
-                    finiteSanitized[idx],
-                    finiteSanitized[idx + 1]
-                )
-            }
-        }
-
-        // Step 3: 首尾孤立极端单点毛刺保护
-        let dt01 = timestamps[1].timeIntervalSince(timestamps[0])
-        let dt12 = timestamps[2].timeIntervalSince(timestamps[1])
-        if dt01.isFinite, dt01 > 0, dt01 <= safeGap,
-           dt12.isFinite, dt12 > 0, dt12 <= safeGap {
-            let neighborCeiling = max(result[1], result[2])
-            if result[0] > neighborCeiling * 1.8 + 150.0 {
-                result[0] = result[1]
-            }
-        }
-
-        let lastIdx = result.count - 1
-        let dtLast = timestamps[lastIdx].timeIntervalSince(timestamps[lastIdx - 1])
-        let dtPrev = timestamps[lastIdx - 1].timeIntervalSince(timestamps[lastIdx - 2])
-        if dtLast.isFinite, dtLast > 0, dtLast <= safeGap,
-           dtPrev.isFinite, dtPrev > 0, dtPrev <= safeGap {
-            let neighborCeiling = max(result[lastIdx - 1], result[lastIdx - 2])
-            if result[lastIdx] > neighborCeiling * 1.8 + 150.0 {
-                result[lastIdx] = result[lastIdx - 1]
-            }
-        }
-
-        return result
+        return SustainedWindowPeakTracker.despikeSeries(
+            finiteSanitized,
+            timestamps: timestamps,
+            gapThresholdSeconds: gapThresholdSeconds,
+            edgeSpikeOffset: 150.0
+        )
     }
 
-    /// 基于 3 秒滑动窗口计算功率序列的持续峰值功率（W）：
-    /// - 遇到暂停间隙（`dt > gapThresholdSeconds`）自动断开窗口；
-    /// - 兼容 1 Hz 密集轨迹与 2~10 秒稀疏导入轨迹（连续段内按 1 秒线性插值喂入窗口）。
+    /// 基于 3 秒滑动窗口计算功率序列的持续峰值功率（W）。
     static func computeSustainedPeak(
         powers: [Double],
         timestamps: [Date],
@@ -262,51 +176,14 @@ nonisolated struct PeakPowerTracker: Sendable, Equatable {
         windowDuration: TimeInterval = 3.0
     ) -> Double {
         guard !powers.isEmpty, powers.count == timestamps.count else { return 0 }
-        let safeGap = max(windowDuration, gapThresholdSeconds)
-
-        var tracker = PeakPowerTracker(windowDuration: windowDuration)
-        var maxPointPower: Double = 0
-        var originTimestamp: Date?
-        var previousIndex: Int?
-
-        for idx in powers.indices {
-            let power = powers[idx]
-            guard power.isFinite, power >= 0 else { continue }
-            let timestamp = timestamps[idx]
-            maxPointPower = max(maxPointPower, power)
-
-            if originTimestamp == nil {
-                originTimestamp = timestamp
-            }
-            guard let origin = originTimestamp else { continue }
-
-            if let prevIdx = previousIndex {
-                let prevTime = timestamps[prevIdx]
-                let prevPower = powers[prevIdx]
-                let dt = timestamp.timeIntervalSince(prevTime)
-                if !dt.isFinite || dt < 0 {
-                    continue
-                }
-                if dt > safeGap {
-                    tracker.clearWindow()
-                } else if dt > 1.5 {
-                    let steps = max(1, Int(dt.rounded()))
-                    if steps > 1 {
-                        for step in 1..<steps {
-                            let fraction = Double(step) / Double(steps)
-                            let interpElapsed = prevTime.timeIntervalSince(origin) + dt * fraction
-                            let interpPower = prevPower + (power - prevPower) * fraction
-                            tracker.record(power: max(0, interpPower), at: interpElapsed)
-                        }
-                    }
-                }
-            }
-
-            tracker.record(power: power, at: timestamp.timeIntervalSince(origin))
-            previousIndex = idx
-        }
-
-        return tracker.peakPower > 0 ? tracker.peakPower : maxPointPower
+        return SustainedWindowPeakTracker.computeSustainedPeak(
+            values: powers,
+            timestamps: timestamps,
+            gapThresholdSeconds: gapThresholdSeconds,
+            windowDuration: windowDuration,
+            overwriteSameTimestamp: true,
+            inclusiveUpperExpiration: true
+        )
     }
 
     /// 强制保证功率统计数学不变量：`0 <= averagePower <= normalizedPower <= maxPower`。
@@ -381,9 +258,171 @@ nonisolated struct PeakPowerTracker: Sendable, Equatable {
         }
         return result
     }
+}
 
-    private static func medianOfThree(_ a: Double, _ b: Double, _ c: Double) -> Double {
-        max(min(a, b), min(max(a, b), c))
+/// 离线轨迹功率汇总与机械功积分单数据源（统一服务 `RideAnalyticsProcessor` 与 `RideCropProcessor`）。
+nonisolated enum OfflinePowerMetricsCalculator: Sendable {
+    struct Summary: Sendable, Equatable {
+        let despikedPowers: [Double]
+        let averagePower: Double?
+        let maxPower: Double?
+        let normalizedPowerWatts: Double?
+        let mechanicalWorkJoules: Double
+        let activeDuration: TimeInterval
+    }
+
+    static func effectivePower(for point: TrackPoint) -> Double {
+        if point.cadence == 0 {
+            return 0
+        }
+        return point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
+    }
+
+    static func despikedEffectivePowers(
+        for points: [TrackPoint],
+        timestamps: [Date]? = nil,
+        precomputedGatedRawPowers: [Double]? = nil
+    ) -> [Double] {
+        guard !points.isEmpty else { return [] }
+        let ts = timestamps ?? points.map(\.timestamp)
+        let gated = precomputedGatedRawPowers ?? points.map(effectivePower(for:))
+        var despiked = PeakPowerTracker.despikePowerSeries(
+            gated,
+            timestamps: ts,
+            gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
+        )
+        for idx in points.indices where points[idx].cadence == 0 {
+            despiked[idx] = 0
+        }
+        return despiked
+    }
+
+    static func mechanicalWork(
+        from points: [TrackPoint],
+        powers: [Double],
+        timestamps: [Date]? = nil
+    ) -> (joules: Double, activeDuration: TimeInterval) {
+        guard points.count == powers.count, points.count >= 2 else { return (0, 0) }
+        let ts = timestamps ?? points.map(\.timestamp)
+        let maxGap = PhysiologyBounds.offlinePowerIntegrationMaxGapSeconds
+        let movingThreshold = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
+
+        var joules = 0.0
+        var activeDuration: TimeInterval = 0
+        for idx in 1..<points.count {
+            let dt = ts[idx].timeIntervalSince(ts[idx - 1])
+            guard dt.isFinite, dt > 0, dt <= maxGap else { continue }
+            let p = powers[idx].isFinite ? max(0, powers[idx]) : 0
+            joules += p * dt
+            if p > 0 || (points[idx].speed.isFinite && points[idx].speed >= movingThreshold) {
+                activeDuration += dt
+            }
+        }
+        return (joules, activeDuration)
+    }
+
+    static func summarize(
+        points: [TrackPoint],
+        timestamps: [Date]? = nil,
+        precomputedGatedRawPowers: [Double]? = nil,
+        precomputedDespikedPowers: [Double]? = nil,
+        fallbackAverageUsesPositiveOnly: Bool = false
+    ) -> Summary {
+        let ts = timestamps ?? points.map(\.timestamp)
+        let despiked = precomputedDespikedPowers ?? despikedEffectivePowers(
+            for: points,
+            timestamps: ts,
+            precomputedGatedRawPowers: precomputedGatedRawPowers
+        )
+        guard !despiked.isEmpty else {
+            return Summary(
+                despikedPowers: [],
+                averagePower: nil,
+                maxPower: nil,
+                normalizedPowerWatts: nil,
+                mechanicalWorkJoules: 0,
+                activeDuration: 0
+            )
+        }
+
+        let maxGap = PhysiologyBounds.offlinePowerIntegrationMaxGapSeconds
+        let movingThreshold = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
+        var joules = 0.0
+        var activeDuration: TimeInterval = 0
+        var expandedPowers: [Double] = []
+        expandedPowers.reserveCapacity(points.count)
+        var hasPositivePower = false
+        var positiveSum = 0.0
+        var positiveCount = 0
+        var nonNegativeSum = 0.0
+        var nonNegativeCount = 0
+
+        for p in despiked where p.isFinite && p >= 0 {
+            nonNegativeSum += p
+            nonNegativeCount += 1
+            if p > 0 {
+                hasPositivePower = true
+                positiveSum += p
+                positiveCount += 1
+            }
+        }
+
+        for idx in 1..<points.count {
+            let dt = ts[idx].timeIntervalSince(ts[idx - 1])
+            guard dt.isFinite, dt > 0, dt <= maxGap else { continue }
+            let p = despiked[idx].isFinite ? max(0, despiked[idx]) : 0
+            joules += p * dt
+            let isActive = p > 0 || (points[idx].speed.isFinite && points[idx].speed >= movingThreshold)
+            guard isActive else { continue }
+            activeDuration += dt
+            let secCount = min(60, max(1, Int(dt.rounded())))
+            for _ in 0..<secCount {
+                expandedPowers.append(p)
+            }
+        }
+
+        guard hasPositivePower else {
+            return Summary(
+                despikedPowers: despiked,
+                averagePower: nil,
+                maxPower: nil,
+                normalizedPowerWatts: nil,
+                mechanicalWorkJoules: joules,
+                activeDuration: activeDuration
+            )
+        }
+
+        let rawAvg: Double
+        if activeDuration > 0 {
+            rawAvg = joules / activeDuration
+        } else if fallbackAverageUsesPositiveOnly {
+            rawAvg = positiveCount > 0 ? (positiveSum / Double(positiveCount)) : 0
+        } else {
+            rawAvg = nonNegativeCount > 0 ? (nonNegativeSum / Double(nonNegativeCount)) : 0
+        }
+
+        let rawPeak = PeakPowerTracker.computeSustainedPeak(
+            powers: despiked,
+            timestamps: ts,
+            gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
+        )
+        let rawNP = (!expandedPowers.isEmpty
+            ? NormalizedPowerCalculator.calculate(from: expandedPowers)
+            : NormalizedPowerCalculator.calculate(from: despiked)) ?? rawAvg
+
+        let enforced = PeakPowerTracker.enforceInvariants(
+            averagePower: rawAvg,
+            normalizedPower: rawNP,
+            maxPower: rawPeak
+        )
+        return Summary(
+            despikedPowers: despiked,
+            averagePower: enforced.averagePower,
+            maxPower: enforced.maxPower,
+            normalizedPowerWatts: enforced.normalizedPower,
+            mechanicalWorkJoules: joules,
+            activeDuration: activeDuration
+        )
     }
 }
 

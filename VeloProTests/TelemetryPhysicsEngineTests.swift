@@ -126,6 +126,27 @@ struct TelemetryPhysicsEngineTests {
         let res4 = tunnelProc.process(r4)
         #expect(res4.accepted)
         #expect(abs(res4.totalDistance - LocationTelemetryProcessor.horizontalDistance(from: r3, to: r4)) < 0.2)
+
+        // 纯 Swift WGS-84 Vincenty 大地线测距与 CoreLocation CLLocation.distance 毫米~厘米级等价校验
+        let geoPairs: [(Double, Double, Double, Double)] = [
+            (31.2304, 121.4737, 31.2304, 121.4737),       // 同点 0 m
+            (31.2304, 121.4737, 31.2305, 121.4738),       // ~14 m 短步距
+            (31.2304, 121.4737, 31.2400, 121.4850),       // ~1.5 km 中距
+            (31.5400, 120.2650, 31.9900, 120.7850),       // ~70 km 长距
+            (-0.0500, 179.9500, 0.0500, -179.9500),       // 跨赤道与 180° 经线
+        ]
+        for (lat1, lon1, lat2, lon2) in geoPairs {
+            let pureDist = LocationTelemetryProcessor.horizontalDistanceMeters(
+                fromLatitude: lat1,
+                longitude: lon1,
+                toLatitude: lat2,
+                longitude: lon2
+            )
+            let clDist = CLLocation(latitude: lat1, longitude: lon1)
+                .distance(from: CLLocation(latitude: lat2, longitude: lon2))
+            let tolerance = max(0.01, clDist * 0.0001)
+            #expect(abs(pureDist - clDist) < tolerance)
+        }
     }
 
     @Test("自适应 1D 卡尔曼滤波与多普勒兜底平滑加减速，并由 3 秒峰值追踪器屏蔽单秒尖峰")

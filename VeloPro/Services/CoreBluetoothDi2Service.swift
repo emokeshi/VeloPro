@@ -192,7 +192,6 @@ private nonisolated final class CoreBluetoothDi2Driver: BLEPeripheralProfileHand
     private var secondaryBatteryCharacteristics: [ObjectIdentifier: CBCharacteristic] = [:]
     private var secondaryBatteryLevelsByKey: [String: Int] = [:]
 
-    private var pendingBatteryReadWorkItem: DispatchWorkItem?
     private var pendingSecondaryBatteryReadWorkItems: [ObjectIdentifier: DispatchWorkItem] = [:]
     private var pendingNotifyRetryWorkItems: [CBUUID: DispatchWorkItem] = [:]
     private var notifyRetryCounts: [CBUUID: Int] = [:]
@@ -201,10 +200,9 @@ private nonisolated final class CoreBluetoothDi2Driver: BLEPeripheralProfileHand
     private var buttonParser = ShimanoDi2ButtonParser()
     private var gearDeduplicator = ShimanoDi2GearDeduplicator()
 
-    private var telemetryStreamToken: UUID?
-    private var telemetryContinuation: AsyncStream<Di2TelemetrySample>.Continuation?
+    private let telemetryChannel = BLEQueuedTelemetryChannel<Di2TelemetrySample>()
+    private let batteryBroker = BLEBatteryReadBroker()
     private var batteryLevelHandler: (@Sendable (Int, Date) -> Void)?
-    private var pendingBatteryReadWaiters: [(id: UUID, continuation: CheckedContinuation<Int?, Never>)] = []
 
     init(batteryLevelHandler: (@Sendable (Int, Date) -> Void)?) {
         self.batteryLevelHandler = batteryLevelHandler
@@ -212,7 +210,6 @@ private nonisolated final class CoreBluetoothDi2Driver: BLEPeripheralProfileHand
     }
 
     deinit {
-        pendingBatteryReadWorkItem?.cancel()
         for workItem in pendingSecondaryBatteryReadWorkItems.values {
             workItem.cancel()
         }
@@ -230,25 +227,12 @@ private nonisolated final class CoreBluetoothDi2Driver: BLEPeripheralProfileHand
     }
 
     func startScanning(timeoutSeconds: TimeInterval) -> AsyncStream<[DiscoveredDi2Device]> {
-        let rawStream = coordinator.startScanning(timeoutSeconds: timeoutSeconds)
-        return AsyncStream { continuation in
-            let task = Task {
-                for await peripherals in rawStream {
-                    continuation.yield(
-                        peripherals.map {
-                            DiscoveredDi2Device(
-                                peripheralUUID: $0.peripheralUUID,
-                                name: $0.name,
-                                rssi: $0.rssi
-                            )
-                        }
-                    )
-                }
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in
-                task.cancel()
-            }
+        coordinator.startMappedScanning(timeoutSeconds: timeoutSeconds) {
+            DiscoveredDi2Device(
+                peripheralUUID: $0.peripheralUUID,
+                name: $0.name,
+                rssi: $0.rssi
+            )
         }
     }
 
@@ -262,33 +246,18 @@ private nonisolated final class CoreBluetoothDi2Driver: BLEPeripheralProfileHand
         isRideSession: Bool,
         sessionToken: UUID
     ) -> AsyncStream<Di2TelemetrySample> {
-        let streamToken = UUID()
-        let (stream, continuation) = AsyncStream.makeStream(of: Di2TelemetrySample.self)
-        continuation.onTermination = { [weak self] _ in
-            guard let driver = self else { return }
-            driver.coordinator.performOnQueue {
-                guard driver.telemetryStreamToken == streamToken else { return }
-                driver.telemetryContinuation = nil
-                driver.telemetryStreamToken = nil
-            }
-        }
-
-        coordinator.startConnection(
+        telemetryChannel.makeStreamAndConnect(
+            using: coordinator,
             targetUUID: targetUUID,
             isRideSession: isRideSession,
             sessionToken: sessionToken
         ) { [weak self] in
             guard let self else { return }
-            self.telemetryContinuation?.finish()
-            self.telemetryStreamToken = streamToken
-            self.telemetryContinuation = continuation
             self.buttonParser.resetBaseline()
             self.gearDeduplicator.reset()
             self.latestBatteryLevel = nil
             self.isProtocolVerified = false
         }
-
-        return stream
     }
 
     func disconnect() async {
@@ -340,35 +309,18 @@ private nonisolated final class CoreBluetoothDi2Driver: BLEPeripheralProfileHand
     }
 
     func readBatteryLevel() async -> Int? {
-        let waiterID = UUID()
-        return await withCheckedContinuation { (continuation: CheckedContinuation<Int?, Never>) in
-            coordinator.performOnQueue {
-                guard let peripheral = self.coordinator.activePeripheral,
-                      peripheral.state == .connected else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                // 同时触发全部次级手变电池刷新读取
+        await batteryBroker.readBatteryLevel(
+            using: coordinator,
+            timeoutSeconds: Self.batteryReadPolicy.readTimeoutSeconds,
+            currentCharacteristic: { [weak self] in self?.batteryLevelCharacteristic },
+            fallbackLevel: { [weak self] in self?.latestBatteryLevel },
+            beforePrimaryRead: { [weak self] peripheral in
+                guard let self else { return }
                 for secChar in self.secondaryBatteryCharacteristics.values where secChar.properties.contains(.read) {
                     peripheral.readValue(for: secChar)
                 }
-                guard let batteryChar = self.batteryLevelCharacteristic else {
-                    continuation.resume(returning: self.latestBatteryLevel)
-                    return
-                }
-
-                self.pendingBatteryReadWaiters.append((id: waiterID, continuation: continuation))
-                peripheral.readValue(for: batteryChar)
-
-                self.coordinator.bleQueue.asyncAfter(deadline: .now() + Self.batteryReadPolicy.readTimeoutSeconds) { [weak driver = self] in
-                    guard let driver else { return }
-                    if let idx = driver.pendingBatteryReadWaiters.firstIndex(where: { $0.id == waiterID }) {
-                        let waiter = driver.pendingBatteryReadWaiters.remove(at: idx)
-                        waiter.continuation.resume(returning: driver.latestBatteryLevel)
-                    }
-                }
             }
-        }
+        )
     }
 
     func currentConnectionState() async -> Di2ConnectionState {
@@ -492,9 +444,7 @@ private nonisolated final class CoreBluetoothDi2Driver: BLEPeripheralProfileHand
         if finishTelemetryStream {
             latestBatteryLevel = nil
             domainConnectionState = Self.mapState(coordinator.connectionState)
-            telemetryStreamToken = nil
-            telemetryContinuation?.finish()
-            telemetryContinuation = nil
+            telemetryChannel.finishLocked()
         } else {
             domainConnectionState = Self.mapState(coordinator.connectionState)
         }
@@ -727,8 +677,7 @@ private nonisolated final class CoreBluetoothDi2Driver: BLEPeripheralProfileHand
     }
 
     private func cancelPendingBatteryReadWorkItemLocked() {
-        pendingBatteryReadWorkItem?.cancel()
-        pendingBatteryReadWorkItem = nil
+        batteryBroker.cancelDeferredReadLocked()
         for workItem in pendingSecondaryBatteryReadWorkItems.values {
             workItem.cancel()
         }
@@ -748,26 +697,13 @@ private nonisolated final class CoreBluetoothDi2Driver: BLEPeripheralProfileHand
         characteristic: CBCharacteristic,
         delaySeconds: TimeInterval = CoreBluetoothDi2Driver.batteryReadPolicy.initialReadDelaySeconds
     ) {
-        pendingBatteryReadWorkItem?.cancel()
-        let expectedScope = coordinator.currentSessionScopeLocked
-        let peripheralUUID = peripheral.identifier
-        let characteristicUUID = characteristic.uuid
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.pendingBatteryReadWorkItem = nil
-            guard self.coordinator.currentSessionScopeLocked == expectedScope,
-                  self.coordinator.isCentralPoweredOnLocked,
-                  let active = self.coordinator.activePeripheral,
-                  active.identifier == peripheralUUID,
-                  active.state == .connected,
-                  let batteryChar = self.batteryLevelCharacteristic,
-                  batteryChar.uuid == characteristicUUID else {
-                return
-            }
-            active.readValue(for: batteryChar)
-        }
-        pendingBatteryReadWorkItem = workItem
-        coordinator.bleQueue.asyncAfter(deadline: .now() + delaySeconds, execute: workItem)
+        batteryBroker.scheduleDeferredReadLocked(
+            using: coordinator,
+            peripheral: peripheral,
+            characteristicUUID: characteristic.uuid,
+            delaySeconds: delaySeconds,
+            currentCharacteristic: { [weak self] in self?.batteryLevelCharacteristic }
+        )
     }
 
     private func scheduleDeferredSecondaryBatteryReadLocked(
@@ -798,12 +734,7 @@ private nonisolated final class CoreBluetoothDi2Driver: BLEPeripheralProfileHand
     }
 
     private func flushBatteryReadWaitersLocked(with level: Int?) {
-        guard !pendingBatteryReadWaiters.isEmpty else { return }
-        let waiters = pendingBatteryReadWaiters
-        pendingBatteryReadWaiters.removeAll()
-        for waiter in waiters {
-            waiter.continuation.resume(returning: level)
-        }
+        batteryBroker.flushWaitersLocked(with: level)
     }
 
     private func sortedSecondaryBatteryLevelsLocked() -> [Int] {
@@ -831,7 +762,7 @@ private nonisolated final class CoreBluetoothDi2Driver: BLEPeripheralProfileHand
             didReconnect: didReconnect,
             isProtocolVerified: isProtocolVerified
         )
-        telemetryContinuation?.yield(sample)
+        telemetryChannel.yieldLocked(sample)
     }
 
     private func ingestGearNotificationLocked(data: Data, at now: Date) {

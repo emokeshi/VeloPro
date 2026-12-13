@@ -51,53 +51,6 @@ nonisolated struct RideShareMapSnapshotCacheKey: Sendable, Hashable {
     }
 }
 
-/// 由 `Mutex` 原子保护的海报地图位图内存 LRU 缓存。
-private nonisolated final class PosterSnapshotMemoryCache: Sendable {
-    private struct State {
-        var images: [RideShareMapSnapshotCacheKey: UIImage] = [:]
-        var accessOrder: [RideShareMapSnapshotCacheKey] = []
-    }
-
-    let maxEntries: Int
-    private let storage = Mutex<State>(State())
-
-    init(maxEntries: Int) {
-        self.maxEntries = max(1, maxEntries)
-    }
-
-    var count: Int {
-        storage.withLock { $0.images.count }
-    }
-
-    func image(forKey key: RideShareMapSnapshotCacheKey) -> UIImage? {
-        storage.withLock { state in
-            guard let image = state.images[key] else { return nil }
-            state.accessOrder.removeAll { $0 == key }
-            state.accessOrder.append(key)
-            return image
-        }
-    }
-
-    func insert(_ image: UIImage, forKey key: RideShareMapSnapshotCacheKey) {
-        storage.withLock { state in
-            state.images[key] = image
-            state.accessOrder.removeAll { $0 == key }
-            state.accessOrder.append(key)
-            while state.accessOrder.count > maxEntries {
-                let evicted = state.accessOrder.removeFirst()
-                state.images[evicted] = nil
-            }
-        }
-    }
-
-    func removeAll() {
-        storage.withLock { state in
-            state.images.removeAll(keepingCapacity: false)
-            state.accessOrder.removeAll(keepingCapacity: false)
-        }
-    }
-}
-
 /// 零小区地址高清海报地图快照渲染服务。
 nonisolated final class RideShareMapSnapshotService: Sendable {
     typealias SnapshotRenderer = @Sendable (
@@ -110,7 +63,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
 
     static let shared = RideShareMapSnapshotService()
 
-    private let memoryCache: PosterSnapshotMemoryCache
+    private let memoryCache: MutexLRUCache<RideShareMapSnapshotCacheKey, UIImage>
     private let memoryWarningObserver: SnapshotNotificationObserverToken
     private let renderer: SnapshotRenderer
 
@@ -119,7 +72,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
         maxMemoryEntries: Int = 6,
         renderer: @escaping SnapshotRenderer = RideShareMapSnapshotService.renderMapSnapshot
     ) {
-        let cache = PosterSnapshotMemoryCache(maxEntries: maxMemoryEntries)
+        let cache = MutexLRUCache<RideShareMapSnapshotCacheKey, UIImage>(maxEntries: maxMemoryEntries)
         self.memoryCache = cache
         self.renderer = renderer
 
@@ -160,7 +113,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
             targetSize: targetSize,
             scale: scale
         )
-        return memoryCache.image(forKey: key)
+        return memoryCache.value(forKey: key, touchOnHit: true)
     }
 
     /// 获取或离屏渲染海报高清地图快照；若无有效轨迹或离线失败时返回 `nil` 触发海报矢量兜底。
@@ -200,7 +153,7 @@ nonisolated final class RideShareMapSnapshotService: Sendable {
             scale: safeScale
         )
 
-        if let cached = memoryCache.image(forKey: key) {
+        if let cached = memoryCache.value(forKey: key, touchOnHit: true) {
             return cached
         }
 

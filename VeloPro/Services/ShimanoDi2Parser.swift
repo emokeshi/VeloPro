@@ -66,87 +66,90 @@ nonisolated struct ShimanoDi2ButtonParser: Sendable {
         lastCompactTwoByteFrame = nil
     }
 
-    /// 解析一帧 `0x2AC2` 报文并返回本次新触发的按键事件列表。
+    /// 解析一帧 `0x2AC2` 报文并返回本次新触发的按键事件列表（`withUnsafeBytes` 零拷贝）。
     mutating func parse(_ data: Data, at timestamp: Date = Date()) -> [Di2ButtonEvent] {
         // 至少包含 [counter, ch1] 共 2 字节；0/1 字节异常短包直接忽略且不破坏已有基线
         guard data.count >= 2 else { return [] }
 
-        let bytes = Array(data)
+        return data.withUnsafeBytes { rawBuffer -> [Di2ButtonEvent] in
+            let count = rawBuffer.count
+            guard count >= 2 else { return [] }
 
-        // 2 字节格式：[counter, ch1]
-        if bytes.count == 2 {
-            let counter = bytes[0]
-            let ch1Byte = bytes[1]
+            // 2 字节格式：[counter, ch1]
+            if count == 2 {
+                let counter = rawBuffer[0]
+                let ch1Byte = rawBuffer[1]
 
-            // 标准高 4 位按键码（0x10 单击 / 0x20 长按 / 0x40 双击）
-            if let pressType = Self.decodePressType(from: ch1Byte) {
-                lastCompactTwoByteFrame = nil
-                guard lastChannelBytes[.ch1] != ch1Byte else { return [] }
+                // 标准高 4 位按键码（0x10 单击 / 0x20 长按 / 0x40 双击）
+                if let pressType = Self.decodePressType(from: ch1Byte) {
+                    lastCompactTwoByteFrame = nil
+                    guard lastChannelBytes[.ch1] != ch1Byte else { return [] }
+                    lastChannelBytes[.ch1] = ch1Byte
+                    return [
+                        Di2ButtonEvent(
+                            channel: .ch1,
+                            pressType: pressType,
+                            timestamp: timestamp
+                        )
+                    ]
+                }
+
+                // 空闲态（0x00）或未映射（0xF0...0xFF）：静默建立/刷新基线，不触发事件
+                if ch1Byte == 0x00 || (ch1Byte & 0xF0) == 0xF0 {
+                    lastCompactTwoByteFrame = nil
+                    lastChannelBytes[.ch1] = ch1Byte
+                    return []
+                }
+
+                // 仅对已核实的 2 字节紧缩按键载荷（如 `0x03`）执行计数器步进与去重判定；
+                // 其余未知 2 字节心跳/状态帧一律安全忽略，杜绝通配兜底误触发。
+                guard Self.verifiedCompactTwoByteButtonPayloads.contains(ch1Byte) else {
+                    return []
+                }
+                if let previous = lastCompactTwoByteFrame, previous.payload == ch1Byte {
+                    let forwardDelta = counter &- previous.counter
+                    guard forwardDelta >= 1 && forwardDelta <= Self.maxCompactCounterForwardStep else {
+                        return []
+                    }
+                }
+                lastCompactTwoByteFrame = (counter, ch1Byte)
                 lastChannelBytes[.ch1] = ch1Byte
                 return [
                     Di2ButtonEvent(
                         channel: .ch1,
-                        pressType: pressType,
+                        pressType: .single,
                         timestamp: timestamp
                     )
                 ]
             }
 
-            // 空闲态（0x00）或未映射（0xF0...0xFF）：静默建立/刷新基线，不触发事件
-            if ch1Byte == 0x00 || (ch1Byte & 0xF0) == 0xF0 {
-                lastCompactTwoByteFrame = nil
-                lastChannelBytes[.ch1] = ch1Byte
-                return []
-            }
+            // 3–5 字节标准格式：[counter, ch1, ch2, ...]
+            lastCompactTwoByteFrame = nil
+            let availableChannelCount = min(Self.channelOrder.count, count - 1)
 
-            // 仅对已核实的 2 字节紧缩按键载荷（如 `0x03`）执行计数器步进与去重判定；
-            // 其余未知 2 字节心跳/状态帧一律安全忽略，杜绝通配兜底误触发。
-            guard Self.verifiedCompactTwoByteButtonPayloads.contains(ch1Byte) else {
-                return []
-            }
-            if let previous = lastCompactTwoByteFrame, previous.payload == ch1Byte {
-                let forwardDelta = counter &- previous.counter
-                guard forwardDelta >= 1 && forwardDelta <= Self.maxCompactCounterForwardStep else {
-                    return []
+            var events: [Di2ButtonEvent] = []
+            for index in 0..<availableChannelCount {
+                let channel = Self.channelOrder[index]
+                let currentByte = rawBuffer[index + 1]
+
+                if let previousByte = lastChannelBytes[channel], currentByte == previousByte {
+                    continue
+                }
+                lastChannelBytes[channel] = currentByte
+
+                if let pressType = Self.decodePressType(from: currentByte) {
+                    events.append(
+                        Di2ButtonEvent(
+                            channel: channel,
+                            pressType: pressType,
+                            timestamp: timestamp
+                        )
+                    )
                 }
             }
-            lastCompactTwoByteFrame = (counter, ch1Byte)
-            lastChannelBytes[.ch1] = ch1Byte
-            return [
-                Di2ButtonEvent(
-                    channel: .ch1,
-                    pressType: .single,
-                    timestamp: timestamp
-                )
-            ]
+
+            return events
         }
-
-        // 3–5 字节标准格式：[counter, ch1, ch2, ...]
-        lastCompactTwoByteFrame = nil
-        let availableChannelCount = min(Self.channelOrder.count, bytes.count - 1)
-
-        var events: [Di2ButtonEvent] = []
-        for index in 0..<availableChannelCount {
-            let channel = Self.channelOrder[index]
-            let currentByte = bytes[index + 1]
-
-            if let previousByte = lastChannelBytes[channel], currentByte == previousByte {
-                continue
-            }
-            lastChannelBytes[channel] = currentByte
-
-            if let pressType = Self.decodePressType(from: currentByte) {
-                events.append(
-                    Di2ButtonEvent(
-                        channel: channel,
-                        pressType: pressType,
-                        timestamp: timestamp
-                    )
-                )
-            }
-        }
-
-        return events
     }
 
     private static func decodePressType(from channelByte: UInt8) -> Di2PressType? {
@@ -176,31 +179,33 @@ nonisolated enum ShimanoDi2GearParser: Sendable {
 
     static func parse(data: Data) -> Di2GearState? {
         guard data.count >= 7 else { return nil }
-        let bytes = Array(data)
+        return data.withUnsafeBytes { rawBuffer -> Di2GearState? in
+            guard rawBuffer.count >= 7 else { return nil }
 
-        let rearRaw = Int(bytes[5])
-        let rearMax = Int(bytes[6])
-        guard validMaxRearGearRange.contains(rearMax),
-              rearRaw >= 1,
-              rearRaw <= rearMax else {
-            return nil
+            let rearRaw = Int(rawBuffer[5])
+            let rearMax = Int(rawBuffer[6])
+            guard validMaxRearGearRange.contains(rearMax),
+                  rearRaw >= 1,
+                  rearRaw <= rearMax else {
+                return nil
+            }
+
+            let frontRaw = rawBuffer[3]
+            let frontGearIndex: Int?
+            if frontRaw == 0xFF || frontRaw == 0x00 {
+                frontGearIndex = nil
+            } else if validFrontGearRange.contains(Int(frontRaw)) {
+                frontGearIndex = Int(frontRaw)
+            } else {
+                return nil
+            }
+
+            return Di2GearState(
+                frontGearIndex: frontGearIndex,
+                rearGearIndex: rearRaw,
+                maxRearGears: rearMax
+            )
         }
-
-        let frontRaw = bytes[3]
-        let frontGearIndex: Int?
-        if frontRaw == 0xFF || frontRaw == 0x00 {
-            frontGearIndex = nil
-        } else if validFrontGearRange.contains(Int(frontRaw)) {
-            frontGearIndex = Int(frontRaw)
-        } else {
-            return nil
-        }
-
-        return Di2GearState(
-            frontGearIndex: frontGearIndex,
-            rearGearIndex: rearRaw,
-            maxRearGears: rearMax
-        )
     }
 }
 

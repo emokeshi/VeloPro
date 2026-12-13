@@ -904,57 +904,23 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
         return min(base, ceiling)
     }
 
+    private enum SustainedExtremaMode {
+        case peak
+        case lowest
+    }
+
     /// 提取连续至少 5 秒的真实稳态峰值心率（屏蔽 1~2 秒光学单点尖峰，合理上限 215 bpm）。
     static func sustainedPeakHeartRate(
         from samples: [(timestamp: Date, bpm: Int)],
         windowSeconds: TimeInterval = sustainedWindowSeconds,
         maxGapSeconds: TimeInterval = maxAdjacentGapSeconds
     ) -> Int? {
-        let cleaned = normalizedActiveSamples(from: samples)
-        guard cleaned.count >= 2 else { return nil }
-        let safeWindow = max(1.0, windowSeconds)
-        let safeGap = max(safeWindow, maxGapSeconds)
-
-        var bestSustainedPeak: Int?
-        var segmentStart = 0
-        while segmentStart < cleaned.count {
-            var segmentEnd = segmentStart
-            while segmentEnd + 1 < cleaned.count {
-                let dt = cleaned[segmentEnd + 1].timestamp.timeIntervalSince(cleaned[segmentEnd].timestamp)
-                if dt <= safeGap {
-                    segmentEnd += 1
-                } else {
-                    break
-                }
-            }
-
-            if segmentEnd > segmentStart {
-                var right = segmentStart
-                for left in segmentStart...segmentEnd {
-                    if right < left { right = left }
-                    while right < segmentEnd
-                        && cleaned[right].timestamp.timeIntervalSince(cleaned[left].timestamp) < safeWindow - 1e-6 {
-                        right += 1
-                    }
-                    let span = cleaned[right].timestamp.timeIntervalSince(cleaned[left].timestamp)
-                    if right > left && span >= safeWindow - 1e-6 {
-                        var windowMin = cleaned[left].bpm
-                        for idx in (left + 1)...right {
-                            windowMin = min(windowMin, cleaned[idx].bpm)
-                        }
-                        if let currentBest = bestSustainedPeak {
-                            bestSustainedPeak = max(currentBest, windowMin)
-                        } else {
-                            bestSustainedPeak = windowMin
-                        }
-                    }
-                }
-            }
-
-            segmentStart = segmentEnd + 1
-        }
-
-        return bestSustainedPeak.map { min($0, maxPhysiologicalMaxHeartRate) }
+        sustainedExtremaHeartRate(
+            from: samples,
+            mode: .peak,
+            windowSeconds: windowSeconds,
+            maxGapSeconds: maxGapSeconds
+        ).map { min($0, maxPhysiologicalMaxHeartRate) }
     }
 
     /// 提取连续至少 5 秒的真实稳态最低有效心率（>= 40 bpm，屏蔽 1~2 秒光学跌落噪点）。
@@ -963,12 +929,26 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
         windowSeconds: TimeInterval = sustainedWindowSeconds,
         maxGapSeconds: TimeInterval = maxAdjacentGapSeconds
     ) -> Int? {
+        sustainedExtremaHeartRate(
+            from: samples,
+            mode: .lowest,
+            windowSeconds: windowSeconds,
+            maxGapSeconds: maxGapSeconds
+        )
+    }
+
+    private static func sustainedExtremaHeartRate(
+        from samples: [(timestamp: Date, bpm: Int)],
+        mode: SustainedExtremaMode,
+        windowSeconds: TimeInterval,
+        maxGapSeconds: TimeInterval
+    ) -> Int? {
         let cleaned = normalizedActiveSamples(from: samples)
         guard cleaned.count >= 2 else { return nil }
         let safeWindow = max(1.0, windowSeconds)
         let safeGap = max(safeWindow, maxGapSeconds)
 
-        var bestSustainedLowest: Int?
+        var best: Int?
         var segmentStart = 0
         while segmentStart < cleaned.count {
             var segmentEnd = segmentStart
@@ -991,14 +971,19 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
                     }
                     let span = cleaned[right].timestamp.timeIntervalSince(cleaned[left].timestamp)
                     if right > left && span >= safeWindow - 1e-6 {
-                        var windowMax = cleaned[left].bpm
+                        var windowBound = cleaned[left].bpm
                         for idx in (left + 1)...right {
-                            windowMax = max(windowMax, cleaned[idx].bpm)
+                            switch mode {
+                            case .peak:
+                                windowBound = min(windowBound, cleaned[idx].bpm)
+                            case .lowest:
+                                windowBound = max(windowBound, cleaned[idx].bpm)
+                            }
                         }
-                        if let currentBest = bestSustainedLowest {
-                            bestSustainedLowest = min(currentBest, windowMax)
+                        if let currentBest = best {
+                            best = (mode == .peak) ? max(currentBest, windowBound) : min(currentBest, windowBound)
                         } else {
-                            bestSustainedLowest = windowMax
+                            best = windowBound
                         }
                     }
                 }
@@ -1006,8 +991,7 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
 
             segmentStart = segmentEnd + 1
         }
-
-        return bestSustainedLowest
+        return best
     }
 
     /// 从骑行轨迹点集合执行自适应心率基线校准（峰值采用全部有效心率点，最低活跃心率优先采用移动段有效心率点）。
@@ -1179,7 +1163,7 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
         from rawSamples: [(timestamp: Date, bpm: Int)]
     ) -> [(timestamp: Date, bpm: Int)] {
         let filtered = rawSamples
-            .filter { PhysiologyBounds.isValidHeartRateSample($0.bpm) }
+            .filter { $0.bpm >= minValidActiveHeartRate && PhysiologyBounds.isValidHeartRateSample($0.bpm) }
             .sorted { $0.timestamp < $1.timestamp }
         guard !filtered.isEmpty else { return [] }
 
@@ -1205,7 +1189,7 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
         let despiked = HeartRateMetricsProcessor.despikeSamples(merged)
         return despiked.compactMap { sample in
             let rounded = Int(sample.bpm.rounded())
-            guard PhysiologyBounds.isValidHeartRateSample(rounded) else {
+            guard rounded >= minValidActiveHeartRate && PhysiologyBounds.isValidHeartRateSample(rounded) else {
                 return nil
             }
             return (timestamp: sample.timestamp, bpm: rounded)

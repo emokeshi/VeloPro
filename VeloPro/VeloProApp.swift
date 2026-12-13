@@ -181,11 +181,8 @@ struct VeloProApp: App {
                         settingsStore.settings = updated
                     }
                     // 启动静默预热：提前异步清理系统侧遗留僵尸体能会话，避免卡在点击“开始”那一秒
+                    // 身体档案刷新统一由 MainTabView 冷启动/回前台带冷却节流单点调度，避免冷启动重复拉取
                     await HealthKitWorkoutService.shared.prewarmAndCleanupOrphanedSessions()
-                    try? await Task.sleep(for: .milliseconds(400))
-                    guard !Task.isCancelled else { return }
-                    let profile = await HealthKitWorkoutService.shared.fetchBodyProfile()
-                    settingsStore.applyHealthKitBodyProfile(profile)
                 }
         }
         .modelContainer(sharedModelContainer)

@@ -101,6 +101,57 @@ final class RideRoutePlaybackModel {
     }
 }
 
+/// 详情图表 120Hz 搓擦游标隔离状态模型（与 `RideRoutePlaybackModel` 同构）：
+/// - 真机通过非 `@Observable` 坐标回调直推高德 `MAMapView` `Coordinator` 原地挪动标注，零 SwiftUI 重绘与零 `updateUIView`；
+/// - 模拟器仅由 `SimulatorFallbackRouteMapView` 观测 `coordinate`。
+@MainActor
+@Observable
+final class RideDetailScrubState {
+    private(set) var coordinate: CLLocationCoordinate2D?
+
+    @ObservationIgnored private var latestCoordinateStorage: CLLocationCoordinate2D?
+    @ObservationIgnored private var coordinateListeners: [UUID: @MainActor (CLLocationCoordinate2D?) -> Void] = [:]
+
+    var latestCoordinate: CLLocationCoordinate2D? {
+        latestCoordinateStorage
+    }
+
+    var isScrubbing: Bool {
+        latestCoordinateStorage != nil
+    }
+
+    @discardableResult
+    func addCoordinateListener(_ listener: @escaping @MainActor (CLLocationCoordinate2D?) -> Void) -> UUID {
+        let token = UUID()
+        coordinateListeners[token] = listener
+        return token
+    }
+
+    func removeCoordinateListener(_ token: UUID) {
+        coordinateListeners.removeValue(forKey: token)
+    }
+
+    func update(selectedPoint: TrackPoint?) {
+        let nextCoordinate: CLLocationCoordinate2D? = selectedPoint.map {
+            ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate)
+        }
+        if let prev = latestCoordinateStorage, let next = nextCoordinate,
+           prev.latitude == next.latitude, prev.longitude == next.longitude {
+            return
+        }
+        if latestCoordinateStorage == nil, nextCoordinate == nil {
+            return
+        }
+        latestCoordinateStorage = nextCoordinate
+        #if !canImport(MAMapKit)
+        coordinate = nextCoordinate
+        #endif
+        for listener in coordinateListeners.values {
+            listener(nextCoordinate)
+        }
+    }
+}
+
 /// 轨迹动态回放采样节点（坐标已对齐 GCJ-02 平滑折线）。
 nonisolated struct RoutePlaybackWaypoint: Sendable {
     let coordinate: CLLocationCoordinate2D
@@ -485,7 +536,7 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
     let isSatelliteEnabled: Bool
     let is3DEnabled: Bool
     let playbackModel: RideRoutePlaybackModel
-    let scrubCoordinate: CLLocationCoordinate2D?
+    let scrubState: RideDetailScrubState
     let viewportSize: CGSize
     let visibleTopInset: CGFloat
     let visibleBottomInset: CGFloat
@@ -509,8 +560,8 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             initialFrame: initialFrame
         )
         context.coordinator.mapView = mapView
-        context.coordinator.latestScrubCoordinate = scrubCoordinate
         context.coordinator.attachPlaybackModel(playbackModel)
+        context.coordinator.attachScrubState(scrubState)
         container.onBoundsSizeDidChange = { [weak coordinator = context.coordinator] newSize in
             coordinator?.handleBoundsDidChange(to: newSize)
         }
@@ -527,12 +578,12 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
         let mapView = containerView.mapView
         let coordinator = context.coordinator
         coordinator.mapView = mapView
-        coordinator.latestScrubCoordinate = scrubCoordinate
         coordinator.latestCoordinates = smoothedCoords
         coordinator.latestTopInset = visibleTopInset
         coordinator.latestBottomInset = visibleBottomInset
         coordinator.latestIs3DEnabled = is3DEnabled
         coordinator.attachPlaybackModel(playbackModel)
+        coordinator.attachScrubState(scrubState)
 
         AmapMapStyleHelper.applyAppearance(
             to: mapView,
@@ -555,11 +606,11 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             )
         }
 
-        // 就地更新回放圆点或图表联动游标（60Hz 回放经 Coordinator 直接回调，零折线重建）
+        // 就地更新回放圆点或图表联动游标（60Hz 回放与 120Hz 搓擦均经 Coordinator 直接回调，零折线重建）
         coordinator.syncDynamicMarker(
             on: mapView,
             playbackCoordinate: playbackModel.latestCoordinate,
-            scrubCoordinate: scrubCoordinate
+            scrubCoordinate: scrubState.latestCoordinate
         )
 
         // 通过确定性拟合状态机调度居中缩放（覆盖空转非空、bounds 从 .zero 就绪及 mapInitComplete 延迟就绪）
@@ -590,6 +641,7 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
     static func dismantleUIView(_ uiView: VeloAmapLayoutObservingContainerView, coordinator: Coordinator) {
         uiView.onBoundsSizeDidChange = nil
         coordinator.detachPlaybackModel()
+        coordinator.detachScrubState()
         coordinator.mapView = nil
         coordinator.casingOverlay = nil
         coordinator.routeOverlay = nil
@@ -610,7 +662,6 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
         var latestTopInset: CGFloat = 0
         var latestBottomInset: CGFloat = 0
         var latestIs3DEnabled: Bool = false
-        var latestScrubCoordinate: CLLocationCoordinate2D?
 
         var casingOverlay: VeloStyledPolyline?
         var routeOverlay: (any MAOverlay)?
@@ -621,6 +672,8 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
 
         private weak var playbackModel: RideRoutePlaybackModel?
         private var playbackListenerToken: UUID?
+        private weak var scrubState: RideDetailScrubState?
+        private var scrubListenerToken: UUID?
 
         func attachPlaybackModel(_ model: RideRoutePlaybackModel) {
             if playbackModel === model, playbackListenerToken != nil {
@@ -633,7 +686,7 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
                 self.syncDynamicMarker(
                     on: mapView,
                     playbackCoordinate: coord,
-                    scrubCoordinate: self.latestScrubCoordinate
+                    scrubCoordinate: self.scrubState?.latestCoordinate
                 )
             }
         }
@@ -644,6 +697,30 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             }
             playbackListenerToken = nil
             playbackModel = nil
+        }
+
+        func attachScrubState(_ state: RideDetailScrubState) {
+            if scrubState === state, scrubListenerToken != nil {
+                return
+            }
+            detachScrubState()
+            scrubState = state
+            scrubListenerToken = state.addCoordinateListener { [weak self] coord in
+                guard let self, let mapView = self.mapView else { return }
+                self.syncDynamicMarker(
+                    on: mapView,
+                    playbackCoordinate: self.playbackModel?.latestCoordinate,
+                    scrubCoordinate: coord
+                )
+            }
+        }
+
+        func detachScrubState() {
+            if let token = scrubListenerToken {
+                scrubState?.removeCoordinateListener(token)
+            }
+            scrubListenerToken = nil
+            scrubState = nil
         }
 
         func rebuildRouteOverlaysAndEndpoints(
@@ -880,7 +957,7 @@ struct RideRouteMapView: View {
     let colorMode: RouteColorMode
     let isSatelliteEnabled: Bool
     let is3DEnabled: Bool
-    let selectedPoint: TrackPoint?
+    let scrubState: RideDetailScrubState
     let isLoading: Bool
     let viewportSize: CGSize
     let visibleTopInset: CGFloat
@@ -911,7 +988,7 @@ struct RideRouteMapView: View {
         colorMode: RouteColorMode,
         isSatelliteEnabled: Bool,
         is3DEnabled: Bool,
-        selectedPoint: TrackPoint?,
+        scrubState: RideDetailScrubState,
         isLoading: Bool,
         viewportSize: CGSize,
         visibleTopInset: CGFloat,
@@ -926,7 +1003,7 @@ struct RideRouteMapView: View {
         self.colorMode = colorMode
         self.isSatelliteEnabled = isSatelliteEnabled
         self.is3DEnabled = is3DEnabled
-        self.selectedPoint = selectedPoint
+        self.scrubState = scrubState
         self.isLoading = isLoading
         self.viewportSize = viewportSize
         self.visibleTopInset = visibleTopInset
@@ -943,11 +1020,6 @@ struct RideRouteMapView: View {
 
     private var gradientRebuildKey: String {
         "\(geometryKey)-\(colorMode.rawValue)-\(maxHeartRate)-\(restingHeartRate)"
-    }
-
-    private var selectedScrubCoordinate: CLLocationCoordinate2D? {
-        guard let selectedPoint else { return nil }
-        return ChinaCoordinateConverter.wgs84ToGcj02(selectedPoint.coordinate)
     }
 
     var body: some View {
@@ -1011,7 +1083,7 @@ struct RideRouteMapView: View {
             isSatelliteEnabled: isSatelliteEnabled,
             is3DEnabled: is3DEnabled,
             playbackModel: playbackModel,
-            scrubCoordinate: selectedScrubCoordinate,
+            scrubState: scrubState,
             viewportSize: viewportSize,
             visibleTopInset: visibleTopInset,
             visibleBottomInset: visibleBottomInset,
@@ -1027,7 +1099,7 @@ struct RideRouteMapView: View {
             casingStrokeColor: casingStrokeColor,
             mapStyle: currentMapStyle,
             playbackModel: playbackModel,
-            selectedScrubCoordinate: selectedScrubCoordinate
+            scrubState: scrubState
         )
         #endif
     }
@@ -1350,7 +1422,7 @@ private struct SimulatorFallbackRouteMapView: View {
     let casingStrokeColor: Color
     let mapStyle: MapStyle
     let playbackModel: RideRoutePlaybackModel
-    let selectedScrubCoordinate: CLLocationCoordinate2D?
+    let scrubState: RideDetailScrubState
 
     var body: some View {
         Map(position: $cameraPosition, interactionModes: [.pan, .zoom, .rotate, .pitch]) {
@@ -1397,7 +1469,7 @@ private struct SimulatorFallbackRouteMapView: View {
                     Image(uiImage: VeloAmapMarkerImages.playbackDot)
                 }
                 .annotationTitles(.hidden)
-            } else if let cursorCoord = selectedScrubCoordinate {
+            } else if let cursorCoord = scrubState.coordinate {
                 Annotation("", coordinate: cursorCoord, anchor: .center) {
                     Image(uiImage: VeloAmapMarkerImages.scrubCursorDot)
                 }

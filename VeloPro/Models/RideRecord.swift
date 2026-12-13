@@ -633,17 +633,7 @@ actor RideTrackFileStore: TrackFileStoreProtocol {
         guard !trimmed.isEmpty, !trimmed.contains("..") else {
             throw TrackStorageError.invalidRelativePath
         }
-        let baseURL: URL
-        if let customBase = baseDirectoryURL {
-            baseURL = customBase
-        } else if let appSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first {
-            baseURL = appSupport
-        } else {
-            throw TrackStorageError.applicationSupportUnavailable
-        }
+        let baseURL = try VeloAppSupportDirectory.resolve(override: baseDirectoryURL)
         return baseURL.appending(path: trimmed, directoryHint: .notDirectory)
     }
 

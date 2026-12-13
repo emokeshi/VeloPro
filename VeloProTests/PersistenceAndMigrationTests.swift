@@ -453,9 +453,22 @@ struct PersistenceAndMigrationTests {
         #expect(!cpRawString.contains("CAD-PRIV") && !cpRawString.contains("DI2-PRIV"))
 
         let decodedCP = try decoder.decode(RideCheckpoint.self, from: cpData)
+        #expect(decodedCP == cp)
         #expect(decodedCP.settingsSnapshot.riderWeightKg == 74.0)
         #expect(decodedCP.cadenceStats?.maxCadence == 104)
         #expect(decodedCP.lastDi2Gear?.rearGearIndex == 7)
+
+        // 统一后的 RideCheckpointMetadata 往返与旧版 "settings" 键兼容解码验证
+        let metaData = try TrackDateCoding.makeEncoder().encode(cp.metadata)
+        let decodedMeta = try decoder.decode(RideCheckpointMetadata.self, from: metaData)
+        #expect(decodedMeta == cp.metadata)
+        let legacyJSON = """
+        {"rideID":"\(cp.rideID.uuidString)","startDate":"2026-12-10T08:00:00Z","savedAt":"2026-12-10T08:10:00Z","state":"riding","movingTime":600,"elapsedTime":600,"totalDistance":5100,"settings":{"riderWeightKg":68.5,"bikeType":"gravel"}}
+        """
+        let decodedLegacyCP = try decoder.decode(RideCheckpoint.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacyCP.rideID == cp.rideID)
+        #expect(decodedLegacyCP.settingsSnapshot.riderWeightKg == 68.5)
+        #expect(decodedLegacyCP.settingsSnapshot.bikeType == .gravel)
     }
 
     @Test("TrackDateCoding 纯 UTF-8 快速解析精确覆盖全 ISO-8601 变体并与系统格式器等价")

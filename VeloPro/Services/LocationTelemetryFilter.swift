@@ -191,61 +191,106 @@ nonisolated struct AdaptiveSpeedKalmanFilter: Sendable, Equatable {
     }
 }
 
-/// 3 秒持续峰值极速跟踪器。
-/// 维护最近 `windowDuration`（默认 3 秒）滑动窗口内的平均速度，屏蔽单点 1 秒 GPS 跳变导致的虚假极速。
-nonisolated struct PeakSpeedTracker: Sendable, Equatable {
-    private struct SpeedSample: Sendable, Equatable {
-        let timestamp: Date
-        let speed: Double
+/// 共享 3 秒持续峰值滑窗与 3 点中值抗毛刺引擎（统一服务 `PeakSpeedTracker` 与 `PeakPowerTracker`）。
+nonisolated struct SustainedWindowPeakTracker: Sendable, Equatable {
+    private struct Sample: Sendable, Equatable {
+        let elapsedTime: TimeInterval
+        let value: Double
     }
 
     let windowDuration: TimeInterval
-    private(set) var peakSpeed: Double = 0
-    private var samples: [SpeedSample] = []
+    let overwriteSameTimestamp: Bool
+    let inclusiveUpperExpiration: Bool
+    private(set) var peakValue: Double = 0
+    private var samples: [Sample] = []
 
-    init(windowDuration: TimeInterval = 3.0) {
+    init(
+        windowDuration: TimeInterval = 3.0,
+        overwriteSameTimestamp: Bool = false,
+        inclusiveUpperExpiration: Bool = false
+    ) {
         self.windowDuration = max(1.0, windowDuration)
+        self.overwriteSameTimestamp = overwriteSameTimestamp
+        self.inclusiveUpperExpiration = inclusiveUpperExpiration
     }
 
     mutating func reset() {
-        peakSpeed = 0
+        peakValue = 0
         samples.removeAll()
     }
 
-    /// 暂停或遇到断流间隙时清空活跃窗口，保留历史最高持续峰值极速。
     mutating func clearWindow() {
         samples.removeAll()
     }
 
-    /// 从断点恢复历史峰值速度。
-    mutating func restore(peakSpeed: Double) {
-        self.peakSpeed = peakSpeed.isFinite ? max(0, peakSpeed) : 0
+    mutating func restore(peakValue: Double) {
+        self.peakValue = peakValue.isFinite ? max(0, peakValue) : 0
         samples.removeAll()
     }
 
-    /// 对轨迹速度序列执行 3 点中值去孤立单点毛刺与首尾极端跳变保护（保留 >= 2 点真实冲刺）。
-    static func despikeSpeedSeries(
-        _ speeds: [Double],
+    @discardableResult
+    mutating func record(value: Double, at elapsedTime: TimeInterval) -> Double {
+        guard value.isFinite, value >= 0, elapsedTime.isFinite else { return peakValue }
+        if let last = samples.last {
+            if elapsedTime < last.elapsedTime {
+                return peakValue
+            }
+            if overwriteSameTimestamp && abs(elapsedTime - last.elapsedTime) <= 1e-9 {
+                samples[samples.count - 1] = Sample(elapsedTime: elapsedTime, value: value)
+            } else {
+                samples.append(Sample(elapsedTime: elapsedTime, value: value))
+            }
+        } else {
+            samples.append(Sample(elapsedTime: elapsedTime, value: value))
+        }
+
+        if inclusiveUpperExpiration {
+            while let first = samples.first,
+                  (elapsedTime - first.elapsedTime) >= windowDuration - 1e-9 {
+                samples.removeFirst()
+            }
+        } else {
+            while let first = samples.first,
+                  (elapsedTime - first.elapsedTime) > windowDuration {
+                samples.removeFirst()
+            }
+        }
+
+        let minimumSpan = max(0, windowDuration - 1.0)
+        let spanThreshold = inclusiveUpperExpiration ? (minimumSpan - 1e-9) : minimumSpan
+        if let first = samples.first,
+           samples.count >= 2,
+           (elapsedTime - first.elapsedTime) >= spanThreshold {
+            let sum = samples.reduce(0.0) { $0 + $1.value }
+            peakValue = max(peakValue, sum / Double(samples.count))
+        }
+
+        return peakValue
+    }
+
+    static func medianOfThree(_ a: Double, _ b: Double, _ c: Double) -> Double {
+        max(min(a, b), min(max(a, b), c))
+    }
+
+    /// 连续非暂停段内执行 3 点中值去孤立单点毛刺，并对首尾极端单点毛刺执行邻居钳位保护。
+    static func despikeSeries(
+        _ sanitized: [Double],
         timestamps: [Date],
-        gapThresholdSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds
+        gapThresholdSeconds: TimeInterval,
+        edgeSpikeOffset: Double
     ) -> [Double] {
-        guard !speeds.isEmpty else { return [] }
-        let safeGap = max(1.0, gapThresholdSeconds)
-        let sanitized = speeds.map { ($0.isFinite && $0 >= 0) ? $0 : 0.0 }
         guard sanitized.count >= 3, sanitized.count == timestamps.count else {
             return sanitized
         }
-
+        let safeGap = max(1.0, gapThresholdSeconds)
         var result = sanitized
+
         for idx in 1..<(sanitized.count - 1) {
             let leftDt = timestamps[idx].timeIntervalSince(timestamps[idx - 1])
             let rightDt = timestamps[idx + 1].timeIntervalSince(timestamps[idx])
             if leftDt.isFinite, leftDt > 0, leftDt <= safeGap,
                rightDt.isFinite, rightDt > 0, rightDt <= safeGap {
-                result[idx] = max(
-                    min(sanitized[idx - 1], sanitized[idx]),
-                    min(max(sanitized[idx - 1], sanitized[idx]), sanitized[idx + 1])
-                )
+                result[idx] = medianOfThree(sanitized[idx - 1], sanitized[idx], sanitized[idx + 1])
             }
         }
 
@@ -254,7 +299,7 @@ nonisolated struct PeakSpeedTracker: Sendable, Equatable {
         if dt01.isFinite, dt01 > 0, dt01 <= safeGap,
            dt12.isFinite, dt12 > 0, dt12 <= safeGap {
             let neighborCeiling = max(result[1], result[2])
-            if result[0] > neighborCeiling * 1.8 + 4.0 {
+            if result[0] > neighborCeiling * 1.8 + edgeSpikeOffset {
                 result[0] = result[1]
             }
         }
@@ -265,7 +310,7 @@ nonisolated struct PeakSpeedTracker: Sendable, Equatable {
         if dtLast.isFinite, dtLast > 0, dtLast <= safeGap,
            dtPrev.isFinite, dtPrev > 0, dtPrev <= safeGap {
             let neighborCeiling = max(result[lastIdx - 1], result[lastIdx - 2])
-            if result[lastIdx] > neighborCeiling * 1.8 + 4.0 {
+            if result[lastIdx] > neighborCeiling * 1.8 + edgeSpikeOffset {
                 result[lastIdx] = result[lastIdx - 1]
             }
         }
@@ -273,10 +318,107 @@ nonisolated struct PeakSpeedTracker: Sendable, Equatable {
         return result
     }
 
-    /// 基于 3 秒滑动窗口计算轨迹点的持续峰值极速（m/s）：
-    /// - 默认先执行 3 点中值抗毛刺清洗，滤除孤立单点 GPS 极速尖峰；
-    /// - 遇到暂停间隙（`dt > gapThresholdSeconds`）自动断开窗口；
-    /// - 兼容 1 Hz 密集轨迹与 2~10 秒稀疏轨迹（连续段按 1 秒线性插值喂入窗口）。
+    /// 离线序列 3 秒持续峰值计算（遇断档清空窗口，稀疏连续段按 1 秒线性插值喂入滑窗）。
+    static func computeSustainedPeak(
+        values: [Double],
+        timestamps: [Date],
+        gapThresholdSeconds: TimeInterval,
+        windowDuration: TimeInterval = 3.0,
+        overwriteSameTimestamp: Bool = false,
+        inclusiveUpperExpiration: Bool = false
+    ) -> Double {
+        let count = min(values.count, timestamps.count)
+        guard count > 0 else { return 0 }
+        let safeGap = max(windowDuration, gapThresholdSeconds)
+
+        var tracker = SustainedWindowPeakTracker(
+            windowDuration: windowDuration,
+            overwriteSameTimestamp: overwriteSameTimestamp,
+            inclusiveUpperExpiration: inclusiveUpperExpiration
+        )
+        var maxPointValue = 0.0
+        var originTimestamp: Date?
+        var previousIndex: Int?
+
+        for idx in 0..<count {
+            let value = values[idx]
+            guard value.isFinite, value >= 0 else { continue }
+            let timestamp = timestamps[idx]
+            maxPointValue = max(maxPointValue, value)
+
+            if originTimestamp == nil {
+                originTimestamp = timestamp
+            }
+            guard let origin = originTimestamp else { continue }
+
+            if let prevIdx = previousIndex {
+                let prevTime = timestamps[prevIdx]
+                let prevValue = values[prevIdx]
+                let dt = timestamp.timeIntervalSince(prevTime)
+                if !dt.isFinite || dt < 0 {
+                    continue
+                }
+                if dt > safeGap {
+                    tracker.clearWindow()
+                } else if dt > 1.5 {
+                    let steps = max(1, Int(dt.rounded()))
+                    if steps > 1 {
+                        let prevElapsed = prevTime.timeIntervalSince(origin)
+                        for step in 1..<steps {
+                            let fraction = Double(step) / Double(steps)
+                            let interpElapsed = prevElapsed + dt * fraction
+                            let interpValue = prevValue + (value - prevValue) * fraction
+                            tracker.record(value: max(0, interpValue), at: interpElapsed)
+                        }
+                    }
+                }
+            }
+
+            tracker.record(value: value, at: timestamp.timeIntervalSince(origin))
+            previousIndex = idx
+        }
+
+        return tracker.peakValue > 0 ? tracker.peakValue : maxPointValue
+    }
+}
+
+/// 3 秒持续峰值极速跟踪器。
+/// 维护最近 `windowDuration`（默认 3 秒）滑动窗口内的平均速度，屏蔽单点 1 秒 GPS 跳变导致的虚假极速。
+nonisolated struct PeakSpeedTracker: Sendable, Equatable {
+    private var core: SustainedWindowPeakTracker
+
+    var windowDuration: TimeInterval { core.windowDuration }
+    var peakSpeed: Double { core.peakValue }
+
+    init(windowDuration: TimeInterval = 3.0) {
+        self.core = SustainedWindowPeakTracker(
+            windowDuration: windowDuration,
+            overwriteSameTimestamp: false,
+            inclusiveUpperExpiration: false
+        )
+    }
+
+    mutating func reset() { core.reset() }
+    mutating func clearWindow() { core.clearWindow() }
+    mutating func restore(peakSpeed: Double) { core.restore(peakValue: peakSpeed) }
+
+    /// 对轨迹速度序列执行 3 点中值去孤立单点毛刺与首尾极端跳变保护（保留 >= 2 点真实冲刺）。
+    static func despikeSpeedSeries(
+        _ speeds: [Double],
+        timestamps: [Date],
+        gapThresholdSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds
+    ) -> [Double] {
+        guard !speeds.isEmpty else { return [] }
+        let sanitized = speeds.map { ($0.isFinite && $0 >= 0) ? $0 : 0.0 }
+        return SustainedWindowPeakTracker.despikeSeries(
+            sanitized,
+            timestamps: timestamps,
+            gapThresholdSeconds: gapThresholdSeconds,
+            edgeSpikeOffset: 4.0
+        )
+    }
+
+    /// 基于 3 秒滑动窗口计算轨迹点的持续峰值极速（m/s）。
     static func computeSustainedPeak(
         from points: [TrackPoint],
         gapThresholdSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds,
@@ -302,73 +444,20 @@ nonisolated struct PeakSpeedTracker: Sendable, Equatable {
         timestamps: [Date],
         gapThresholdSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds
     ) -> Double {
-        let count = min(effectiveSpeeds.count, timestamps.count)
-        guard count > 0 else { return 0 }
-        let safeGap = max(3.0, gapThresholdSeconds)
-
-        var tracker = PeakSpeedTracker(windowDuration: 3.0)
-        var maxPointSpeed: Double = 0
-        var previousIndex: Int?
-
-        for idx in 0..<count {
-            let speed = effectiveSpeeds[idx]
-            guard speed.isFinite, speed >= 0 else { continue }
-            let timestamp = timestamps[idx]
-            maxPointSpeed = max(maxPointSpeed, speed)
-
-            if let prevIdx = previousIndex {
-                let prevTime = timestamps[prevIdx]
-                let prevSpeed = effectiveSpeeds[prevIdx]
-                let dt = timestamp.timeIntervalSince(prevTime)
-                if !dt.isFinite || dt < 0 {
-                    continue
-                }
-                if dt > safeGap {
-                    tracker.clearWindow()
-                } else if dt > 1.5 {
-                    let steps = max(1, Int(dt.rounded()))
-                    if steps > 1 {
-                        for step in 1..<steps {
-                            let fraction = Double(step) / Double(steps)
-                            let interpDate = prevTime.addingTimeInterval(dt * fraction)
-                            let interpSpeed = prevSpeed + (speed - prevSpeed) * fraction
-                            tracker.record(speed: max(0, interpSpeed), at: interpDate)
-                        }
-                    }
-                }
-            }
-
-            tracker.record(speed: speed, at: timestamp)
-            previousIndex = idx
-        }
-
-        return tracker.peakSpeed > 0 ? tracker.peakSpeed : maxPointSpeed
+        SustainedWindowPeakTracker.computeSustainedPeak(
+            values: effectiveSpeeds,
+            timestamps: timestamps,
+            gapThresholdSeconds: gapThresholdSeconds,
+            windowDuration: 3.0,
+            overwriteSameTimestamp: false,
+            inclusiveUpperExpiration: false
+        )
     }
 
     /// 记录当前平滑速度样本，并在窗口覆盖达到至少 `windowDuration - 1.0` 秒时更新持续峰值极速。
     @discardableResult
     mutating func record(speed: Double, at timestamp: Date) -> Double {
-        guard speed.isFinite, speed >= 0 else { return peakSpeed }
-        if let last = samples.last, timestamp < last.timestamp {
-            return peakSpeed
-        }
-
-        samples.append(SpeedSample(timestamp: timestamp, speed: speed))
-        while let first = samples.first,
-              timestamp.timeIntervalSince(first.timestamp) > windowDuration {
-            samples.removeFirst()
-        }
-
-        let minimumSpan = max(0, windowDuration - 1.0)
-        if let first = samples.first,
-           samples.count >= 2,
-           timestamp.timeIntervalSince(first.timestamp) >= minimumSpan {
-            let sum = samples.reduce(0.0) { $0 + $1.speed }
-            let windowAverage = sum / Double(samples.count)
-            peakSpeed = max(peakSpeed, windowAverage)
-        }
-
-        return peakSpeed
+        core.record(value: speed, at: timestamp.timeIntervalSinceReferenceDate)
     }
 }
 
@@ -627,14 +716,111 @@ nonisolated struct LocationTelemetryProcessor: Sendable {
         return acceptedResult(for: sample, distanceDelta: distanceDelta)
     }
 
-    /// 计算两经纬度样本间的 WGS-84 地表水平距离（米）。
+    /// 计算两经纬度样本间的 WGS-84 椭球大地线水平距离（米，纯 Swift Vincenty 反算，零 `CLLocation` 堆分配，毫米级对齐 `CLLocation.distance`）。
     static func horizontalDistance(
         from start: LocationTelemetrySample,
         to end: LocationTelemetrySample
     ) -> Double {
-        let startLocation = CLLocation(latitude: start.latitude, longitude: start.longitude)
-        let endLocation = CLLocation(latitude: end.latitude, longitude: end.longitude)
-        return max(0, startLocation.distance(from: endLocation))
+        horizontalDistanceMeters(
+            fromLatitude: start.latitude,
+            longitude: start.longitude,
+            toLatitude: end.latitude,
+            longitude: end.longitude
+        )
+    }
+
+    /// 纯 Swift WGS-84 椭球 Vincenty 精确大地线距离计算（零对象分配；极端近对跖点不收敛时安全回退 Haversine）。
+    static func horizontalDistanceMeters(
+        fromLatitude lat1Deg: Double,
+        longitude lon1Deg: Double,
+        toLatitude lat2Deg: Double,
+        longitude lon2Deg: Double
+    ) -> Double {
+        guard lat1Deg.isFinite, lon1Deg.isFinite, lat2Deg.isFinite, lon2Deg.isFinite else {
+            return 0
+        }
+        if lat1Deg == lat2Deg && lon1Deg == lon2Deg {
+            return 0
+        }
+
+        let a = 6_378_137.0
+        let f = 1.0 / 298.257223563
+        let b = a * (1.0 - f)
+        let degToRad = Double.pi / 180.0
+
+        let phi1 = lat1Deg * degToRad
+        let phi2 = lat2Deg * degToRad
+        var deltaLonDeg = (lon2Deg - lon1Deg).truncatingRemainder(dividingBy: 360.0)
+        if deltaLonDeg > 180.0 {
+            deltaLonDeg -= 360.0
+        } else if deltaLonDeg < -180.0 {
+            deltaLonDeg += 360.0
+        }
+        let L = deltaLonDeg * degToRad
+
+        let u1 = atan((1.0 - f) * tan(phi1))
+        let u2 = atan((1.0 - f) * tan(phi2))
+        let sinU1 = sin(u1)
+        let cosU1 = cos(u1)
+        let sinU2 = sin(u2)
+        let cosU2 = cos(u2)
+
+        var lambda = L
+        var sinSigma = 0.0
+        var cosSigma = 0.0
+        var sigma = 0.0
+        var cosSqAlpha = 0.0
+        var cos2SigmaM = 0.0
+        var converged = false
+
+        for _ in 0..<24 {
+            let sinLambda = sin(lambda)
+            let cosLambda = cos(lambda)
+            let t1 = cosU2 * sinLambda
+            let t2 = cosU1 * sinU2 - sinU1 * cosU2 * cosLambda
+            sinSigma = sqrt(t1 * t1 + t2 * t2)
+            if sinSigma == 0 {
+                return 0
+            }
+            cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cosLambda
+            sigma = atan2(sinSigma, cosSigma)
+            let sinAlpha = (cosU1 * cosU2 * sinLambda) / sinSigma
+            cosSqAlpha = 1.0 - sinAlpha * sinAlpha
+            cos2SigmaM = cosSqAlpha > 0 ? (cosSigma - 2.0 * sinU1 * sinU2 / cosSqAlpha) : 0.0
+            let c = (f / 16.0) * cosSqAlpha * (4.0 + f * (4.0 - 3.0 * cosSqAlpha))
+            let prevLambda = lambda
+            lambda = L + (1.0 - c) * f * sinAlpha * (
+                sigma + c * sinSigma * (cos2SigmaM + c * cosSigma * (-1.0 + 2.0 * cos2SigmaM * cos2SigmaM))
+            )
+            if abs(lambda - prevLambda) < 1e-12 {
+                converged = true
+                break
+            }
+        }
+
+        if converged {
+            let uSq = cosSqAlpha * (a * a - b * b) / (b * b)
+            let bigA = 1.0 + (uSq / 16384.0) * (4096.0 + uSq * (-768.0 + uSq * (320.0 - 175.0 * uSq)))
+            let bigB = (uSq / 1024.0) * (256.0 + uSq * (-128.0 + uSq * (74.0 - 47.0 * uSq)))
+            let deltaSigma = bigB * sinSigma * (
+                cos2SigmaM + (bigB / 4.0) * (
+                    cosSigma * (-1.0 + 2.0 * cos2SigmaM * cos2SigmaM)
+                        - (bigB / 6.0) * cos2SigmaM * (-3.0 + 4.0 * sinSigma * sinSigma)
+                        * (-3.0 + 4.0 * cos2SigmaM * cos2SigmaM)
+                )
+            )
+            let distance = b * bigA * (sigma - deltaSigma)
+            return distance.isFinite ? max(0, distance) : 0
+        }
+
+        // 近对跖点兜底 Haversine（平均地球半径 6,371,008.8 m）
+        let dLat = phi2 - phi1
+        let dLon = L
+        let sinHalfLat = sin(dLat * 0.5)
+        let sinHalfLon = sin(dLon * 0.5)
+        let h = sinHalfLat * sinHalfLat + cos(phi1) * cos(phi2) * sinHalfLon * sinHalfLon
+        let clampedH = min(1.0, max(0.0, h))
+        return max(0, 2.0 * 6_371_008.8 * asin(sqrt(clampedH)))
     }
 
     // MARK: - 内部过滤与平滑逻辑

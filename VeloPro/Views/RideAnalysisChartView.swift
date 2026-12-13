@@ -492,6 +492,21 @@ nonisolated enum ChartScrubCalloutLayout {
     }
 }
 
+/// 单张面积图局部搓擦隔离状态：仅由 `.chartOverlay` 子视图观测，避免 120Hz 手指拖动触发外层 `Chart` 520+ `AreaMark` 重 diff。
+@MainActor
+@Observable
+private final class ChartScrubLocalState {
+    var scrubbedDistanceKm: Double?
+    @ObservationIgnored var lastHapticKilometer: Int?
+
+    func reset() {
+        if scrubbedDistanceKm != nil {
+            scrubbedDistanceKm = nil
+        }
+        lastHapticKilometer = nil
+    }
+}
+
 private struct StravaSolidAreaChart: View {
     let metric: RideChartMetric
     let dataVersion: Int
@@ -501,13 +516,27 @@ private struct StravaSolidAreaChart: View {
     var chartHeight: CGFloat = 195
     let onSelectPoint: @MainActor (TrackPoint?) -> Void
 
-    @State private var scrubbedDistanceKm: Double?
-    @State private var lastHapticKilometer: Int?
-    @State private var calloutWidth: CGFloat = 136
+    @State private var localScrub = ChartScrubLocalState()
 
-    private var activeScrubPoint: TrackPoint? {
-        guard let km = scrubbedDistanceKm else { return nil }
-        return ChartDownsampler.nearestPoint(in: preparedModel.scrubSourcePoints, toDistanceKm: km)
+    private var scrubSelectionBinding: Binding<Double?> {
+        Binding(
+            get: { localScrub.scrubbedDistanceKm },
+            set: { newDistanceKm in
+                guard localScrub.scrubbedDistanceKm != newDistanceKm else { return }
+                localScrub.scrubbedDistanceKm = newDistanceKm
+                if let km = newDistanceKm {
+                    let wholeKm = Int(floor(max(0, km)))
+                    if let prevKm = localScrub.lastHapticKilometer, wholeKm != prevKm {
+                        HapticFeedback.selection()
+                    }
+                    localScrub.lastHapticKilometer = wholeKm
+                    onSelectPoint(ChartDownsampler.nearestPoint(in: preparedModel.scrubSourcePoints, toDistanceKm: km))
+                } else {
+                    localScrub.lastHapticKilometer = nil
+                    onSelectPoint(nil)
+                }
+            }
+        )
     }
 
     var body: some View {
@@ -530,7 +559,7 @@ private struct StravaSolidAreaChart: View {
                 }
             }
 
-            // 2. 饱满实心高饱和色主面积图
+            // 2. 饱满实心高饱和色主面积图（纯静态图层，零搓擦 Mark 依赖，120Hz 搓擦不触发重 diff）
             if model.validMetricSeries.count == 1, let single = model.validMetricSeries.first {
                 PointMark(
                     x: .value("距离", single.distanceKm),
@@ -550,69 +579,18 @@ private struct StravaSolidAreaChart: View {
                     .interpolationMethod(.monotone)
                 }
             }
-
-            // 3. 手指按住左右拖动时的竖直细参考线与高亮点（悬浮气泡交由 chartOverlay 智能左右边缘钳位，绝不裁切）
-            if let point = activeScrubPoint {
-                let activeKm = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart / 1000.0) : 0
-                let clampedActiveKm = min(max(activeKm, 0), maxKm)
-
-                RuleMark(x: .value("选中距离", clampedActiveKm))
-                    .foregroundStyle(VeloPalette.primaryText.opacity(0.65))
-                    .lineStyle(StrokeStyle(lineWidth: 1.0))
-
-                if let rawVal = metric.value(from: point), rawVal.isFinite {
-                    let clampedVal = min(max(rawVal, domain.lowerBound), domain.upperBound)
-                    PointMark(
-                        x: .value("选中距离", clampedActiveKm),
-                        y: .value(metric.title, clampedVal)
-                    )
-                    .symbolSize(74)
-                    .foregroundStyle(VeloPalette.detailCardBackground)
-
-                    PointMark(
-                        x: .value("选中距离", clampedActiveKm),
-                        y: .value(metric.title, clampedVal)
-                    )
-                    .symbolSize(34)
-                    .foregroundStyle(fillColor)
-                }
-            }
         }
         .chartXScale(domain: 0...maxKm)
         .chartYScale(domain: domain)
-        .chartXSelection(value: $scrubbedDistanceKm)
+        .chartXSelection(value: scrubSelectionBinding)
         .chartOverlay { proxy in
-            GeometryReader { geometry in
-                if let point = activeScrubPoint,
-                   let plotAnchor = proxy.plotFrame {
-                    let plotFrame = geometry[plotAnchor]
-                    let activeKm = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart / 1000.0) : 0
-                    let clampedActiveKm = min(max(activeKm, 0), maxKm)
-
-                    if let xInPlot = proxy.position(forX: clampedActiveKm) {
-                        let anchorX = plotFrame.minX + xInPlot
-                        let clampedCenterX = ChartScrubCalloutLayout.clampedCenterX(
-                            anchorX: anchorX,
-                            calloutWidth: calloutWidth,
-                            containerWidth: geometry.size.width,
-                            edgeInset: 2
-                        )
-                        let pillCenterY = max(14, plotFrame.minY + 12)
-
-                        scrubCalloutPill(for: point)
-                            .fixedSize(horizontal: true, vertical: true)
-                            .onGeometryChange(for: CGFloat.self) { pillProxy in
-                                pillProxy.size.width
-                            } action: { newWidth in
-                                if newWidth > 0, abs(newWidth - calloutWidth) > 0.5 {
-                                    calloutWidth = newWidth
-                                }
-                            }
-                            .position(x: clampedCenterX, y: pillCenterY)
-                            .allowsHitTesting(false)
-                    }
-                }
-            }
+            ChartScrubOverlayView(
+                proxy: proxy,
+                localScrub: localScrub,
+                metric: metric,
+                preparedModel: model,
+                fillColor: fillColor
+            )
         }
         .chartLegend(.hidden)
         .chartXAxis {
@@ -655,20 +633,93 @@ private struct StravaSolidAreaChart: View {
         .frame(height: chartHeight)
         .contentShape(Rectangle())
         .onChange(of: dataVersion) { _, _ in
-            scrubbedDistanceKm = nil
-            lastHapticKilometer = nil
+            localScrub.reset()
         }
-        .onChange(of: scrubbedDistanceKm) { _, newDistanceKm in
-            if let km = newDistanceKm {
-                let wholeKm = Int(floor(max(0, km)))
-                if let prevKm = lastHapticKilometer, wholeKm != prevKm {
-                    HapticFeedback.selection()
+    }
+
+    private var yAxisUnitLabel: String {
+        metric == .heartRate ? "次/分" : metric.unit
+    }
+
+    private func formatYAxisValue(_ value: Double, for metric: RideChartMetric) -> String {
+        switch metric {
+        case .speed:
+            return String(format: "%.1f", value)
+        case .heartRate, .power, .cadence, .altitude:
+            return String(Int(value.rounded()))
+        }
+    }
+}
+
+/// 独立 120Hz 搓擦覆盖层：将竖直准星、高亮点圆环与边缘钳位悬浮读数气泡完全隔离在 `.chartOverlay` 中绘制。
+private struct ChartScrubOverlayView: View {
+    let proxy: ChartProxy
+    let localScrub: ChartScrubLocalState
+    let metric: RideChartMetric
+    let preparedModel: PreparedSolidAreaChartModel
+    let fillColor: Color
+
+    @State private var calloutWidth: CGFloat = 136
+
+    var body: some View {
+        let activePoint: TrackPoint? = {
+            guard let km = localScrub.scrubbedDistanceKm else { return nil }
+            return ChartDownsampler.nearestPoint(in: preparedModel.scrubSourcePoints, toDistanceKm: km)
+        }()
+
+        GeometryReader { geometry in
+            if let point = activePoint,
+               let plotAnchor = proxy.plotFrame {
+                let plotFrame = geometry[plotAnchor]
+                let maxKm = preparedModel.maxDistanceKm
+                let domain = preparedModel.domain
+                let activeKm = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart / 1000.0) : 0
+                let clampedActiveKm = min(max(activeKm, 0), maxKm)
+
+                if let xInPlot = proxy.position(forX: clampedActiveKm) {
+                    let anchorX = plotFrame.minX + xInPlot
+                    let clampedCenterX = ChartScrubCalloutLayout.clampedCenterX(
+                        anchorX: anchorX,
+                        calloutWidth: calloutWidth,
+                        containerWidth: geometry.size.width,
+                        edgeInset: 2
+                    )
+                    let pillCenterY = max(14, plotFrame.minY + 12)
+
+                    ZStack {
+                        Rectangle()
+                            .fill(VeloPalette.primaryText.opacity(0.65))
+                            .frame(width: 1.0, height: plotFrame.height)
+                            .position(x: anchorX, y: plotFrame.midY)
+
+                        if let rawVal = metric.value(from: point),
+                           rawVal.isFinite,
+                           let yInPlot = proxy.position(forY: min(max(rawVal, domain.lowerBound), domain.upperBound)) {
+                            let dotY = plotFrame.minY + yInPlot
+                            Circle()
+                                .fill(VeloPalette.detailCardBackground)
+                                .frame(width: 9.5, height: 9.5)
+                                .overlay {
+                                    Circle()
+                                        .fill(fillColor)
+                                        .frame(width: 6.0, height: 6.0)
+                                }
+                                .position(x: anchorX, y: dotY)
+                        }
+
+                        scrubCalloutPill(for: point)
+                            .fixedSize(horizontal: true, vertical: true)
+                            .onGeometryChange(for: CGFloat.self) { pillProxy in
+                                pillProxy.size.width
+                            } action: { newWidth in
+                                if newWidth > 0, abs(newWidth - calloutWidth) > 0.5 {
+                                    calloutWidth = newWidth
+                                }
+                            }
+                            .position(x: clampedCenterX, y: pillCenterY)
+                    }
+                    .allowsHitTesting(false)
                 }
-                lastHapticKilometer = wholeKm
-                onSelectPoint(ChartDownsampler.nearestPoint(in: preparedModel.scrubSourcePoints, toDistanceKm: km))
-            } else {
-                lastHapticKilometer = nil
-                onSelectPoint(nil)
             }
         }
     }
@@ -694,10 +745,6 @@ private struct StravaSolidAreaChart: View {
             .shadow(color: Color.black.opacity(0.16), radius: 6, x: 0, y: 2)
     }
 
-    private var yAxisUnitLabel: String {
-        metric == .heartRate ? "次/分" : metric.unit
-    }
-
     private func formatScrubValue(for point: TrackPoint) -> String {
         switch metric {
         case .heartRate:
@@ -717,15 +764,6 @@ private struct StravaSolidAreaChart: View {
             return "--"
         case .altitude:
             return "\(RideMetricsFormatter.altitudeMeters(point.altitude)) m"
-        }
-    }
-
-    private func formatYAxisValue(_ value: Double, for metric: RideChartMetric) -> String {
-        switch metric {
-        case .speed:
-            return String(format: "%.1f", value)
-        case .heartRate, .power, .cadence, .altitude:
-            return String(Int(value.rounded()))
         }
     }
 }

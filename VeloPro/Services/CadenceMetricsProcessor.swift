@@ -30,38 +30,41 @@ nonisolated enum BLECSCCadenceParser: Sendable {
     /// Byte 0 Bit 1：Crank Revolution Data Present。
     static let crankRevolutionDataPresentMask: UInt8 = 0x02
 
-    /// 按 Bluetooth SIG 0x2A5B 小端序规范解析原始特征值数据。
+    /// 按 Bluetooth SIG 0x2A5B 小端序规范解析原始特征值数据（`withUnsafeBytes` 零拷贝）。
     static func parse(_ data: Data) -> BLECSCParseResult {
-        let bytes = [UInt8](data)
-        guard !bytes.isEmpty else { return .malformed }
+        guard !data.isEmpty else { return .malformed }
+        return data.withUnsafeBytes { rawBuffer -> BLECSCParseResult in
+            let count = rawBuffer.count
+            guard count >= 1 else { return .malformed }
 
-        let flags = bytes[0]
-        let hasWheelData = (flags & wheelRevolutionDataPresentMask) != 0
-        let hasCrankData = (flags & crankRevolutionDataPresentMask) != 0
+            let flags = rawBuffer[0]
+            let hasWheelData = (flags & wheelRevolutionDataPresentMask) != 0
+            let hasCrankData = (flags & crankRevolutionDataPresentMask) != 0
 
-        if !hasCrankData {
-            if hasWheelData {
-                // 标准纯速度报文至少包含 1 字节 Flags + 4 字节轮转数 + 2 字节轮事件时间（共 7 字节）。
-                return bytes.count >= 7 ? .speedModeOnly : .malformed
+            if !hasCrankData {
+                if hasWheelData {
+                    // 标准纯速度报文至少包含 1 字节 Flags + 4 字节轮转数 + 2 字节轮事件时间（共 7 字节）。
+                    return count >= 7 ? .speedModeOnly : .malformed
+                }
+                return .malformed
             }
-            return .malformed
-        }
 
-        // 若同时携带轮速数据，需先跳过 6 字节（UInt32 累计轮转数 + UInt16 轮事件时间）。
-        let crankOffset = hasWheelData ? 7 : 1
-        guard bytes.count >= crankOffset + 4 else { return .malformed }
+            // 若同时携带轮速数据，需先跳过 6 字节（UInt32 累计轮转数 + UInt16 轮事件时间）。
+            let crankOffset = hasWheelData ? 7 : 1
+            guard count >= crankOffset + 4 else { return .malformed }
 
-        let cumulativeCrankRevolutions = UInt16(bytes[crankOffset])
-            | (UInt16(bytes[crankOffset + 1]) << 8)
-        let lastCrankEventTime = UInt16(bytes[crankOffset + 2])
-            | (UInt16(bytes[crankOffset + 3]) << 8)
+            let cumulativeCrankRevolutions = UInt16(rawBuffer[crankOffset])
+                | (UInt16(rawBuffer[crankOffset + 1]) << 8)
+            let lastCrankEventTime = UInt16(rawBuffer[crankOffset + 2])
+                | (UInt16(rawBuffer[crankOffset + 3]) << 8)
 
-        return .crank(
-            BLECSCCrankMeasurement(
-                cumulativeCrankRevolutions: cumulativeCrankRevolutions,
-                lastCrankEventTime: lastCrankEventTime
+            return .crank(
+                BLECSCCrankMeasurement(
+                    cumulativeCrankRevolutions: cumulativeCrankRevolutions,
+                    lastCrankEventTime: lastCrankEventTime
+                )
             )
-        )
+        }
     }
 }
 

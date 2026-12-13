@@ -74,16 +74,7 @@ actor RideAnalysisCacheStore {
     }
 
     private nonisolated func resolveBaseDirectoryURL() throws -> URL {
-        if let customBase = baseDirectoryURL {
-            return customBase
-        }
-        if let appSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first {
-            return appSupport
-        }
-        throw TrackStorageError.applicationSupportUnavailable
+        try VeloAppSupportDirectory.resolve(override: baseDirectoryURL)
     }
 
     private func cleanupLegacyFlatFilesIfNeeded() {
@@ -161,30 +152,7 @@ nonisolated enum RideAnalysisDateCoding: Sendable {
     }
 
     static func makeDecoder() -> JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom { decoder in
-            let container = try decoder.singleValueContainer()
-            let rawString = try container.decode(String.self)
-
-            if let wholeSecondDate = try? Date(
-                rawString,
-                strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: false)
-            ) {
-                return wholeSecondDate
-            }
-            if let fractionalDate = try? Date(
-                rawString,
-                strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)
-            ) {
-                return fractionalDate
-            }
-
-            throw DecodingError.dataCorruptedError(
-                in: container,
-                debugDescription: "Invalid ISO-8601 date string: \(rawString)"
-            )
-        }
-        return decoder
+        TrackDateCoding.makeDecoder()
     }
 }
 
@@ -720,73 +688,62 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
             throw RideAnalysisError.invalidServerURL
         }
 
-        var targetURL = baseURL.appending(path: "api/rides/\(rideID.uuidString)/analysis")
-        if var components = URLComponents(url: targetURL, resolvingAgainstBaseURL: false) {
-            let bounds = RideAnalysisContextFingerprint.canonicalHeartRateBounds(
-                maxHeartRate: settings.maxHeartRate,
-                restingHeartRate: settings.restingHeartRate
+        let bounds = RideAnalysisContextFingerprint.canonicalHeartRateBounds(
+            maxHeartRate: settings.maxHeartRate,
+            restingHeartRate: settings.restingHeartRate
+        )
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "force", value: forceRefresh ? "true" : "false"),
+            URLQueryItem(name: "max_hr", value: String(bounds.maxHeartRate)),
+            URLQueryItem(name: "rest_hr", value: String(bounds.restingHeartRate)),
+            URLQueryItem(name: "bike_type", value: settings.bikeType.rawValue),
+        ]
+        if let riderKg = RideAnalysisContextFingerprint.canonicalWeight(
+            settings.riderWeightKg,
+            in: PhysiologyBounds.validRiderWeightKgRange
+        ) {
+            items.append(
+                URLQueryItem(
+                    name: "rider_weight_kg",
+                    value: String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), riderKg)
+                )
             )
-            var items: [URLQueryItem] = [
-                URLQueryItem(name: "force", value: forceRefresh ? "true" : "false"),
-                URLQueryItem(name: "max_hr", value: String(bounds.maxHeartRate)),
-                URLQueryItem(name: "rest_hr", value: String(bounds.restingHeartRate)),
-                URLQueryItem(name: "bike_type", value: settings.bikeType.rawValue),
-            ]
-            if let riderKg = RideAnalysisContextFingerprint.canonicalWeight(
-                settings.riderWeightKg,
-                in: PhysiologyBounds.validRiderWeightKgRange
-            ) {
-                items.append(
-                    URLQueryItem(
-                        name: "rider_weight_kg",
-                        value: String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), riderKg)
-                    )
+        }
+        if let bikeKg = RideAnalysisContextFingerprint.canonicalWeight(
+            settings.bikeWeightKg,
+            in: PhysiologyBounds.validBikeWeightKgRange
+        ) {
+            items.append(
+                URLQueryItem(
+                    name: "bike_weight_kg",
+                    value: String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), bikeKg)
                 )
+            )
+        }
+        if let drivetrainData = try? JSONEncoder().encode(settings.di2DrivetrainConfig),
+           let drivetrainJSON = String(data: drivetrainData, encoding: .utf8) {
+            items.append(URLQueryItem(name: "di2_drivetrain", value: drivetrainJSON))
+        }
+        if let cleanRecovery = RideAnalysisContextFingerprint.canonicalRecoveryValues(from: postWorkoutRecovery) {
+            if let drop = cleanRecovery.drop1m {
+                items.append(URLQueryItem(name: "recovery_drop_1m", value: String(drop)))
             }
-            if let bikeKg = RideAnalysisContextFingerprint.canonicalWeight(
-                settings.bikeWeightKg,
-                in: PhysiologyBounds.validBikeWeightKgRange
-            ) {
-                items.append(
-                    URLQueryItem(
-                        name: "bike_weight_kg",
-                        value: String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), bikeKg)
-                    )
-                )
+            if let startHR = cleanRecovery.startHR {
+                items.append(URLQueryItem(name: "recovery_start_hr", value: String(startHR)))
             }
-            if let drivetrainData = try? JSONEncoder().encode(settings.di2DrivetrainConfig),
-               let drivetrainJSON = String(data: drivetrainData, encoding: .utf8) {
-                items.append(URLQueryItem(name: "di2_drivetrain", value: drivetrainJSON))
-            }
-            if let cleanRecovery = RideAnalysisContextFingerprint.canonicalRecoveryValues(from: postWorkoutRecovery) {
-                if let drop = cleanRecovery.drop1m {
-                    items.append(URLQueryItem(name: "recovery_drop_1m", value: String(drop)))
-                }
-                if let startHR = cleanRecovery.startHR {
-                    items.append(URLQueryItem(name: "recovery_start_hr", value: String(startHR)))
-                }
-                if let endHR = cleanRecovery.endHR {
-                    items.append(URLQueryItem(name: "recovery_end_hr", value: String(endHR)))
-                }
-            }
-            components.queryItems = items
-            if let composed = components.url {
-                targetURL = composed
+            if let endHR = cleanRecovery.endHR {
+                items.append(URLQueryItem(name: "recovery_end_hr", value: String(endHR)))
             }
         }
 
-        var request = URLRequest(url: targetURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = Self.requestTimeoutSeconds
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(
-            settings.serverAPIKey.trimmingCharacters(in: .whitespacesAndNewlines),
-            forHTTPHeaderField: "X-API-Key"
+        return VeloAuthenticatedRequestBuilder.makeRequest(
+            baseURL: baseURL,
+            path: "api/rides/\(rideID.uuidString)/analysis",
+            method: "GET",
+            queryItems: items,
+            apiKey: settings.serverAPIKey,
+            userID: userID,
+            timeoutInterval: Self.requestTimeoutSeconds
         )
-        request.setValue(
-            userID,
-            forHTTPHeaderField: "X-User-Id"
-        )
-        return request
     }
 }

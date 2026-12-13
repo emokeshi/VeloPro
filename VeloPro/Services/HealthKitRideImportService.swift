@@ -112,8 +112,11 @@ final class HealthKitRideImportService {
         defer { isImporting = false }
 
         let existingRecords = (try? modelContext.fetch(FetchDescriptor<RideRecord>())) ?? []
-        var existingFingerprints = existingRecords.map(ExistingRideFingerprint.init(record:))
+        var deduplicationIndex = HealthKitImportDeduplicationIndex(
+            existingRides: existingRecords.map(ExistingRideFingerprint.init(record:))
+        )
         var existingByWorkoutUUID: [UUID: RideRecord] = [:]
+        existingByWorkoutUUID.reserveCapacity(existingRecords.count)
         for record in existingRecords {
             if let uuid = record.healthKitWorkoutUUID {
                 existingByWorkoutUUID[uuid] = record
@@ -250,20 +253,19 @@ final class HealthKitRideImportService {
                     continue
                 }
 
-                let locations: [CLLocation]
-                if let prefetchedLocations {
-                    locations = prefetchedLocations
-                } else {
-                    locations = await bundle.loadLocations()
-                }
+                async let fetchedLocations: [CLLocation] = {
+                    if let prefetchedLocations { return prefetchedLocations }
+                    return await bundle.loadLocations()
+                }()
+                async let fetchedHeartRates: [(Date, Double)] = {
+                    if let prefetchedHeartRates { return prefetchedHeartRates }
+                    return await bundle.loadHeartRateSamples()
+                }()
+                async let fetchedCadences = bundle.loadCadenceSamples()
 
-                let hrSamples: [(Date, Double)]
-                if let prefetchedHeartRates {
-                    hrSamples = prefetchedHeartRates
-                } else {
-                    hrSamples = await bundle.loadHeartRateSamples()
-                }
-                let cadenceSamples = await bundle.loadCadenceSamples()
+                let locations = await fetchedLocations
+                let hrSamples = await fetchedHeartRates
+                let cadenceSamples = await fetchedCadences
 
                 let payload = HealthKitWorkoutImportConverter.convert(
                     snapshot: snapshot,
@@ -317,12 +319,11 @@ final class HealthKitRideImportService {
                 continue
             }
 
-            let shouldSkip = HealthKitImportDeduplicator.shouldSkipImport(
+            let shouldSkip = deduplicationIndex.shouldSkipImport(
                 workoutUUID: snapshot.workoutUUID,
                 sourceBundleIdentifier: snapshot.sourceBundleIdentifier,
                 startDate: snapshot.startDate,
                 totalDistanceMeters: snapshot.totalDistanceMeters,
-                existingRides: existingFingerprints,
                 ignoredWorkoutUUIDs: tombstoneStore.ignoredHealthKitWorkoutUUIDs
             )
             if shouldSkip {
@@ -355,7 +356,7 @@ final class HealthKitRideImportService {
             let record = payload.makeRideRecord(trackFileRelativePath: relativePath)
             modelContext.insert(record)
             importedPairs.append((record, payload.trackPoints))
-            existingFingerprints.append(ExistingRideFingerprint(record: record))
+            deduplicationIndex.insert(ExistingRideFingerprint(record: record))
             existingByWorkoutUUID[snapshot.workoutUUID] = record
         }
 
@@ -612,27 +613,30 @@ final class HealthKitRideImportService {
         }
     }
 
-    private nonisolated static func fetchHeartRateSamples(
+    private nonisolated static func fetchMergedQuantitySamples(
         for workout: HKWorkout,
+        quantityType: HKQuantityType,
+        unit: HKUnit,
+        edgePaddingSeconds: TimeInterval,
         startDate: Date,
         endDate: Date,
-        from store: HKHealthStore
+        from store: HKHealthStore,
+        isValidValue: (Double) -> Bool
     ) async -> [(Date, Double)] {
         guard endDate >= startDate else { return [] }
-        let heartRateType = HKQuantityType(.heartRate)
         let windowPredicate = HKQuery.predicateForSamples(
-            withStart: startDate.addingTimeInterval(-30),
-            end: endDate.addingTimeInterval(30),
+            withStart: startDate.addingTimeInterval(-edgePaddingSeconds),
+            end: endDate.addingTimeInterval(edgePaddingSeconds),
             options: []
         )
         let workoutPredicate = HKQuery.predicateForObjects(from: workout)
 
         let windowDescriptor = HKSampleQueryDescriptor(
-            predicates: [.quantitySample(type: heartRateType, predicate: windowPredicate)],
+            predicates: [.quantitySample(type: quantityType, predicate: windowPredicate)],
             sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
         )
         let workoutDescriptor = HKSampleQueryDescriptor(
-            predicates: [.quantitySample(type: heartRateType, predicate: workoutPredicate)],
+            predicates: [.quantitySample(type: quantityType, predicate: workoutPredicate)],
             sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
         )
 
@@ -642,19 +646,36 @@ final class HealthKitRideImportService {
         let combined = (await windowResult ?? []) + (await workoutResult ?? [])
         guard !combined.isEmpty else { return [] }
 
-        let bpmUnit = HKUnit.count().unitDivided(by: .minute())
         var seenUUIDs: Set<UUID> = []
         var merged: [(Date, Double)] = []
         merged.reserveCapacity(combined.count)
 
         for sample in combined where seenUUIDs.insert(sample.uuid).inserted {
-            let bpm = sample.quantity.doubleValue(for: bpmUnit)
-            if bpm.isFinite {
-                merged.append((sample.startDate, bpm))
+            let value = sample.quantity.doubleValue(for: unit)
+            if isValidValue(value) {
+                merged.append((sample.startDate, value))
             }
         }
         merged.sort { $0.0 < $1.0 }
         return merged
+    }
+
+    private nonisolated static func fetchHeartRateSamples(
+        for workout: HKWorkout,
+        startDate: Date,
+        endDate: Date,
+        from store: HKHealthStore
+    ) async -> [(Date, Double)] {
+        await fetchMergedQuantitySamples(
+            for: workout,
+            quantityType: HKQuantityType(.heartRate),
+            unit: HKUnit.count().unitDivided(by: .minute()),
+            edgePaddingSeconds: 30,
+            startDate: startDate,
+            endDate: endDate,
+            from: store,
+            isValidValue: { $0.isFinite }
+        )
     }
 
     private nonisolated static func fetchCadenceSamples(
@@ -663,42 +684,16 @@ final class HealthKitRideImportService {
         endDate: Date,
         from store: HKHealthStore
     ) async -> [(Date, Double)] {
-        guard endDate >= startDate else { return [] }
-        let cadenceType = HKQuantityType(.cyclingCadence)
-        let windowPredicate = HKQuery.predicateForSamples(
-            withStart: startDate.addingTimeInterval(-15),
-            end: endDate.addingTimeInterval(15),
-            options: []
+        let maxRPM = Double(PhysiologyBounds.maxValidCadenceRPM)
+        return await fetchMergedQuantitySamples(
+            for: workout,
+            quantityType: HKQuantityType(.cyclingCadence),
+            unit: HKUnit.count().unitDivided(by: .minute()),
+            edgePaddingSeconds: 15,
+            startDate: startDate,
+            endDate: endDate,
+            from: store,
+            isValidValue: { $0.isFinite && $0 >= 0 && $0 <= maxRPM }
         )
-        let workoutPredicate = HKQuery.predicateForObjects(from: workout)
-
-        let windowDescriptor = HKSampleQueryDescriptor(
-            predicates: [.quantitySample(type: cadenceType, predicate: windowPredicate)],
-            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
-        )
-        let workoutDescriptor = HKSampleQueryDescriptor(
-            predicates: [.quantitySample(type: cadenceType, predicate: workoutPredicate)],
-            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
-        )
-
-        async let windowResult = try? windowDescriptor.result(for: store)
-        async let workoutResult = try? workoutDescriptor.result(for: store)
-
-        let combined = (await windowResult ?? []) + (await workoutResult ?? [])
-        guard !combined.isEmpty else { return [] }
-
-        let rpmUnit = HKUnit.count().unitDivided(by: .minute())
-        var seenUUIDs: Set<UUID> = []
-        var merged: [(Date, Double)] = []
-        merged.reserveCapacity(combined.count)
-
-        for sample in combined where seenUUIDs.insert(sample.uuid).inserted {
-            let rpm = sample.quantity.doubleValue(for: rpmUnit)
-            if rpm.isFinite, rpm >= 0, rpm <= Double(PhysiologyBounds.maxValidCadenceRPM) {
-                merged.append((sample.startDate, rpm))
-            }
-        }
-        merged.sort { $0.0 < $1.0 }
-        return merged
     }
 }

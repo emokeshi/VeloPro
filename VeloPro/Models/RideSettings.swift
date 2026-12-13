@@ -369,6 +369,24 @@ nonisolated protocol ExternalSensorBindingRepresentable: Codable, Sendable, Equa
     var lastBatteryLevel: Int? { get set }
     var lastBatteryUpdatedAt: Date? { get set }
     var sensorKind: ExternalSensorKind { get }
+
+    init(
+        peripheralUUID: String,
+        name: String,
+        alias: String?,
+        isEnabled: Bool,
+        lastBatteryLevel: Int?,
+        lastBatteryUpdatedAt: Date?
+    )
+}
+
+nonisolated enum ExternalSensorBindingCodingKeys: String, CodingKey {
+    case peripheralUUID
+    case name
+    case alias
+    case isEnabled
+    case lastBatteryLevel
+    case lastBatteryUpdatedAt
 }
 
 nonisolated extension ExternalSensorBindingRepresentable {
@@ -402,21 +420,43 @@ nonisolated extension ExternalSensorBindingRepresentable {
         }
         return trimmed
     }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: ExternalSensorBindingCodingKeys.self)
+        let uuid = try container.decode(String.self, forKey: .peripheralUUID)
+        let hwName = try container.decode(String.self, forKey: .name)
+        let decodedAlias = try container.decodeIfPresent(String.self, forKey: .alias)
+        let decodedEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        let decodedBattery = try container.decodeIfPresent(Int.self, forKey: .lastBatteryLevel)
+        let decodedUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .lastBatteryUpdatedAt)
+        self.init(
+            peripheralUUID: uuid,
+            name: hwName,
+            alias: decodedAlias,
+            isEnabled: decodedEnabled,
+            lastBatteryLevel: decodedBattery,
+            lastBatteryUpdatedAt: decodedUpdatedAt
+        )
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: ExternalSensorBindingCodingKeys.self)
+        try container.encode(peripheralUUID, forKey: .peripheralUUID)
+        try container.encode(name, forKey: .name)
+        try container.encodeIfPresent(Self.normalizedAlias(alias, hardwareName: name), forKey: .alias)
+        try container.encode(isEnabled, forKey: .isEnabled)
+        try container.encodeIfPresent(lastBatteryLevel, forKey: .lastBatteryLevel)
+        try container.encodeIfPresent(lastBatteryUpdatedAt, forKey: .lastBatteryUpdatedAt)
+    }
 }
 
 /// 已绑定的标准 BLE CSC 踏频传感器持久化信息（用于 CoreBluetooth 静默回连与电量缓存，100% 兼容旧版 JSON）。
 nonisolated struct CadenceSensorBinding: ExternalSensorBindingRepresentable {
-    /// CoreBluetooth 外设标识符（`CBPeripheral.identifier.uuidString`）。
     var peripheralUUID: String
-    /// 传感器广播名称（如 `XOSS ARENA C5368`）。
     var name: String
-    /// 用户自定义设备别名（可选，旧版 JSON 缺省为 `nil`）。
     var alias: String?
-    /// 是否启用该传感器（`false` 时骑行与非骑行态一律零 BLE 扫描与连接，旧版 JSON 缺省为 `true`）。
     var isEnabled: Bool
-    /// 最近一次读取的标准电池电量百分比（0–100）。
     var lastBatteryLevel: Int?
-    /// 最近一次电池电量读取时间。
     var lastBatteryUpdatedAt: Date?
 
     var sensorKind: ExternalSensorKind { .cadence }
@@ -435,43 +475,6 @@ nonisolated struct CadenceSensorBinding: ExternalSensorBindingRepresentable {
         self.isEnabled = isEnabled
         self.lastBatteryLevel = lastBatteryLevel.map { min(100, max(0, $0)) }
         self.lastBatteryUpdatedAt = lastBatteryUpdatedAt
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case peripheralUUID
-        case name
-        case alias
-        case isEnabled
-        case lastBatteryLevel
-        case lastBatteryUpdatedAt
-    }
-
-    init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let uuid = try container.decode(String.self, forKey: .peripheralUUID)
-        let hwName = try container.decode(String.self, forKey: .name)
-        let decodedAlias = try container.decodeIfPresent(String.self, forKey: .alias)
-        let decodedEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
-        let decodedBattery = try container.decodeIfPresent(Int.self, forKey: .lastBatteryLevel)
-        let decodedUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .lastBatteryUpdatedAt)
-        self.init(
-            peripheralUUID: uuid,
-            name: hwName,
-            alias: decodedAlias,
-            isEnabled: decodedEnabled,
-            lastBatteryLevel: decodedBattery,
-            lastBatteryUpdatedAt: decodedUpdatedAt
-        )
-    }
-
-    func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(peripheralUUID, forKey: .peripheralUUID)
-        try container.encode(name, forKey: .name)
-        try container.encodeIfPresent(Self.normalizedAlias(alias, hardwareName: name), forKey: .alias)
-        try container.encode(isEnabled, forKey: .isEnabled)
-        try container.encodeIfPresent(lastBatteryLevel, forKey: .lastBatteryLevel)
-        try container.encodeIfPresent(lastBatteryUpdatedAt, forKey: .lastBatteryUpdatedAt)
     }
 }
 
@@ -729,9 +732,7 @@ nonisolated struct Di2ButtonActionMap: Codable, Equatable, Sendable {
 nonisolated struct Di2DeviceBinding: ExternalSensorBindingRepresentable {
     var peripheralUUID: String
     var name: String
-    /// 用户自定义设备别名（可选，旧版 JSON 缺省为 `nil`）。
     var alias: String?
-    /// 是否启用该设备（`false` 时骑行与非骑行态一律零 BLE 扫描与连接，旧版 JSON 缺省为 `true`）。
     var isEnabled: Bool
     var lastBatteryLevel: Int?
     var lastBatteryUpdatedAt: Date?
@@ -752,43 +753,6 @@ nonisolated struct Di2DeviceBinding: ExternalSensorBindingRepresentable {
         self.isEnabled = isEnabled
         self.lastBatteryLevel = lastBatteryLevel.map { min(100, max(0, $0)) }
         self.lastBatteryUpdatedAt = lastBatteryUpdatedAt
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case peripheralUUID
-        case name
-        case alias
-        case isEnabled
-        case lastBatteryLevel
-        case lastBatteryUpdatedAt
-    }
-
-    init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let uuid = try container.decode(String.self, forKey: .peripheralUUID)
-        let hwName = try container.decode(String.self, forKey: .name)
-        let decodedAlias = try container.decodeIfPresent(String.self, forKey: .alias)
-        let decodedEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
-        let decodedBattery = try container.decodeIfPresent(Int.self, forKey: .lastBatteryLevel)
-        let decodedUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .lastBatteryUpdatedAt)
-        self.init(
-            peripheralUUID: uuid,
-            name: hwName,
-            alias: decodedAlias,
-            isEnabled: decodedEnabled,
-            lastBatteryLevel: decodedBattery,
-            lastBatteryUpdatedAt: decodedUpdatedAt
-        )
-    }
-
-    func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(peripheralUUID, forKey: .peripheralUUID)
-        try container.encode(name, forKey: .name)
-        try container.encodeIfPresent(Self.normalizedAlias(alias, hardwareName: name), forKey: .alias)
-        try container.encode(isEnabled, forKey: .isEnabled)
-        try container.encodeIfPresent(lastBatteryLevel, forKey: .lastBatteryLevel)
-        try container.encodeIfPresent(lastBatteryUpdatedAt, forKey: .lastBatteryUpdatedAt)
     }
 }
 

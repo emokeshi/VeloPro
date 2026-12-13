@@ -22,9 +22,8 @@ import UIKit
 /// 路线裁剪交互式高德地图封装：拖动滑块实时平滑刷新保留段/裁掉段与起终点标记。
 private struct AmapRideCropMapRepresentable: UIViewRepresentable {
     let fullCoordinates: [CLLocationCoordinate2D]
-    let trimmedLeadingCoordinates: [CLLocationCoordinate2D]
-    let keptCoordinates: [CLLocationCoordinate2D]
-    let trimmedTrailingCoordinates: [CLLocationCoordinate2D]
+    let displayStartIndex: Int
+    let displayEndIndex: Int
     let keptStartCoordinate: CLLocationCoordinate2D?
     let keptEndCoordinate: CLLocationCoordinate2D?
     let sliceRevisionKey: String
@@ -63,9 +62,9 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
             coordinator.lastSliceKey = sliceRevisionKey
             coordinator.syncOverlays(
                 on: mapView,
-                leading: trimmedLeadingCoordinates,
-                kept: keptCoordinates,
-                trailing: trimmedTrailingCoordinates
+                fullCoordinates: fullCoordinates,
+                displayStartIndex: displayStartIndex,
+                displayEndIndex: displayEndIndex
             )
             coordinator.syncEndpoints(
                 on: mapView,
@@ -97,6 +96,9 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, MAMapViewDelegate {
         var lastSliceKey: String = ""
+        var lastCoordinatesCount: Int = -1
+        var lastDisplayStartIndex: Int = -1
+        var lastDisplayEndIndex: Int = -1
         var lastRefitTrigger: Int = -1
         var hasFittedInitially: Bool = false
         var pendingInitialFit: Bool = false
@@ -111,53 +113,79 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
 
         func syncOverlays(
             on mapView: MAMapView,
-            leading: [CLLocationCoordinate2D],
-            kept: [CLLocationCoordinate2D],
-            trailing: [CLLocationCoordinate2D]
+            fullCoordinates: [CLLocationCoordinate2D],
+            displayStartIndex: Int,
+            displayEndIndex: Int
         ) {
-            leadingPolyline = updatePolyline(
-                existing: leadingPolyline,
-                on: mapView,
-                coordinates: leading,
-                color: trimmedGrayColor,
-                lineWidth: 2.5
-            )
-            trailingPolyline = updatePolyline(
-                existing: trailingPolyline,
-                on: mapView,
-                coordinates: trailing,
-                color: trimmedGrayColor,
-                lineWidth: 2.5
-            )
-            keptPolyline = updatePolyline(
-                existing: keptPolyline,
-                on: mapView,
-                coordinates: kept,
-                color: VeloAmapMarkerImages.cyclingOrangeUI,
-                lineWidth: 3.8
-            )
+            let count = fullCoordinates.count
+            let coordsChanged = count != lastCoordinatesCount
+            let startChanged = coordsChanged || displayStartIndex != lastDisplayStartIndex
+            let endChanged = coordsChanged || displayEndIndex != lastDisplayEndIndex
+
+            if startChanged {
+                let leading: ArraySlice<CLLocationCoordinate2D> = (displayStartIndex > 0 && displayStartIndex < count)
+                    ? fullCoordinates[0...displayStartIndex]
+                    : fullCoordinates[0..<0]
+                leadingPolyline = updatePolyline(
+                    existing: leadingPolyline,
+                    on: mapView,
+                    coordinates: leading,
+                    color: trimmedGrayColor,
+                    lineWidth: 2.5
+                )
+            }
+
+            if endChanged {
+                let trailing: ArraySlice<CLLocationCoordinate2D> = (displayEndIndex >= 0 && displayEndIndex < count - 1)
+                    ? fullCoordinates[displayEndIndex..<count]
+                    : fullCoordinates[0..<0]
+                trailingPolyline = updatePolyline(
+                    existing: trailingPolyline,
+                    on: mapView,
+                    coordinates: trailing,
+                    color: trimmedGrayColor,
+                    lineWidth: 2.5
+                )
+            }
+
+            if startChanged || endChanged {
+                let kept: ArraySlice<CLLocationCoordinate2D> = (displayStartIndex >= 0 && displayStartIndex < displayEndIndex && displayEndIndex < count)
+                    ? fullCoordinates[displayStartIndex...displayEndIndex]
+                    : fullCoordinates[0..<0]
+                keptPolyline = updatePolyline(
+                    existing: keptPolyline,
+                    on: mapView,
+                    coordinates: kept,
+                    color: VeloAmapMarkerImages.cyclingOrangeUI,
+                    lineWidth: 3.8
+                )
+            }
+
+            lastCoordinatesCount = count
+            lastDisplayStartIndex = displayStartIndex
+            lastDisplayEndIndex = displayEndIndex
         }
 
         private func updatePolyline(
             existing: VeloStyledPolyline?,
             on mapView: MAMapView,
-            coordinates: [CLLocationCoordinate2D],
+            coordinates: ArraySlice<CLLocationCoordinate2D>,
             color: UIColor,
             lineWidth: CGFloat
         ) -> VeloStyledPolyline? {
-            var deduped = AmapMapConfiguration.deduplicateConsecutiveCoordinates(coordinates)
-            guard deduped.count >= 2 else {
+            guard coordinates.count >= 2 else {
                 if let existing {
                     mapView.remove(existing)
                 }
                 return nil
             }
+            var buffer = Array(coordinates)
             if let existing {
-                existing.setPolylineWithCoordinates(&deduped, count: deduped.count)
+                existing.setPolylineWithCoordinates(&buffer, count: buffer.count)
                 return existing
             }
             guard let created = VeloStyledPolyline.make(
-                coordinates: deduped,
+                coordinates: buffer,
                 strokeColor: color,
                 lineWidth: lineWidth
             ) else {
@@ -291,6 +319,8 @@ struct RideCropView: View {
         self.trackStore = trackStore
         self.syncService = syncService
         self.onCropSaved = onCropSaved
+        self._startIndex = State(initialValue: 0)
+        self._endIndex = State(initialValue: max(1, trackPoints.count - 1))
     }
 
     private var maxPointIndex: Int {
@@ -329,6 +359,7 @@ struct RideCropView: View {
         return min(max(displayStartIndex + 1, raw), displayCoordinates.count - 1)
     }
 
+    #if !canImport(MAMapKit)
     private var trimmedLeadingCoordinates: [CLLocationCoordinate2D] {
         guard displayStartIndex > 0, displayStartIndex < displayCoordinates.count else {
             return []
@@ -350,19 +381,34 @@ struct RideCropView: View {
         }
         return Array(displayCoordinates[displayEndIndex..<displayCoordinates.count])
     }
+    #endif
 
     private var keptStartCoordinate: CLLocationCoordinate2D? {
+        if displayCoordinates.indices.contains(displayStartIndex) {
+            return displayCoordinates[displayStartIndex]
+        }
         guard trackPoints.indices.contains(startIndex) else { return nil }
         return ChinaCoordinateConverter.wgs84ToGcj02(trackPoints[startIndex].coordinate)
     }
 
     private var keptEndCoordinate: CLLocationCoordinate2D? {
+        if displayCoordinates.indices.contains(displayEndIndex) {
+            return displayCoordinates[displayEndIndex]
+        }
         guard trackPoints.indices.contains(endIndex) else { return nil }
         return ChinaCoordinateConverter.wgs84ToGcj02(trackPoints[endIndex].coordinate)
     }
 
     private var sliceRevisionKey: String {
-        "\(displayCoordinates.count)-\(startIndex)-\(endIndex)"
+        "\(displayCoordinates.count)-\(displayStartIndex)-\(displayEndIndex)"
+    }
+
+    private var hapticStartBucket: Int {
+        Int((Double(startIndex) / Double(maxPointIndex) * 40.0).rounded())
+    }
+
+    private var hapticEndBucket: Int {
+        Int((Double(endIndex) / Double(maxPointIndex) * 40.0).rounded())
     }
 
     var body: some View {
@@ -436,11 +482,11 @@ struct RideCropView: View {
             } message: {
                 Text(saveErrorMessage ?? "")
             }
-            .onAppear {
-                prepareIfNeeded()
+            .task {
+                await prepareIfNeededAsync()
             }
-            .sensoryFeedback(.selection, trigger: startIndex)
-            .sensoryFeedback(.selection, trigger: endIndex)
+            .sensoryFeedback(.selection, trigger: hapticStartBucket)
+            .sensoryFeedback(.selection, trigger: hapticEndBucket)
         }
     }
 
@@ -451,9 +497,8 @@ struct RideCropView: View {
             #if canImport(MAMapKit)
             AmapRideCropMapRepresentable(
                 fullCoordinates: displayCoordinates,
-                trimmedLeadingCoordinates: trimmedLeadingCoordinates,
-                keptCoordinates: keptCoordinates,
-                trimmedTrailingCoordinates: trimmedTrailingCoordinates,
+                displayStartIndex: displayStartIndex,
+                displayEndIndex: displayEndIndex,
                 keptStartCoordinate: keptStartCoordinate,
                 keptEndCoordinate: keptEndCoordinate,
                 sliceRevisionKey: sliceRevisionKey,
@@ -694,40 +739,52 @@ struct RideCropView: View {
 
     // MARK: - 数据预处理与保存流程
 
-    private func prepareIfNeeded() {
+    private func prepareIfNeededAsync() async {
         guard !didInitializeState, trackPoints.count >= 2 else { return }
         didInitializeState = true
 
         startIndex = 0
         endIndex = trackPoints.count - 1
 
-        previewPrefix = RideCropProcessor.buildPreviewPrefix(from: trackPoints)
-        buildDisplayCoordinates()
+        let points = trackPoints
+        let prepared = await Task.detached(priority: .userInitiated) {
+            let prefix = RideCropProcessor.buildPreviewPrefix(from: points)
+            let (coords, scale) = Self.buildPreDeduplicatedDisplayCoordinates(from: points)
+            return (prefix, coords, scale)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        previewPrefix = prepared.0
+        displayCoordinates = prepared.1
+        displayIndexScale = prepared.2
         resetCamera()
     }
 
-    private func buildDisplayCoordinates() {
+    nonisolated private static func buildPreDeduplicatedDisplayCoordinates(
+        from points: [TrackPoint]
+    ) -> ([CLLocationCoordinate2D], Double) {
         let maxDisplayPoints = 900
-        let total = trackPoints.count
+        let total = points.count
         let sampled: [TrackPoint]
 
         if total <= maxDisplayPoints {
-            sampled = trackPoints
-            displayIndexScale = 1.0
+            sampled = points
         } else {
             let step = Double(total - 1) / Double(maxDisplayPoints - 1)
             var items: [TrackPoint] = []
             items.reserveCapacity(maxDisplayPoints)
             for i in 0..<maxDisplayPoints {
                 let idx = min(total - 1, Int((Double(i) * step).rounded()))
-                items.append(trackPoints[idx])
+                items.append(points[idx])
             }
             sampled = items
-            displayIndexScale = Double(sampled.count - 1) / Double(max(1, total - 1))
         }
 
         let gcjCoords = sampled.map { ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate) }
-        displayCoordinates = RouteSmoothing.smooth(gcjCoords)
+        let smoothed = RouteSmoothing.smooth(gcjCoords)
+        let deduped = AmapMapConfiguration.deduplicateConsecutiveCoordinates(smoothed)
+        let scale = Double(max(0, deduped.count - 1)) / Double(max(1, total - 1))
+        return (deduped, scale)
     }
 
     private func resetCamera() {

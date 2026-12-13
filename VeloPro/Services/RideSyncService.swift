@@ -369,8 +369,14 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         let oldTrackPath = localRide.trackFileRelativePath
         let oldCanonicalPath = trackStore.relativePath(for: oldID)
 
-        let existingRides = (try? modelContext.fetch(FetchDescriptor<RideRecord>())) ?? []
-        if let existingCanonical = existingRides.first(where: { $0.id == canonicalID && !$0.isDeleted }) {
+        let existingDescriptor = FetchDescriptor<RideRecord>(
+            predicate: #Predicate<RideRecord> { record in
+                record.id == canonicalID
+            }
+        )
+        let existingCanonical = ((try? modelContext.fetch(existingDescriptor)) ?? [])
+            .first(where: { !$0.isDeleted })
+        if let existingCanonical {
             existingCanonical.syncStatus = .synced
             existingCanonical.serverId = receipt.serverId
             existingCanonical.syncedAt = receipt.syncedAt
@@ -624,14 +630,14 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             try? modelContext.save()
         }
 
-        // 双向同步云端 HealthKit 忽略名单（先推送离线新增的本地忽略 UUID，再拉取合并云端墓碑）
-        await syncIgnoredHealthKitUUIDs(settings: settings)
-
-        // 双向合并用户档案（基于 updatedAt 裁决：远端更新时拉回合并，本地更新或远端缺字段时推送上云）
-        let effectiveSettings = await reconcileUserProfile(
+        // 并行同步云端 HealthKit 忽略名单与双向合并用户档案（互不依赖，缩短整轮同步耗时）
+        async let ignoredSyncTask: Void = syncIgnoredHealthKitUUIDs(settings: settings)
+        async let profileReconcileTask = reconcileUserProfile(
             settings: settings,
             onRemoteProfileMerged: onRemoteProfileMerged
         )
+        _ = await ignoredSyncTask
+        let effectiveSettings = await profileReconcileTask
 
         let activeUserID = identityStore.currentUserID()
 
@@ -680,12 +686,21 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             .subtracting(liveRemoteRideIDs)
 
         let refreshedLocalRides = (try? modelContext.fetch(FetchDescriptor<RideRecord>())) ?? localRides
-        var localByID = Dictionary(
-            refreshedLocalRides
-                .filter { !$0.isDeleted && $0.modelContext != nil }
-                .map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        var localByID: [UUID: RideRecord] = [:]
+        var localByServerCanonicalID: [UUID: [RideRecord]] = [:]
+        var localByHealthKitUUID: [UUID: [RideRecord]] = [:]
+        localByID.reserveCapacity(refreshedLocalRides.count)
+        for record in refreshedLocalRides where !record.isDeleted && record.modelContext != nil {
+            if localByID[record.id] == nil {
+                localByID[record.id] = record
+            }
+            if let redirectedID = Self.parseCanonicalUUID(record.serverId) {
+                localByServerCanonicalID[redirectedID, default: []].append(record)
+            }
+            if let hkUUID = record.healthKitWorkoutUUID {
+                localByHealthKitUUID[hkUUID, default: []].append(record)
+            }
+        }
         var downloadedCount = 0
         var metricUpdatedRideIDs: [UUID] = []
         var metadataOnlyRebinds: [(rideID: UUID, updatedAt: Date)] = []
@@ -698,22 +713,29 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 continue
             }
 
-            // 识别服务端 HealthKit 去重重定向或同源健康记录导致的本地重复壳，统一收敛至 canonical remote.id
-            let aliasDuplicates: [RideRecord] = localByID.values.filter { candidate in
-                guard candidate.id != remote.id,
-                      !candidate.isDeleted,
-                      candidate.modelContext != nil else {
-                    return false
+            // O(1) 哈希索引识别服务端 HealthKit 去重重定向或同源健康记录导致的本地重复壳，统一收敛至 canonical remote.id
+            var aliasDuplicates: [RideRecord] = []
+            var seenAliasIDs: Set<UUID> = []
+            if let redirectedMatches = localByServerCanonicalID[remote.id] {
+                for candidate in redirectedMatches
+                where candidate.id != remote.id
+                    && !candidate.isDeleted
+                    && candidate.modelContext != nil
+                    && localByID[candidate.id] != nil
+                    && seenAliasIDs.insert(candidate.id).inserted {
+                    aliasDuplicates.append(candidate)
                 }
-                if let redirectedID = Self.parseCanonicalUUID(candidate.serverId), redirectedID == remote.id {
-                    return true
+            }
+            if let remoteHK = remote.healthKitWorkoutUUID,
+               let hkMatches = localByHealthKitUUID[remoteHK] {
+                for candidate in hkMatches
+                where candidate.id != remote.id
+                    && !candidate.isDeleted
+                    && candidate.modelContext != nil
+                    && localByID[candidate.id] != nil
+                    && seenAliasIDs.insert(candidate.id).inserted {
+                    aliasDuplicates.append(candidate)
                 }
-                if let remoteHK = remote.healthKitWorkoutUUID,
-                   let localHK = candidate.healthKitWorkoutUUID,
-                   localHK == remoteHK {
-                    return true
-                }
-                return false
             }
 
             if let existing = localByID[remote.id] {
@@ -1132,26 +1154,37 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         return points
     }
 
-    // MARK: - 标题更新与删除同步
+    // MARK: - 标题更新、档案同步与删除同步
 
-    func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool {
+    private func sendJSONStatusRequest<Body: Encodable>(
+        path: String,
+        method: String,
+        settings: RideSettings,
+        body: Body? = nil
+    ) async -> Bool {
         guard settings.hasConfiguredServer else { return false }
-
         do {
-            let body = try makeEncoder().encode(
-                TitleUpdateRequestBody(title: title, updatedAt: updatedAt)
-            )
+            let encodedBody = try body.map { try makeEncoder().encode($0) }
             let request = try makeRequest(
-                path: "api/rides/\(rideID.uuidString)",
-                method: "PATCH",
+                path: path,
+                method: method,
                 settings: settings,
-                body: body
+                body: encodedBody
             )
             let (_, response) = try await performRequest(request)
             return (200..<300).contains(response.statusCode)
         } catch {
             return false
         }
+    }
+
+    func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool {
+        await sendJSONStatusRequest(
+            path: "api/rides/\(rideID.uuidString)",
+            method: "PATCH",
+            settings: settings,
+            body: TitleUpdateRequestBody(title: title, updatedAt: updatedAt)
+        )
     }
 
     func updateRemoteLocationName(
@@ -1160,25 +1193,14 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         updatedAt: Date,
         settings: RideSettings
     ) async -> Bool {
-        guard settings.hasConfiguredServer else { return false }
         let cleaned = locationName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return false }
-
-        do {
-            let body = try makeEncoder().encode(
-                LocationNameUpdateRequestBody(locationName: cleaned, updatedAt: updatedAt)
-            )
-            let request = try makeRequest(
-                path: "api/rides/\(rideID.uuidString)",
-                method: "PATCH",
-                settings: settings,
-                body: body
-            )
-            let (_, response) = try await performRequest(request)
-            return (200..<300).contains(response.statusCode)
-        } catch {
-            return false
-        }
+        return await sendJSONStatusRequest(
+            path: "api/rides/\(rideID.uuidString)",
+            method: "PATCH",
+            settings: settings,
+            body: LocationNameUpdateRequestBody(locationName: cleaned, updatedAt: updatedAt)
+        )
     }
 
     func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool {
@@ -1186,45 +1208,35 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     }
 
     func syncUserProfile(settings: RideSettings) async -> Bool {
-        guard settings.hasConfiguredServer else { return false }
         let activeUserID = normalizedUserID()
-        do {
-            let sensor = settings.pairedCadenceSensor
-            let di2 = settings.pairedDi2Device
-            let body = try makeEncoder().encode(
-                UserProfileSyncRequestBody(
-                    maxHr: settings.maxHeartRate,
-                    restHr: settings.restingHeartRate,
-                    maxHrLocked: settings.isMaxHeartRateLockedManually,
-                    restHrLocked: settings.isRestingHeartRateLockedManually,
-                    bikeType: settings.bikeType.rawValue,
-                    riderWeightKg: settings.riderWeightKg,
-                    bikeWeightKg: settings.bikeWeightKg,
-                    cadenceSensorName: sensor?.displayName,
-                    cadenceSensorBattery: sensor?.lastBatteryLevel,
-                    cadenceSensorBatteryUpdatedAt: sensor?.lastBatteryUpdatedAt,
-                    di2DeviceName: di2?.displayName,
-                    di2Battery: di2?.lastBatteryLevel,
-                    di2BatteryUpdatedAt: di2?.lastBatteryUpdatedAt,
-                    di2Drivetrain: settings.di2DrivetrainConfig,
-                    updatedAt: settings.profileUpdatedAt ?? Date()
-                )
+        let sensor = settings.pairedCadenceSensor
+        let di2 = settings.pairedDi2Device
+        let ok = await sendJSONStatusRequest(
+            path: "api/user/profile",
+            method: "PUT",
+            settings: settings,
+            body: UserProfileSyncRequestBody(
+                maxHr: settings.maxHeartRate,
+                restHr: settings.restingHeartRate,
+                maxHrLocked: settings.isMaxHeartRateLockedManually,
+                restHrLocked: settings.isRestingHeartRateLockedManually,
+                bikeType: settings.bikeType.rawValue,
+                riderWeightKg: settings.riderWeightKg,
+                bikeWeightKg: settings.bikeWeightKg,
+                cadenceSensorName: sensor?.displayName,
+                cadenceSensorBattery: sensor?.lastBatteryLevel,
+                cadenceSensorBatteryUpdatedAt: sensor?.lastBatteryUpdatedAt,
+                di2DeviceName: di2?.displayName,
+                di2Battery: di2?.lastBatteryLevel,
+                di2BatteryUpdatedAt: di2?.lastBatteryUpdatedAt,
+                di2Drivetrain: settings.di2DrivetrainConfig,
+                updatedAt: settings.profileUpdatedAt ?? Date()
             )
-            let request = try makeRequest(
-                path: "api/user/profile",
-                method: "PUT",
-                settings: settings,
-                body: body
-            )
-            let (_, response) = try await performRequest(request)
-            let ok = (200..<300).contains(response.statusCode)
-            if ok {
-                recordSyncedUserProfile(settings, for: activeUserID)
-            }
-            return ok
-        } catch {
-            return false
+        )
+        if ok {
+            recordSyncedUserProfile(settings, for: activeUserID)
         }
+        return ok
     }
 
     func fetchUserProfile(settings: RideSettings) async -> RemoteUserProfile? {
@@ -1246,44 +1258,26 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     }
 
     func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings) async -> Bool {
-        guard settings.hasConfiguredServer else { return false }
         let normalized = workoutUUID.uuidString.uppercased()
-
-        do {
-            let body = try makeEncoder().encode(
-                IgnoredHealthKitRequestBody(uuids: [normalized])
-            )
-            let request = try makeRequest(
-                path: "api/ignored-healthkit",
-                method: "POST",
-                settings: settings,
-                body: body
-            )
-            let (_, response) = try await performRequest(request)
-            let ok = (200..<300).contains(response.statusCode)
-            if ok {
-                tombstoneStore.markIgnoredHealthKitWorkoutUUIDsSynced([normalized])
-            }
-            return ok
-        } catch {
-            return false
+        let ok = await sendJSONStatusRequest(
+            path: "api/ignored-healthkit",
+            method: "POST",
+            settings: settings,
+            body: IgnoredHealthKitRequestBody(uuids: [normalized])
+        )
+        if ok {
+            tombstoneStore.markIgnoredHealthKitWorkoutUUIDsSynced([normalized])
         }
+        return ok
     }
 
     func clearRemoteIgnoredHealthKitWorkoutUUIDs(settings: RideSettings) async -> Bool {
-        guard settings.hasConfiguredServer else { return false }
-
-        do {
-            let request = try makeRequest(
-                path: "api/ignored-healthkit",
-                method: "DELETE",
-                settings: settings
-            )
-            let (_, response) = try await performRequest(request)
-            return (200..<300).contains(response.statusCode)
-        } catch {
-            return false
-        }
+        await sendJSONStatusRequest(
+            path: "api/ignored-healthkit",
+            method: "DELETE",
+            settings: settings,
+            body: Optional<IgnoredHealthKitRequestBody>.none
+        )
     }
 
     /// 清空当前同步身份码在云端服务器上的全部记录、轨迹与墓碑。
@@ -1408,32 +1402,16 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         guard let baseURL = settings.resolvedServerBaseURL else {
             throw RideSyncError.invalidServerURL
         }
-
-        var targetURL = baseURL.appending(path: path)
-        if !queryItems.isEmpty,
-           var components = URLComponents(url: targetURL, resolvingAgainstBaseURL: false) {
-            components.queryItems = queryItems
-            if let composedURL = components.url {
-                targetURL = composedURL
-            }
-        }
-        var request = URLRequest(url: targetURL)
-        request.httpMethod = method
-        request.timeoutInterval = Self.requestTimeoutSeconds
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(
-            settings.serverAPIKey.trimmingCharacters(in: .whitespacesAndNewlines),
-            forHTTPHeaderField: "X-API-Key"
+        return VeloAuthenticatedRequestBuilder.makeRequest(
+            baseURL: baseURL,
+            path: path,
+            method: method,
+            queryItems: queryItems,
+            apiKey: settings.serverAPIKey,
+            userID: identityStore.currentUserID(),
+            timeoutInterval: Self.requestTimeoutSeconds,
+            body: body
         )
-        request.setValue(
-            identityStore.currentUserID(),
-            forHTTPHeaderField: "X-User-Id"
-        )
-        if let body {
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = body
-        }
-        return request
     }
 
     private func performRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -1466,19 +1444,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     }
 
     private func makeDecoder() -> JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom { decoder in
-            let container = try decoder.singleValueContainer()
-            let string = try container.decode(String.self)
-            if let date = Self.parseISO8601Date(string) {
-                return date
-            }
-            throw DecodingError.dataCorruptedError(
-                in: container,
-                debugDescription: "Invalid ISO8601 date string: \(string)"
-            )
-        }
-        return decoder
+        TrackDateCoding.makeDecoder()
     }
 
     private static func formatISO8601UTC(_ date: Date) -> String {

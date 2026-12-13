@@ -853,10 +853,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
     private static let stationarySpeedThresholdMps: Double = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
 
     private static func effectivePower(for point: TrackPoint) -> Double {
-        if point.cadence == 0 {
-            return 0
-        }
-        return point.estimatedPower.isFinite ? max(0, point.estimatedPower) : 0
+        OfflinePowerMetricsCalculator.effectivePower(for: point)
     }
 
     /// 按指标类型构建严格单调 X 轴、无重复距离粘连、滤除单点假毛刺且忠实保留真实持续峰值的图表轨迹序列。
@@ -1274,12 +1271,31 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         let span = max(1e-3, endDistance - startDistance)
         let interiorBins = max(2, binCount - 2)
         let binWidth = span / Double(interiorBins)
+        let isCadence = (metric == .cadence)
 
         let globalPeakValue: Double = points.reduce(0.0) { partial, pt in
-            let v = (metric == .speed) ? max(0, pt.speed) : effectivePower(for: pt)
+            let v: Double
+            switch metric {
+            case .speed:
+                v = max(0, pt.speed)
+            case .power:
+                v = effectivePower(for: pt)
+            case .cadence:
+                if let rpm = pt.cadence, rpm > 0, Double(rpm) <= CadenceMetricsProcessor.maxValidRPM {
+                    v = Double(rpm)
+                } else {
+                    v = 0
+                }
+            default:
+                v = 0
+            }
             return max(partial, v)
         }
-        let peakProminenceAbsThreshold: Double = (metric == .power) ? 25.0 : 1.0
+        let peakProminenceAbsThreshold: Double = switch metric {
+        case .power: 25.0
+        case .cadence: 8.0
+        default: 1.0
+        }
 
         var output: [TrackPoint] = []
         output.reserveCapacity(binCount)
@@ -1297,6 +1313,8 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             var sumGrade = 0.0
             var sumHR = 0.0
             var hrCount = 0
+            var sumCadence = 0.0
+            var cadenceCount = 0
             var count = 0
             var peakIndexInBin = cursor
             var peakValInBin = -Double.infinity
@@ -1305,11 +1323,6 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             while cursor < lastIndex && points[cursor].distanceFromStart <= binEnd {
                 let pt = points[cursor]
                 let ptPower = effectivePower(for: pt)
-                let metricVal = (metric == .speed) ? max(0, pt.speed) : ptPower
-                if metricVal > peakValInBin {
-                    peakValInBin = metricVal
-                    peakIndexInBin = cursor
-                }
                 sumDist += pt.distanceFromStart
                 sumSpeed += max(0, pt.speed)
                 sumPower += ptPower
@@ -1319,6 +1332,23 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                     sumHR += Double(hr)
                     hrCount += 1
                 }
+                if isCadence {
+                    if let rpm = pt.cadence, PhysiologyBounds.isValidCadenceRPM(rpm, allowZero: true) {
+                        let rpmDouble = Double(rpm)
+                        sumCadence += rpmDouble
+                        cadenceCount += 1
+                        if rpmDouble > peakValInBin {
+                            peakValInBin = rpmDouble
+                            peakIndexInBin = cursor
+                        }
+                    }
+                } else {
+                    let metricVal = (metric == .speed) ? max(0, pt.speed) : ptPower
+                    if metricVal > peakValInBin {
+                        peakValInBin = metricVal
+                        peakIndexInBin = cursor
+                    }
+                }
                 count += 1
                 cursor += 1
             }
@@ -1326,12 +1356,32 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             guard count > 0 else { continue }
             let meanSpeed = sumSpeed / Double(count)
             let meanPower = sumPower / Double(count)
-            let meanMetric = (metric == .speed) ? meanSpeed : meanPower
 
-            // 若本桶包含全局峰值，或存在显著持续冲刺/爬坡波峰，则保留分桶持续峰值避免过度抹平
-            let containsGlobalPeak = globalPeakValue > 0 && peakValInBin >= globalPeakValue - 1e-4
-            let hasProminentPeak = peakValInBin > meanMetric * 1.15 && (peakValInBin - meanMetric) > peakProminenceAbsThreshold
-            let usePeak = containsGlobalPeak || hasProminentPeak
+            let usePeak: Bool
+            let resolvedCadence: Int?
+            if isCadence {
+                let meanCadence: Double? = cadenceCount > 0 ? (sumCadence / Double(cadenceCount)) : nil
+                let containsGlobalPeak = globalPeakValue > 0 && peakValInBin >= globalPeakValue
+                let hasProminentPeak: Bool = if let mean = meanCadence, mean > 0 {
+                    peakValInBin > mean * 1.15 && (peakValInBin - mean) >= peakProminenceAbsThreshold
+                } else {
+                    false
+                }
+                usePeak = cadenceCount > 0 && (containsGlobalPeak || hasProminentPeak)
+                if usePeak {
+                    resolvedCadence = Int(peakValInBin.rounded())
+                } else if let mean = meanCadence {
+                    resolvedCadence = Int(mean.rounded())
+                } else {
+                    resolvedCadence = nil
+                }
+            } else {
+                let meanMetric = (metric == .speed) ? meanSpeed : meanPower
+                let containsGlobalPeak = globalPeakValue > 0 && peakValInBin >= globalPeakValue - 1e-4
+                let hasProminentPeak = peakValInBin > meanMetric * 1.15 && (peakValInBin - meanMetric) > peakProminenceAbsThreshold
+                usePeak = containsGlobalPeak || hasProminentPeak
+                resolvedCadence = nil
+            }
 
             let anchor = usePeak ? points[peakIndexInBin] : points[binStartCursor + count / 2]
             let targetDist = usePeak ? anchor.distanceFromStart : (sumDist / Double(count))
@@ -1344,11 +1394,15 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             }
 
             let resolvedSpeed = (metric == .speed && usePeak) ? max(0, anchor.speed) : meanSpeed
-            let resolvedPower = (metric == .power && usePeak)
-                ? effectivePower(for: anchor)
-                : (anchor.cadence == 0 ? 0 : meanPower)
-
+            let resolvedPower: Double = if isCadence {
+                meanPower
+            } else if metric == .power && usePeak {
+                effectivePower(for: anchor)
+            } else {
+                anchor.cadence == 0 ? 0 : meanPower
+            }
             let resolvedHR: Int? = hrCount > 0 ? Int((sumHR / Double(hrCount)).rounded()) : anchor.heartRate
+
             output.append(
                 anchor.updating(
                     altitude: sumAlt / Double(count),
@@ -1356,7 +1410,8 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                     heartRate: resolvedHR,
                     estimatedPower: resolvedPower,
                     grade: sumGrade / Double(count),
-                    distanceFromStart: safeDist
+                    distanceFromStart: safeDist,
+                    cadence: isCadence ? resolvedCadence : anchor.cadence
                 )
             )
         }
@@ -1377,9 +1432,25 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
     ) -> [TrackPoint] {
         guard points.count >= 3 else { return points }
 
+        let isCadence = (metric == .cadence)
+        let maxBridgeGapSeconds = PhysiologyBounds.offlineSeriesDespikeGapSeconds
         let globalPeak: Double = points.reduce(0.0) { partial, pt in
-            let v = (metric == .speed) ? pt.speed : effectivePower(for: pt)
-            return max(partial, v.isFinite ? v : 0)
+            let v: Double
+            switch metric {
+            case .speed:
+                v = pt.speed.isFinite ? pt.speed : 0
+            case .power:
+                v = effectivePower(for: pt)
+            case .cadence:
+                if let rpm = pt.cadence, rpm > 0, Double(rpm) <= CadenceMetricsProcessor.maxValidRPM {
+                    v = Double(rpm)
+                } else {
+                    v = 0
+                }
+            default:
+                v = 0
+            }
+            return max(partial, v)
         }
 
         var result = points
@@ -1392,9 +1463,29 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 continue
             }
 
-            let currVal = (metric == .speed) ? curr.speed : effectivePower(for: curr)
-            let prevVal = (metric == .speed) ? prev.speed : effectivePower(for: prev)
-            let nextVal = (metric == .speed) ? next.speed : effectivePower(for: next)
+            let prevVal: Double
+            let currVal: Double
+            let nextVal: Double
+            if isCadence {
+                guard let prevCad = prev.cadence, prevCad >= 0,
+                      let currCad = curr.cadence, currCad > 0,
+                      let nextCad = next.cadence, nextCad >= 0 else {
+                    continue
+                }
+                let leftDt = curr.timestamp.timeIntervalSince(prev.timestamp)
+                let rightDt = next.timestamp.timeIntervalSince(curr.timestamp)
+                guard leftDt.isFinite, leftDt >= 0, leftDt <= maxBridgeGapSeconds,
+                      rightDt.isFinite, rightDt >= 0, rightDt <= maxBridgeGapSeconds else {
+                    continue
+                }
+                prevVal = Double(prevCad)
+                currVal = Double(currCad)
+                nextVal = Double(nextCad)
+            } else {
+                currVal = (metric == .speed) ? curr.speed : effectivePower(for: curr)
+                prevVal = (metric == .speed) ? prev.speed : effectivePower(for: prev)
+                nextVal = (metric == .speed) ? next.speed : effectivePower(for: next)
+            }
 
             // 保护全局持续峰值与显著局部波峰不被 3 点平滑二次削平，确保图表视觉最高点与下方统计数字口径一致
             let isGlobalPeak = globalPeak > 0 && currVal >= globalPeak - 1e-4
@@ -1404,22 +1495,25 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
                 continue
             }
 
-            let smoothedSpeed = metric == .speed
-                ? (prev.speed * 0.25 + curr.speed * 0.50 + next.speed * 0.25)
-                : curr.speed
-            let smoothedPower = metric == .power
-                ? (prevVal * 0.25 + currVal * 0.50 + nextVal * 0.25)
-                : effectivePower(for: curr)
-
-            result[idx] = curr.updating(
-                speed: max(0, smoothedSpeed),
-                estimatedPower: max(0, smoothedPower)
-            )
+            let smoothedVal = max(0, prevVal * 0.25 + currVal * 0.50 + nextVal * 0.25)
+            switch metric {
+            case .speed:
+                result[idx] = curr.updating(speed: smoothedVal, estimatedPower: effectivePower(for: curr))
+            case .power:
+                result[idx] = curr.updating(estimatedPower: smoothedVal)
+            case .cadence:
+                let smoothedRPM = Int(smoothedVal.rounded())
+                if smoothedRPM != curr.cadence {
+                    result[idx] = curr.updating(cadence: max(0, smoothedRPM))
+                }
+            default:
+                break
+            }
         }
         return result
     }
 
-    // MARK: - 踏频曲线序列降采样与轻度平滑（保留真实全局峰值与滑行 0 RPM 谷值）
+    // MARK: - 踏频曲线序列降采样与轻度平滑（复用统一分箱与 3 点平滑底座）
 
     private static func buildSmoothCadenceSeries(
         from sanitizedPoints: [TrackPoint],
@@ -1441,8 +1535,9 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         let binned: [TrackPoint]
         if deduped.count > targetBins {
             if totalSpan > 10.0 {
-                binned = downsampleCadenceByDistanceBins(
+                binned = downsampleByDistanceBins(
                     deduped,
+                    metric: .cadence,
                     startDistance: startDist,
                     endDistance: endDist,
                     binCount: max(20, targetBins)
@@ -1454,164 +1549,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             binned = deduped
         }
 
-        return applyCadenceThreePointSmoothing(to: binned)
-    }
-
-    private static func downsampleCadenceByDistanceBins(
-        _ points: [TrackPoint],
-        startDistance: Double,
-        endDistance: Double,
-        binCount: Int
-    ) -> [TrackPoint] {
-        let span = max(1e-3, endDistance - startDistance)
-        let interiorBins = max(2, binCount - 2)
-        let binWidth = span / Double(interiorBins)
-
-        let globalPeakCadence = points.compactMap(\.cadence)
-            .filter { $0 > 0 && Double($0) <= CadenceMetricsProcessor.maxValidRPM }
-            .max() ?? 0
-
-        var output: [TrackPoint] = []
-        output.reserveCapacity(binCount)
-        output.append(points[0])
-
-        var cursor = 1
-        let lastIndex = points.count - 1
-
-        for bin in 0..<interiorBins {
-            let binEnd = startDistance + Double(bin + 1) * binWidth
-            var sumDist = 0.0
-            var sumSpeed = 0.0
-            var sumPower = 0.0
-            var sumAlt = 0.0
-            var sumGrade = 0.0
-            var sumHR = 0.0
-            var hrCount = 0
-            var sumCadence = 0.0
-            var cadenceCount = 0
-            var count = 0
-            var peakCadenceInBin = -1
-            var peakIndexInBin = cursor
-
-            let binStartCursor = cursor
-            while cursor < lastIndex && points[cursor].distanceFromStart <= binEnd {
-                let pt = points[cursor]
-                sumDist += pt.distanceFromStart
-                sumSpeed += max(0, pt.speed)
-                sumPower += effectivePower(for: pt)
-                sumAlt += pt.altitude
-                sumGrade += pt.grade
-                if let hr = pt.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) {
-                    sumHR += Double(hr)
-                    hrCount += 1
-                }
-                if let rpm = pt.cadence, PhysiologyBounds.isValidCadenceRPM(rpm, allowZero: true) {
-                    sumCadence += Double(rpm)
-                    cadenceCount += 1
-                    if rpm > peakCadenceInBin {
-                        peakCadenceInBin = rpm
-                        peakIndexInBin = cursor
-                    }
-                }
-                count += 1
-                cursor += 1
-            }
-
-            guard count > 0 else { continue }
-            let meanCadence: Double? = cadenceCount > 0 ? (sumCadence / Double(cadenceCount)) : nil
-            let containsGlobalPeak = globalPeakCadence > 0 && peakCadenceInBin >= globalPeakCadence
-            let hasProminentPeak: Bool = if let mean = meanCadence, mean > 0 {
-                Double(peakCadenceInBin) > mean * 1.15 && (Double(peakCadenceInBin) - mean) >= 8.0
-            } else {
-                false
-            }
-            let usePeak = cadenceCount > 0 && (containsGlobalPeak || hasProminentPeak)
-
-            let anchor = usePeak ? points[peakIndexInBin] : points[binStartCursor + count / 2]
-            let targetDist = usePeak ? anchor.distanceFromStart : (sumDist / Double(count))
-
-            let prevDist = output.last?.distanceFromStart ?? startDistance
-            let safeDist = max(targetDist, prevDist + 1e-3)
-            if safeDist >= endDistance - 1e-3 {
-                continue
-            }
-
-            let resolvedCadence: Int?
-            if usePeak {
-                resolvedCadence = peakCadenceInBin
-            } else if let mean = meanCadence {
-                resolvedCadence = Int(mean.rounded())
-            } else {
-                resolvedCadence = nil
-            }
-
-            let resolvedHR: Int? = hrCount > 0 ? Int((sumHR / Double(hrCount)).rounded()) : anchor.heartRate
-            output.append(
-                anchor.updating(
-                    altitude: sumAlt / Double(count),
-                    speed: sumSpeed / Double(count),
-                    heartRate: resolvedHR,
-                    estimatedPower: sumPower / Double(count),
-                    grade: sumGrade / Double(count),
-                    distanceFromStart: safeDist,
-                    cadence: resolvedCadence
-                )
-            )
-        }
-
-        if let last = points.last {
-            if let prev = output.last, last.distanceFromStart > prev.distanceFromStart + 1e-4 {
-                output.append(last)
-            } else if output.count == 1 {
-                output.append(last)
-            }
-        }
-        return output
-    }
-
-    private static func applyCadenceThreePointSmoothing(
-        to points: [TrackPoint]
-    ) -> [TrackPoint] {
-        guard points.count >= 3 else { return points }
-
-        let globalPeak = points.compactMap(\.cadence)
-            .filter { $0 > 0 && Double($0) <= CadenceMetricsProcessor.maxValidRPM }
-            .max() ?? 0
-        let maxBridgeGapSeconds: TimeInterval = PhysiologyBounds.offlineSeriesDespikeGapSeconds
-
-        var result = points
-        for idx in 1..<(points.count - 1) {
-            let prev = points[idx - 1]
-            let curr = points[idx]
-            let next = points[idx + 1]
-
-            guard let prevCad = prev.cadence, prevCad >= 0,
-                  let currCad = curr.cadence, currCad >= 0,
-                  let nextCad = next.cadence, nextCad >= 0 else {
-                continue
-            }
-
-            // 保护全局峰值、显著局部波峰与停脚滑行 0 RPM 谷值不被平滑抹平
-            if currCad == 0 || (globalPeak > 0 && currCad >= globalPeak) {
-                continue
-            }
-            if currCad >= prevCad && currCad >= nextCad && Double(currCad) > Double(max(prevCad, nextCad)) * 1.08 {
-                continue
-            }
-
-            let leftDt = curr.timestamp.timeIntervalSince(prev.timestamp)
-            let rightDt = next.timestamp.timeIntervalSince(curr.timestamp)
-            guard leftDt.isFinite, leftDt >= 0, leftDt <= maxBridgeGapSeconds,
-                  rightDt.isFinite, rightDt >= 0, rightDt <= maxBridgeGapSeconds else {
-                continue
-            }
-
-            let smoothed = Int((Double(prevCad) * 0.25 + Double(currCad) * 0.50 + Double(nextCad) * 0.25).rounded())
-            if smoothed != currCad {
-                result[idx] = curr.updating(cadence: max(0, smoothed))
-            }
-        }
-        return result
+        return applyThreePointSmoothing(to: binned, metric: .cadence)
     }
 }
 
@@ -2322,64 +2260,16 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         )
         let sustainedMaxSpeed: Double? = sustainedSpeedVal > 0 ? sustainedSpeedVal : nil
 
-        var despikedPowers = PeakPowerTracker.despikePowerSeries(
-            gatedRawPowers,
+        let powerSummary = OfflinePowerMetricsCalculator.summarize(
+            points: sanitizedPoints,
             timestamps: timestamps,
-            gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
+            precomputedGatedRawPowers: gatedRawPowers,
+            fallbackAverageUsesPositiveOnly: true
         )
-        for idx in sanitizedPoints.indices where sanitizedPoints[idx].cadence == 0 {
-            despikedPowers[idx] = 0
-        }
-
-        let positivePowers = despikedPowers.filter { $0.isFinite && $0 > 0 }
-        let robustAveragePower: Double?
-        let sustainedMaxPower: Double?
-        let robustNormalizedPower: Double?
-        if !positivePowers.isEmpty {
-            var weightedWork = 0.0
-            var activeDuration: TimeInterval = 0
-            var expandedPowers: [Double] = []
-            expandedPowers.reserveCapacity(pointCount)
-
-            for idx in 1..<pointCount {
-                let dt = timestamps[idx].timeIntervalSince(timestamps[idx - 1])
-                guard dt.isFinite, dt > 0, dt <= PhysiologyBounds.offlinePowerIntegrationMaxGapSeconds else { continue }
-                let p = despikedPowers[idx]
-                let isMoving = p > 0 || sanitizedPoints[idx].speed >= RideMotionThresholds.offlineMovingSpeedMetersPerSecond
-                guard isMoving else { continue }
-                weightedWork += p * dt
-                activeDuration += dt
-                let secCount = min(60, max(1, Int(dt.rounded())))
-                for _ in 0..<secCount {
-                    expandedPowers.append(p)
-                }
-            }
-
-            let rawAvg = activeDuration > 0
-                ? (weightedWork / activeDuration)
-                : (positivePowers.reduce(0.0, +) / Double(positivePowers.count))
-            let rawPeak = PeakPowerTracker.computeSustainedPeak(
-                powers: despikedPowers,
-                timestamps: timestamps,
-                gapThresholdSeconds: PhysiologyBounds.offlineSeriesDespikeGapSeconds
-            )
-            let rawNP = (!expandedPowers.isEmpty
-                ? NormalizedPowerCalculator.calculate(from: expandedPowers)
-                : NormalizedPowerCalculator.calculate(from: despikedPowers)) ?? rawAvg
-
-            let enforced = PeakPowerTracker.enforceInvariants(
-                averagePower: rawAvg,
-                normalizedPower: rawNP,
-                maxPower: rawPeak
-            )
-            robustAveragePower = enforced.averagePower
-            robustNormalizedPower = enforced.normalizedPower
-            sustainedMaxPower = enforced.maxPower
-        } else {
-            robustAveragePower = nil
-            robustNormalizedPower = nil
-            sustainedMaxPower = nil
-        }
+        let despikedPowers = powerSummary.despikedPowers
+        let robustAveragePower = powerSummary.averagePower
+        let robustNormalizedPower = powerSummary.normalizedPowerWatts
+        let sustainedMaxPower = powerSummary.maxPower
 
         // 3. 心率一次性去毛刺（同时服务均值/峰值统计与心率面积图）
         let despikedHRPoints = hasHeartRateData

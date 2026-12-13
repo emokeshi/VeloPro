@@ -264,13 +264,21 @@ nonisolated struct RideCheckpointMetadata: Codable, Sendable, Equatable {
     }
 
     func encode(to encoder: any Encoder) throws {
+        try encodeFields(to: encoder, includeHeader: true)
+    }
+
+    func encodeFields(to encoder: any Encoder, includeHeader: Bool) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(formatVersion, forKey: .formatVersion)
+        if includeHeader {
+            try container.encode(formatVersion, forKey: .formatVersion)
+        }
         try container.encode(rideID, forKey: .rideID)
         try container.encode(startDate, forKey: .startDate)
         try container.encode(savedAt, forKey: .savedAt)
         try container.encode(state, forKey: .state)
-        try container.encode(trackPointCount, forKey: .trackPointCount)
+        if includeHeader {
+            try container.encode(trackPointCount, forKey: .trackPointCount)
+        }
         try container.encode(movingTime, forKey: .movingTime)
         try container.encode(elapsedTime, forKey: .elapsedTime)
         try container.encode(totalDistance, forKey: .totalDistance)
@@ -284,47 +292,72 @@ nonisolated struct RideCheckpointMetadata: Codable, Sendable, Equatable {
         try container.encodeIfPresent(lastDi2Gear, forKey: .lastDi2Gear)
         try container.encode(settingsSnapshot, forKey: .settingsSnapshot)
     }
+
+    func withTrackPointCount(_ newCount: Int) -> RideCheckpointMetadata {
+        let clamped = max(0, newCount)
+        guard clamped != trackPointCount else { return self }
+        return RideCheckpointMetadata(
+            formatVersion: formatVersion,
+            rideID: rideID,
+            startDate: startDate,
+            savedAt: savedAt,
+            state: state,
+            trackPointCount: clamped,
+            movingTime: movingTime,
+            elapsedTime: elapsedTime,
+            totalDistance: totalDistance,
+            totalElevationGain: totalElevationGain,
+            totalElevationLoss: totalElevationLoss,
+            currentAltitude: currentAltitude,
+            maxSpeed: maxSpeed,
+            heartRateStats: heartRateStats,
+            powerStats: powerStats,
+            cadenceStats: cadenceStats,
+            lastDi2Gear: lastDi2Gear,
+            settingsSnapshot: settingsSnapshot
+        )
+    }
 }
 
-/// 进行中骑行的完整恢复断点快照（由轻量元数据与 `ActiveRideTrack.jsonl` 重建，用于崩溃/意外终止后热恢复或直接保存）。
+/// 进行中骑行的完整恢复断点快照（组合轻量元数据与 `ActiveRideTrack.jsonl` 轨迹，用于崩溃/意外终止后热恢复或直接保存）。
 nonisolated struct RideCheckpoint: Codable, Sendable, Equatable {
-    let rideID: UUID
-    let startDate: Date
-    let savedAt: Date
-    let state: RideState
+    private let storedMetadata: RideCheckpointMetadata
     let trackPoints: [TrackPoint]
-    let movingTime: TimeInterval
-    let elapsedTime: TimeInterval
-    let totalDistance: Double
-    let totalElevationGain: Double
-    let totalElevationLoss: Double
-    let currentAltitude: Double
-    let maxSpeed: Double
-    let heartRateStats: HeartRateCheckpointStats
-    let powerStats: PowerCheckpointStats
-    let cadenceStats: CadenceCheckpointStats?
-    let lastDi2Gear: Di2GearState?
-    let settingsSnapshot: RideCheckpointSettingsSnapshot
 
-    private enum CodingKeys: String, CodingKey {
-        case rideID
-        case startDate
-        case savedAt
-        case state
+    private enum TrackCodingKeys: String, CodingKey {
         case trackPoints
-        case movingTime
-        case elapsedTime
-        case totalDistance
-        case totalElevationGain
-        case totalElevationLoss
-        case currentAltitude
-        case maxSpeed
-        case heartRateStats
-        case powerStats
-        case cadenceStats
-        case lastDi2Gear
-        case settingsSnapshot
-        case legacySettings = "settings"
+    }
+
+    var rideID: UUID { storedMetadata.rideID }
+    var startDate: Date { storedMetadata.startDate }
+    var savedAt: Date { storedMetadata.savedAt }
+    var state: RideState { storedMetadata.state }
+    var movingTime: TimeInterval { storedMetadata.movingTime }
+    var elapsedTime: TimeInterval { storedMetadata.elapsedTime }
+    var totalDistance: Double { storedMetadata.totalDistance }
+    var totalElevationGain: Double { storedMetadata.totalElevationGain }
+    var totalElevationLoss: Double { storedMetadata.totalElevationLoss }
+    var currentAltitude: Double { storedMetadata.currentAltitude }
+    var maxSpeed: Double { storedMetadata.maxSpeed }
+    var heartRateStats: HeartRateCheckpointStats { storedMetadata.heartRateStats }
+    var powerStats: PowerCheckpointStats { storedMetadata.powerStats }
+    var cadenceStats: CadenceCheckpointStats? { storedMetadata.cadenceStats }
+    var lastDi2Gear: Di2GearState? { storedMetadata.lastDi2Gear }
+    var settingsSnapshot: RideCheckpointSettingsSnapshot { storedMetadata.settingsSnapshot }
+
+    /// 导出不含全量轨迹点的轻量元数据快照。
+    var metadata: RideCheckpointMetadata {
+        storedMetadata.withTrackPointCount(trackPoints.count)
+    }
+
+    /// 是否具备有效可恢复骑行数据（有效轨迹点数 > 0 或移动时长 > 5 秒）。
+    var isRecoverable: Bool {
+        !trackPoints.isEmpty || movingTime > 5.0
+    }
+
+    init(metadata: RideCheckpointMetadata, trackPoints: [TrackPoint]) {
+        self.storedMetadata = metadata.withTrackPointCount(trackPoints.count)
+        self.trackPoints = trackPoints
     }
 
     init(
@@ -346,23 +379,28 @@ nonisolated struct RideCheckpoint: Codable, Sendable, Equatable {
         lastDi2Gear: Di2GearState? = nil,
         settingsSnapshot: RideCheckpointSettingsSnapshot
     ) {
-        self.rideID = rideID
-        self.startDate = startDate
-        self.savedAt = savedAt
-        self.state = state
-        self.trackPoints = trackPoints
-        self.movingTime = movingTime
-        self.elapsedTime = elapsedTime
-        self.totalDistance = totalDistance
-        self.totalElevationGain = totalElevationGain
-        self.totalElevationLoss = totalElevationLoss
-        self.currentAltitude = currentAltitude
-        self.maxSpeed = maxSpeed
-        self.heartRateStats = heartRateStats
-        self.powerStats = powerStats
-        self.cadenceStats = cadenceStats
-        self.lastDi2Gear = lastDi2Gear
-        self.settingsSnapshot = settingsSnapshot
+        self.init(
+            metadata: RideCheckpointMetadata(
+                rideID: rideID,
+                startDate: startDate,
+                savedAt: savedAt,
+                state: state,
+                trackPointCount: trackPoints.count,
+                movingTime: movingTime,
+                elapsedTime: elapsedTime,
+                totalDistance: totalDistance,
+                totalElevationGain: totalElevationGain,
+                totalElevationLoss: totalElevationLoss,
+                currentAltitude: currentAltitude,
+                maxSpeed: maxSpeed,
+                heartRateStats: heartRateStats,
+                powerStats: powerStats,
+                cadenceStats: cadenceStats,
+                lastDi2Gear: lastDi2Gear,
+                settingsSnapshot: settingsSnapshot
+            ),
+            trackPoints: trackPoints
+        )
     }
 
     init(
@@ -406,103 +444,36 @@ nonisolated struct RideCheckpoint: Codable, Sendable, Equatable {
     }
 
     init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.rideID = try container.decode(UUID.self, forKey: .rideID)
-        self.startDate = try container.decode(Date.self, forKey: .startDate)
-        self.savedAt = (try? container.decodeIfPresent(Date.self, forKey: .savedAt)) ?? self.startDate
-        self.state = (try? container.decodeIfPresent(RideState.self, forKey: .state)) ?? .riding
-        self.trackPoints = (try? container.decodeIfPresent([TrackPoint].self, forKey: .trackPoints)) ?? []
-        self.movingTime = (try? container.decodeIfPresent(TimeInterval.self, forKey: .movingTime)) ?? 0
-        self.elapsedTime = (try? container.decodeIfPresent(TimeInterval.self, forKey: .elapsedTime)) ?? self.movingTime
-        self.totalDistance = (try? container.decodeIfPresent(Double.self, forKey: .totalDistance)) ?? 0
-        self.totalElevationGain = (try? container.decodeIfPresent(Double.self, forKey: .totalElevationGain)) ?? 0
-        self.totalElevationLoss = (try? container.decodeIfPresent(Double.self, forKey: .totalElevationLoss)) ?? 0
-        self.currentAltitude = (try? container.decodeIfPresent(Double.self, forKey: .currentAltitude)) ?? 0
-        self.maxSpeed = (try? container.decodeIfPresent(Double.self, forKey: .maxSpeed)) ?? 0
-        self.heartRateStats = (try? container.decodeIfPresent(HeartRateCheckpointStats.self, forKey: .heartRateStats)) ?? .empty
-        self.powerStats = (try? container.decodeIfPresent(PowerCheckpointStats.self, forKey: .powerStats)) ?? .empty
-        self.cadenceStats = try? container.decodeIfPresent(CadenceCheckpointStats.self, forKey: .cadenceStats)
-        self.lastDi2Gear = try? container.decodeIfPresent(Di2GearState.self, forKey: .lastDi2Gear)
-        if let snapshot = try? container.decodeIfPresent(RideCheckpointSettingsSnapshot.self, forKey: .settingsSnapshot) {
-            self.settingsSnapshot = snapshot
-        } else if let legacySnapshot = try? container.decodeIfPresent(RideCheckpointSettingsSnapshot.self, forKey: .legacySettings) {
-            self.settingsSnapshot = legacySnapshot
-        } else if let legacyFull = try? container.decodeIfPresent(RideSettings.self, forKey: .legacySettings) {
-            self.settingsSnapshot = RideCheckpointSettingsSnapshot(from: legacyFull)
-        } else {
-            self.settingsSnapshot = .default
-        }
+        let decodedMetadata = try RideCheckpointMetadata(from: decoder)
+        let extra = try decoder.container(keyedBy: TrackCodingKeys.self)
+        let decodedPoints = (try? extra.decodeIfPresent([TrackPoint].self, forKey: .trackPoints)) ?? []
+        self.init(metadata: decodedMetadata, trackPoints: decodedPoints)
     }
 
     func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(rideID, forKey: .rideID)
-        try container.encode(startDate, forKey: .startDate)
-        try container.encode(savedAt, forKey: .savedAt)
-        try container.encode(state, forKey: .state)
-        try container.encode(trackPoints, forKey: .trackPoints)
-        try container.encode(movingTime, forKey: .movingTime)
-        try container.encode(elapsedTime, forKey: .elapsedTime)
-        try container.encode(totalDistance, forKey: .totalDistance)
-        try container.encode(totalElevationGain, forKey: .totalElevationGain)
-        try container.encode(totalElevationLoss, forKey: .totalElevationLoss)
-        try container.encode(currentAltitude, forKey: .currentAltitude)
-        try container.encode(maxSpeed, forKey: .maxSpeed)
-        try container.encode(heartRateStats, forKey: .heartRateStats)
-        try container.encode(powerStats, forKey: .powerStats)
-        try container.encodeIfPresent(cadenceStats, forKey: .cadenceStats)
-        try container.encodeIfPresent(lastDi2Gear, forKey: .lastDi2Gear)
-        try container.encode(settingsSnapshot, forKey: .settingsSnapshot)
+        try storedMetadata.encodeFields(to: encoder, includeHeader: false)
+        var extra = encoder.container(keyedBy: TrackCodingKeys.self)
+        try extra.encode(trackPoints, forKey: .trackPoints)
     }
 
-    init(metadata: RideCheckpointMetadata, trackPoints: [TrackPoint]) {
-        self.init(
-            rideID: metadata.rideID,
-            startDate: metadata.startDate,
-            savedAt: metadata.savedAt,
-            state: metadata.state,
-            trackPoints: trackPoints,
-            movingTime: metadata.movingTime,
-            elapsedTime: metadata.elapsedTime,
-            totalDistance: metadata.totalDistance,
-            totalElevationGain: metadata.totalElevationGain,
-            totalElevationLoss: metadata.totalElevationLoss,
-            currentAltitude: metadata.currentAltitude,
-            maxSpeed: metadata.maxSpeed,
-            heartRateStats: metadata.heartRateStats,
-            powerStats: metadata.powerStats,
-            cadenceStats: metadata.cadenceStats,
-            lastDi2Gear: metadata.lastDi2Gear,
-            settingsSnapshot: metadata.settingsSnapshot
-        )
-    }
-
-    /// 导出不含全量轨迹点的轻量元数据快照。
-    var metadata: RideCheckpointMetadata {
-        RideCheckpointMetadata(
-            rideID: rideID,
-            startDate: startDate,
-            savedAt: savedAt,
-            state: state,
-            trackPointCount: trackPoints.count,
-            movingTime: movingTime,
-            elapsedTime: elapsedTime,
-            totalDistance: totalDistance,
-            totalElevationGain: totalElevationGain,
-            totalElevationLoss: totalElevationLoss,
-            currentAltitude: currentAltitude,
-            maxSpeed: maxSpeed,
-            heartRateStats: heartRateStats,
-            powerStats: powerStats,
-            cadenceStats: cadenceStats,
-            lastDi2Gear: lastDi2Gear,
-            settingsSnapshot: settingsSnapshot
-        )
-    }
-
-    /// 是否具备有效可恢复骑行数据（有效轨迹点数 > 0 或移动时长 > 5 秒）。
-    var isRecoverable: Bool {
-        !trackPoints.isEmpty || movingTime > 5.0
+    static func == (lhs: RideCheckpoint, rhs: RideCheckpoint) -> Bool {
+        lhs.rideID == rhs.rideID
+            && lhs.startDate == rhs.startDate
+            && lhs.savedAt == rhs.savedAt
+            && lhs.state == rhs.state
+            && lhs.trackPoints == rhs.trackPoints
+            && lhs.movingTime == rhs.movingTime
+            && lhs.elapsedTime == rhs.elapsedTime
+            && lhs.totalDistance == rhs.totalDistance
+            && lhs.totalElevationGain == rhs.totalElevationGain
+            && lhs.totalElevationLoss == rhs.totalElevationLoss
+            && lhs.currentAltitude == rhs.currentAltitude
+            && lhs.maxSpeed == rhs.maxSpeed
+            && lhs.heartRateStats == rhs.heartRateStats
+            && lhs.powerStats == rhs.powerStats
+            && lhs.cadenceStats == rhs.cadenceStats
+            && lhs.lastDi2Gear == rhs.lastDi2Gear
+            && lhs.settingsSnapshot == rhs.settingsSnapshot
     }
 }
 
@@ -530,103 +501,29 @@ nonisolated extension RideCheckpointStoreProtocol {
     }
 }
 
-/// 内部双格式兼容解码载荷：同时兼容新版轻量元数据（无 `trackPoints`，最小 `settingsSnapshot`）与旧版内嵌 `trackPoints` / 完整 `settings` 断点文件。
+/// 内部双格式兼容解码载荷：复用 `RideCheckpointMetadata` 解码全部元数据与旧版 `"settings"` 兼容逻辑，
+/// 并额外区分显式 `trackPointCount` 与旧版内嵌 `trackPoints` 字段。
 private nonisolated struct StoredRideCheckpointFile: Decodable {
-    let formatVersion: Int?
-    let rideID: UUID
-    let startDate: Date
-    let savedAt: Date
-    let state: RideState
+    let metadata: RideCheckpointMetadata
     let trackPointCount: Int?
     let trackPoints: [TrackPoint]?
-    let movingTime: TimeInterval
-    let elapsedTime: TimeInterval
-    let totalDistance: Double
-    let totalElevationGain: Double
-    let totalElevationLoss: Double
-    let currentAltitude: Double
-    let maxSpeed: Double
-    let heartRateStats: HeartRateCheckpointStats
-    let powerStats: PowerCheckpointStats
-    let cadenceStats: CadenceCheckpointStats?
-    let lastDi2Gear: Di2GearState?
-    let settingsSnapshot: RideCheckpointSettingsSnapshot
 
-    private enum CodingKeys: String, CodingKey {
-        case formatVersion
-        case rideID
-        case startDate
-        case savedAt
-        case state
+    private enum ExtraCodingKeys: String, CodingKey {
         case trackPointCount
         case trackPoints
-        case movingTime
-        case elapsedTime
-        case totalDistance
-        case totalElevationGain
-        case totalElevationLoss
-        case currentAltitude
-        case maxSpeed
-        case heartRateStats
-        case powerStats
-        case cadenceStats
-        case lastDi2Gear
-        case settingsSnapshot
-        case legacySettings = "settings"
     }
 
+    var rideID: UUID { metadata.rideID }
+
     init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.formatVersion = try? container.decodeIfPresent(Int.self, forKey: .formatVersion)
-        self.rideID = try container.decode(UUID.self, forKey: .rideID)
-        self.startDate = try container.decode(Date.self, forKey: .startDate)
-        self.savedAt = (try? container.decodeIfPresent(Date.self, forKey: .savedAt)) ?? self.startDate
-        self.state = (try? container.decodeIfPresent(RideState.self, forKey: .state)) ?? .riding
-        self.trackPointCount = try? container.decodeIfPresent(Int.self, forKey: .trackPointCount)
-        self.trackPoints = try? container.decodeIfPresent([TrackPoint].self, forKey: .trackPoints)
-        self.movingTime = (try? container.decodeIfPresent(TimeInterval.self, forKey: .movingTime)) ?? 0
-        self.elapsedTime = (try? container.decodeIfPresent(TimeInterval.self, forKey: .elapsedTime)) ?? self.movingTime
-        self.totalDistance = (try? container.decodeIfPresent(Double.self, forKey: .totalDistance)) ?? 0
-        self.totalElevationGain = (try? container.decodeIfPresent(Double.self, forKey: .totalElevationGain)) ?? 0
-        self.totalElevationLoss = (try? container.decodeIfPresent(Double.self, forKey: .totalElevationLoss)) ?? 0
-        self.currentAltitude = (try? container.decodeIfPresent(Double.self, forKey: .currentAltitude)) ?? 0
-        self.maxSpeed = (try? container.decodeIfPresent(Double.self, forKey: .maxSpeed)) ?? 0
-        self.heartRateStats = (try? container.decodeIfPresent(HeartRateCheckpointStats.self, forKey: .heartRateStats)) ?? .empty
-        self.powerStats = (try? container.decodeIfPresent(PowerCheckpointStats.self, forKey: .powerStats)) ?? .empty
-        self.cadenceStats = try? container.decodeIfPresent(CadenceCheckpointStats.self, forKey: .cadenceStats)
-        self.lastDi2Gear = try? container.decodeIfPresent(Di2GearState.self, forKey: .lastDi2Gear)
-        if let snapshot = try? container.decodeIfPresent(RideCheckpointSettingsSnapshot.self, forKey: .settingsSnapshot) {
-            self.settingsSnapshot = snapshot
-        } else if let legacySnapshot = try? container.decodeIfPresent(RideCheckpointSettingsSnapshot.self, forKey: .legacySettings) {
-            self.settingsSnapshot = legacySnapshot
-        } else if let legacyFull = try? container.decodeIfPresent(RideSettings.self, forKey: .legacySettings) {
-            self.settingsSnapshot = RideCheckpointSettingsSnapshot(from: legacyFull)
-        } else {
-            self.settingsSnapshot = .default
-        }
+        self.metadata = try RideCheckpointMetadata(from: decoder)
+        let extra = try decoder.container(keyedBy: ExtraCodingKeys.self)
+        self.trackPointCount = try? extra.decodeIfPresent(Int.self, forKey: .trackPointCount)
+        self.trackPoints = try? extra.decodeIfPresent([TrackPoint].self, forKey: .trackPoints)
     }
 
     func toMetadata(resolvedTrackPointCount: Int) -> RideCheckpointMetadata {
-        RideCheckpointMetadata(
-            formatVersion: formatVersion ?? 1,
-            rideID: rideID,
-            startDate: startDate,
-            savedAt: savedAt,
-            state: state,
-            trackPointCount: resolvedTrackPointCount,
-            movingTime: movingTime,
-            elapsedTime: elapsedTime,
-            totalDistance: totalDistance,
-            totalElevationGain: totalElevationGain,
-            totalElevationLoss: totalElevationLoss,
-            currentAltitude: currentAltitude,
-            maxSpeed: maxSpeed,
-            heartRateStats: heartRateStats,
-            powerStats: powerStats,
-            cadenceStats: cadenceStats,
-            lastDi2Gear: lastDi2Gear,
-            settingsSnapshot: settingsSnapshot
-        )
+        metadata.withTrackPointCount(resolvedTrackPointCount)
     }
 }
 
@@ -656,13 +553,7 @@ actor RideCheckpointStore: RideCheckpointStoreProtocol {
         if let customFileURL {
             return customFileURL
         }
-        guard let appSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first else {
-            throw TrackStorageError.applicationSupportUnavailable
-        }
-        return appSupport
+        return try VeloAppSupportDirectory.resolve()
             .appending(path: "VeloPro", directoryHint: .isDirectory)
             .appending(path: "ActiveRideCheckpoint.json", directoryHint: .notDirectory)
     }

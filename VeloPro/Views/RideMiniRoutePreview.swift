@@ -48,67 +48,6 @@ nonisolated final class SnapshotNotificationObserverToken: @unchecked Sendable {
     }
 }
 
-/// 内存位图 LRU 缓存容器：以单把 `Mutex` 原子维护 `images` 与 `accessOrder`，
-/// 确保系统发出内存告警时可在任意线程同步立即清空所有预解压 3× 位图且零竞态。
-private nonisolated final class SnapshotMemoryCache: Sendable {
-    private struct State {
-        var images: [String: UIImage] = [:]
-        var accessOrder: [String] = []
-    }
-
-    let maxEntries: Int
-    private let storage = Mutex<State>(State())
-
-    init(maxEntries: Int) {
-        self.maxEntries = max(1, maxEntries)
-    }
-
-    var count: Int {
-        storage.withLock { $0.images.count }
-    }
-
-    func image(forKey key: String) -> UIImage? {
-        storage.withLock { $0.images[key] }
-    }
-
-    func touch(_ key: String) {
-        storage.withLock { state in
-            guard state.images[key] != nil else { return }
-            state.accessOrder.removeAll { $0 == key }
-            state.accessOrder.append(key)
-        }
-    }
-
-    func insert(_ image: UIImage, forKey key: String) {
-        storage.withLock { state in
-            state.images[key] = image
-            state.accessOrder.removeAll { $0 == key }
-            state.accessOrder.append(key)
-            while state.accessOrder.count > maxEntries {
-                let evicted = state.accessOrder.removeFirst()
-                state.images[evicted] = nil
-            }
-        }
-    }
-
-    func removeEntries(matching predicate: (String) -> Bool) {
-        storage.withLock { state in
-            let matchingKeys = state.images.keys.filter(predicate)
-            for key in matchingKeys {
-                state.images[key] = nil
-            }
-            state.accessOrder.removeAll(where: predicate)
-        }
-    }
-
-    func removeAll() {
-        storage.withLock { state in
-            state.images.removeAll(keepingCapacity: false)
-            state.accessOrder.removeAll(keepingCapacity: false)
-        }
-    }
-}
-
 /// 支持协作式取消的有界并发门控（限制同时触发的云端补轨与 `MKMapSnapshotter` 数量，避免 XPC 节流或内存峰值）。
 private actor AsyncConcurrencyGate {
     private let maxConcurrent: Int
@@ -182,23 +121,24 @@ actor RideRouteSnapshotStore {
         var waiters: Int
     }
 
-    private let memoryCache: SnapshotMemoryCache
+    private let memoryCache: MutexLRUCache<String, UIImage>
     private let snapshotsDirectoryOverride: URL?
     private let memoryWarningObserver: SnapshotNotificationObserverToken
     private let trackFetchGate: AsyncConcurrencyGate
     private let snapshotRenderGate: AsyncConcurrencyGate
     private let routeRenderer: RouteSnapshotRenderer
     private var inFlightTasks: [String: InFlightEntry] = [:]
+    private var diskIndexByRideID: [UUID: Set<String>]?
 
     init(
         notificationCenter: NotificationCenter = .default,
         snapshotsDirectory: URL? = nil,
-        maxMemoryEntries: Int = 48,
+        maxMemoryEntries: Int = 18,
         maxConcurrentTrackFetches: Int = 2,
         maxConcurrentSnapshotRenders: Int = 2,
         routeRenderer: @escaping RouteSnapshotRenderer = RideRouteSnapshotStore.renderColoredRouteSnapshot
     ) {
-        let cache = SnapshotMemoryCache(maxEntries: maxMemoryEntries)
+        let cache = MutexLRUCache<String, UIImage>(maxEntries: maxMemoryEntries)
         self.memoryCache = cache
         self.snapshotsDirectoryOverride = snapshotsDirectory
         self.trackFetchGate = AsyncConcurrencyGate(maxConcurrent: maxConcurrentTrackFetches)
@@ -302,7 +242,7 @@ actor RideRouteSnapshotStore {
         isDarkMode: Bool
     ) -> UIImage? {
         let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
-        return memoryCache.image(forKey: key)
+        return memoryCache.value(forKey: key)
     }
 
     /// 当前内存位图缓存条目数（便于监控与单元测试验证）。
@@ -335,8 +275,7 @@ actor RideRouteSnapshotStore {
     ) async -> UIImage? {
         let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
 
-        if let cached = memoryCache.image(forKey: key) {
-            memoryCache.touch(key)
+        if let cached = memoryCache.value(forKey: key, touchOnHit: true) {
             return cached
         }
 
@@ -354,7 +293,7 @@ actor RideRouteSnapshotStore {
             let renderGate = snapshotRenderGate
             let renderer = routeRenderer
 
-            let createdTask = Task.detached(priority: .userInitiated) { () -> UIImage? in
+            let createdTask = Task.detached(priority: .userInitiated) { () -> (UIImage, String?)? in
                 guard !Task.isCancelled else { return nil }
 
                 // 1. 尝试读取当前时间戳磁盘缓存并在后台完成 PNG 位图预解压，杜绝主线程提交卡顿
@@ -366,7 +305,7 @@ actor RideRouteSnapshotStore {
                     in: directoryURL
                 ) {
                     guard !Task.isCancelled else { return nil }
-                    return diskImage.preparingForDisplay() ?? diskImage
+                    return (diskImage.preparingForDisplay() ?? diskImage, nil)
                 }
 
                 // 2. 读取本地轨迹切片（兼容旧路径与规范路径），缺失时按需以受控并发向云端补拉
@@ -418,19 +357,33 @@ actor RideRouteSnapshotStore {
                     return nil
                 }
 
-                Self.saveToDisk(
+                let savedFilename = Self.saveToDisk(
                     rendered,
                     rideID: rideID,
                     updatedAt: updatedAt,
                     isDarkMode: isDarkMode,
                     in: directoryURL
                 )
-                return rendered.preparingForDisplay() ?? rendered
+                return (rendered.preparingForDisplay() ?? rendered, savedFilename)
             }
 
-            inFlightTasks[key] = InFlightEntry(token: createdToken, task: createdTask, waiters: 1)
+            let wrappedTask = Task<UIImage?, Never> { [weak self] in
+                guard let (image, savedFilename) = await createdTask.value else {
+                    return nil
+                }
+                if let savedFilename, let self {
+                    await self.recordAndPruneDiskSnapshot(
+                        for: rideID,
+                        updatedAt: updatedAt,
+                        writtenFilename: savedFilename
+                    )
+                }
+                return image
+            }
+
+            inFlightTasks[key] = InFlightEntry(token: createdToken, task: wrappedTask, waiters: 1)
             token = createdToken
-            task = createdTask
+            task = wrappedTask
         }
 
         let releasedFlag = Mutex<Bool>(false)
@@ -495,7 +448,7 @@ actor RideRouteSnapshotStore {
         for isDarkMode in [false, true] {
             let oldKey = Self.cacheKey(for: rideID, updatedAt: previousUpdatedAt, isDarkMode: isDarkMode)
             let newKey = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
-            if let cachedImage = memoryCache.image(forKey: oldKey) {
+            if let cachedImage = memoryCache.value(forKey: oldKey) {
                 memoryCache.insert(cachedImage, forKey: newKey)
                 memoryCache.removeEntries { $0 == oldKey }
             }
@@ -504,7 +457,13 @@ actor RideRouteSnapshotStore {
                let newURL = Self.cacheFileURL(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode, in: directoryURL),
                FileManager.default.fileExists(atPath: oldURL.path(percentEncoded: false)),
                !FileManager.default.fileExists(atPath: newURL.path(percentEncoded: false)) {
-                try? FileManager.default.moveItem(at: oldURL, to: newURL)
+                if (try? FileManager.default.moveItem(at: oldURL, to: newURL)) != nil,
+                   diskIndexByRideID != nil {
+                    var names = diskIndexByRideID?[rideID] ?? []
+                    names.remove(oldURL.lastPathComponent)
+                    names.insert(newURL.lastPathComponent)
+                    diskIndexByRideID?[rideID] = names
+                }
             }
         }
     }
@@ -521,11 +480,21 @@ actor RideRouteSnapshotStore {
 
         memoryCache.removeEntries { $0.hasPrefix(ridePrefix) }
 
-        Self.cleanupStaleDiskSnapshots(
-            for: rideID,
-            keepingFilenames: [],
-            in: effectiveSnapshotsDirectoryURL
-        )
+        if let indexed = diskIndexByRideID?[rideID], let directoryURL = effectiveSnapshotsDirectoryURL {
+            for name in indexed {
+                try? FileManager.default.removeItem(
+                    at: directoryURL.appending(path: name, directoryHint: .notDirectory)
+                )
+            }
+            diskIndexByRideID?.removeValue(forKey: rideID)
+        } else {
+            Self.cleanupStaleDiskSnapshots(
+                for: rideID,
+                keepingFilenames: [],
+                in: effectiveSnapshotsDirectoryURL
+            )
+            diskIndexByRideID?.removeValue(forKey: rideID)
+        }
     }
 
     /// 彻底清空全部在途渲染任务、内存位图缓存与磁盘快照目录（用于账号切换彻底隔离）。
@@ -536,10 +505,57 @@ actor RideRouteSnapshotStore {
             entry.task.cancel()
         }
         memoryCache.removeAll()
+        diskIndexByRideID = nil
         if let directoryURL = effectiveSnapshotsDirectoryURL,
            FileManager.default.fileExists(atPath: directoryURL.path(percentEncoded: false)) {
             try? FileManager.default.removeItem(at: directoryURL)
         }
+    }
+
+    /// 懒建立目录文件名索引，按需 O(1) 清除同一 `rideID` 的旧时间戳残留文件，消除每次写盘全目录扫描的 O(K²) 开销。
+    private func recordAndPruneDiskSnapshot(
+        for rideID: UUID,
+        updatedAt: Date,
+        writtenFilename: String
+    ) {
+        guard let directoryURL = effectiveSnapshotsDirectoryURL else { return }
+        if diskIndexByRideID == nil {
+            var index: [UUID: Set<String>] = [:]
+            if let items = try? FileManager.default.contentsOfDirectory(
+                at: directoryURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) {
+                for itemURL in items {
+                    let name = itemURL.lastPathComponent
+                    guard name.hasSuffix(".png"),
+                          let underscore = name.firstIndex(of: "_"),
+                          let parsedID = UUID(uuidString: String(name[..<underscore])) else {
+                        continue
+                    }
+                    index[parsedID, default: []].insert(name)
+                }
+            }
+            diskIndexByRideID = index
+        }
+
+        let keepNames: Set<String> = [
+            Self.cacheFilename(for: rideID, updatedAt: updatedAt, isDarkMode: false),
+            Self.cacheFilename(for: rideID, updatedAt: updatedAt, isDarkMode: true),
+        ]
+        var names = diskIndexByRideID?[rideID] ?? []
+        names.insert(writtenFilename)
+        let staleNames = names.subtracting(keepNames)
+        if !staleNames.isEmpty {
+            let fileManager = FileManager.default
+            for staleName in staleNames {
+                try? fileManager.removeItem(
+                    at: directoryURL.appending(path: staleName, directoryHint: .notDirectory)
+                )
+            }
+            names.subtract(staleNames)
+        }
+        diskIndexByRideID?[rideID] = names
     }
 
     // MARK: - 内存 LRU 维护
@@ -571,13 +587,14 @@ actor RideRouteSnapshotStore {
         return image
     }
 
+    @discardableResult
     private nonisolated static func saveToDisk(
         _ image: UIImage,
         rideID: UUID,
         updatedAt: Date,
         isDarkMode: Bool,
         in directoryURL: URL?
-    ) {
+    ) -> String? {
         guard let directoryURL,
               let fileURL = cacheFileURL(
                   for: rideID,
@@ -586,36 +603,23 @@ actor RideRouteSnapshotStore {
                   in: directoryURL
               ),
               let pngData = image.pngData() else {
-            return
+            return nil
         }
         try? FileManager.default.createDirectory(
             at: directoryURL,
             withIntermediateDirectories: true
         )
         try? pngData.write(to: fileURL, options: [.atomic])
-
-        let keepNames: Set<String> = [
-            cacheFilename(for: rideID, updatedAt: updatedAt, isDarkMode: false),
-            cacheFilename(for: rideID, updatedAt: updatedAt, isDarkMode: true),
-        ]
-        cleanupStaleDiskSnapshots(
-            for: rideID,
-            keepingFilenames: keepNames,
-            in: directoryURL
-        )
+        return fileURL.lastPathComponent
     }
 
-    private nonisolated static func fittedRegion(for samples: [ColoredRouteSample]) -> MKCoordinateRegion? {
+    private nonisolated static func fittedRegion(for displayCoordinates: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
         var minLat = Double.infinity
         var maxLat = -Double.infinity
         var minLon = Double.infinity
         var maxLon = -Double.infinity
 
-        for sample in samples {
-            let display = ChinaCoordinateConverter.wgs84ToGcj02(
-                latitude: sample.latitude,
-                longitude: sample.longitude
-            )
+        for display in displayCoordinates {
             if display.latitude.isFinite, display.longitude.isFinite {
                 minLat = min(minLat, display.latitude)
                 maxLat = max(maxLat, display.latitude)
@@ -648,9 +652,11 @@ actor RideRouteSnapshotStore {
         scale: CGFloat,
         isDarkMode: Bool
     ) async -> UIImage? {
-        guard let region = fittedRegion(for: gradient.samples),
-              size.width > 10,
-              size.height > 10 else {
+        guard size.width > 10, size.height > 10, !gradient.samples.isEmpty else {
+            return nil
+        }
+        let displayCoords = gradient.samples.map { ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate) }
+        guard let region = fittedRegion(for: displayCoords) else {
             return nil
         }
 
@@ -697,7 +703,6 @@ actor RideRouteSnapshotStore {
             return nil
         }
 
-        let displayCoords = gradient.samples.map { ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate) }
         let smoothedCoords = RouteSmoothing.smooth(displayCoords)
         let projectedPoints: [CGPoint] = smoothedCoords.map { coord in
             mapSnapshot.point(for: coord)
@@ -919,7 +924,7 @@ struct RideMiniRoutePreview: View {
     }
 
     private var taskKey: String {
-        "\(rideID.uuidString)-\(updatedAtStamp)-\(trackPointCount)-\(colorScheme == .dark ? "dark" : "light")-\(canFetchRemotely ? "c" : "l")-\(retryToken)-\(localRetryCount)"
+        "\(rideID.uuidString)-\(updatedAtStamp)-\(trackPointCount)-\(colorScheme == .dark ? "dark" : "light")-\(canFetchRemotely ? "c" : "l")-\(localRetryCount)"
     }
 
     private var borderColor: Color {
@@ -968,6 +973,12 @@ struct RideMiniRoutePreview: View {
             .padding(.horizontal, horizontalPadding)
             .onAppear {
                 if resolvedImage == nil, loadState == .unavailable {
+                    loadState = .idle
+                    localRetryCount += 1
+                }
+            }
+            .onChange(of: retryToken) { _, _ in
+                if loadState == .unavailable {
                     loadState = .idle
                     localRetryCount += 1
                 }
