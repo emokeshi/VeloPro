@@ -48,7 +48,7 @@ struct RideSplitsView: View {
                     RideDetailCard {
                         previewSplitsTable
                     }
-                    .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("查看全部 \(splits.count) 段公里数据")
@@ -82,9 +82,17 @@ struct RideSplitsView: View {
         }
     }
 
+    private var maxPreviewSpeed: Double {
+        previewSplits
+            .map(\.averageSpeed)
+            .filter { $0.isFinite && $0 > 0 }
+            .max() ?? 0
+    }
+
     private var previewSplitsTable: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // 极简灰字表头：与参考图严格对齐（左对齐列）
+        let peakSpeed = maxPreviewSpeed
+        return VStack(alignment: .leading, spacing: 11) {
+            // 极简灰字表头：左对齐等宽列
             HStack(alignment: .center, spacing: 8) {
                 Color.clear
                     .frame(width: 26, height: 1)
@@ -99,16 +107,16 @@ struct RideSplitsView: View {
                     .frame(width: 92, alignment: .leading)
             }
             .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(VeloPalette.secondaryText)
             .padding(.bottom, 2)
 
             ForEach(previewSplits) { split in
-                previewSplitRow(split)
+                previewSplitRow(split, maxSpeed: peakSpeed)
             }
         }
     }
 
-    private func previewSplitRow(_ split: RideSplit) -> some View {
+    private func previewSplitRow(_ split: RideSplit, maxSpeed: Double) -> some View {
         let indexText: String = if split.isPartial {
             String(format: "%.1f", split.distanceMeters / 1000.0)
         } else {
@@ -121,41 +129,65 @@ struct RideSplitsView: View {
         } else {
             "--"
         }
-
-        return HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(indexText)
-                .font(.system(size: 15, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(width: 26, alignment: .leading)
-
-            Text(durationText)
-                .font(.system(size: 16, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(VeloPalette.splitTimeText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .frame(width: 68, alignment: .leading)
-
-            Text(speedText)
-                .font(.system(size: 16, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(VeloPalette.splitSpeedText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.82)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Text(hrText)
-                .font(.system(size: 16, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(split.averageHeartRate == nil ? Color.secondary : VeloPalette.splitHeartRateText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.82)
-                .frame(width: 92, alignment: .leading)
+        let speedRatio: Double = if maxSpeed > 0, split.averageSpeed.isFinite, split.averageSpeed > 0 {
+            min(max(split.averageSpeed / maxSpeed, 0.08), 1.0)
+        } else {
+            0
         }
-        .frame(minHeight: 24)
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(indexText)
+                    .font(.system(size: 15, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(VeloPalette.secondaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(width: 26, alignment: .leading)
+
+                Text(durationText)
+                    .font(.system(size: 16, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(width: 68, alignment: .leading)
+
+                Text(speedText)
+                    .font(.system(size: 16, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(hrText)
+                    .font(.system(size: 16, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(split.averageHeartRate == nil ? VeloPalette.secondaryText : VeloPalette.semanticHeartRate)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                    .frame(width: 92, alignment: .leading)
+            }
+            .frame(minHeight: 22)
+
+            if speedRatio > 0 {
+                GeometryReader { proxy in
+                    let trackWidth = max(1, proxy.size.width)
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(VeloPalette.secondarySurface)
+                            .frame(height: 3)
+
+                        Capsule()
+                            .fill(VeloPalette.accent.opacity(0.84))
+                            .frame(width: max(6, trackWidth * CGFloat(speedRatio)), height: 3)
+                    }
+                }
+                .frame(height: 3)
+                .padding(.leading, 34)
+            }
+        }
     }
 }
 
@@ -190,7 +222,7 @@ struct AllRideSplitsSheetView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
             }
-            .background(VeloPalette.detailCanvas)
+            .background(VeloPalette.canvasBackground)
             .navigationTitle("全部分段")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -290,7 +322,7 @@ struct AllRideSplitsSheetView: View {
             Text(durationText)
                 .font(.system(size: 14, weight: .semibold))
                 .monospacedDigit()
-                .foregroundStyle(VeloPalette.splitTimeText)
+                .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .frame(width: 48, alignment: .leading)
@@ -298,7 +330,7 @@ struct AllRideSplitsSheetView: View {
             Text(speedText)
                 .font(.system(size: 14, weight: .semibold))
                 .monospacedDigit()
-                .foregroundStyle(VeloPalette.splitSpeedText)
+                .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .frame(maxWidth: .infinity, alignment: .trailing)
@@ -306,7 +338,7 @@ struct AllRideSplitsSheetView: View {
             Text(hrText)
                 .font(.system(size: 14, weight: .semibold))
                 .monospacedDigit()
-                .foregroundStyle(split.averageHeartRate == nil ? Color.secondary : VeloPalette.splitHeartRateText)
+                .foregroundStyle(split.averageHeartRate == nil ? VeloPalette.secondaryText : VeloPalette.semanticHeartRate)
                 .lineLimit(1)
                 .frame(width: 46, alignment: .trailing)
 

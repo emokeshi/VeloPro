@@ -119,18 +119,18 @@ struct RideAIReportSectionView: View {
         }
     }
 
-    // MARK: - 语义色调映射（统一使用 VeloPro 既有低饱和语义色 + 唯一品牌橙 #FC4C02）
+    // MARK: - 语义色调映射（极简黑白灰简报质感 + 克制低饱和语义色，零橙色）
 
     private func toneColor(_ tone: RideAnalysisTone, neutralFallback: Color = VeloPalette.secondaryText) -> Color {
         switch tone {
         case .orange:
-            return VeloPalette.cyclingOrange
+            return VeloPalette.primaryText
         case .green:
             return VeloPalette.semanticCadence
         case .blue:
-            return VeloPalette.semanticSpeed
+            return VeloPalette.mapRouteBlue
         case .red:
-            return VeloPalette.splitHeartRateText
+            return VeloPalette.semanticHeartRate
         case .neutral:
             return neutralFallback
         }
@@ -306,7 +306,6 @@ struct RideAIReportSectionView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(stat.label)
                         .font(.system(size: 11, weight: .regular))
-                        .tracking(0.6)
                         .foregroundStyle(VeloPalette.secondaryText)
                         .lineLimit(1)
 
@@ -335,7 +334,6 @@ struct RideAIReportSectionView: View {
         return VStack(alignment: .leading, spacing: 8) {
             Text("较近 30 天")
                 .font(.system(size: 12, weight: .medium))
-                .tracking(0.6)
                 .foregroundStyle(VeloPalette.secondaryText)
 
             VStack(alignment: .leading, spacing: 7) {
@@ -345,10 +343,10 @@ struct RideAIReportSectionView: View {
                         deltaPct: delta.deltaPct,
                         scaleReferencePct: scaleReference
                     )
-                    let positiveColor: Color = delta.tone == .orange
-                        ? VeloPalette.cyclingOrange
-                        : (delta.tone == .red ? VeloPalette.splitHeartRateText : VeloPalette.semanticCadence)
-                    let negativeColor = VeloPalette.secondaryText.opacity(0.48)
+                    let positiveColor: Color = delta.tone == .red
+                        ? VeloPalette.primaryText.opacity(0.76)
+                        : VeloPalette.accent
+                    let negativeColor = VeloPalette.secondaryText.opacity(0.45)
 
                     HStack(alignment: .center, spacing: 10) {
                         Text(delta.label)
@@ -364,7 +362,7 @@ struct RideAIReportSectionView: View {
 
                             ZStack(alignment: .leading) {
                                 Capsule()
-                                    .fill(VeloPalette.detailInnerSurface)
+                                    .fill(VeloPalette.secondarySurface)
                                     .frame(height: 5)
 
                                 switch direction {
@@ -433,7 +431,7 @@ struct RideAIReportSectionView: View {
                 percent: breakdown.recovery,
                 minutes: breakdown.recoveryMinutes,
                 fraction: fracs.recovery,
-                color: VeloPalette.heartRateZoneColor(.z1)
+                color: VeloPalette.intensityRecoverySlate
             ),
             IntensitySegmentDescriptor(
                 id: "aerobic",
@@ -441,7 +439,7 @@ struct RideAIReportSectionView: View {
                 percent: breakdown.aerobic,
                 minutes: breakdown.aerobicMinutes,
                 fraction: fracs.aerobic,
-                color: VeloPalette.heartRateZoneColor(.z2)
+                color: VeloPalette.intensityAerobicSlate
             ),
             IntensitySegmentDescriptor(
                 id: "tempo",
@@ -449,7 +447,7 @@ struct RideAIReportSectionView: View {
                 percent: breakdown.tempo,
                 minutes: breakdown.tempoMinutes,
                 fraction: fracs.tempo,
-                color: VeloPalette.heartRateZoneColor(.z4)
+                color: VeloPalette.intensityTempoSlate
             ),
             IntensitySegmentDescriptor(
                 id: "anaerobic",
@@ -457,7 +455,7 @@ struct RideAIReportSectionView: View {
                 percent: breakdown.anaerobic,
                 minutes: breakdown.anaerobicMinutes,
                 fraction: fracs.anaerobic,
-                color: VeloPalette.heartRateZoneColor(.z5)
+                color: VeloPalette.intensityAnaerobicInk
             ),
         ].filter { $0.percent > 0 }
 
@@ -467,14 +465,13 @@ struct RideAIReportSectionView: View {
         return VStack(alignment: .leading, spacing: 8) {
             Text("强度分布")
                 .font(.system(size: 12, weight: .medium))
-                .tracking(0.6)
                 .foregroundStyle(VeloPalette.secondaryText)
 
             GeometryReader { proxy in
                 let totalWidth = max(1, proxy.size.width)
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(VeloPalette.detailInnerSurface)
+                        .fill(VeloPalette.secondarySurface)
                         .frame(height: 7)
 
                     HStack(spacing: 0) {
@@ -574,7 +571,7 @@ struct RideAIReportSectionView: View {
                 }
             }
 
-            // 4. 行动处方（左侧 2.5pt 品牌橙细竖线轻盈托起，无嵌套灰盒）
+            // 4. 行动处方（左侧 2.5pt 纯黑白高反差细竖线轻盈托起，无嵌套灰盒）
             if report.nextRideTarget != nil || !report.advice.isEmpty {
                 HairlineDivider(axis: .horizontal)
                     .opacity(0.4)
@@ -608,7 +605,6 @@ struct RideAIReportSectionView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("前后半程")
                     .font(.system(size: 12, weight: .medium))
-                    .tracking(0.6)
                     .foregroundStyle(VeloPalette.secondaryText)
 
                 Spacer(minLength: 8)
@@ -625,7 +621,7 @@ struct RideAIReportSectionView: View {
                 paceHalfRow(
                     title: "前半程",
                     fraction: fractions.first * Double(progress),
-                    barColor: VeloPalette.secondaryText.opacity(0.42),
+                    barColor: VeloPalette.secondaryText.opacity(0.45),
                     valueText: firstValueText,
                     valueWidth: hasHr ? 132 : 72
                 )
@@ -633,7 +629,7 @@ struct RideAIReportSectionView: View {
                 paceHalfRow(
                     title: "后半程",
                     fraction: fractions.second * Double(progress),
-                    barColor: secondIsFaster ? VeloPalette.cyclingOrange : VeloPalette.semanticSpeed,
+                    barColor: secondIsFaster ? VeloPalette.accent : VeloPalette.primaryText.opacity(0.68),
                     valueText: secondValueText,
                     valueWidth: hasHr ? 132 : 72
                 )
@@ -659,7 +655,7 @@ struct RideAIReportSectionView: View {
                 let width = max(1, proxy.size.width)
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(VeloPalette.detailInnerSurface)
+                        .fill(VeloPalette.secondarySurface)
                         .frame(height: 6)
 
                     Capsule()
@@ -707,15 +703,14 @@ struct RideAIReportSectionView: View {
             return parts
         }()
 
-        let lowColor = VeloPalette.statusAmber
-        let efficientColor = VeloPalette.semanticCadence
-        let highColor = VeloPalette.semanticSpeed
+        let lowColor = VeloPalette.cadenceLowSlate
+        let efficientColor = VeloPalette.cadenceEfficientInk
+        let highColor = VeloPalette.cadenceHighSlate
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("踏频效率")
                     .font(.system(size: 12, weight: .medium))
-                    .tracking(0.6)
                     .foregroundStyle(VeloPalette.secondaryText)
 
                 Spacer(minLength: 8)
@@ -734,7 +729,7 @@ struct RideAIReportSectionView: View {
                     let totalWidth = max(1, proxy.size.width)
                     ZStack(alignment: .leading) {
                         Capsule()
-                            .fill(VeloPalette.detailInnerSurface)
+                            .fill(VeloPalette.secondarySurface)
                             .frame(height: 7)
 
                         HStack(spacing: 0) {
@@ -805,7 +800,6 @@ struct RideAIReportSectionView: View {
                     if !insight.category.isEmpty {
                         Text(insight.category)
                             .font(.system(size: 11.5, weight: .medium))
-                            .tracking(0.6)
                             .foregroundStyle(VeloPalette.secondaryText)
                     }
 
@@ -847,7 +841,7 @@ struct RideAIReportSectionView: View {
         .accessibilityElement(children: .combine)
     }
 
-    // MARK: - 行动建议（2.5pt 品牌橙竖线引导）
+    // MARK: - 行动建议（2.5pt 纯黑白高反差竖线引导）
 
     private func actionPrescriptionSection(
         nextTarget: RideAnalysisNextRideTarget?,
@@ -856,9 +850,8 @@ struct RideAIReportSectionView: View {
         VStack(alignment: .leading, spacing: 5) {
             if let nextTarget, !nextTarget.target.isEmpty {
                 Text(nextTarget.title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .tracking(0.6)
-                    .foregroundStyle(VeloPalette.cyclingOrange)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(VeloPalette.primaryText)
 
                 Text(nextTarget.target)
                     .font(.system(size: 15, weight: .semibold))
@@ -867,9 +860,8 @@ struct RideAIReportSectionView: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("下次建议")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .tracking(0.6)
-                    .foregroundStyle(VeloPalette.cyclingOrange)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(VeloPalette.primaryText)
             }
 
             if !advice.isEmpty {
@@ -885,7 +877,7 @@ struct RideAIReportSectionView: View {
         .padding(.leading, 12)
         .overlay(alignment: .leading) {
             Capsule()
-                .fill(VeloPalette.cyclingOrange)
+                .fill(VeloPalette.accent)
                 .frame(width: 2.5)
         }
         .accessibilityElement(children: .combine)
@@ -913,11 +905,11 @@ struct RideAIReportSectionView: View {
             // 标题骨架
             HStack(alignment: .center, spacing: 8) {
                 Circle()
-                    .fill(VeloPalette.detailInnerSurface)
+                    .fill(VeloPalette.secondarySurface)
                     .frame(width: 6, height: 6)
 
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(VeloPalette.detailInnerSurface)
+                    .fill(VeloPalette.secondarySurface)
                     .frame(width: 116, height: 17)
             }
             .opacity(pulseOpacity)
@@ -932,11 +924,11 @@ struct RideAIReportSectionView: View {
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .fill(VeloPalette.detailInnerSurface)
+                            .fill(VeloPalette.secondarySurface)
                             .frame(width: 36, height: 9)
 
                         RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(VeloPalette.detailInnerSurface)
+                            .fill(VeloPalette.secondarySurface)
                             .frame(width: 58, height: 14)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -957,7 +949,7 @@ struct RideAIReportSectionView: View {
 
             // 细进度条占位
             Capsule()
-                .fill(VeloPalette.detailInnerSurface)
+                .fill(VeloPalette.secondarySurface)
                 .frame(height: 7)
                 .padding(.top, 14)
                 .opacity(pulseOpacity)
@@ -989,7 +981,7 @@ struct RideAIReportSectionView: View {
     private func placeholderLine(widthFactor: CGFloat) -> some View {
         GeometryReader { proxy in
             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(VeloPalette.detailInnerSurface)
+                .fill(VeloPalette.secondarySurface)
                 .frame(width: max(48, proxy.size.width * widthFactor), height: 11)
         }
         .frame(height: 11)

@@ -88,7 +88,7 @@ struct HeartRateZoneChartView: View {
                     Text(durationText)
                         .font(.system(size: 15, weight: .medium))
                         .monospacedDigit()
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(VeloPalette.primaryText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
 
@@ -101,7 +101,7 @@ struct HeartRateZoneChartView: View {
             Text(rangeText)
                 .font(.system(size: 14, weight: .regular))
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
                 .frame(width: 96, alignment: .trailing)

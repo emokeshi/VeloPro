@@ -2,9 +2,9 @@
 //  RideHistoryListView.swift
 //  VeloPro
 //
-//  “活动”Tab 温润纸白 / 哑光碳黑画报质感动态流：
-//  - 顶部《近 14 天骑行节奏微条》卡片（左侧近 14 天窄体粗黑主里程与全量累计，右侧 14 根骑行橙微条）
-//  - 温润石膏纸白 `#F4F3EE` / 哑光碳黑 `#0B0B0D` 画布承托 20pt 圆角纯白 / 石墨灰精工卡片
+//  “活动”Tab Apple 原生冷灰白 / 纯正 OLED 黑列表动态流：
+//  - 顶部《近 14 天骑行节奏微条》卡片（左侧近 14 天标准等宽主里程与全量累计，右侧 14 根纯黑白高反差节奏微条）
+//  - 原生画布 `#F2F2F7` / `#000000` 承托 16pt 圆角 `#FFFFFF` / `#1C1C1E` 内容卡片
 //  - 已同步状态完全留白，仅在待同步或同步失败时于标题右侧显示极低调状态小点；支持下拉双向同步与左滑联动删除
 //
 
@@ -165,7 +165,7 @@ struct RideHistoryListView: View {
                 rideFeedList
             }
         }
-        .background(VeloPalette.groupedBackground)
+        .background(VeloPalette.canvasBackground)
         .navigationTitle("活动")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
@@ -194,7 +194,7 @@ struct RideHistoryListView: View {
         }
         .sheet(isPresented: $isSettingsSheetPresented) {
             SettingsView(syncService: syncService)
-                .presentationBackground(VeloPalette.canvas)
+                .presentationBackground(VeloPalette.canvasBackground)
         }
         .onChange(of: navigationPath.isEmpty) { wasEmpty, isEmpty in
             if !wasEmpty && isEmpty {
@@ -211,7 +211,7 @@ struct RideHistoryListView: View {
         }
     }
 
-    // MARK: - 温润画布卡片动态流（统一 20pt 左右视觉基准线）
+    // MARK: - 原生系统画布卡片动态流（统一 20pt 外边距基准线）
 
     private var rideFeedList: some View {
         let derived = derivedCache.derivedData(for: rides)
@@ -226,7 +226,7 @@ struct RideHistoryListView: View {
                     .padding(.bottom, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .listRowInsets(EdgeInsets())
-                    .listRowBackground(VeloPalette.groupedBackground)
+                    .listRowBackground(VeloPalette.canvasBackground)
                     .listRowSeparator(.hidden)
             }
 
@@ -236,7 +236,7 @@ struct RideHistoryListView: View {
                 .padding(.bottom, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .listRowInsets(EdgeInsets())
-                .listRowBackground(VeloPalette.groupedBackground)
+                .listRowBackground(VeloPalette.canvasBackground)
                 .listRowSeparator(.hidden)
 
             ForEach(Array(sections.enumerated()), id: \.element.id) { sectionIndex, section in
@@ -246,7 +246,7 @@ struct RideHistoryListView: View {
                     .padding(.bottom, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .listRowInsets(EdgeInsets())
-                    .listRowBackground(VeloPalette.groupedBackground)
+                    .listRowBackground(VeloPalette.canvasBackground)
                     .listRowSeparator(.hidden)
 
                 ForEach(Array(section.rides.enumerated()), id: \.element.id) { rideIndex, ride in
@@ -264,7 +264,7 @@ struct RideHistoryListView: View {
                     }
                     .buttonStyle(.plain)
                     .listRowInsets(EdgeInsets())
-                    .listRowBackground(VeloPalette.groupedBackground)
+                    .listRowBackground(VeloPalette.canvasBackground)
                     .listRowSeparator(.hidden)
                     .task(id: ride.id) {
                         await resolveLocationIfNeeded(for: ride)
@@ -281,7 +281,7 @@ struct RideHistoryListView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(VeloPalette.groupedBackground)
+        .background(VeloPalette.canvasBackground)
         .refreshable {
             await performPullToRefreshSync()
         }
@@ -302,18 +302,17 @@ struct RideHistoryListView: View {
 
             Text("\(distanceText) km · \(section.rides.count) 次")
                 .font(.system(size: 12, weight: .regular))
-                .tracking(0.4)
                 .monospacedDigit()
                 .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
         }
     }
 
-    // MARK: - 单条活动 20pt 圆角精工卡片
+    // MARK: - 单条活动 16pt 圆角原生卡片
 
     private func rideFeedCard(_ ride: RideRecord) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 标题行：20pt Bold 墨黑主标题 + 右侧仅待同步/失败时极低调状态小点
+            // 标题行：20pt Bold 主标题 + 右侧仅待同步/失败时极低调状态小点
             HStack(alignment: .center, spacing: 8) {
                 Text(ride.title)
                     .font(.system(size: 20, weight: .bold))
@@ -325,7 +324,7 @@ struct RideHistoryListView: View {
                 subtleSyncIndicator(for: ride.syncStatus)
             }
 
-            // 副标题行：13pt 温润灰精简日期时间、地名与显著爬升（>= 30 m）
+            // 副标题行：13pt 次级灰精简日期时间、地名与显著爬升（>= 30 m）
             Text(metaLineText(for: ride))
                 .font(.system(size: 13, weight: .regular))
                 .monospacedDigit()
@@ -351,7 +350,7 @@ struct RideHistoryListView: View {
                     settings: settingsStore.settings,
                     retryToken: snapshotRetryToken,
                     horizontalPadding: 0,
-                    cornerRadius: 14,
+                    cornerRadius: 12,
                     height: 184
                 )
                 .padding(.top, 14)
@@ -359,8 +358,8 @@ struct RideHistoryListView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .veloCardChrome(cornerRadius: 20)
-        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .veloCardChrome(cornerRadius: 16)
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private func metaLineText(for ride: RideRecord) -> String {
@@ -414,7 +413,6 @@ struct RideHistoryListView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(label)
                 .font(.system(size: 12, weight: .regular))
-                .tracking(0.6)
                 .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
 
@@ -462,7 +460,6 @@ struct RideHistoryListView: View {
 
                     Text("暂无骑行活动")
                         .font(.system(size: 15, weight: .medium))
-                        .tracking(0.6)
                         .foregroundStyle(VeloPalette.secondaryText)
 
                     Spacer(minLength: 0)
@@ -470,7 +467,7 @@ struct RideHistoryListView: View {
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: proxy.size.height)
             }
-            .background(VeloPalette.groupedBackground)
+            .background(VeloPalette.canvasBackground)
             .refreshable {
                 await performPullToRefreshSync()
             }
@@ -499,7 +496,7 @@ struct RideHistoryListView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(VeloPalette.surface)
+        .background(VeloPalette.secondarySurface)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
@@ -671,9 +668,9 @@ struct RideHistoryListView: View {
 
 // MARK: - 《近 14 天骑行节奏微条》封面主角卡片
 
-/// 置于“活动”页最顶部的极简高级节奏卡片：
-/// - 左侧展示近 14 天窄体粗黑总里程与全部历史累计摘要；
-/// - 右侧按自然日从 13 天前排到今天渲染 14 根骑行橙节奏微条（无骑行日为 4pt 淡灰圆点，有骑行日按峰值缩放 12pt~44pt）。
+/// 置于“活动”页最顶部的极简高对比节奏卡片：
+/// - 左侧展示近 14 天标准等宽主里程与全部历史累计摘要；
+/// - 右侧按自然日从 13 天前排到今天渲染 14 根单色节奏微条（无骑行日为 4pt 淡灰圆点，有骑行日按峰值缩放 12pt~44pt）。
 struct RideRhythmHeaderCard: View {
     let summary: RideRhythmSummary
 
@@ -696,7 +693,6 @@ struct RideRhythmHeaderCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text("近 14 天")
                     .font(.system(size: 12, weight: .medium))
-                    .tracking(0.8)
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
 
@@ -732,10 +728,10 @@ struct RideRhythmHeaderCard: View {
                 .frame(height: maxBarHeight, alignment: .bottom)
 
                 Text("今")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 10, weight: summary.hasRideToday ? .bold : .medium))
                     .foregroundStyle(
                         summary.hasRideToday
-                            ? VeloPalette.cyclingOrange.opacity(0.88)
+                            ? VeloPalette.primaryText
                             : VeloPalette.secondaryText.opacity(0.68)
                     )
                     .lineLimit(1)
@@ -746,7 +742,7 @@ struct RideRhythmHeaderCard: View {
         .padding(.vertical, 16)
         .frame(minHeight: 100)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .veloCardChrome(cornerRadius: 20)
+        .veloCardChrome(cornerRadius: 16)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("近 14 天累计骑行 \(recentDistanceText) 公里，活跃 \(summary.recent14DayActiveDays) 天；全部 \(allTimeCaption)")
     }
@@ -757,8 +753,8 @@ struct RideRhythmHeaderCard: View {
             if bucket.hasActivity {
                 Capsule(style: .continuous)
                     .fill(
-                        VeloPalette.cyclingOrange.opacity(
-                            bucket.isTodayHighlighted ? 1.0 : 0.80
+                        VeloPalette.accent.opacity(
+                            bucket.isTodayHighlighted ? 1.0 : 0.48
                         )
                     )
                     .frame(

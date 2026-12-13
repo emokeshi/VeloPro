@@ -86,7 +86,6 @@ struct RideGearUsageCardView: View {
             VStack(alignment: .center, spacing: 5) {
                 Text("总换挡")
                     .font(.system(size: 12, weight: .regular))
-                    .tracking(0.6)
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
 
@@ -105,7 +104,6 @@ struct RideGearUsageCardView: View {
             VStack(alignment: .center, spacing: 5) {
                 Text("主力齿比")
                     .font(.system(size: 12, weight: .regular))
-                    .tracking(0.6)
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
 
@@ -117,8 +115,8 @@ struct RideGearUsageCardView: View {
                             value: "\(frontTeeth)×\(rearTeeth)",
                             unit: "T",
                             valueFontSize: 22,
-                            valueColor: VeloPalette.cyclingOrange,
-                            unitColor: VeloPalette.cyclingOrange.opacity(0.85)
+                            valueColor: VeloPalette.accent,
+                            unitColor: VeloPalette.secondaryText
                         )
 
                         Text(String(format: "%.2f", ratio))
@@ -130,7 +128,7 @@ struct RideGearUsageCardView: View {
                         VeloMetricValueText(
                             value: summary.mostUsedCog.combinationText,
                             valueFontSize: 22,
-                            valueColor: VeloPalette.cyclingOrange
+                            valueColor: VeloPalette.accent
                         )
                     }
                 }
@@ -144,7 +142,6 @@ struct RideGearUsageCardView: View {
             VStack(alignment: .center, spacing: 5) {
                 Text("平均齿比")
                     .font(.system(size: 12, weight: .regular))
-                    .tracking(0.6)
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
 
@@ -162,7 +159,7 @@ struct RideGearUsageCardView: View {
     private func selectedCogDetailStrip(_ cog: RideGearCogStat) -> some View {
         HStack(spacing: 8) {
             RoundedRectangle(cornerRadius: 1, style: .continuous)
-                .fill(VeloPalette.cyclingOrange)
+                .fill(VeloPalette.accent)
                 .frame(width: 2.5, height: 14)
 
             Text(RideGearDetailFormatter.selectedCogLine(for: cog))
@@ -230,7 +227,7 @@ struct RideGearUsageCardView: View {
             hasUsage: hasUsage
         )
         let teethLabelColor: Color = if isSelected || isMostUsed {
-            VeloPalette.cyclingOrange
+            VeloPalette.accent
         } else if hasUsage {
             VeloPalette.primaryText
         } else {
@@ -256,7 +253,7 @@ struct RideGearUsageCardView: View {
                             .monospacedDigit()
                             .foregroundStyle(
                                 (isMostUsed || isSelected)
-                                    ? VeloPalette.cyclingOrange
+                                    ? VeloPalette.accent
                                     : VeloPalette.secondaryText
                             )
                             .lineLimit(1)
@@ -280,7 +277,7 @@ struct RideGearUsageCardView: View {
                             if isSelected && hasUsage {
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                                     .strokeBorder(
-                                        VeloPalette.cyclingOrange,
+                                        VeloPalette.accent,
                                         lineWidth: isMostUsed ? 0 : 1.25
                                     )
                             }
@@ -315,15 +312,15 @@ struct RideGearUsageCardView: View {
         }
         let baseColor: Color
         if isMostUsed {
-            baseColor = VeloPalette.cyclingOrange
+            baseColor = VeloPalette.accent
         } else if colorScheme == .dark {
-            baseColor = Color(red: 146.0 / 255.0, green: 146.0 / 255.0, blue: 154.0 / 255.0).opacity(0.78)
+            baseColor = Color(red: 112.0 / 255.0, green: 112.0 / 255.0, blue: 118.0 / 255.0)
         } else {
-            baseColor = Color(red: 36.0 / 255.0, green: 36.0 / 255.0, blue: 40.0 / 255.0).opacity(0.76)
+            baseColor = Color(red: 152.0 / 255.0, green: 152.0 / 255.0, blue: 158.0 / 255.0)
         }
 
         if hasSelection && !isSelected {
-            return baseColor.opacity(0.42)
+            return baseColor.opacity(0.38)
         }
         return baseColor
     }

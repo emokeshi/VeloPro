@@ -723,14 +723,10 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             AmapMapStyleHelper.removeAnyOverlay(&routeOverlay, on: mapView)
 
             if smoothedCoords.count >= 2 {
-                let casingColor: UIColor
-                if isSatelliteEnabled {
-                    casingColor = UIColor.black.withAlphaComponent(0.45)
-                } else if colorScheme == .dark {
-                    casingColor = UIColor(white: 0.05, alpha: 0.55)
-                } else {
-                    casingColor = UIColor.white.withAlphaComponent(0.78)
-                }
+                let casingColor = VeloAmapMarkerImages.mapRouteCasingUIColor(
+                    for: colorScheme,
+                    isSatellite: isSatelliteEnabled
+                )
 
                 if let casing = VeloStyledPolyline.make(
                     coordinates: smoothedCoords,
@@ -744,7 +740,7 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
                 if effectiveMode == .classicOrange {
                     if let classic = VeloStyledPolyline.make(
                         coordinates: smoothedCoords,
-                        strokeColor: VeloAmapMarkerImages.cyclingOrangeUI,
+                        strokeColor: VeloAmapMarkerImages.mapRouteBlueUIColor(for: colorScheme),
                         lineWidth: 4.0
                     ) {
                         routeOverlay = classic
@@ -975,7 +971,7 @@ struct RideRouteMapView: View {
             MapTopStatusBarScrim()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(VeloPalette.surface)
+        .background(VeloPalette.secondarySurface)
         .onDisappear {
             stopPlayback(resetModel: true)
         }
@@ -1350,7 +1346,7 @@ private struct SimulatorFallbackRouteMapView: View {
                 if effectiveMode == .classicOrange {
                     MapPolyline(coordinates: smoothedCoords)
                         .stroke(
-                            VeloPalette.cyclingOrange,
+                            VeloPalette.mapRouteBlue,
                             style: StrokeStyle(lineWidth: 4.0, lineCap: .round, lineJoin: .round)
                         )
                 } else {

@@ -2,8 +2,8 @@
 //  RideAnalysisChartView.swift
 //  VeloPro
 //
-//  统一苹果健身圆角卡片风格图表群组（心率 + 体能训练后心率 + 速度 + 功率 + 海拔）：
-//  - 全部装入统一 20pt 圆角卡片，区块标题 20pt Bold 置于各自卡片上方左对齐
+//  统一苹果健身圆角卡片风格图表群组（心率 + 体能训练后心率 + 速度 + 功率 + 踏频 + 海拔）：
+//  - 全部装入统一 16pt 圆角卡片，区块标题 20pt Bold 置于各自卡片上方左对齐
 //  - 心率卡片合并顺滑心率曲线、峰值标、红字“平均 xxx 次/分”与苹果五色精确 5 区间分布
 //  - 体能训练后心率卡片（若有有效恢复数据）紧贴心率卡片正下方展示
 //  - 速度 / 功率 / 海拔保留实心平滑面积图、手指拖动十字准星与地图游标联动及左标右值汇总行
@@ -174,7 +174,7 @@ struct RideAnalysisChartView: View {
             metricChartCardSection(
                 title: "速度",
                 metric: .speed,
-                fillColor: VeloPalette.semanticSpeed,
+                fillColor: VeloPalette.mapRouteBlue,
                 showElevationSilhouette: analytics.hasMeaningfulElevation,
                 hasMetricData: true,
                 summaryRows: speedSummaryRows
@@ -184,7 +184,7 @@ struct RideAnalysisChartView: View {
                 metricChartCardSection(
                     title: "功率",
                     metric: .power,
-                    fillColor: VeloPalette.stravaPowerFill,
+                    fillColor: VeloPalette.chartPowerFill,
                     showElevationSilhouette: analytics.hasMeaningfulElevation,
                     hasMetricData: analytics.hasPowerData,
                     summaryRows: powerSummaryRows
@@ -195,7 +195,7 @@ struct RideAnalysisChartView: View {
                 metricChartCardSection(
                     title: "踏频",
                     metric: .cadence,
-                    fillColor: VeloPalette.semanticCadence,
+                    fillColor: VeloPalette.chartCadenceFill,
                     showElevationSilhouette: analytics.hasMeaningfulElevation,
                     hasMetricData: analytics.hasCadenceData,
                     summaryRows: cadenceSummaryRows
@@ -206,7 +206,7 @@ struct RideAnalysisChartView: View {
                 metricChartCardSection(
                     title: "海拔",
                     metric: .altitude,
-                    fillColor: VeloPalette.stravaElevationFill,
+                    fillColor: VeloPalette.chartElevationFill,
                     showElevationSilhouette: false,
                     hasMetricData: true,
                     summaryRows: elevationSummaryRows
@@ -531,7 +531,7 @@ private struct StravaSolidAreaChart: View {
         .chartXAxis {
             AxisMarks(values: model.allXTicks) { value in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(VeloPalette.stravaChartGridLine)
+                    .foregroundStyle(VeloPalette.chartGridLine)
                 AxisValueLabel {
                     if let km = value.as(Double.self),
                        km > 1e-4,
@@ -547,7 +547,7 @@ private struct StravaSolidAreaChart: View {
         .chartYAxis {
             AxisMarks(position: .leading, values: model.allYTicks) { value in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(VeloPalette.stravaChartGridLine)
+                    .foregroundStyle(VeloPalette.chartGridLine)
                 AxisValueLabel {
                     if let num = value.as(Double.self) {
                         if abs(num - domain.lowerBound) < 1e-4 {
@@ -623,7 +623,7 @@ private struct ChartScrubOverlayView: View {
 
                     ZStack {
                         Rectangle()
-                            .fill(VeloPalette.primaryText.opacity(0.65))
+                            .fill(VeloPalette.accent.opacity(0.75))
                             .frame(width: 1.0, height: plotFrame.height)
                             .position(x: anchorX, y: plotFrame.midY)
 
@@ -632,11 +632,11 @@ private struct ChartScrubOverlayView: View {
                            let yInPlot = proxy.position(forY: min(max(rawVal, domain.lowerBound), domain.upperBound)) {
                             let dotY = plotFrame.minY + yInPlot
                             Circle()
-                                .fill(VeloPalette.detailCardBackground)
-                                .frame(width: 9.5, height: 9.5)
+                                .fill(VeloPalette.cardSurface)
+                                .frame(width: 10, height: 10)
                                 .overlay {
                                     Circle()
-                                        .fill(fillColor)
+                                        .fill(VeloPalette.accent)
                                         .frame(width: 6.0, height: 6.0)
                                 }
                                 .position(x: anchorX, y: dotY)
@@ -670,14 +670,13 @@ private struct ChartScrubOverlayView: View {
 
         return Text(labelText)
             .font(.system(size: 12, weight: .semibold))
-            .fontWidth(.condensed)
             .monospacedDigit()
-            .foregroundStyle(VeloPalette.detailCardBackground)
+            .foregroundStyle(VeloPalette.accentForeground)
             .lineLimit(1)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(VeloPalette.primaryText, in: Capsule())
-            .shadow(color: Color.black.opacity(0.16), radius: 6, x: 0, y: 2)
+            .background(VeloPalette.accent, in: Capsule())
+            .shadow(color: VeloPalette.softShadow, radius: 6, x: 0, y: 2)
     }
 
     private func formatScrubValue(for point: TrackPoint) -> String {

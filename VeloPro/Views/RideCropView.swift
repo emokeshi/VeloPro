@@ -2,8 +2,8 @@
 //  RideCropView.swift
 //  VeloPro
 //
-//  Strava 风格交互式骑行路线起终点裁剪视图：
-//  - 顶部高德原生 3D 矢量地图实时区分保留段（3.8pt 骑行橙）与被裁掉前/后段（2.5pt 淡灰半透明）
+//  交互式骑行路线起终点裁剪视图：
+//  - 顶部高德原生 3D 矢量地图实时区分保留段（3.8pt 苹果蓝）与被裁掉前/后段（2.5pt 淡灰半透明）
 //  - O(1) 前缀和实时对比预览裁剪后的距离、移动时间与平均速度
 //  - 起点 / 终点双滑块自动约束至少保留 2 个有效点并支持细微触感反馈
 //  - 保存后覆盖本地轨迹文件、更新 SwiftData 汇总、清理缩略图缓存并按配置静默云端同步
@@ -58,13 +58,15 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
             is3DEnabled: false
         )
 
-        if coordinator.lastSliceKey != sliceRevisionKey {
+        if coordinator.lastSliceKey != sliceRevisionKey || coordinator.lastColorScheme != colorScheme {
             coordinator.lastSliceKey = sliceRevisionKey
+            coordinator.lastColorScheme = colorScheme
             coordinator.syncOverlays(
                 on: mapView,
                 fullCoordinates: fullCoordinates,
                 displayStartIndex: displayStartIndex,
-                displayEndIndex: displayEndIndex
+                displayEndIndex: displayEndIndex,
+                colorScheme: colorScheme
             )
             coordinator.syncEndpoints(
                 on: mapView,
@@ -96,6 +98,7 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
     @MainActor
     final class Coordinator: VeloAmapBaseCoordinator {
         var lastSliceKey: String = ""
+        var lastColorScheme: ColorScheme?
         var lastCoordinatesCount: Int = -1
         var lastDisplayStartIndex: Int = -1
         var lastDisplayEndIndex: Int = -1
@@ -115,7 +118,8 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
             on mapView: MAMapView,
             fullCoordinates: [CLLocationCoordinate2D],
             displayStartIndex: Int,
-            displayEndIndex: Int
+            displayEndIndex: Int,
+            colorScheme: ColorScheme
         ) {
             let count = fullCoordinates.count
             let coordsChanged = count != lastCoordinatesCount
@@ -148,14 +152,14 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
                 )
             }
 
-            if startChanged || endChanged {
+            if startChanged || endChanged || keptPolyline == nil {
                 let kept: ArraySlice<CLLocationCoordinate2D> = (displayStartIndex >= 0 && displayStartIndex < displayEndIndex && displayEndIndex < count)
                     ? fullCoordinates[displayStartIndex...displayEndIndex]
                     : fullCoordinates[0..<0]
                 AmapMapStyleHelper.upsertStyledPolyline(
                     &keptPolyline,
                     coordinates: kept,
-                    strokeColor: VeloAmapMarkerImages.cyclingOrangeUI,
+                    strokeColor: VeloAmapMarkerImages.mapRouteBlueUIColor(for: colorScheme),
                     lineWidth: 3.8,
                     on: mapView
                 )
@@ -359,9 +363,9 @@ struct RideCropView: View {
                 .padding(.horizontal, 18)
                 .padding(.top, 18)
                 .padding(.bottom, 16)
-                .background(VeloPalette.cardBackground)
+                .background(VeloPalette.cardSurface)
             }
-            .background(VeloPalette.groupedBackground)
+            .background(VeloPalette.canvasBackground)
             .navigationTitle("裁剪路线")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -454,7 +458,7 @@ struct RideCropView: View {
                 if keptCoordinates.count >= 2 {
                     MapPolyline(coordinates: keptCoordinates)
                         .stroke(
-                            VeloPalette.cyclingOrange,
+                            VeloPalette.mapRouteBlue,
                             style: StrokeStyle(lineWidth: 3.8, lineCap: .round, lineJoin: .round)
                         )
                 }
@@ -482,17 +486,15 @@ struct RideCropView: View {
             } label: {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 34, height: 34)
-                    .background(VeloPalette.floatingCard)
-                    .clipShape(Circle())
-                    .shadow(color: VeloPalette.softShadow, radius: 4, x: 0, y: 2)
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .veloFloatingGlassCircle(diameter: 36)
             }
+            .buttonStyle(.veloTactilePress)
             .padding(12)
             .accessibilityLabel("重置地图视野")
         }
         .frame(height: 300)
-        .background(VeloPalette.surface)
+        .background(VeloPalette.secondarySurface)
     }
 
     // MARK: - 实时对比指标栏
@@ -632,7 +634,7 @@ struct RideCropView: View {
             }
 
             Slider(value: value, in: range, step: 1)
-                .tint(VeloPalette.cyclingOrange)
+                .tint(VeloPalette.accent)
                 .disabled(isSaving)
         }
     }
@@ -646,22 +648,22 @@ struct RideCropView: View {
             HStack(spacing: 8) {
                 if isSaving {
                     ProgressView()
-                        .tint(.white)
+                        .tint(VeloPalette.accentForeground)
                 }
                 Text(isSaving ? "正在保存" : "保存裁剪")
                     .font(.system(size: 16, weight: .semibold))
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(VeloPalette.accentForeground)
             .frame(maxWidth: .infinity)
             .frame(height: 50)
             .background(
                 hasCropChanges && !isSaving
-                    ? VeloPalette.cyclingOrange
-                    : VeloPalette.cyclingOrange.opacity(0.4)
+                    ? VeloPalette.accent
+                    : VeloPalette.accent.opacity(0.32),
+                in: Capsule()
             )
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.veloTactilePress)
         .disabled(!hasCropChanges || isSaving)
     }
 

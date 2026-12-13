@@ -654,12 +654,12 @@ struct MapRouteAndDetailUITests {
         #expect(region != nil && region!.span.latitudeDelta >= 0.004)
     }
 
-    @Test("RideRouteSnapshotStore 内存警告清空 LRU 并保留 crisp_v7 磁盘、updatedAt 清理旧文件、云端补轨与无负缓存")
+    @Test("RideRouteSnapshotStore 内存警告清空 LRU 并保留 crisp_v8 磁盘、updatedAt 清理旧文件、云端补轨与无负缓存")
     func snapshotStoreMemoryWarningLRUStaleCleanupBackfillAndNoNegativeCache() async throws {
         let tempDir = try TestSupport.makeTempDirectory(prefix: "SnapshotStore")
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        // 1. 内存警告清空内存缓存但保留 crisp_v7 磁盘缓存，且命中磁盘恢复
+        // 1. 内存警告清空内存缓存但保留 crisp_v8 磁盘缓存，且命中磁盘恢复
         let center = NotificationCenter()
         let store = RideRouteSnapshotStore(notificationCenter: center, snapshotsDirectory: tempDir, maxMemoryEntries: 2)
         let rideID = UUID()

@@ -152,7 +152,7 @@ struct PostWorkoutHeartRateCardView: View {
         .chartXAxis {
             AxisMarks(values: axisTicks) { value in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(VeloPalette.stravaChartGridLine)
+                    .foregroundStyle(VeloPalette.chartGridLine)
                 AxisValueLabel(anchor: axisLabelAnchor(for: value.as(Double.self) ?? 0)) {
                     if let sec = value.as(Double.self) {
                         Text(xAxisLabel(for: sec))
@@ -234,11 +234,11 @@ struct PostWorkoutHeartRateCardView: View {
     private func statusColor(for status: HeartRateRecoveryStatus) -> Color {
         switch status {
         case .slow:
-            return VeloPalette.heartRateZoneColor(.z4)
+            return VeloPalette.statusAmber
         case .normal:
-            return VeloPalette.heartRateZoneColor(.z1)
+            return VeloPalette.mapRouteBlue
         case .fast:
-            return VeloPalette.heartRateZoneColor(.z2)
+            return VeloPalette.statusGreen
         }
     }
 

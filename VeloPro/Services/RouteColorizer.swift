@@ -36,7 +36,7 @@ nonisolated enum RouteColorMode: String, CaseIterable, Identifiable, Sendable, H
     case speed
     /// 心率色阶（基于最大心率与 Z1~Z5 区间）。
     case heartRate
-    /// 经典单色骑行橙（Strava 风格）。
+    /// 单色路线（Apple Maps 经典蓝）。
     case classicOrange
 
     var id: String { rawValue }
@@ -45,7 +45,7 @@ nonisolated enum RouteColorMode: String, CaseIterable, Identifiable, Sendable, H
         switch self {
         case .speed: "速度色阶"
         case .heartRate: "心率色阶"
-        case .classicOrange: "经典骑行橙"
+        case .classicOrange: "单色路线"
         }
     }
 }

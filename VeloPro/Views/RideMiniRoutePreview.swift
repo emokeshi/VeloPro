@@ -2,9 +2,9 @@
 //  RideMiniRoutePreview.swift
 //  VeloPro
 //
-//  活动动态流 20pt 对齐圆角路线快照：
-//  - 后台基于 MKMapSnapshotter 渲染清透默认标准底图（零 POI / 零路况 / 零建筑遮挡），并使用 CoreGraphics 逐段绘制丝滑细线（3.0pt）彩色渐变轨迹与精致起终点标
-//  - 内置内存 + 磁盘二级缓存（Caches/VeloPro/Snapshots/<id>_crisp_v7.png），保障列表 120Hz 丝滑滑动
+//  活动动态流对齐圆角路线快照：
+//  - 后台基于 MKMapSnapshotter 渲染清透默认标准底图（零 POI / 零路况 / 零建筑遮挡），并使用 CoreGraphics 绘制 Apple Maps 经典蓝丝滑主线（3.0pt）与精致起终点标
+//  - 内置内存 + 磁盘二级缓存（Caches/VeloPro/Snapshots/<id>_crisp_v8.png），保障列表 120Hz 丝滑滑动
 //  - 无有效轨迹点时自动隐藏预览区，不占位、不闪白
 //
 
@@ -106,14 +106,15 @@ private actor AsyncConcurrencyGate {
     }
 }
 
-/// 轨迹彩色快照内存与磁盘缓存管理器（Swift 6 严格并发安全）。
+/// 轨迹快照内存与磁盘缓存管理器（Swift 6 严格并发安全）。
 /// - 监听 `UIApplication.didReceiveMemoryWarningNotification`，收到内存警告时立即清空内存位图 LRU 缓存，
-///   同时完整保留 `crisp_v7` 磁盘缓存，防止长途骑行或浏览历史列表时被系统因内存峰值杀后台。
+///   同时完整保留 `crisp_v8` 磁盘缓存，防止长途骑行或浏览历史列表时被系统因内存峰值杀后台。
 /// - 内置云端补轨与 `MKMapSnapshotter` 双有界并发门控、按等待者计数的取消清理与瞬时失败重试，杜绝列表缩略图永久灰屏。
 actor RideRouteSnapshotStore {
     typealias RouteSnapshotRenderer = @Sendable (ColoredRouteGradient, CGSize, CGFloat, Bool) async -> UIImage?
 
     static let shared = RideRouteSnapshotStore()
+    nonisolated static let diskCacheVersionTag = "crisp_v8"
 
     private struct InFlightEntry {
         let token: UUID
@@ -156,6 +157,13 @@ actor RideRouteSnapshotStore {
             center: notificationCenter,
             token: observerToken
         )
+
+        if snapshotsDirectory == nil {
+            let directoryURL = Self.snapshotsDirectoryURL()
+            Task.detached(priority: .utility) {
+                Self.cleanupLegacyVersionSnapshots(in: directoryURL)
+            }
+        }
     }
 
     private nonisolated var effectiveSnapshotsDirectoryURL: URL? {
@@ -184,9 +192,28 @@ actor RideRouteSnapshotStore {
     ) -> String {
         let stamp = versionTimestamp(for: updatedAt)
         if isDarkMode {
-            return "\(rideID.uuidString)_u\(stamp)_crisp_v7_dark.png"
+            return "\(rideID.uuidString)_u\(stamp)_\(diskCacheVersionTag)_dark.png"
         }
-        return "\(rideID.uuidString)_u\(stamp)_crisp_v7.png"
+        return "\(rideID.uuidString)_u\(stamp)_\(diskCacheVersionTag).png"
+    }
+
+    /// 清理快照目录中所有旧版本（如 `crisp_v7` 及更早代际）磁盘残留文件，仅保留当前 `crisp_v8` 快照。
+    nonisolated static func cleanupLegacyVersionSnapshots(in directoryURL: URL? = snapshotsDirectoryURL()) {
+        guard let directoryURL else { return }
+        let fileManager = FileManager.default
+        guard let items = try? fileManager.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let currentMarker = "_\(diskCacheVersionTag)"
+        for itemURL in items {
+            let name = itemURL.lastPathComponent
+            guard name.hasSuffix(".png"), !name.contains(currentMarker) else { continue }
+            try? fileManager.removeItem(at: itemURL)
+        }
     }
 
     nonisolated static func cacheFileURL(
@@ -340,7 +367,7 @@ actor RideRouteSnapshotStore {
 
                 let gradient = RouteColorizer.buildGradient(
                     from: validPoints,
-                    mode: .speed,
+                    mode: .classicOrange,
                     maxRoutePoints: 420
                 )
                 guard !Task.isCancelled, gradient.samples.count >= 2 else {
@@ -521,15 +548,21 @@ actor RideRouteSnapshotStore {
         guard let directoryURL = effectiveSnapshotsDirectoryURL else { return }
         if diskIndexByRideID == nil {
             var index: [UUID: Set<String>] = [:]
-            if let items = try? FileManager.default.contentsOfDirectory(
+            let currentMarker = "_\(Self.diskCacheVersionTag)"
+            let fileManager = FileManager.default
+            if let items = try? fileManager.contentsOfDirectory(
                 at: directoryURL,
                 includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             ) {
                 for itemURL in items {
                     let name = itemURL.lastPathComponent
-                    guard name.hasSuffix(".png"),
-                          let underscore = name.firstIndex(of: "_"),
+                    guard name.hasSuffix(".png") else { continue }
+                    if !name.contains(currentMarker) {
+                        try? fileManager.removeItem(at: itemURL)
+                        continue
+                    }
+                    guard let underscore = name.firstIndex(of: "_"),
                           let parsedID = UUID(uuidString: String(name[..<underscore])) else {
                         continue
                     }
@@ -688,6 +721,7 @@ actor RideRouteSnapshotStore {
             baseImage: mapSnapshot.image,
             projectedPoints: projectedPoints,
             samples: gradient.samples,
+            effectiveMode: gradient.effectiveMode,
             size: size,
             scale: max(1.0, scale),
             isDarkMode: isDarkMode
@@ -698,6 +732,7 @@ actor RideRouteSnapshotStore {
         baseImage: UIImage,
         projectedPoints: [CGPoint],
         samples: [ColoredRouteSample],
+        effectiveMode: RouteColorMode,
         size: CGSize,
         scale: CGFloat,
         isDarkMode: Bool
@@ -715,14 +750,12 @@ actor RideRouteSnapshotStore {
                 return
             }
 
-            // 第一遍：绘制柔和半透明细描边底座（浅色 0.72，深色 0.48）
-            let casingStroke = isDarkMode
-                ? UIColor(white: 0.10, alpha: 0.48)
-                : UIColor.white.withAlphaComponent(0.72)
+            // 第一遍：绘制柔和半透明细描边底座（浅色白透 0.84 / 深色暗透 0.62）
+            let casingStroke = VeloRouteBadgeRenderer.routeCasingUIColor(isDarkMode: isDarkMode)
             cg.saveGState()
             cg.setLineCap(.round)
             cg.setLineJoin(.round)
-            cg.setLineWidth(4.2)
+            cg.setLineWidth(4.4)
             cg.setStrokeColor(casingStroke.cgColor)
             cg.beginPath()
             cg.move(to: projectedPoints[0])
@@ -732,36 +765,47 @@ actor RideRouteSnapshotStore {
             cg.strokePath()
             cg.restoreGState()
 
-            // 第二遍：逐段绘制速度彩色渐变丝滑细线（3.0pt）
+            // 第二遍：默认绘制纯净 Apple Maps 经典蓝主线（3.0pt），若启用色阶模式则绘制平滑渐变细线
             cg.saveGState()
             cg.setLineCap(.round)
             cg.setLineJoin(.round)
             cg.setLineWidth(3.0)
 
-            for index in 1..<projectedPoints.count {
-                let p0 = projectedPoints[index - 1]
-                let p1 = projectedPoints[index]
-                let segColor = RouteRGBA.interpolate(
-                    from: samples[index - 1].color,
-                    to: samples[index].color,
-                    t: 0.5
-                )
-                cg.setStrokeColor(segColor.uiColor.cgColor)
+            if effectiveMode == .classicOrange {
+                let blueStroke = VeloRouteBadgeRenderer.routeBlueUIColor(isDarkMode: isDarkMode)
+                cg.setStrokeColor(blueStroke.cgColor)
                 cg.beginPath()
-                cg.move(to: p0)
-                cg.addLine(to: p1)
+                cg.move(to: projectedPoints[0])
+                for index in 1..<projectedPoints.count {
+                    cg.addLine(to: projectedPoints[index])
+                }
                 cg.strokePath()
+            } else {
+                for index in 1..<projectedPoints.count {
+                    let p0 = projectedPoints[index - 1]
+                    let p1 = projectedPoints[index]
+                    let segColor = RouteRGBA.interpolate(
+                        from: samples[index - 1].color,
+                        to: samples[index].color,
+                        t: 0.5
+                    )
+                    cg.setStrokeColor(segColor.uiColor.cgColor)
+                    cg.beginPath()
+                    cg.move(to: p0)
+                    cg.addLine(to: p1)
+                    cg.strokePath()
+                }
             }
             cg.restoreGState()
 
-            // 第三遍：绘制 3.5pt 鲜绿起点小圆点与迷你黑白格终点小圆标
+            // 第三遍：绘制干净克制的原生绿起点小圆点与迷你黑白格终点小圆标
             if let startPoint = projectedPoints.first {
                 VeloRouteBadgeRenderer.drawDot(
                     in: cg,
                     center: startPoint,
                     outerRadius: 5.0,
                     innerRadius: 3.5,
-                    innerColor: UIColor(red: 0.16, green: 0.74, blue: 0.30, alpha: 1.0),
+                    innerColor: VeloRouteBadgeRenderer.startGreenUIColor,
                     shadow: (blur: 2.0, offsetY: 1.0, alpha: 0.22)
                 )
             }
@@ -843,7 +887,7 @@ struct RideMiniRoutePreview: View {
             }
 
             ZStack {
-                VeloPalette.surface
+                VeloPalette.secondarySurface
                     .overlay {
                         if resolvedImage == nil {
                             Image(systemName: "map")

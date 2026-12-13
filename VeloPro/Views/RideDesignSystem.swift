@@ -118,6 +118,23 @@ enum VeloPalette {
     static let stravaElevationSilhouette = adaptiveRGB(light: (229, 229, 234, 1), dark: (44, 44, 46, 1))
     static let stravaChartGridLine = Color(uiColor: .separator)
 
+    /// Apple 健身克制数据图色阶（功率石墨靛 / 踏频冷静青灰 / 海拔中性灰）。
+    static let chartPowerFill = adaptiveRGB(light: (64, 74, 122, 1), dark: (126, 138, 194, 1))
+    static let chartCadenceFill = adaptiveRGB(light: (42, 118, 126, 1), dark: (90, 178, 186, 1))
+    static let chartElevationFill = stravaElevationFill
+    static let chartGridLine = Color(uiColor: .separator)
+
+    /// 骑行分析 4 层强度分布冷静黑白灰阶（恢复 → 无氧由浅入深）。
+    static let intensityRecoverySlate = adaptiveRGB(light: (199, 199, 204, 1), dark: (72, 72, 74, 1))
+    static let intensityAerobicSlate = adaptiveRGB(light: (142, 142, 147, 1), dark: (118, 118, 124, 1))
+    static let intensityTempoSlate = adaptiveRGB(light: (82, 82, 88, 1), dark: (182, 182, 188, 1))
+    static let intensityAnaerobicInk = brandAccent
+
+    /// 踏频效率 3 段冷静灰阶（<70 偏低 / 70–95 高效主区 / >95 高踏频）。
+    static let cadenceLowSlate = adaptiveRGB(light: (188, 188, 194, 1), dark: (82, 82, 86, 1))
+    static let cadenceEfficientInk = brandAccent
+    static let cadenceHighSlate = adaptiveRGB(light: (116, 116, 122, 1), dark: (162, 162, 168, 1))
+
     /// Batch 2~4 兼容辅助（已移除深色顶部金属高光渐变，改为干净无多余装饰的原生成层）。
     static func cardBorderGradient(for colorScheme: ColorScheme) -> LinearGradient {
         let edgeColor = colorScheme == .dark ? Color.clear : Color(uiColor: .separator).opacity(0.28)
@@ -339,7 +356,7 @@ enum RideMetricsFormatter {
     }
 }
 
-/// 运动精密指标数值排版组件：原生窄体粗黑等宽数字（`.fontWidth(.condensed)` + `.monospacedDigit()`）+ 次级灰单位，按 `.firstTextBaseline` 紧贴排布。
+/// 运动精密指标数值排版组件：标准 SF Pro 等宽数字（默认自然字宽，按需可选 `.condensed`）+ 次级灰单位，按 `.firstTextBaseline` 紧贴排布。
 struct VeloMetricValueText: View {
     nonisolated struct Segment: Sendable, Hashable {
         let value: String
@@ -360,6 +377,7 @@ struct VeloMetricValueText: View {
     let unitColor: Color
     let unitSpacing: CGFloat
     let segmentSpacing: CGFloat
+    let isCondensed: Bool
 
     init(
         value: String,
@@ -370,7 +388,8 @@ struct VeloMetricValueText: View {
         unitWeight: Font.Weight = .medium,
         valueColor: Color = VeloPalette.primaryText,
         unitColor: Color = VeloPalette.secondaryText,
-        unitSpacing: CGFloat = 1.5
+        unitSpacing: CGFloat = 1.5,
+        isCondensed: Bool = false
     ) {
         self.segments = [Segment(value, unit: unit)]
         self.valueFontSize = valueFontSize
@@ -381,6 +400,7 @@ struct VeloMetricValueText: View {
         self.unitColor = unitColor
         self.unitSpacing = unitSpacing
         self.segmentSpacing = 5
+        self.isCondensed = isCondensed
     }
 
     init(
@@ -392,7 +412,8 @@ struct VeloMetricValueText: View {
         valueColor: Color = VeloPalette.primaryText,
         unitColor: Color = VeloPalette.secondaryText,
         unitSpacing: CGFloat = 1.5,
-        segmentSpacing: CGFloat = 5
+        segmentSpacing: CGFloat = 5,
+        isCondensed: Bool = false
     ) {
         self.segments = segments
         self.valueFontSize = valueFontSize
@@ -403,6 +424,7 @@ struct VeloMetricValueText: View {
         self.unitColor = unitColor
         self.unitSpacing = unitSpacing
         self.segmentSpacing = segmentSpacing
+        self.isCondensed = isCondensed
     }
 
     var body: some View {
@@ -411,7 +433,7 @@ struct VeloMetricValueText: View {
                 HStack(alignment: .firstTextBaseline, spacing: unitSpacing) {
                     Text(segment.value)
                         .font(.system(size: valueFontSize, weight: valueWeight, design: .default))
-                        .fontWidth(.condensed)
+                        .fontWidth(isCondensed ? .condensed : .standard)
                         .monospacedDigit()
                         .foregroundStyle(valueColor)
 
@@ -642,16 +664,19 @@ extension ButtonStyle where Self == VeloTactilePressButtonStyle {
     }
 }
 
-/// 统一圆角卡片容器（浅色 `#FFFFFF` / 深色 `#1C1C1E`）。
+/// 统一圆角卡片容器（浅色 `#FFFFFF` / 深色 `#1C1C1E`，默认 `16pt` 原生连续圆角）。
 struct RideDetailCard<Content: View>: View {
     let innerPadding: CGFloat
+    let cornerRadius: CGFloat
     let content: Content
 
     init(
         innerPadding: CGFloat = 16,
+        cornerRadius: CGFloat = 16,
         @ViewBuilder content: () -> Content
     ) {
         self.innerPadding = innerPadding
+        self.cornerRadius = cornerRadius
         self.content = content()
     }
 
@@ -659,7 +684,7 @@ struct RideDetailCard<Content: View>: View {
         content
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(innerPadding)
-            .veloCardChrome(cornerRadius: 20)
+            .veloCardChrome(cornerRadius: cornerRadius)
     }
 }
 

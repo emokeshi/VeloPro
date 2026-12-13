@@ -17,6 +17,24 @@ import UIKit
 // MARK: - 共享 CoreGraphics 矢量徽标绘制器（3x 离屏图标与后台快照共用，strict concurrency nonisolated）
 
 nonisolated enum VeloRouteBadgeRenderer: Sendable {
+    /// Apple Maps 经典蓝（浅色 `#007AFF` / 深色 `#0A84FF`），供高德矢量引擎与后台快照共用。
+    static func routeBlueUIColor(isDarkMode: Bool) -> UIColor {
+        isDarkMode
+            ? UIColor(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 0.0, green: 122.0 / 255.0, blue: 1.0, alpha: 1.0)
+    }
+
+    /// 路线柔和描边底座色（浅色白透 0.84 / 深色或卫星暗底 0.62）。
+    static func routeCasingUIColor(isDarkMode: Bool, isSatellite: Bool = false) -> UIColor {
+        if isDarkMode || isSatellite {
+            return UIColor(white: 0.05, alpha: 0.62)
+        }
+        return UIColor.white.withAlphaComponent(0.84)
+    }
+
+    /// 起点圆点原生绿。
+    static let startGreenUIColor = UIColor(red: 0.25, green: 0.78, blue: 0.22, alpha: 1.0)
+
     static func drawDot(
         in cg: CGContext,
         center: CGPoint,
@@ -229,20 +247,15 @@ enum VeloAmapMarkerImages {
             ? UIColor(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0, alpha: 1.0)
             : UIColor(red: 0.0, green: 122.0 / 255.0, blue: 1.0, alpha: 1.0)
     }
-    static let startGreenUI = UIColor(red: 0.25, green: 0.78, blue: 0.22, alpha: 1.0)
+    static let startGreenUI = VeloRouteBadgeRenderer.startGreenUIColor
     static let destructiveRedUI = UIColor.systemRed
 
     static func mapRouteBlueUIColor(for colorScheme: ColorScheme) -> UIColor {
-        colorScheme == .dark
-            ? UIColor(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0, alpha: 1.0)
-            : UIColor(red: 0.0, green: 122.0 / 255.0, blue: 1.0, alpha: 1.0)
+        VeloRouteBadgeRenderer.routeBlueUIColor(isDarkMode: colorScheme == .dark)
     }
 
     static func mapRouteCasingUIColor(for colorScheme: ColorScheme, isSatellite: Bool = false) -> UIColor {
-        if colorScheme == .dark || isSatellite {
-            return UIColor(white: 0.05, alpha: 0.62)
-        }
-        return UIColor.white.withAlphaComponent(0.84)
+        VeloRouteBadgeRenderer.routeCasingUIColor(isDarkMode: colorScheme == .dark, isSatellite: isSatellite)
     }
 
     static let startDot: UIImage = renderEndpointDot(

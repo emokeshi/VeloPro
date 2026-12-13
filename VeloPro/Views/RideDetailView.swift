@@ -2,7 +2,7 @@
 //  RideDetailView.swift
 //  VeloPro
 //
-//  Strava 1:1 骑行详情页（全出血交互地图 + 三段式可拖拽白色 Sheet + 四大独立实心面积图 + 极简通栏分段表）：
+//  骑行详情页（全出血交互地图 + 三段式可拖拽原生 Sheet + 独立实心面积图 + 极简通栏分段表）：
 //  - 全出血 GPU 矢量轨迹地图直通状态栏，配悬浮圆形 `<` / `⋯` / 图层 / `3D` / `▶` 动态回放按钮
 //  - 确定性三段式 Sheet 手势状态机（收起态 105pt / 默认半开态 44%:56% / 全屏展开态顶栏导航）：
 //    - 任何时刻点击 `<` / `v` 强制取消未完成拖拽、归零临时偏移、收起键盘，杜绝半截悬空卡死
@@ -1157,7 +1157,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
             .frame(width: totalWidth, height: totalHeight, alignment: .top)
             .background {
                 sheetShape
-                    .fill(VeloPalette.detailCanvas)
+                    .fill(VeloPalette.canvasBackground)
                     .shadow(
                         color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.09),
                         radius: 14,
@@ -1213,7 +1213,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
             }
         }
         .frame(width: totalWidth, height: currentHeaderHeight, alignment: .bottom)
-        .background(VeloPalette.detailCanvas)
+        .background(VeloPalette.canvasBackground)
         .contentShape(Rectangle())
     }
 
@@ -1222,7 +1222,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
             ZStack {
                 Text("骑行")
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(VeloPalette.primaryText)
 
                 HStack(alignment: .center) {
                     Button {
@@ -1230,11 +1230,11 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                     } label: {
                         ZStack {
                             Circle()
-                                .fill(VeloPalette.detailCardBackground)
+                                .fill(VeloPalette.cardSurface)
                                 .frame(width: 38, height: 38)
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(VeloPalette.primaryText)
                                 .offset(y: 0.5)
                         }
                     }
@@ -1256,7 +1256,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
             HairlineDivider(axis: .horizontal)
                 .opacity(0.45)
         }
-        .background(VeloPalette.detailCanvas)
+        .background(VeloPalette.canvasBackground)
     }
 
     // MARK: - 地图悬浮圆形控制按钮层
@@ -1282,7 +1282,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                     floatingCircleSurface(diameter: buttonDiameter) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(VeloPalette.primaryText)
                             .offset(x: -1)
                     }
                 }
@@ -1291,12 +1291,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 
                 Spacer(minLength: 4)
 
-                RideDetailPlaybackTelemetryPillView(
-                    playbackModel: playbackModel,
-                    surfaceFill: floatingSurfaceFill,
-                    surfaceStroke: floatingSurfaceStroke,
-                    shadowColor: floatingShadowColor
-                )
+                RideDetailPlaybackTelemetryPillView(playbackModel: playbackModel)
 
                 Spacer(minLength: 4)
 
@@ -1316,13 +1311,10 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                         isSatelliteEnabled.toggle()
                     }
                 } label: {
-                    floatingCircleSurface(
-                        diameter: buttonDiameter,
-                        isHighlighted: isSatelliteEnabled
-                    ) {
+                    floatingCircleSurface(diameter: buttonDiameter) {
                         Image(systemName: "square.2.layers.3d")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(isSatelliteEnabled ? VeloPalette.cyclingOrange : Color.primary)
+                            .foregroundStyle(isSatelliteEnabled ? VeloPalette.mapRouteBlue : VeloPalette.primaryText)
                     }
                 }
                 .buttonStyle(.plain)
@@ -1332,13 +1324,10 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                     HapticFeedback.light()
                     is3DEnabled.toggle()
                 } label: {
-                    floatingCircleSurface(
-                        diameter: buttonDiameter,
-                        isHighlighted: is3DEnabled
-                    ) {
+                    floatingCircleSurface(diameter: buttonDiameter) {
                         Text("3D")
                             .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(is3DEnabled ? VeloPalette.cyclingOrange : Color.primary)
+                            .foregroundStyle(is3DEnabled ? VeloPalette.mapRouteBlue : VeloPalette.primaryText)
                     }
                 }
                 .buttonStyle(.plain)
@@ -1352,10 +1341,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
             RideDetailPlaybackToggleButtonView(
                 playbackModel: playbackModel,
                 canPlayRoute: canPlayRoute,
-                diameter: playDiameter,
-                surfaceFill: floatingSurfaceFill,
-                surfaceStroke: floatingSurfaceStroke,
-                shadowColor: floatingShadowColor
+                diameter: playDiameter
             )
             .opacity(canPlayRoute ? playOpacity : playOpacity * 0.45)
             .position(
@@ -1368,37 +1354,10 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 
     private func floatingCircleSurface<Content: View>(
         diameter: CGFloat,
-        isHighlighted: Bool = false,
         @ViewBuilder content: () -> Content
     ) -> some View {
         content()
-            .veloFloatingMapCircle(
-                diameter: diameter,
-                fillColor: floatingSurfaceFill,
-                borderColor: isHighlighted ? VeloPalette.cyclingOrange.opacity(0.65) : floatingSurfaceStroke,
-                borderWidth: isHighlighted ? 1.25 : 0.5,
-                shadowColor: floatingShadowColor,
-                shadowRadius: 8,
-                shadowY: 2
-            )
-    }
-
-    private var floatingSurfaceFill: Color {
-        colorScheme == .dark
-            ? Color(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0).opacity(0.92)
-            : Color.white.opacity(0.94)
-    }
-
-    private var floatingSurfaceStroke: Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.14)
-            : Color.black.opacity(0.06)
-    }
-
-    private var floatingShadowColor: Color {
-        colorScheme == .dark
-            ? Color.black.opacity(0.45)
-            : Color.black.opacity(0.12)
+            .veloFloatingGlassCircle(diameter: diameter)
     }
 
     private func sharePosterButton(diameter: CGFloat, useFloatingChrome: Bool) -> some View {
@@ -1411,17 +1370,17 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                 floatingCircleSurface(diameter: diameter) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(VeloPalette.primaryText)
                         .offset(y: -1)
                 }
             } else {
                 ZStack {
                     Circle()
-                        .fill(VeloPalette.detailCardBackground)
+                        .fill(VeloPalette.cardSurface)
                         .frame(width: diameter, height: diameter)
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(VeloPalette.primaryText)
                         .offset(y: -1)
                 }
             }
@@ -1442,7 +1401,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                     } else {
                         ZStack {
                             Circle()
-                                .fill(VeloPalette.detailCardBackground)
+                                .fill(VeloPalette.cardSurface)
                                 .frame(width: diameter, height: diameter)
                             ProgressView()
                                 .controlSize(.small)
@@ -1489,16 +1448,16 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                         floatingCircleSurface(diameter: diameter) {
                             Image(systemName: "ellipsis")
                                 .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(VeloPalette.primaryText)
                         }
                     } else {
                         ZStack {
                             Circle()
-                                .fill(VeloPalette.detailCardBackground)
+                                .fill(VeloPalette.cardSurface)
                                 .frame(width: diameter, height: diameter)
                             Image(systemName: "ellipsis")
                                 .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(VeloPalette.primaryText)
                         }
                     }
                 }
@@ -1511,26 +1470,25 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
         VStack(spacing: 10) {
             Image(systemName: "icloud.slash")
                 .font(.system(size: 22, weight: .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VeloPalette.secondaryText)
 
             Text("轨迹加载失败")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VeloPalette.secondaryText)
 
             Button("重试") {
                 onRetryTrackLoad()
             }
             .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(VeloPalette.cyclingOrange)
+            .foregroundStyle(VeloPalette.accentForeground)
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
-            .background(VeloPalette.cyclingOrange.opacity(0.12), in: Capsule())
+            .background(VeloPalette.accent, in: Capsule())
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
-        .background(floatingSurfaceFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: floatingShadowColor, radius: 10, x: 0, y: 3)
+        .veloFloatingGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     // MARK: - 拖拽手势与防卡死交互动作
@@ -1663,39 +1621,31 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 /// 顶部回放悬浮读数 HUD：唯一观测 `playbackModel.metrics`（60Hz）的最小文本胶囊。
 private struct RideDetailPlaybackTelemetryPillView: View {
     let playbackModel: RideRoutePlaybackModel
-    let surfaceFill: Color
-    let surfaceStroke: Color
-    let shadowColor: Color
 
     var body: some View {
         if playbackModel.isPlaying, let metrics = playbackModel.metrics {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(VeloPalette.cyclingOrange)
+                    .fill(VeloPalette.mapRouteBlue)
                     .frame(width: 7, height: 7)
 
                 Text("\(RideMetricsFormatter.distanceKm(metrics.distanceMeters)) km")
                     .font(.system(size: 13, weight: .semibold))
                     .monospacedDigit()
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(VeloPalette.primaryText)
 
                 Text("·")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VeloPalette.secondaryText)
 
                 Text("\(RideMetricsFormatter.speedKmh(metrics.speedMps)) km/h")
                     .font(.system(size: 13, weight: .semibold))
                     .monospacedDigit()
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(VeloPalette.primaryText)
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 8)
-            .background(surfaceFill, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(surfaceStroke, lineWidth: 0.5)
-            )
-            .shadow(color: shadowColor, radius: 8, x: 0, y: 2)
+            .veloFloatingGlassCapsule()
             .allowsHitTesting(false)
             .transition(.opacity.combined(with: .scale(scale: 0.94)))
         }
@@ -1707,9 +1657,6 @@ private struct RideDetailPlaybackToggleButtonView: View {
     let playbackModel: RideRoutePlaybackModel
     let canPlayRoute: Bool
     let diameter: CGFloat
-    let surfaceFill: Color
-    let surfaceStroke: Color
-    let shadowColor: Color
 
     var body: some View {
         let isPlaying = playbackModel.isPlaying
@@ -1721,32 +1668,21 @@ private struct RideDetailPlaybackToggleButtonView: View {
                 playbackModel.toggle()
             }
         } label: {
-            ZStack {
-                Circle()
-                    .fill(surfaceFill)
-                    .frame(width: diameter, height: diameter)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(
-                                isPlaying ? VeloPalette.cyclingOrange.opacity(0.65) : surfaceStroke,
-                                lineWidth: isPlaying ? 1.25 : 0.5
-                            )
-                    )
-                    .shadow(color: shadowColor, radius: 8, x: 0, y: 2)
-
+            Group {
                 if isPlaying {
                     Image(systemName: "pause.fill")
                         .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(VeloPalette.cyclingOrange)
+                        .foregroundStyle(VeloPalette.mapRouteBlue)
                 } else {
                     Image(systemName: "play")
                         .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(VeloPalette.primaryText)
                         .offset(x: 1.5)
                 }
             }
+            .veloFloatingGlassCircle(diameter: diameter)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.veloTactilePress)
         .disabled(!canPlayRoute)
         .accessibilityLabel(isPlaying ? "停止路线回放" : "播放路线动态回放")
     }
@@ -1964,7 +1900,6 @@ private struct RideDetailSheetContentView: View {
         VStack(spacing: 5) {
             Text(label)
                 .font(.system(size: 12, weight: .regular))
-                .tracking(0.6)
                 .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
 
@@ -2005,18 +1940,18 @@ private struct RideDetailTitleRowView: View {
                         }
                         .padding(.horizontal, 10)
                         .frame(height: 42)
-                        .background(VeloPalette.detailCardBackground)
+                        .background(VeloPalette.cardSurface)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(VeloPalette.cyclingOrange, lineWidth: 1)
+                                .strokeBorder(VeloPalette.accent, lineWidth: 1)
                         )
 
                     Button("完成") {
                         commitTitleEdit()
                     }
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(VeloPalette.cyclingOrange)
+                    .foregroundStyle(VeloPalette.accent)
                     .buttonStyle(.plain)
 
                     Button("取消") {
