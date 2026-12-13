@@ -97,6 +97,8 @@ final class LiveRideState {
 
     var activeCalories: Double = 0
     var gpsHorizontalAccuracy: Double?
+    /// 骑行活跃期（含自动暂停 / 手动暂停）仅用于地图蓝点与相机跟随的最新实时 WGS-84 坐标，不写入停顿轨迹线。
+    var currentLiveCoordinate: GeoCoordinate?
     var trackPoints: [TrackPoint] = []
 
     /// 重置为初始待命状态，准备下一次骑行。
@@ -133,6 +135,7 @@ final class LiveRideState {
         currentDi2Gear = nil
         activeCalories = 0
         gpsHorizontalAccuracy = nil
+        currentLiveCoordinate = nil
         trackPoints = []
     }
 }

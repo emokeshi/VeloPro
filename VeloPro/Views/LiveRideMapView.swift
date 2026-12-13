@@ -383,11 +383,11 @@ nonisolated enum MapTrackingMode: Equatable, Sendable {
     var accessibilityLabel: String {
         switch self {
         case .free:
-            "切换为位置居中"
+            "回到当前位置"
         case .followLocation:
             "切换为车头朝上跟随"
         case .followHeading:
-            "切换为自由浏览"
+            "切换为正北朝上跟随"
         }
     }
 }
@@ -402,6 +402,10 @@ nonisolated struct LiveMapCameraController: Sendable, Equatable {
     static let default3DCameraDistance: Double = 900
     static let default3DCameraPitch: Double = 52
     static let realtimeFollowThresholdMeters: Double = 2.0
+    /// 用户拖走或缩放地图后自动吸回跟随的唯一权威延迟（秒）。
+    static let autoSnapBackDelaySeconds: TimeInterval = 5.0
+    /// 模拟器 MapKit 2D 跟随态允许保留用户缩放视野的相机距离范围（米，与高德 `12.0...18.5` 视野对齐）。
+    static let followDistanceRange: ClosedRange<Double> = 150...8_000
 
     let programmaticSuppressionDuration: TimeInterval
     private(set) var programmaticUpdateDeadline: Date?
@@ -428,11 +432,10 @@ nonisolated struct LiveMapCameraController: Sendable, Equatable {
         guard !useDefaultZoom,
               let existingDistance,
               existingDistance.isFinite,
-              existingDistance >= 300,
-              existingDistance <= 1_800 else {
+              followDistanceRange.contains(existingDistance) else {
             return fallback
         }
-        return existingDistance
+        return is3DEnabled ? min(existingDistance, default3DCameraDistance) : existingDistance
     }
 
     /// 计算两个航向角之间的最短绝对夹角（`0° ~ 180°`）。
@@ -511,6 +514,143 @@ nonisolated struct LiveMapCameraController: Sendable, Equatable {
     }
 }
 
+/// 地图拖动/缩放后 5 秒自动吸回纯逻辑状态机（高德与 MapKit 双轨共享，支持确定性单元测试）：
+/// - 用户开始拖动或双指缩放时立即切入临时浏览态（`.free`），记录此前跟随模式并取消既有定时；
+/// - 连续多次拖动或并发拖动+缩放期间持续重置计时，仅在最后一次手势结束满 `delaySeconds` 后触发吸回；
+/// - 点击定位按钮、从全屏码表切回或锁屏回前台时立即取消滞留定时并恢复跟随，永不锁死在永久自由浏览。
+nonisolated struct LiveMapAutoSnapBackStateMachine: Sendable, Equatable {
+    struct Schedule: Sendable, Equatable {
+        let generation: UInt64
+        let delaySeconds: TimeInterval
+    }
+
+    let delaySeconds: TimeInterval
+    private(set) var activeGestureCount: Int = 0
+    private(set) var resumeTargetMode: MapTrackingMode?
+    private(set) var timerGeneration: UInt64 = 0
+    private(set) var scheduledDeadline: Date?
+
+    init(delaySeconds: TimeInterval = LiveMapCameraController.autoSnapBackDelaySeconds) {
+        self.delaySeconds = max(0.1, delaySeconds)
+    }
+
+    var isInteracting: Bool {
+        activeGestureCount > 0
+    }
+
+    var hasPendingSnapBack: Bool {
+        scheduledDeadline != nil && resumeTargetMode != nil
+    }
+
+    mutating func userInteractionBegan(currentMode: MapTrackingMode) -> MapTrackingMode {
+        activeGestureCount += 1
+        scheduledDeadline = nil
+        timerGeneration &+= 1
+        if currentMode != .free {
+            resumeTargetMode = currentMode
+        } else if resumeTargetMode == nil {
+            resumeTargetMode = .followLocation
+        }
+        return .free
+    }
+
+    mutating func userInteractionEnded(
+        currentMode: MapTrackingMode,
+        at now: Date
+    ) -> Schedule? {
+        activeGestureCount = max(0, activeGestureCount - 1)
+        guard activeGestureCount == 0,
+              currentMode == .free,
+              resumeTargetMode != nil else {
+            return nil
+        }
+        timerGeneration &+= 1
+        scheduledDeadline = now.addingTimeInterval(delaySeconds)
+        return Schedule(generation: timerGeneration, delaySeconds: delaySeconds)
+    }
+
+    /// 离散手势回调入口（如模拟器 MapKit 双指缩放仅触发 `onChange(of: cameraPosition)` 时）。
+    mutating func userDiscreteInteraction(
+        currentMode: MapTrackingMode,
+        at now: Date
+    ) -> (nextMode: MapTrackingMode, schedule: Schedule?) {
+        if currentMode != .free {
+            resumeTargetMode = currentMode
+        } else if resumeTargetMode == nil {
+            resumeTargetMode = .followLocation
+        }
+        scheduledDeadline = nil
+        timerGeneration &+= 1
+        guard activeGestureCount == 0 else {
+            return (.free, nil)
+        }
+        scheduledDeadline = now.addingTimeInterval(delaySeconds)
+        return (.free, Schedule(generation: timerGeneration, delaySeconds: delaySeconds))
+    }
+
+    mutating func fireTimer(
+        generation: UInt64,
+        currentMode: MapTrackingMode
+    ) -> MapTrackingMode? {
+        guard generation == timerGeneration,
+              activeGestureCount == 0,
+              currentMode == .free,
+              scheduledDeadline != nil,
+              let target = resumeTargetMode else {
+            return nil
+        }
+        scheduledDeadline = nil
+        resumeTargetMode = nil
+        return target
+    }
+
+    /// 右下角定位按钮点击：临时浏览态立即吸回跟随；已在跟随态时在正北居中与车头朝上之间平滑切换，绝不锁死在 `.free`。
+    mutating func handleLocationButtonTap(
+        currentMode: MapTrackingMode
+    ) -> (nextMode: MapTrackingMode, forceDefaultZoom: Bool) {
+        activeGestureCount = 0
+        scheduledDeadline = nil
+        timerGeneration &+= 1
+
+        switch currentMode {
+        case .free:
+            let target = resumeTargetMode ?? .followLocation
+            resumeTargetMode = nil
+            return (target, false)
+        case .followLocation:
+            resumeTargetMode = nil
+            return (.followHeading, false)
+        case .followHeading:
+            resumeTargetMode = nil
+            return (.followLocation, false)
+        }
+    }
+
+    /// 全屏码表切回或锁屏/退后台返回前台：取消滞留定时并自动恢复跟随。
+    mutating func handleVisibilityOrForegroundResume(
+        currentMode: MapTrackingMode
+    ) -> MapTrackingMode {
+        activeGestureCount = 0
+        scheduledDeadline = nil
+        timerGeneration &+= 1
+
+        if currentMode == .free {
+            let target = resumeTargetMode ?? .followLocation
+            resumeTargetMode = nil
+            return target
+        }
+        resumeTargetMode = nil
+        return currentMode
+    }
+
+    /// 进入隐藏态或退后台时取消在途定时与残余手势计数，保留待恢复目标模式。
+    mutating func cancelPendingTimer() {
+        activeGestureCount = 0
+        scheduledDeadline = nil
+        timerGeneration &+= 1
+    }
+}
+
 /// 主骑行地图相机指令（用于 SwiftUI 与高德原生 `MAMapView` 之间精准同步一次性归中/3D/复位动作）。
 private struct LiveMapCameraCommand: Equatable {
     enum Kind: Equatable {
@@ -538,15 +678,20 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
     let isSatelliteEnabled: Bool
     let is3DEnabled: Bool
     let trackingMode: MapTrackingMode
+    let allowsContinuousFollow: Bool
     let isScreenLocked: Bool
     let isRenderingPaused: Bool
     let viewportHeight: CGFloat
     let bottomInset: CGFloat
     let cameraCommand: LiveMapCameraCommand?
-    let onUserDidInteract: () -> Void
+    let onUserInteractionBegan: () -> Void
+    let onUserInteractionEnded: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onUserDidInteract: onUserDidInteract)
+        Coordinator(
+            onUserInteractionBegan: onUserInteractionBegan,
+            onUserInteractionEnded: onUserInteractionEnded
+        )
     }
 
     func makeUIView(context: Context) -> MAMapView {
@@ -615,10 +760,14 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             mapView.renderringDisabled = isRenderingPaused
         }
         // 退后台/锁屏或切至全屏码表隐藏期间彻底暂停高德 GPU 绘制与折线/相机刷新，回可见态时一次性补齐
-        guard !isRenderingPaused else { return }
+        guard !isRenderingPaused else {
+            context.coordinator.resetInteractionState()
+            return
+        }
 
         let coordinator = context.coordinator
-        coordinator.onUserDidInteract = onUserDidInteract
+        coordinator.onUserInteractionBegan = onUserInteractionBegan
+        coordinator.onUserInteractionEnded = onUserInteractionEnded
         coordinator.trackingMode = trackingMode
         coordinator.is3DEnabled = is3DEnabled
         coordinator.isScreenLocked = isScreenLocked
@@ -682,6 +831,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
 
         // 持续实时跟随（位置变动或车头朝向转动）
         guard trackingMode != .free,
+              allowsContinuousFollow,
               !coordinator.isUserInteracting,
               let targetCoord = userDisplayCoordinate else {
             return
@@ -745,13 +895,18 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         private static let frozenChunkSegmentSize = 240
 
         weak var mapView: MAMapView?
-        var onUserDidInteract: () -> Void
+        var onUserInteractionBegan: () -> Void
+        var onUserInteractionEnded: () -> Void
         var trackingMode: MapTrackingMode = .followLocation
         var is3DEnabled: Bool = false
         var latestUserDisplayCoordinate: CLLocationCoordinate2D?
         var latestHeadingDegrees: Double?
         var isScreenLocked: Bool = false
-        var isUserInteracting: Bool = false
+        private var activeMoveGesture: Bool = false
+        private var activeZoomGesture: Bool = false
+        var isUserInteracting: Bool {
+            activeMoveGesture || activeZoomGesture
+        }
         var hasPerformedInitialCenter: Bool = false
         var lastHandledCommandID: Int = -1
 
@@ -763,13 +918,21 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         private var lastRenderedRouteVersion: Int = -1
         private var lastRenderedLayoutGeneration: UInt64 = .max
         private var lastAppliedAnchorY: CGFloat = 0.5
-        private var programmaticDeadline: Date?
         private weak var headingTracker: CompassHeadingTracker?
         private var headingListenerToken: UUID?
 
-        init(onUserDidInteract: @escaping () -> Void) {
-            self.onUserDidInteract = onUserDidInteract
+        init(
+            onUserInteractionBegan: @escaping () -> Void,
+            onUserInteractionEnded: @escaping () -> Void
+        ) {
+            self.onUserInteractionBegan = onUserInteractionBegan
+            self.onUserInteractionEnded = onUserInteractionEnded
             super.init()
+        }
+
+        func resetInteractionState() {
+            activeMoveGesture = false
+            activeZoomGesture = false
         }
 
         func attachHeadingTracker(_ tracker: CompassHeadingTracker) {
@@ -965,7 +1128,6 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
                 )
 
             case let .toggle3D(enabled):
-                programmaticDeadline = Date().addingTimeInterval(0.75)
                 if trackingMode != .free, let coord = userCoordinate {
                     applyFollowCamera(
                         on: mapView,
@@ -1005,7 +1167,6 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             forceDefaultZoom: Bool
         ) {
             hasPerformedInitialCenter = true
-            programmaticDeadline = Date().addingTimeInterval(0.75)
 
             let targetZoom = AmapMapConfiguration.resolvedFollowZoomLevel(
                 existingZoomLevel: mapView.zoomLevel,
@@ -1069,23 +1230,49 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             guard wasUserAction else { return }
             MainActor.assumeIsolated {
                 guard !self.isScreenLocked else { return }
-                self.isUserInteracting = true
-                self.programmaticDeadline = nil
-                if self.trackingMode != .free {
+                if !self.activeMoveGesture {
+                    self.activeMoveGesture = true
                     self.trackingMode = .free
-                    self.onUserDidInteract()
+                    self.onUserInteractionBegan()
                 }
             }
         }
 
         nonisolated func mapView(_ mapView: MAMapView!, mapDidMoveByUser wasUserAction: Bool) {
             MainActor.assumeIsolated {
-                self.isUserInteracting = false
-                guard wasUserAction, !self.isScreenLocked else { return }
-                if self.trackingMode != .free {
+                let wasActive = self.activeMoveGesture
+                self.activeMoveGesture = false
+                guard (wasUserAction || wasActive), !self.isScreenLocked else { return }
+                if !wasActive {
                     self.trackingMode = .free
-                    self.onUserDidInteract()
+                    self.onUserInteractionBegan()
                 }
+                self.onUserInteractionEnded()
+            }
+        }
+
+        nonisolated func mapView(_ mapView: MAMapView!, mapWillZoomByUser wasUserAction: Bool) {
+            guard wasUserAction else { return }
+            MainActor.assumeIsolated {
+                guard !self.isScreenLocked else { return }
+                if !self.activeZoomGesture {
+                    self.activeZoomGesture = true
+                    self.trackingMode = .free
+                    self.onUserInteractionBegan()
+                }
+            }
+        }
+
+        nonisolated func mapView(_ mapView: MAMapView!, mapDidZoomByUser wasUserAction: Bool) {
+            MainActor.assumeIsolated {
+                let wasActive = self.activeZoomGesture
+                self.activeZoomGesture = false
+                guard (wasUserAction || wasActive), !self.isScreenLocked else { return }
+                if !wasActive {
+                    self.trackingMode = .free
+                    self.onUserInteractionBegan()
+                }
+                self.onUserInteractionEnded()
             }
         }
     }
@@ -1119,12 +1306,15 @@ struct LiveRideMapView: View {
     @State private var routeRenderVersion: Int = 0
     @State private var cameraCommand: LiveMapCameraCommand?
     @State private var nextCommandID: Int = 1
+    @State private var snapBackStateMachine = LiveMapAutoSnapBackStateMachine()
+    @State private var snapBackTask: Task<Void, Never>?
 
     #if !canImport(MAMapKit)
     @State private var cameraPosition: MapCameraPosition
     @State private var cameraController: LiveMapCameraController
     @State private var cameraHeadingModel = SimulatorMapCameraHeadingModel()
     @State private var headingListenerToken: UUID?
+    @State private var isSimulatorDragging: Bool = false
     #endif
 
     init(
@@ -1159,7 +1349,11 @@ struct LiveRideMapView: View {
             LiveMapCameraController.displayCoordinate(fromWgs84: $0.coordinate)
         }
         let initialDisplayCoord: CLLocationCoordinate2D? =
-            if let lastPoint = liveState.trackPoints.last {
+            if liveState.state.isActiveSession, let liveCoord = liveState.currentLiveCoordinate {
+                LiveMapCameraController.displayCoordinate(
+                    fromWgs84: CLLocationCoordinate2D(latitude: liveCoord.latitude, longitude: liveCoord.longitude)
+                )
+            } else if let lastPoint = liveState.trackPoints.last {
                 LiveMapCameraController.displayCoordinate(fromWgs84: lastPoint.coordinate)
             } else {
                 cachedDisplayCoord
@@ -1198,11 +1392,27 @@ struct LiveRideMapView: View {
     }
 
     /// 当前最新已知的用户真实位置（已统一经 WGS-84 → GCJ-02 纠偏，与轨迹折线和高德底图完全对齐）。
+    /// 骑行活跃期（含自动/手动暂停）优先取 `liveState.currentLiveCoordinate`，避免暂停期间推车/走动时蓝点冻住。
     private var latestDisplayCoordinate: CLLocationCoordinate2D? {
+        if liveState.state.isActiveSession, let liveCoord = liveState.currentLiveCoordinate {
+            return LiveMapCameraController.displayCoordinate(
+                fromWgs84: CLLocationCoordinate2D(latitude: liveCoord.latitude, longitude: liveCoord.longitude)
+            )
+        }
         if let lastPoint = liveState.trackPoints.last {
             return LiveMapCameraController.displayCoordinate(fromWgs84: lastPoint.coordinate)
         }
         return standbyDisplayCoordinate
+    }
+
+    /// 高德持续跟随精度门控：骑行活跃期由定位引擎与暂停精度门槛保证；待命态严格受 `<= 50m` 门槛约束。
+    private var allowsContinuousFollow: Bool {
+        if liveState.state.isActiveSession {
+            return true
+        }
+        return ForegroundStandbyLocationPolicy.canFollowStandbyLocation(
+            horizontalAccuracy: standbyHorizontalAccuracy
+        )
     }
 
     var body: some View {
@@ -1262,7 +1472,10 @@ struct LiveRideMapView: View {
         .onDisappear {
             #if !canImport(MAMapKit)
             removeSimulatorHeadingListener()
+            isSimulatorDragging = false
             #endif
+            cancelSnapBackTask()
+            snapBackStateMachine.cancelPendingTimer()
             headingTracker.stop()
             standbyTracker.stop()
         }
@@ -1277,11 +1490,14 @@ struct LiveRideMapView: View {
                     routeBuffer.update(with: liveState.trackPoints)
                     routeRenderVersion &+= 1
                 }
-                if trackingMode != .free {
-                    recenterToCurrentLocation(animated: false, forceDefaultZoom: !hasCenteredInitially)
-                }
+                restoreFollowOnResume()
             } else {
-                // 全屏码表覆盖隐藏地图期间暂停罗盘与前台待命定位，同步冻结高德 GPU 渲染
+                // 全屏码表覆盖隐藏地图期间暂停罗盘与前台待命定位，同步冻结高德 GPU 渲染并取消滞留吸回定时
+                cancelSnapBackTask()
+                snapBackStateMachine.cancelPendingTimer()
+                #if !canImport(MAMapKit)
+                isSimulatorDragging = false
+                #endif
                 headingTracker.stop()
                 standbyTracker.stop()
             }
@@ -1296,11 +1512,14 @@ struct LiveRideMapView: View {
                 // 从锁屏或后台回到前台时一次性补齐后台累计轨迹并触发单次 GPU 折线刷新
                 routeBuffer.update(with: liveState.trackPoints)
                 routeRenderVersion &+= 1
-                if trackingMode != .free {
-                    recenterToCurrentLocation(animated: false, forceDefaultZoom: !hasCenteredInitially)
-                }
+                restoreFollowOnResume()
             } else {
-                // 退后台或非活跃时立即停止指南针与前台待命定位，保证后台 0 耗电
+                // 退后台或非活跃时立即停止指南针与前台待命定位，取消滞留定时，保证后台 0 耗电
+                cancelSnapBackTask()
+                snapBackStateMachine.cancelPendingTimer()
+                #if !canImport(MAMapKit)
+                isSimulatorDragging = false
+                #endif
                 headingTracker.stop()
                 standbyTracker.stop()
             }
@@ -1344,6 +1563,32 @@ struct LiveRideMapView: View {
             _ = targetCoord
             #endif
         }
+        .onChange(of: liveState.currentLiveCoordinate) { _, newCoord in
+            guard scenePhase == .active,
+                  isVisible,
+                  liveState.state.isActiveSession,
+                  newCoord != nil,
+                  trackingMode != .free,
+                  let targetCoord = latestDisplayCoordinate else {
+                return
+            }
+            if !hasCenteredInitially {
+                recenterToCurrentLocation(animated: true, forceDefaultZoom: true)
+                return
+            }
+            #if !canImport(MAMapKit)
+            if LiveMapCameraController.shouldForceSnapRecenter(
+                trackingMode: trackingMode,
+                cameraCenter: cameraHeadingModel.lastCamera?.centerCoordinate,
+                targetDisplayCoordinate: targetCoord,
+                driftThresholdMeters: LiveMapCameraController.realtimeFollowThresholdMeters
+            ) {
+                recenterToCurrentLocation(animated: true, forceDefaultZoom: false)
+            }
+            #else
+            _ = targetCoord
+            #endif
+        }
     }
 
     // MARK: - 地图引擎层（真机高德 3D 矢量引擎 / 模拟器 MapKit 回退）
@@ -1362,15 +1607,17 @@ struct LiveRideMapView: View {
                 isSatelliteEnabled: isSatelliteEnabled,
                 is3DEnabled: is3DEnabled,
                 trackingMode: trackingMode,
+                allowsContinuousFollow: allowsContinuousFollow,
                 isScreenLocked: isScreenLocked,
                 isRenderingPaused: scenePhase != .active || !isVisible,
                 viewportHeight: proxy.size.height,
                 bottomInset: bottomInset,
                 cameraCommand: cameraCommand,
-                onUserDidInteract: {
-                    if trackingMode != .free {
-                        trackingMode = .free
-                    }
+                onUserInteractionBegan: {
+                    handleUserInteractionBegan()
+                },
+                onUserInteractionEnded: {
+                    handleUserInteractionEnded()
                 }
             )
             .ignoresSafeArea()
@@ -1438,13 +1685,18 @@ struct LiveRideMapView: View {
             DragGesture(minimumDistance: 8)
                 .onChanged { _ in
                     guard !isScreenLocked else { return }
-                    cameraController.userDragBegan()
-                    if trackingMode != .free {
-                        trackingMode = .free
+                    if !isSimulatorDragging {
+                        isSimulatorDragging = true
+                        cameraController.userDragBegan()
+                        handleUserInteractionBegan()
                     }
                 }
                 .onEnded { _ in
                     cameraController.userDragEnded()
+                    if isSimulatorDragging {
+                        isSimulatorDragging = false
+                        handleUserInteractionEnded()
+                    }
                 }
         )
         .onMapCameraChange(frequency: .continuous) { context in
@@ -1459,7 +1711,12 @@ struct LiveRideMapView: View {
                 positionedByUser: newPosition.positionedByUser,
                 at: Date()
             ) {
-                trackingMode = .free
+                handleUserDiscreteInteraction()
+            } else if trackingMode == .free,
+                      newPosition.positionedByUser,
+                      !isSimulatorDragging,
+                      snapBackStateMachine.hasPendingSnapBack {
+                handleUserDiscreteInteraction()
             }
         }
         .allowsHitTesting(!isScreenLocked)
@@ -1633,31 +1890,76 @@ struct LiveRideMapView: View {
 
     private func cycleTrackingMode() {
         HapticFeedback.light()
+        cancelSnapBackTask()
+        let outcome = snapBackStateMachine.handleLocationButtonTap(currentMode: trackingMode)
+        trackingMode = outcome.nextMode
+        recenterToCurrentLocation(animated: true, forceDefaultZoom: outcome.forceDefaultZoom)
+    }
 
-        let nextMode: MapTrackingMode
-        switch trackingMode {
-        case .free:
-            nextMode = .followLocation
-        case .followLocation:
-            nextMode = .followHeading
-        case .followHeading:
-            nextMode = .free
+    // MARK: - 手势打断与 5 秒自动吸回调度
+
+    private func handleUserInteractionBegan() {
+        cancelSnapBackTask()
+        trackingMode = snapBackStateMachine.userInteractionBegan(currentMode: trackingMode)
+    }
+
+    private func handleUserInteractionEnded() {
+        guard let schedule = snapBackStateMachine.userInteractionEnded(
+            currentMode: trackingMode,
+            at: Date()
+        ) else {
+            return
         }
+        scheduleSnapBack(schedule)
+    }
 
-        trackingMode = nextMode
-        switch nextMode {
-        case .free:
-            #if !canImport(MAMapKit)
-            withAnimation(.easeInOut(duration: 0.28)) {
-                if let camera = cameraHeadingModel.lastCamera {
-                    cameraPosition = .camera(camera)
-                } else {
-                    cameraPosition = fallbackCameraPosition
-                }
+    private func handleUserDiscreteInteraction() {
+        cancelSnapBackTask()
+        let outcome = snapBackStateMachine.userDiscreteInteraction(
+            currentMode: trackingMode,
+            at: Date()
+        )
+        trackingMode = outcome.nextMode
+        if let schedule = outcome.schedule {
+            scheduleSnapBack(schedule)
+        }
+    }
+
+    private func scheduleSnapBack(_ schedule: LiveMapAutoSnapBackStateMachine.Schedule) {
+        cancelSnapBackTask()
+        snapBackTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .seconds(schedule.delaySeconds))
+            } catch {
+                return
             }
-            #endif
-        case .followLocation, .followHeading:
-            recenterToCurrentLocation(animated: true, forceDefaultZoom: true)
+            guard !Task.isCancelled, scenePhase == .active, isVisible else {
+                return
+            }
+            guard let targetMode = snapBackStateMachine.fireTimer(
+                generation: schedule.generation,
+                currentMode: trackingMode
+            ) else {
+                return
+            }
+            trackingMode = targetMode
+            recenterToCurrentLocation(animated: true, forceDefaultZoom: false)
+        }
+    }
+
+    private func cancelSnapBackTask() {
+        snapBackTask?.cancel()
+        snapBackTask = nil
+    }
+
+    private func restoreFollowOnResume() {
+        cancelSnapBackTask()
+        let resumedMode = snapBackStateMachine.handleVisibilityOrForegroundResume(currentMode: trackingMode)
+        if trackingMode != resumedMode {
+            trackingMode = resumedMode
+        }
+        if trackingMode != .free {
+            recenterToCurrentLocation(animated: false, forceDefaultZoom: !hasCenteredInitially)
         }
     }
 
@@ -1700,9 +2002,7 @@ struct LiveRideMapView: View {
         if !hasCenteredInitially {
             recenterToCurrentLocation(animated: false, forceDefaultZoom: true)
         } else {
-            #if canImport(MAMapKit)
-            recenterToCurrentLocation(animated: true, forceDefaultZoom: false)
-            #else
+            #if !canImport(MAMapKit)
             if LiveMapCameraController.shouldForceSnapRecenter(
                 trackingMode: trackingMode,
                 cameraCenter: cameraHeadingModel.lastCamera?.centerCoordinate,

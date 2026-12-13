@@ -720,6 +720,9 @@ final class CyclingSessionManager {
             ? (liveState.totalDistance / liveState.movingTime)
             : 0
         liveState.trackPoints = checkpoint.trackPoints
+        liveState.currentLiveCoordinate = checkpoint.trackPoints.last.map {
+            GeoCoordinate(latitude: $0.latitude, longitude: $0.longitude)
+        }
         liveState.currentSpeed = 0
         liveState.currentPower = 0
         liveState.state = .riding
@@ -1278,7 +1281,13 @@ final class CyclingSessionManager {
 
     private func handleLocationSample(_ sample: LocationTelemetrySample) {
         guard liveState.state.isActiveSession else { return }
-        guard liveState.state != .manualPaused else { return }
+        let receivedAt = nowProvider()
+
+        if liveState.state == .manualPaused {
+            // 手动暂停期间不推进定位滤波与轨迹记录，仅对满足新鲜度与精度门槛的坐标刷新地图蓝点与相机跟随
+            updateLiveMapCoordinateForPausedStateIfEligible(sample, receivedAt: receivedAt)
+            return
+        }
 
         let previousAcceptedTimestamp = latestAcceptedLocationSample?.timestamp
         let activeCadenceRPM: Int? = (isCadenceMonitoringActive && liveState.cadenceConnectionState == .connected)
@@ -1286,10 +1295,15 @@ final class CyclingSessionManager {
             : nil
         let result = locationProcessor.process(
             sample,
-            receivedAt: nowProvider(),
+            receivedAt: receivedAt,
             cadenceRPM: activeCadenceRPM
         )
-        guard result.accepted else { return }
+        guard result.accepted else {
+            if liveState.state == .autoPaused {
+                updateLiveMapCoordinateForPausedStateIfEligible(sample, receivedAt: receivedAt)
+            }
+            return
+        }
 
         let gapSincePrevious = previousAcceptedTimestamp.map {
             result.sample.timestamp.timeIntervalSince($0)
@@ -1307,6 +1321,7 @@ final class CyclingSessionManager {
 
         latestAcceptedLocationSample = result.sample
         liveState.gpsHorizontalAccuracy = result.sample.horizontalAccuracy
+        liveState.currentLiveCoordinate = GeoCoordinate(result.sample)
         latestFilteredSpeedForAutoPause = result.smoothedSpeed
 
         let effectiveTotalDistance: Double
@@ -1334,6 +1349,23 @@ final class CyclingSessionManager {
             smoothedSpeed: result.smoothedSpeed
         )
         applyAltitudeSnapshot(altSnapshot)
+    }
+
+    /// 暂停态（`.manualPaused` / `.autoPaused`）轻量更新地图实时蓝点坐标（不写入轨迹线与里程统计）。
+    private func updateLiveMapCoordinateForPausedStateIfEligible(
+        _ sample: LocationTelemetrySample,
+        receivedAt: Date
+    ) {
+        guard CoreLocationTrackingService.isValidRawSample(sample),
+              ForegroundStandbyLocationPolicy.canFollowStandbyLocation(horizontalAccuracy: sample.horizontalAccuracy) else {
+            return
+        }
+        let age = receivedAt.timeIntervalSince(sample.timestamp)
+        guard age >= -locationProcessor.configuration.startupTimestampTolerance,
+              age <= locationProcessor.configuration.maxSampleAge else {
+            return
+        }
+        liveState.currentLiveCoordinate = GeoCoordinate(sample)
     }
 
     private func handleAltimeterSample(_ sample: AltimeterSample) {

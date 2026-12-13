@@ -51,7 +51,7 @@ nonisolated enum AmapMapConfiguration: Sendable {
     /// 骑行详情大地图 3D 俯仰角（度，高德 <16 级缩放时最大支持 45°，>=16 级支持至 60°）。
     static let defaultDetail3DCameraDegree: CGFloat = 45.0
     /// 跟随态允许保留用户手动微调的缩放级别范围，超出时恢复街道级默认缩放。
-    static let followZoomRange: ClosedRange<CGFloat> = 14.5...18.2
+    static let followZoomRange: ClosedRange<CGFloat> = 12.0...18.5
 
     /// 解析跟随态目标缩放级别。
     static func resolvedFollowZoomLevel(

@@ -260,6 +260,7 @@ struct MapRouteAndDetailUITests {
 
         #expect(AmapMapConfiguration.resolvedFollowZoomLevel(existingZoomLevel: nil, is3DEnabled: false, useDefaultZoom: true) == 16.2)
         #expect(AmapMapConfiguration.resolvedFollowZoomLevel(existingZoomLevel: nil, is3DEnabled: true, useDefaultZoom: true) == 16.6)
+        #expect(AmapMapConfiguration.resolvedFollowZoomLevel(existingZoomLevel: 12.5, is3DEnabled: false, useDefaultZoom: false) == 12.5)
         #expect(AmapMapConfiguration.resolvedFollowZoomLevel(existingZoomLevel: 15.2, is3DEnabled: true, useDefaultZoom: false) == 16.0)
         #expect(AmapMapConfiguration.resolvedFollowZoomLevel(existingZoomLevel: 10.0, is3DEnabled: false, useDefaultZoom: false) == 16.2)
 
@@ -340,9 +341,51 @@ struct MapRouteAndDetailUITests {
             targetDisplayCoordinate: moved15m,
             driftThresholdMeters: LiveMapCameraController.realtimeFollowThresholdMeters
         ))
-        #expect(LiveMapCameraController.resolvedFollowDistance(existingDistance: 3_200, is3DEnabled: false, useDefaultZoom: false) == 1_100)
+        #expect(LiveMapCameraController.resolvedFollowDistance(existingDistance: 12_000, is3DEnabled: false, useDefaultZoom: false) == 1_100)
+        #expect(LiveMapCameraController.resolvedFollowDistance(existingDistance: 3_200, is3DEnabled: false, useDefaultZoom: false) == 3_200)
+        #expect(LiveMapCameraController.resolvedFollowDistance(existingDistance: 3_200, is3DEnabled: true, useDefaultZoom: false) == 900)
         #expect(LiveMapCameraController.resolvedFollowDistance(existingDistance: 720, is3DEnabled: false, useDefaultZoom: false) == 720)
         #expect(abs(LiveMapCameraController.headingDeltaDegrees(from: 358, to: 2) - 4.0) < 1e-6)
+
+        // 5 秒自动吸回状态机：连续/并发手势重置定时、手动定位按钮立即吸回不锁死 .free、切回前台自动恢复跟随
+        var snap = LiveMapAutoSnapBackStateMachine()
+        #expect(snap.delaySeconds == LiveMapCameraController.autoSnapBackDelaySeconds)
+        #expect(LiveMapCameraController.autoSnapBackDelaySeconds == 5.0)
+
+        var mode: MapTrackingMode = .followLocation
+        mode = snap.userInteractionBegan(currentMode: mode)
+        #expect(mode == .free && snap.isInteracting && snap.resumeTargetMode == .followLocation)
+        // 并发双指缩放叠加上拖拽：首手势结束不启动定时，直到最后手势结束才置起 5s 定时
+        mode = snap.userInteractionBegan(currentMode: mode)
+        #expect(snap.userInteractionEnded(currentMode: mode, at: t0) == nil)
+        let firstSchedule = snap.userInteractionEnded(currentMode: mode, at: t0.addingTimeInterval(1.0))
+        #expect(firstSchedule != nil && firstSchedule?.delaySeconds == 5.0 && snap.hasPendingSnapBack)
+
+        // 未满 5 秒再次拖动，旧代际定时失效并重新计时
+        mode = snap.userInteractionBegan(currentMode: mode)
+        #expect(snap.fireTimer(generation: firstSchedule!.generation, currentMode: mode) == nil)
+        let secondSchedule = snap.userInteractionEnded(currentMode: mode, at: t0.addingTimeInterval(3.0))
+        #expect(secondSchedule != nil && secondSchedule!.generation != firstSchedule!.generation)
+        #expect(snap.fireTimer(generation: firstSchedule!.generation, currentMode: mode) == nil)
+        let snappedMode = snap.fireTimer(generation: secondSchedule!.generation, currentMode: mode)
+        #expect(snappedMode == .followLocation && !snap.hasPendingSnapBack)
+
+        // 定位按钮：临时浏览态立即取消定时并吸回；跟随态在正北/车头朝上间切换，绝不落入永久 .free
+        mode = snap.userInteractionBegan(currentMode: .followLocation)
+        let pendingForTap = snap.userInteractionEnded(currentMode: mode, at: t0.addingTimeInterval(10.0))
+        let tapFromFree = snap.handleLocationButtonTap(currentMode: mode)
+        #expect(tapFromFree.nextMode == .followLocation && !tapFromFree.forceDefaultZoom && !snap.hasPendingSnapBack)
+        #expect(snap.fireTimer(generation: pendingForTap!.generation, currentMode: .free) == nil)
+        #expect(snap.handleLocationButtonTap(currentMode: .followLocation).nextMode == .followHeading)
+        #expect(snap.handleLocationButtonTap(currentMode: .followHeading).nextMode == .followLocation)
+
+        // 切全屏码表/锁屏回前台：取消滞留定时并自动恢复跟随
+        mode = snap.userInteractionBegan(currentMode: .followLocation)
+        let pendingForResume = snap.userInteractionEnded(currentMode: mode, at: t0.addingTimeInterval(20.0))
+        snap.cancelPendingTimer()
+        #expect(snap.fireTimer(generation: pendingForResume!.generation, currentMode: .free) == nil)
+        let resumed = snap.handleVisibilityOrForegroundResume(currentMode: .free)
+        #expect(resumed == .followLocation && !snap.hasPendingSnapBack)
     }
 
     @Test("待命定位 5 分钟缓存与 35m/50m 精度门槛、速度模式切换与图表气泡边界钳位")
