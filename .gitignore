@@ -10,6 +10,10 @@ build/
 xcuserdata/
 *.moved-aside
 
+# 本机协作与开发交接文档（仅保留在本地，不入公开 Git 仓库）
+AGENTS.md
+HANDOFF.md
+
 # 本机密钥、签名证书与配置文件
 Config/Secrets.xcconfig
 *.pem
