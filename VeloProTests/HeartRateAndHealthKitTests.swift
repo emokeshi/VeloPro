@@ -191,6 +191,11 @@ struct HeartRateAndHealthKitTests {
             profileSyncDebounce: .zero,
             autoSyncProfileOnChange: true
         )
+        var syncConfigured = store.settings
+        syncConfigured.serverBaseURL = "http://127.0.0.1:8765"
+        syncConfigured.serverAPIKey = "test-hr-cal-key"
+        syncConfigured.enableAutoSync = true
+        store.applySynchronizedProfile(syncConfigured)
         let context = try TestSupport.makeInMemoryModelContext()
         let trackStore = StubTrackFileStore()
         let rideID = UUID()

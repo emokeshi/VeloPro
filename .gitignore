@@ -3,14 +3,30 @@
 DerivedData/
 build/
 *.ipa
+*.xcarchive
+*.dSYM/
+*.dSYM.zip
 *.xcuserstate
 xcuserdata/
 *.moved-aside
+
+# 本机密钥、签名证书与配置文件
+Config/Secrets.xcconfig
+*.pem
+*.p12
+*.mobileprovision
+*.key
+*.cer
+
+# 高德 iOS SDK 二进制（需开发者自行从高德开放平台下载放置）
+Vendor/AMap/*.xcframework/
+Vendor/AMap/*.bundle/
 
 # 后端敏感与运行期文件
 .env
 *.env
 !.env.example
+data/
 server/data/
 __pycache__/
 *.pyc

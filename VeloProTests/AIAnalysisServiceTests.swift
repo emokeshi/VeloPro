@@ -22,7 +22,7 @@ struct AIAnalysisServiceTests {
         bikeType: .road,
         maxHeartRate: 188,
         restingHeartRate: 56,
-        serverBaseURL: "http://YOUR_SERVER_IP:8765/",
+        serverBaseURL: "https://test.velopro.local/",
         serverAPIKey: "test-analysis-key-2026",
         enableAutoSync: true
     )

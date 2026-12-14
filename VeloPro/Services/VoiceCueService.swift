@@ -479,7 +479,7 @@ nonisolated protocol NeuralTTSClientProtocol: Sendable {
     ) async throws -> Data
 }
 
-/// 默认基于 `URLSession` 的腾讯云 `/api/tts` 客户端。
+/// 默认基于 `URLSession` 的自建后端 `/api/tts` 客户端。
 nonisolated final class URLSessionNeuralTTSClient: NeuralTTSClientProtocol, Sendable {
     private let session: URLSession
     private let identityStore: any RideUserIdentityStoreProtocol

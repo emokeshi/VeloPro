@@ -5,11 +5,59 @@
 
 import Foundation
 
-/// 内置云端同步服务配置（开箱即用，前端零手动输入）。
+/// 从 `Info.plist` 读取的可选云端同步配置（由 `Config/Secrets.xcconfig` 注入；未配置时自动以纯本地模式运行）。
 nonisolated enum BuiltInServerConfig: Sendable {
-    static let baseURL = "http://YOUR_SERVER_IP:8765"
-    static let apiKey = "YOUR_SYNC_API_KEY"
-    static let defaultEnableAutoSync = true
+    static let baseURLInfoPlistKey = "VeloProServerBaseURL"
+    static let apiKeyInfoPlistKey = "VeloProSyncAPIKey"
+
+    static var baseURL: String {
+        resolvedBaseURL(from: Bundle.main.infoDictionary)
+    }
+
+    static var apiKey: String {
+        resolvedAPIKey(from: Bundle.main.infoDictionary)
+    }
+
+    static var defaultEnableAutoSync: Bool {
+        !baseURL.isEmpty
+    }
+
+    static func resolvedBaseURL(from infoDictionary: [String: Any]?) -> String {
+        let candidate = sanitizeInjectedValue(infoDictionary?[baseURLInfoPlistKey] as? String)
+        guard !candidate.isEmpty else { return "" }
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            return ""
+        }
+        if host == "example.com" || host.hasSuffix(".example.com") || host.hasSuffix(".example") {
+            return ""
+        }
+        return candidate
+    }
+
+    static func resolvedAPIKey(from infoDictionary: [String: Any]?) -> String {
+        sanitizeInjectedValue(infoDictionary?[apiKeyInfoPlistKey] as? String)
+    }
+
+    private static func sanitizeInjectedValue(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.contains("$(") || trimmed.contains("${") || trimmed.contains("<") || trimmed.contains(">") {
+            return ""
+        }
+        let lower = trimmed.lowercased()
+        let placeholderFragments = [
+            "your_", "your-", "placeholder", "replace_me", "replace-me", "changeme", "example.com"
+        ]
+        if placeholderFragments.contains(where: { lower.contains($0) }) {
+            return ""
+        }
+        return trimmed
+    }
 }
 
 /// 骑行声音提示模式。

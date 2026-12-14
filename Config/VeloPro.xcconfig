@@ -1,0 +1,12 @@
+// Default empty build settings for open-source clones.
+// Simulator builds and unit tests work out of the box without Config/Secrets.xcconfig.
+// For device signing, AMap, or self-hosted sync, copy Config/Secrets.xcconfig.example to Config/Secrets.xcconfig.
+
+SLASH = /
+
+VELOPRO_DEVELOPMENT_TEAM =
+VELOPRO_AMAP_API_KEY =
+VELOPRO_SERVER_BASE_URL =
+VELOPRO_SYNC_API_KEY =
+
+#include? "Secrets.xcconfig"

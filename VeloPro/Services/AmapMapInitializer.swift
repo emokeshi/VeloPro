@@ -40,7 +40,33 @@ nonisolated struct AmapGradientPolylineSpec: Sendable, Equatable {
 
 /// 高德 3D 地图全局配置与纯逻辑几何辅助（`nonisolated Sendable`，支持严格并发与单元测试）。
 nonisolated enum AmapMapConfiguration: Sendable {
-    static let apiKey: String = "YOUR_AMAP_API_KEY"
+    static let apiKeyInfoPlistKey = "VeloProAmapAPIKey"
+
+    /// 从 `Info.plist` 读取高德地图 API Key（自动过滤空串、未展开占位符与示例值；缺失时返回空串）。
+    static var apiKey: String {
+        resolvedAPIKey(from: Bundle.main.infoDictionary)
+    }
+
+    static func resolvedAPIKey(from infoDictionary: [String: Any]?) -> String {
+        sanitizeInjectedSecret(infoDictionary?[apiKeyInfoPlistKey] as? String)
+    }
+
+    private static func sanitizeInjectedSecret(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.contains("$(") || trimmed.contains("${") || trimmed.contains("<") || trimmed.contains(">") {
+            return ""
+        }
+        let lower = trimmed.lowercased()
+        let placeholderFragments = [
+            "your_", "your-", "placeholder", "replace_me", "replace-me", "changeme", "example"
+        ]
+        if placeholderFragments.contains(where: { lower.contains($0) }) {
+            return ""
+        }
+        return trimmed
+    }
 
     /// 主骑行地图街道级近景默认缩放级别（约 16.2，清晰展现路网、水系与街区轮廓）。
     static let defaultLive2DZoomLevel: CGFloat = 16.2
@@ -202,10 +228,14 @@ nonisolated enum AmapMapConfiguration: Sendable {
 @MainActor
 enum AmapMapInitializer {
     private(set) static var isInitialized: Bool = false
+    private(set) static var hasRegisteredAPIKey: Bool = false
 
     static func initializeIfNeeded() {
         guard !isInitialized else { return }
         isInitialized = true
+
+        let apiKey = AmapMapConfiguration.apiKey
+        guard !apiKey.isEmpty else { return }
 
         #if canImport(MAMapKit) && canImport(AMapFoundationKit)
         // 高德隐私合规强校验（必须早于 MAMapView 初始化，否则底图白屏）
@@ -213,8 +243,9 @@ enum AmapMapInitializer {
         MAMapView.updatePrivacyAgree(.didAgree)
 
         if let services = AMapServices.shared() {
-            services.apiKey = AmapMapConfiguration.apiKey
+            services.apiKey = apiKey
             services.enableHTTPS = true
+            hasRegisteredAPIKey = true
         }
         #endif
     }

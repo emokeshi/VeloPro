@@ -712,5 +712,20 @@ struct CloudSyncAndIdentityTests {
         try await service.clearRemoteUserData(settings: baseSettings)
         _ = await service.syncUserProfile(settings: baseSettings)
         #expect(profilePutCount.withLock { $0 } == putsBeforeClear + 1)
+
+        // 4. 开源纯本地模式容错：Info.plist 未注入地址/密钥或残留占位符时安全解析为空串，RideSettings 正常初始化且不触发同步
+        #expect(BuiltInServerConfig.resolvedBaseURL(from: nil).isEmpty)
+        #expect(BuiltInServerConfig.resolvedBaseURL(from: [BuiltInServerConfig.baseURLInfoPlistKey: "$(VELOPRO_SERVER_BASE_URL)"]).isEmpty)
+        #expect(BuiltInServerConfig.resolvedBaseURL(from: [BuiltInServerConfig.baseURLInfoPlistKey: "https://ride.example.com"]).isEmpty)
+        #expect(BuiltInServerConfig.resolvedBaseURL(from: [BuiltInServerConfig.baseURLInfoPlistKey: "https://sync.velopro.local:8765"]) == "https://sync.velopro.local:8765")
+        #expect(BuiltInServerConfig.resolvedAPIKey(from: nil).isEmpty)
+        #expect(BuiltInServerConfig.resolvedAPIKey(from: [BuiltInServerConfig.apiKeyInfoPlistKey: "$(VELOPRO_SYNC_API_KEY)"]).isEmpty)
+        #expect(BuiltInServerConfig.resolvedAPIKey(from: [BuiltInServerConfig.apiKeyInfoPlistKey: "your-sync-key"]).isEmpty)
+        #expect(BuiltInServerConfig.resolvedAPIKey(from: [BuiltInServerConfig.apiKeyInfoPlistKey: "  local_sync_token  "]) == "local_sync_token")
+
+        let localOnlySettings = RideSettings(serverBaseURL: "", serverAPIKey: "", enableAutoSync: false)
+        #expect(!localOnlySettings.hasConfiguredServer)
+        #expect(localOnlySettings.resolvedServerBaseURL == nil)
+        #expect(localOnlySettings.audioCueMode == .soundEffect)
     }
 }

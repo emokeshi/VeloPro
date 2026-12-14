@@ -293,7 +293,14 @@ struct MapRouteAndDetailUITests {
         #expect(AmapMapConfiguration.normalizedRotationDegree(-15) == 345)
         #expect(AmapMapConfiguration.normalizedRotationDegree(370) == 10)
         #expect(AmapMapConfiguration.normalizedRotationDegree(.nan) == 0)
-        #expect(!AmapMapConfiguration.apiKey.isEmpty)
+
+        // Info.plist 注入解析：空值、未展开占位符与示例值均安全过滤为空串，有效 Key 原样保留
+        #expect(AmapMapConfiguration.resolvedAPIKey(from: nil).isEmpty)
+        #expect(AmapMapConfiguration.resolvedAPIKey(from: [:]).isEmpty)
+        #expect(AmapMapConfiguration.resolvedAPIKey(from: [AmapMapConfiguration.apiKeyInfoPlistKey: "$(VELOPRO_AMAP_API_KEY)"]).isEmpty)
+        #expect(AmapMapConfiguration.resolvedAPIKey(from: [AmapMapConfiguration.apiKeyInfoPlistKey: "<YOUR_AMAP_KEY>"]).isEmpty)
+        #expect(AmapMapConfiguration.resolvedAPIKey(from: [AmapMapConfiguration.apiKeyInfoPlistKey: "your-amap-api-key"]).isEmpty)
+        #expect(AmapMapConfiguration.resolvedAPIKey(from: [AmapMapConfiguration.apiKeyInfoPlistKey: "  valid_amap_key_sample  "]) == "valid_amap_key_sample")
 
         AmapMapInitializer.initializeIfNeeded()
         AmapMapInitializer.initializeIfNeeded()

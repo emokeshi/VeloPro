@@ -141,7 +141,7 @@ struct CyclingSessionAndAudioLiveTests {
         RideSettings(
             audioCueMode: .voice,
             voiceCueSpeakerStyle: style,
-            serverBaseURL: "http://YOUR_SERVER_IP:8765",
+            serverBaseURL: "http://127.0.0.1:8765",
             serverAPIKey: "test-tts-key"
         )
     }
@@ -352,7 +352,7 @@ struct CyclingSessionAndAudioLiveTests {
             trackStore: StubTrackFileStore(), syncService: spySync,
             nowProvider: { tinyClock.now }, autoStartTickLoop: false
         )
-        await tinyMgr.startRide(settings: RideSettings(serverBaseURL: "http://YOUR_SERVER_IP:8765", serverAPIKey: "k", enableAutoSync: true))
+        await tinyMgr.startRide(settings: RideSettings(serverBaseURL: "http://127.0.0.1:8765", serverAPIKey: "k", enableAutoSync: true))
         for _ in 1...5 { tinyMgr.stepTick(at: tinyClock.advance(by: 1.0)) }
         let tinyRecord = try await tinyMgr.finishRide(modelContext: context)
         await tinyMgr.flushPendingEffects()
@@ -627,6 +627,6 @@ struct CyclingSessionAndAudioLiveTests {
         let ats = info["NSAppTransportSecurity"] as? [String: Any]
         let allowsArbitrary = (ats?["NSAllowsArbitraryLoads"] as? Bool) == true
         let exceptionDomains = ats?["NSExceptionDomains"] as? [String: Any]
-        #expect(allowsArbitrary || exceptionDomains?["YOUR_SERVER_IP"] != nil)
+        #expect(allowsArbitrary || exceptionDomains?.isEmpty == false)
     }
 }

@@ -38,5 +38,11 @@
 		<string>Figtree-SemiBold.ttf</string>
 		<string>Figtree-Bold.ttf</string>
 	</array>
+	<key>VeloProAmapAPIKey</key>
+	<string>$(VELOPRO_AMAP_API_KEY)</string>
+	<key>VeloProServerBaseURL</key>
+	<string>$(VELOPRO_SERVER_BASE_URL)</string>
+	<key>VeloProSyncAPIKey</key>
+	<string>$(VELOPRO_SYNC_API_KEY)</string>
 </dict>
 </plist>
