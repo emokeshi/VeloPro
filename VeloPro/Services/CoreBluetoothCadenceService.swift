@@ -274,6 +274,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
     private var coordinator: BLECentralPeripheralCoordinator!
     private var domainConnectionState: CadenceSensorConnectionState = .disconnected
     private var isProtocolVerified = false
+    private var verifiedPeripheralID: UUID?
+    private var verifiedWrongModeSpeedOnly = false
 
     private var cscMeasurementCharacteristic: CBCharacteristic?
     private var cscFeatureCharacteristic: CBCharacteristic?
@@ -329,7 +331,11 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
             self.latestBatteryLevel = nil
             self.batterySmoother.reset(initialStableLevel: binding.lastBatteryLevel)
             self.cadenceProcessor.reset()
-            self.isProtocolVerified = false
+            if self.verifiedPeripheralID != targetUUID {
+                self.isProtocolVerified = false
+                self.verifiedWrongModeSpeedOnly = false
+                self.verifiedPeripheralID = nil
+            }
         }
     }
 
@@ -384,17 +390,31 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
     }
 
     func coordinator(_ coordinator: BLECentralPeripheralCoordinator, didReuseConnectedPeripheral peripheral: CBPeripheral) {
-        domainConnectionState = .connected
+        let samePeripheral = verifiedPeripheralID == peripheral.identifier
+        if !samePeripheral {
+            isProtocolVerified = false
+            verifiedWrongModeSpeedOnly = false
+            verifiedPeripheralID = peripheral.identifier
+        }
+        let effectiveState: CadenceSensorConnectionState = verifiedWrongModeSpeedOnly ? .wrongModeSpeedOnly : .connected
+        domainConnectionState = effectiveState
         cadenceProcessor.resetAnchorForResumeOrReconnect()
         emitTelemetryLocked(
             timestamp: Date(),
             currentCadence: nil,
-            connectionState: .connected,
+            connectionState: effectiveState,
             batteryLevel: nil,
             isProtocolVerified: isProtocolVerified
         )
         if let cscChar = cscMeasurementCharacteristic, !cscChar.isNotifying {
             peripheral.setNotifyValue(true, for: cscChar)
+        }
+        if !isProtocolVerified && !verifiedWrongModeSpeedOnly {
+            if let featureChar = cscFeatureCharacteristic, featureChar.properties.contains(.read) {
+                peripheral.readValue(for: featureChar)
+            } else if cscMeasurementCharacteristic == nil {
+                peripheral.discoverServices(discoverServiceCBUUIDs)
+            }
         }
         if let batteryChar = batteryLevelCharacteristic {
             scheduleDeferredBatteryReadLocked(for: peripheral, characteristic: batteryChar)
@@ -406,6 +426,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
     func coordinator(_ coordinator: BLECentralPeripheralCoordinator, didConnectPeripheral peripheral: CBPeripheral, isReconnect: Bool) {
         cancelPendingBatteryReadWorkItemLocked()
         isProtocolVerified = false
+        verifiedWrongModeSpeedOnly = false
+        verifiedPeripheralID = peripheral.identifier
         domainConnectionState = .connected
         cadenceProcessor.resetAnchorForResumeOrReconnect()
         emitTelemetryLocked(
@@ -432,6 +454,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
         cscFeatureCharacteristic = nil
         batteryLevelCharacteristic = nil
         isProtocolVerified = false
+        verifiedWrongModeSpeedOnly = false
+        verifiedPeripheralID = nil
     }
 
     func coordinator(
@@ -443,6 +467,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
         domainConnectionState = mapped
         if mapped != .connected {
             isProtocolVerified = false
+            verifiedWrongModeSpeedOnly = false
+            verifiedPeripheralID = nil
         }
         emitTelemetryLocked(
             timestamp: Date(),
@@ -465,6 +491,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
         cscFeatureCharacteristic = nil
         batteryLevelCharacteristic = nil
         isProtocolVerified = false
+        verifiedWrongModeSpeedOnly = false
+        verifiedPeripheralID = nil
         flushBatteryReadWaitersLocked(with: nil)
 
         if finishTelemetryStream {
@@ -552,6 +580,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
         // 若外设未暴露 0x2A5C 能力特征，在成功订阅 0x2A5B 后放行协议验证（后续若收到纯速度包仍会立刻切为 .wrongModeSpeedOnly）
         if cscFeatureCharacteristic == nil && domainConnectionState != .wrongModeSpeedOnly {
             isProtocolVerified = true
+            verifiedWrongModeSpeedOnly = false
+            verifiedPeripheralID = peripheral.identifier
             domainConnectionState = .connected
             emitTelemetryLocked(
                 timestamp: Date(),
@@ -574,8 +604,10 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
 
         if characteristic.uuid == Self.cscFeatureCharacteristicUUID {
             guard let feature = BLEDeviceConnectionGuard.parseCSCFeature(data) else { return }
+            verifiedPeripheralID = peripheral.identifier
             if feature.wheelSupported && !feature.crankSupported {
                 isProtocolVerified = false
+                verifiedWrongModeSpeedOnly = true
                 domainConnectionState = .wrongModeSpeedOnly
                 emitTelemetryLocked(
                     timestamp: now,
@@ -586,6 +618,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
                 )
             } else if feature.crankSupported {
                 isProtocolVerified = true
+                verifiedWrongModeSpeedOnly = false
                 domainConnectionState = .connected
                 emitTelemetryLocked(
                     timestamp: now,

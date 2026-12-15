@@ -141,9 +141,11 @@ struct RideShareStudioView: View {
                     onSelect: selectTemplate
                 )
                 .equatable()
+                .disabled(isExporting)
 
                 customizationToolbar
                     .padding(.horizontal, 16)
+                    .disabled(isExporting)
 
                 bottomActionButtons
                     .padding(.horizontal, 16)
@@ -252,6 +254,7 @@ struct RideShareStudioView: View {
                             .rideShareCapsuleChrome(horizontalPadding: 10, minWidth: 44, height: 32)
                     }
                     .buttonStyle(.veloTactilePress)
+                    .disabled(isExporting)
                     .accessibilityLabel("切换海报画幅，当前 \(configuration.aspectRatio.displayName)")
 
                     Button {
@@ -272,6 +275,7 @@ struct RideShareStudioView: View {
                         .rideShareCapsuleChrome(horizontalPadding: 10, height: 32)
                     }
                     .buttonStyle(.veloTactilePress)
+                    .disabled(isExporting)
                     .accessibilityLabel(configuration.showsWatermark ? "隐藏品牌水印" : "显示品牌水印")
                 }
             }
@@ -491,7 +495,7 @@ struct RideShareStudioView: View {
     // MARK: - 交互动作
 
     private func selectTemplate(_ template: RideSharePosterTemplate) {
-        guard configuration.template != template else { return }
+        guard !isExporting, configuration.template != template else { return }
         HapticFeedback.selection()
         withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
             configuration.selectTemplate(template, preferredSurfaceTone: preferredSurfaceTone)
@@ -499,6 +503,7 @@ struct RideShareStudioView: View {
     }
 
     private func toggleAspectRatio() {
+        guard !isExporting else { return }
         HapticFeedback.selection()
         let nextRatio: RideShareAspectRatio = configuration.aspectRatio == .portrait4x5 ? .story9x16 : .portrait4x5
         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
@@ -508,6 +513,7 @@ struct RideShareStudioView: View {
     }
 
     private func toggleWatermark() {
+        guard !isExporting else { return }
         HapticFeedback.selection()
         withAnimation(.easeInOut(duration: 0.18)) {
             configuration.showsWatermark.toggle()
@@ -515,6 +521,7 @@ struct RideShareStudioView: View {
     }
 
     private func toggleSurfaceTone() {
+        guard !isExporting else { return }
         HapticFeedback.selection()
         let nextTone: RideShareSurfaceTone = preferredSurfaceTone == .paperLight ? .carbonDark : .paperLight
         preferredSurfaceTone = nextTone
@@ -712,44 +719,48 @@ struct RideShareStudioView: View {
 
     // MARK: - @3x 渲染、存相册与系统分享
 
-    private func resolveMapImageForExport() async -> UIImage? {
-        if let existing = currentMapImage {
+    private func resolveMapImageForExport(for snapshotConfig: RideSharePosterConfiguration) async -> UIImage? {
+        if configuration.aspectRatio == snapshotConfig.aspectRatio,
+           let existing = mapSnapshots[snapshotConfig.template] {
             return existing
         }
-        guard let style = configuration.template.requiredMapSnapshotStyle,
+        guard let style = snapshotConfig.template.requiredMapSnapshotStyle,
               trackPoints.count >= 2 else {
             return nil
         }
 
-        let targetSize = configuration.template.mapSnapshotSize(for: configuration.aspectRatio)
+        let targetSize = snapshotConfig.template.mapSnapshotSize(for: snapshotConfig.aspectRatio)
         let rendered = await mapSnapshotService.snapshot(
             rideID: ride.id,
             updatedAt: ride.updatedAt,
             trackPoints: trackPoints,
             style: style,
-            aspectRatio: configuration.aspectRatio,
-            framing: configuration.template.mapFraming,
+            aspectRatio: snapshotConfig.aspectRatio,
+            framing: snapshotConfig.template.mapFraming,
             targetSize: targetSize,
-            scale: configuration.aspectRatio.exportScale
+            scale: snapshotConfig.aspectRatio.exportScale
         )
-        if let rendered {
-            mapSnapshots[configuration.template] = rendered
+        if let rendered, configuration.aspectRatio == snapshotConfig.aspectRatio {
+            mapSnapshots[snapshotConfig.template] = rendered
         }
         return rendered
     }
 
     private func handleSaveToPhotoLibrary() async {
         guard !isExporting else { return }
+        let snapshotConfig = configuration
+        let snapshotPayload = payload
+        let snapshotPhoto = selectedPhoto
         activeExportAction = .saveToPhotos
         defer { activeExportAction = nil }
 
         do {
-            let mapImage = await resolveMapImageForExport()
+            let mapImage = await resolveMapImageForExport(for: snapshotConfig)
             let exportResult = try await RideSharePosterExporter.renderPosterAsync(
-                payload: payload,
-                configuration: configuration,
+                payload: snapshotPayload,
+                configuration: snapshotConfig,
                 mapImage: mapImage,
-                userPhoto: selectedPhoto
+                userPhoto: snapshotPhoto
             )
             try await RideSharePosterExporter.saveToPhotoLibrary(pngData: exportResult.pngData)
             guard !Task.isCancelled else { return }
@@ -781,16 +792,19 @@ struct RideShareStudioView: View {
 
     private func handleSharePoster() async {
         guard !isExporting else { return }
+        let snapshotConfig = configuration
+        let snapshotPayload = payload
+        let snapshotPhoto = selectedPhoto
         activeExportAction = .shareSheet
         defer { activeExportAction = nil }
 
         do {
-            let mapImage = await resolveMapImageForExport()
+            let mapImage = await resolveMapImageForExport(for: snapshotConfig)
             let exportResult = try await RideSharePosterExporter.renderPosterAsync(
-                payload: payload,
-                configuration: configuration,
+                payload: snapshotPayload,
+                configuration: snapshotConfig,
                 mapImage: mapImage,
-                userPhoto: selectedPhoto
+                userPhoto: snapshotPhoto
             )
             let pngData = exportResult.pngData
             let rideDate = ride.startDate

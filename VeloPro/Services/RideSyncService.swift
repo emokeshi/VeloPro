@@ -165,6 +165,17 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         }
     }
 
+    private struct ActiveSyncHandle: Sendable {
+        let generation: UInt64
+        let cancel: @Sendable () -> Void
+        let completion: Task<Void, Never>
+    }
+
+    private struct ActiveSyncState: Sendable {
+        var generation: UInt64 = 0
+        var activeHandle: ActiveSyncHandle?
+    }
+
     private let session: URLSession
     private let trackStore: any TrackFileStoreProtocol
     private let tombstoneStore: RideSyncTombstoneStore
@@ -173,6 +184,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     private nonisolated(unsafe) let userDefaults: UserDefaults
     private let lastSyncState: Mutex<[String: Date?]>
     private let inFlightTrackFetches: Mutex<[UUID: (token: UUID, task: Task<[TrackPoint], Error>)]>
+    private let activeSyncState: Mutex<ActiveSyncState>
 
     static func makeDefaultSession() -> URLSession {
         let configuration = URLSessionConfiguration.default
@@ -197,6 +209,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         self.userDefaults = userDefaults
         self.lastSyncState = Mutex([:])
         self.inFlightTrackFetches = Mutex([:])
+        self.activeSyncState = Mutex(ActiveSyncState())
     }
 
     private func normalizedUserID(_ raw: String? = nil) -> String {
@@ -261,6 +274,29 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         }
     }
 
+    /// 取消并排空当前在途的 `syncAll` 同步与轨迹拉取任务（用于账号切换前彻底隔离旧账号异步写回）。
+    func cancelAndDrainActiveSync() async {
+        cancelAllInFlightTrackFetches()
+        while true {
+            let handleToDrain: ActiveSyncHandle? = activeSyncState.withLock { state in
+                state.generation &+= 1
+                let current = state.activeHandle
+                current?.cancel()
+                return current
+            }
+            guard let handleToDrain else { return }
+            await handleToDrain.completion.value
+            let stillActive = activeSyncState.withLock { $0.activeHandle != nil }
+            if !stillActive { return }
+        }
+    }
+
+    private func isSyncStillValid(pinnedUserID: String, syncGeneration: UInt64) -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard normalizedUserID() == pinnedUserID else { return false }
+        return activeSyncState.withLock { $0.generation == syncGeneration }
+    }
+
     private func setLastIncrementalSyncAt(_ date: Date, for userID: String? = nil) {
         let resolvedUserID = normalizedUserID(userID)
         lastSyncState.withLock { cache in
@@ -279,8 +315,11 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     }
 
     func needsUserProfileSync(settings: RideSettings) -> Bool {
+        needsUserProfileSync(settings: settings, for: normalizedUserID())
+    }
+
+    private func needsUserProfileSync(settings: RideSettings, for userID: String) -> Bool {
         guard settings.hasConfiguredServer else { return false }
-        let userID = normalizedUserID()
         let currentSignature = Self.profileSyncSignature(for: settings)
         let storedSignature = userDefaults.string(forKey: StorageKey.lastSyncedProfileSignature(for: userID))
         return storedSignature != currentSignature
@@ -296,8 +335,17 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     // MARK: - 单次上传
 
     func uploadRide(_ payload: RideUploadPayload, settings: RideSettings) async throws -> RideSyncReceipt {
+        let pinnedUserID = normalizedUserID()
+        return try await uploadRide(payload, settings: settings, userID: pinnedUserID)
+    }
+
+    private func uploadRide(
+        _ payload: RideUploadPayload,
+        settings: RideSettings,
+        userID: String
+    ) async throws -> RideSyncReceipt {
         let body = try makeEncoder().encode(payload)
-        let request = try makeRequest(path: "api/rides", method: "POST", settings: settings, body: body)
+        let request = try makeRequest(path: "api/rides", method: "POST", settings: settings, userID: userID, body: body)
         let (data, response) = try await performRequest(request)
 
         guard (200..<300).contains(response.statusCode) else {
@@ -315,21 +363,21 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             return false
         }
 
+        let pinnedUserID = normalizedUserID()
         let payload = ride.makeUploadPayload(trackPoints: trackPoints)
         do {
-            let receipt = try await uploadRide(payload, settings: settings)
-            guard !ride.isDeleted, ride.modelContext != nil else {
+            let receipt = try await uploadRide(payload, settings: settings, userID: pinnedUserID)
+            guard normalizedUserID() == pinnedUserID, !ride.isDeleted, ride.modelContext != nil else {
                 return false
             }
             if let canonicalID = Self.parseCanonicalUUID(receipt.serverId), canonicalID != ride.id {
-                let activeUserID = normalizedUserID()
                 await convergeRedirectedUpload(
                     localRide: ride,
                     canonicalID: canonicalID,
                     receipt: receipt,
                     trackPoints: trackPoints,
                     modelContext: modelContext,
-                    activeUserID: activeUserID
+                    activeUserID: pinnedUserID
                 )
             } else {
                 ride.syncStatus = .synced
@@ -339,7 +387,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             }
             return true
         } catch {
-            guard !ride.isDeleted, ride.modelContext != nil else {
+            guard normalizedUserID() == pinnedUserID, !ride.isDeleted, ride.modelContext != nil else {
                 return false
             }
             ride.syncStatus = .failed
@@ -365,6 +413,9 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         modelContext: ModelContext,
         activeUserID: String
     ) async {
+        guard normalizedUserID() == activeUserID, !localRide.isDeleted, localRide.modelContext != nil else {
+            return
+        }
         let oldID = localRide.id
         let oldTrackPath = localRide.trackFileRelativePath
         let oldCanonicalPath = trackStore.relativePath(for: oldID)
@@ -383,20 +434,40 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             if existingCanonical.healthKitWorkoutUUID == nil {
                 existingCanonical.healthKitWorkoutUUID = localRide.healthKitWorkoutUUID
             }
+            if existingCanonical.importAlgorithmVersion == nil {
+                existingCanonical.importAlgorithmVersion = localRide.importAlgorithmVersion
+            }
             if (existingCanonical.locationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty,
                let loc = localRide.locationName?.trimmingCharacters(in: .whitespacesAndNewlines),
                !loc.isEmpty {
                 existingCanonical.locationName = loc
             }
             modelContext.delete(localRide)
-            try? modelContext.save()
+            do {
+                try modelContext.save()
+            } catch {
+                modelContext.rollback()
+                return
+            }
         } else {
+            var didWriteCanonicalTrackFile = false
             let canonicalTrackPath: String
-            if !trackPoints.isEmpty,
-               let savedPath = try? await trackStore.saveTrackPoints(trackPoints, for: canonicalID) {
-                canonicalTrackPath = savedPath
+            if !trackPoints.isEmpty {
+                do {
+                    canonicalTrackPath = try await trackStore.saveTrackPoints(trackPoints, for: canonicalID)
+                    didWriteCanonicalTrackFile = true
+                } catch {
+                    return
+                }
             } else {
                 canonicalTrackPath = trackStore.relativePath(for: canonicalID)
+            }
+
+            guard normalizedUserID() == activeUserID, !localRide.isDeleted, localRide.modelContext != nil else {
+                if didWriteCanonicalTrackFile, canonicalTrackPath != oldTrackPath {
+                    try? await trackStore.deleteTrackFile(relativePath: canonicalTrackPath)
+                }
+                return
             }
 
             let canonicalRecord = RideRecord(
@@ -421,6 +492,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 trackFileRelativePath: canonicalTrackPath,
                 trackPointCount: localRide.trackPointCount,
                 healthKitWorkoutUUID: localRide.healthKitWorkoutUUID,
+                importAlgorithmVersion: localRide.importAlgorithmVersion,
                 syncStatus: .synced,
                 serverId: receipt.serverId,
                 updatedAt: localRide.updatedAt,
@@ -431,9 +503,20 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             )
             modelContext.delete(localRide)
             modelContext.insert(canonicalRecord)
-            try? modelContext.save()
+            do {
+                try modelContext.save()
+            } catch {
+                modelContext.rollback()
+                if didWriteCanonicalTrackFile, canonicalTrackPath != oldTrackPath {
+                    try? await trackStore.deleteTrackFile(relativePath: canonicalTrackPath)
+                }
+                return
+            }
         }
 
+        guard normalizedUserID() == activeUserID else {
+            return
+        }
         await cleanupSupersededLocalRideArtifacts(
             rideID: oldID,
             previousPath: oldTrackPath,
@@ -525,20 +608,112 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             throw RideSyncError.invalidServerURL
         }
 
+        // 通过单槽世代号串行化全部 syncAll，并在账号切换时可由 cancelAndDrainActiveSync 彻底取消并排空
+        var assignedGeneration: UInt64 = 0
+        while true {
+            try Task.checkCancellation()
+            let priorCompletion: Task<Void, Never>? = activeSyncState.withLock { state in
+                if let active = state.activeHandle {
+                    return active.completion
+                }
+                state.generation &+= 1
+                assignedGeneration = state.generation
+                return nil
+            }
+            if let priorCompletion {
+                await priorCompletion.value
+                continue
+            }
+            break
+        }
+
+        let pinnedUserID = normalizedUserID()
+        let syncGeneration = assignedGeneration
+        let summaryTask = Task<RideSyncSummary, Error> { @MainActor in
+            defer {
+                self.activeSyncState.withLock { state in
+                    if state.activeHandle?.generation == syncGeneration {
+                        state.activeHandle = nil
+                    }
+                }
+            }
+            return try await self.performSyncAll(
+                modelContext: modelContext,
+                settings: settings,
+                forceFullSync: forceFullSync,
+                pinnedUserID: pinnedUserID,
+                syncGeneration: syncGeneration,
+                onRemoteProfileMerged: onRemoteProfileMerged
+            )
+        }
+        let completionTask = Task<Void, Never> {
+            _ = try? await summaryTask.value
+        }
+
+        let installed = activeSyncState.withLock { state -> Bool in
+            guard state.generation == syncGeneration, state.activeHandle == nil else {
+                return false
+            }
+            state.activeHandle = ActiveSyncHandle(
+                generation: syncGeneration,
+                cancel: { summaryTask.cancel() },
+                completion: completionTask
+            )
+            return true
+        }
+        guard installed else {
+            summaryTask.cancel()
+            await completionTask.value
+            throw CancellationError()
+        }
+
+        return try await withTaskCancellationHandler {
+            try await summaryTask.value
+        } onCancel: {
+            summaryTask.cancel()
+        }
+    }
+
+    @MainActor
+    private func performSyncAll(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        forceFullSync: Bool,
+        pinnedUserID: String,
+        syncGeneration: UInt64,
+        onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)?
+    ) async throws -> RideSyncSummary {
+        guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+            throw CancellationError()
+        }
+
         // ⓪ 升级版首次建 ID 时平滑迁移本地旧 `.synced` 记录至待上传队列
         try migrateLegacySyncedRidesIfNeeded(modelContext: modelContext)
+        guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+            throw CancellationError()
+        }
 
         // ① 严格按顺序第一步：先清空离线待删队列（向服务器发 DELETE）
         let pendingDeletes = tombstoneStore.pendingDeleteRideIDs.sorted { $0.uuidString < $1.uuidString }
         for rideID in pendingDeletes {
-            switch await deleteRemoteRideWithStatus(rideID: rideID, settings: settings) {
+            guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+                throw CancellationError()
+            }
+            switch await deleteRemoteRideWithStatus(rideID: rideID, settings: settings, userID: pinnedUserID) {
             case .deleted:
+                guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+                    throw CancellationError()
+                }
                 tombstoneStore.removePendingDeleteRideID(rideID)
             case .unauthorized:
                 throw RideSyncError.unauthorized
             case .failed:
                 break
             }
+        }
+
+        guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+            throw CancellationError()
         }
 
         // ② 有序逐条上传本地 pendingUpload / failed 记录（排除无效短测试记录与待删队列；单条失败不中断后续上传）
@@ -563,12 +738,18 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         var failedCount = 0
 
         for ride in pendingRides {
+            guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+                throw CancellationError()
+            }
             guard !ride.isDeleted, ride.modelContext != nil else {
                 continue
             }
             let points: [TrackPoint]
             do {
                 let loadedPoints = try await trackStore.loadTrackPoints(relativePath: ride.trackFileRelativePath)
+                guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+                    throw CancellationError()
+                }
                 guard !ride.isDeleted, ride.modelContext != nil else {
                     continue
                 }
@@ -579,6 +760,10 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 }
                 points = loadedPoints
             } catch {
+                if error is CancellationError { throw error }
+                guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+                    throw CancellationError()
+                }
                 guard !ride.isDeleted, ride.modelContext != nil else {
                     continue
                 }
@@ -593,7 +778,10 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
 
             let payload = ride.makeUploadPayload(trackPoints: points)
             do {
-                let receipt = try await uploadRide(payload, settings: settings)
+                let receipt = try await uploadRide(payload, settings: settings, userID: pinnedUserID)
+                guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+                    throw CancellationError()
+                }
                 guard !ride.isDeleted, ride.modelContext != nil else {
                     continue
                 }
@@ -604,7 +792,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                         receipt: receipt,
                         trackPoints: points,
                         modelContext: modelContext,
-                        activeUserID: normalizedUserID()
+                        activeUserID: pinnedUserID
                     )
                 } else {
                     ride.syncStatus = .synced
@@ -613,12 +801,17 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 }
                 uploadedCount += 1
             } catch RideSyncError.unauthorized {
-                if !ride.isDeleted, ride.modelContext != nil {
+                if isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration),
+                   !ride.isDeleted, ride.modelContext != nil {
                     ride.syncStatus = .failed
                     try? modelContext.save()
                 }
                 throw RideSyncError.unauthorized
             } catch {
+                if error is CancellationError { throw error }
+                guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+                    throw CancellationError()
+                }
                 if !ride.isDeleted, ride.modelContext != nil {
                     ride.syncStatus = .failed
                 }
@@ -626,25 +819,40 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             }
         }
 
+        guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+            throw CancellationError()
+        }
+
         if !pendingRides.isEmpty {
             try? modelContext.save()
         }
 
-        // 并行同步云端 HealthKit 忽略名单与双向合并用户档案（互不依赖，缩短整轮同步耗时）
-        async let ignoredSyncTask: Void = syncIgnoredHealthKitUUIDs(settings: settings)
-        async let profileReconcileTask = reconcileUserProfile(
+        // 并行同步云端 HealthKit 忽略名单与双向合并用户档案（互不依赖，全程钉死 pinnedUserID）
+        async let ignoredSyncTask: Void = syncIgnoredHealthKitUUIDs(
             settings: settings,
+            userID: pinnedUserID,
+            syncGeneration: syncGeneration
+        )
+        async let profileReconcileTask = reconcileUserProfileInternal(
+            settings: settings,
+            pinnedUserID: pinnedUserID,
+            syncGeneration: syncGeneration,
             onRemoteProfileMerged: onRemoteProfileMerged
         )
         _ = await ignoredSyncTask
         let effectiveSettings = await profileReconcileTask
 
-        let activeUserID = identityStore.currentUserID()
+        guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+            throw CancellationError()
+        }
 
         // ③ 拉取云端记录：本地非空且存在增量游标时极速增量拉取，本地为空（换机/重装）或强制全量时全量恢复
         let shouldUseIncremental = !forceFullSync && !localRides.isEmpty
         var queryItems: [URLQueryItem] = []
-        if shouldUseIncremental, let lastSyncDate = lastIncrementalSyncAt {
+        let pinnedCursor = lastSyncState.withLock { cache in
+            loadIncrementalSyncCursorLocked(for: pinnedUserID, cache: &cache)
+        }
+        if shouldUseIncremental, let lastSyncDate = pinnedCursor {
             queryItems.append(
                 URLQueryItem(name: "since", value: Self.formatISO8601UTC(lastSyncDate))
             )
@@ -654,9 +862,13 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             path: "api/rides",
             method: "GET",
             queryItems: queryItems,
-            settings: effectiveSettings
+            settings: effectiveSettings,
+            userID: pinnedUserID
         )
         let (listData, listResponse) = try await performRequest(listRequest)
+        guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+            throw CancellationError()
+        }
         guard (200..<300).contains(listResponse.statusCode) else {
             throw RideSyncError.httpError(statusCode: listResponse.statusCode)
         }
@@ -809,6 +1021,9 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                         existing.trackFileRelativePath = canonicalTrackPath
                     }
                     existing.healthKitWorkoutUUID = remote.healthKitWorkoutUUID ?? existing.healthKitWorkoutUUID
+                    if let remoteImportVersion = remote.importAlgorithmVersion {
+                        existing.importAlgorithmVersion = remoteImportVersion
+                    }
                     existing.updatedAt = remote.updatedAt
                     existing.syncedAt = remote.syncedAt
                     existing.serverId = remote.serverId
@@ -856,6 +1071,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                     trackFileRelativePath: trackStore.relativePath(for: remote.id),
                     trackPointCount: remote.trackPointCount,
                     healthKitWorkoutUUID: remote.healthKitWorkoutUUID,
+                    importAlgorithmVersion: remote.importAlgorithmVersion,
                     syncStatus: .synced,
                     serverId: remote.serverId,
                     updatedAt: remote.updatedAt,
@@ -905,18 +1121,29 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             localByID.removeValue(forKey: deletedID)
         }
 
+        guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+            modelContext.rollback()
+            throw CancellationError()
+        }
+
         try modelContext.save()
 
         for item in remotelyDeletedCleanups {
+            guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+                throw CancellationError()
+            }
             await cleanupSupersededLocalRideArtifacts(
                 rideID: item.rideID,
                 previousPath: item.previousPath,
                 canonicalPath: item.canonicalPath,
-                activeUserID: activeUserID
+                activeUserID: pinnedUserID
             )
         }
 
         for item in staleTrackInvalidations {
+            guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+                throw CancellationError()
+            }
             if !item.previousPath.isEmpty {
                 try? await trackStore.deleteTrackFile(relativePath: item.previousPath)
             }
@@ -927,6 +1154,9 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         }
 
         for item in snapshotUpdatedAtRebinds {
+            guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+                throw CancellationError()
+            }
             await RideRouteSnapshotStore.shared.rebindSnapshotsUpdatedAt(
                 for: item.rideID,
                 from: item.previousUpdatedAt,
@@ -934,18 +1164,22 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             )
         }
 
+        guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+            throw CancellationError()
+        }
+
         if forceFullSync {
             if analysisCacheStore === RideAnalysisCacheStore.shared {
-                await RideAnalysisService.shared.clearCachedReports(forUserID: activeUserID)
+                await RideAnalysisService.shared.clearCachedReports(forUserID: pinnedUserID)
             } else {
-                await analysisCacheStore.clearUser(activeUserID)
+                await analysisCacheStore.clearUser(pinnedUserID)
             }
         } else {
             for rideID in metricUpdatedRideIDs {
                 if analysisCacheStore === RideAnalysisCacheStore.shared {
                     await RideAnalysisService.shared.deleteCachedReport(for: rideID)
                 } else {
-                    await analysisCacheStore.delete(for: rideID, userID: activeUserID)
+                    await analysisCacheStore.delete(for: rideID, userID: pinnedUserID)
                 }
             }
             for item in metadataOnlyRebinds {
@@ -954,19 +1188,23 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                         for: item.rideID,
                         to: item.updatedAt
                     )
-                } else if let cached = await analysisCacheStore.load(for: item.rideID, userID: activeUserID) {
-                    try? await analysisCacheStore.save(cached.withRideUpdatedAt(item.updatedAt), for: activeUserID)
+                } else if let cached = await analysisCacheStore.load(for: item.rideID, userID: pinnedUserID) {
+                    try? await analysisCacheStore.save(cached.withRideUpdatedAt(item.updatedAt), for: pinnedUserID)
                 }
             }
+        }
+
+        guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
+            throw CancellationError()
         }
 
         let nextCursor = headerServerCursor
             ?? envelopeServerCursor
             ?? remoteRides.compactMap(\.serverCursor).max()
             ?? remoteRides.map(\.syncedAt).max()
-            ?? (shouldUseIncremental ? lastIncrementalSyncAt : nil)
+            ?? (shouldUseIncremental ? pinnedCursor : nil)
             ?? Date()
-        setLastIncrementalSyncAt(nextCursor, for: activeUserID)
+        setLastIncrementalSyncAt(nextCursor, for: pinnedUserID)
 
         return RideSyncSummary(
             uploadedCount: uploadedCount,
@@ -975,16 +1213,52 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         )
     }
 
-    /// 双向合并本地与远端用户档案（先拉取比较 `updatedAt`，远端较新时合并本地并回调，本地较新或远端缺字段时主动推送）。
+    /// 双向合并本地与远端用户档案（先拉取比较 `updatedAt`，远端较新时合并本地并回调，本地较新或远端明确 404/缺字段时主动推送；瞬时网络/5xx/超时绝不反向覆盖）。
     @MainActor
     func reconcileUserProfile(
         settings: RideSettings,
         onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)? = nil
     ) async -> RideSettings {
+        let pinnedUserID = normalizedUserID()
+        return await reconcileUserProfileInternal(
+            settings: settings,
+            pinnedUserID: pinnedUserID,
+            syncGeneration: nil,
+            onRemoteProfileMerged: onRemoteProfileMerged
+        )
+    }
+
+    @MainActor
+    private func reconcileUserProfileInternal(
+        settings: RideSettings,
+        pinnedUserID: String,
+        syncGeneration: UInt64?,
+        onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)?
+    ) async -> RideSettings {
         guard settings.hasConfiguredServer else { return settings }
-        let activeUserID = normalizedUserID()
-        let remoteProfile = await fetchUserProfile(settings: settings)
-        let localNeedsSync = needsUserProfileSync(settings: settings)
+        let isStillValid: () -> Bool = { [self] in
+            if let syncGeneration {
+                return self.isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration)
+            }
+            return !Task.isCancelled && self.normalizedUserID() == pinnedUserID
+        }
+        guard isStillValid() else { return settings }
+
+        let fetchResult = await fetchUserProfileResult(settings: settings, userID: pinnedUserID)
+        guard isStillValid() else { return settings }
+
+        let remoteProfile: RemoteUserProfile?
+        switch fetchResult {
+        case .found(let profile):
+            remoteProfile = profile
+        case .notFound:
+            remoteProfile = nil
+        case .transientFailure:
+            // 瞬时网络/5xx/超时故障绝不误判为远端空档案，绝不反向 pushLocal 覆盖云端真实档案
+            return settings
+        }
+
+        let localNeedsSync = needsUserProfileSync(settings: settings, for: pinnedUserID)
 
         switch RideUserProfileMerger.resolve(
             local: settings,
@@ -992,14 +1266,17 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             localNeedsSync: localNeedsSync
         ) {
         case .pullRemote(let merged):
-            recordSyncedUserProfile(merged, for: activeUserID)
+            guard isStillValid() else { return settings }
+            recordSyncedUserProfile(merged, for: pinnedUserID)
             onRemoteProfileMerged?(merged)
             return merged
         case .pushLocal:
-            _ = await syncUserProfile(settings: settings)
+            guard isStillValid() else { return settings }
+            _ = await syncUserProfile(settings: settings, userID: pinnedUserID)
             return settings
         case .upToDate:
-            recordSyncedUserProfile(settings, for: activeUserID)
+            guard isStillValid() else { return settings }
+            recordSyncedUserProfile(settings, for: pinnedUserID)
             return settings
         }
     }
@@ -1092,6 +1369,8 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             throw RideSyncError.invalidServerURL
         }
 
+        let pinnedUserID = normalizedUserID()
+
         // 按 rideID 合并并发拉取，防止列表缩略图与详情页同时请求同一条轨迹产生重复流量与写盘竞争
         let fetchTask: Task<[TrackPoint], Error> = inFlightTrackFetches.withLock { tasks in
             if let existing = tasks[rideID] {
@@ -1109,15 +1388,22 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 let request = try self.makeRequest(
                     path: "api/rides/\(rideID.uuidString)/tracks",
                     method: "GET",
-                    settings: settings
+                    settings: settings,
+                    userID: pinnedUserID
                 )
                 let (data, response) = try await self.performRequest(request)
+                guard !Task.isCancelled, self.normalizedUserID() == pinnedUserID else {
+                    throw CancellationError()
+                }
                 guard (200..<300).contains(response.statusCode) else {
                     throw RideSyncError.httpError(statusCode: response.statusCode)
                 }
 
                 // 统一使用支持整秒与毫秒/微秒小数秒 ISO-8601 的 TrackDateCoding 解码器
                 let points = try TrackDateCoding.makeDecoder().decode([TrackPoint].self, from: data)
+                guard !Task.isCancelled, self.normalizedUserID() == pinnedUserID else {
+                    throw CancellationError()
+                }
                 _ = try await self.trackStore.saveTrackPoints(points, for: rideID)
                 return points
             }
@@ -1130,12 +1416,16 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
 
     @MainActor
     func fetchTracksIfNeeded(for ride: RideRecord, settings: RideSettings) async throws -> [TrackPoint] {
+        let pinnedUserID = normalizedUserID()
         let points = try await fetchTracksIfNeeded(
             rideID: ride.id,
             trackRelativePath: ride.trackFileRelativePath,
             expectedPointCount: ride.trackPointCount,
             settings: settings
         )
+        guard normalizedUserID() == pinnedUserID else {
+            throw CancellationError()
+        }
         let canonicalPath = trackStore.relativePath(for: ride.id)
         if !ride.isDeleted, ride.modelContext != nil {
             var didChange = false
@@ -1160,6 +1450,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         path: String,
         method: String,
         settings: RideSettings,
+        userID: String,
         body: Body? = nil
     ) async -> Bool {
         guard settings.hasConfiguredServer else { return false }
@@ -1169,6 +1460,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 path: path,
                 method: method,
                 settings: settings,
+                userID: userID,
                 body: encodedBody
             )
             let (_, response) = try await performRequest(request)
@@ -1179,10 +1471,12 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     }
 
     func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool {
-        await sendJSONStatusRequest(
+        let pinnedUserID = normalizedUserID()
+        return await sendJSONStatusRequest(
             path: "api/rides/\(rideID.uuidString)",
             method: "PATCH",
             settings: settings,
+            userID: pinnedUserID,
             body: TitleUpdateRequestBody(title: title, updatedAt: updatedAt)
         )
     }
@@ -1195,26 +1489,34 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     ) async -> Bool {
         let cleaned = locationName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return false }
+        let pinnedUserID = normalizedUserID()
         return await sendJSONStatusRequest(
             path: "api/rides/\(rideID.uuidString)",
             method: "PATCH",
             settings: settings,
+            userID: pinnedUserID,
             body: LocationNameUpdateRequestBody(locationName: cleaned, updatedAt: updatedAt)
         )
     }
 
     func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool {
-        await deleteRemoteRideWithStatus(rideID: rideID, settings: settings) == .deleted
+        let pinnedUserID = normalizedUserID()
+        return await deleteRemoteRideWithStatus(rideID: rideID, settings: settings, userID: pinnedUserID) == .deleted
     }
 
     func syncUserProfile(settings: RideSettings) async -> Bool {
-        let activeUserID = normalizedUserID()
+        let pinnedUserID = normalizedUserID()
+        return await syncUserProfile(settings: settings, userID: pinnedUserID)
+    }
+
+    private func syncUserProfile(settings: RideSettings, userID: String) async -> Bool {
         let sensor = settings.pairedCadenceSensor
         let di2 = settings.pairedDi2Device
         let ok = await sendJSONStatusRequest(
             path: "api/user/profile",
             method: "PUT",
             settings: settings,
+            userID: userID,
             body: UserProfileSyncRequestBody(
                 maxHr: settings.maxHeartRate,
                 restHr: settings.restingHeartRate,
@@ -1233,49 +1535,75 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                 updatedAt: settings.profileUpdatedAt ?? Date()
             )
         )
-        if ok {
-            recordSyncedUserProfile(settings, for: activeUserID)
+        if ok && normalizedUserID() == userID {
+            recordSyncedUserProfile(settings, for: userID)
         }
         return ok
     }
 
     func fetchUserProfile(settings: RideSettings) async -> RemoteUserProfile? {
-        guard settings.hasConfiguredServer else { return nil }
-        do {
-            let request = try makeRequest(
-                path: "api/user/profile",
-                method: "GET",
-                settings: settings
-            )
-            let (data, response) = try await performRequest(request)
-            guard (200..<300).contains(response.statusCode) else {
-                return nil
-            }
-            return try makeDecoder().decode(RemoteUserProfile.self, from: data)
-        } catch {
+        switch await fetchUserProfileResult(settings: settings) {
+        case .found(let profile):
+            return profile
+        case .notFound, .transientFailure:
             return nil
         }
     }
 
+    func fetchUserProfileResult(settings: RideSettings) async -> RemoteUserProfileFetchResult {
+        let pinnedUserID = normalizedUserID()
+        return await fetchUserProfileResult(settings: settings, userID: pinnedUserID)
+    }
+
+    private func fetchUserProfileResult(
+        settings: RideSettings,
+        userID: String
+    ) async -> RemoteUserProfileFetchResult {
+        guard settings.hasConfiguredServer else { return .transientFailure }
+        do {
+            let request = try makeRequest(
+                path: "api/user/profile",
+                method: "GET",
+                settings: settings,
+                userID: userID
+            )
+            let (data, response) = try await performRequest(request)
+            if response.statusCode == 404 {
+                return .notFound
+            }
+            guard (200..<300).contains(response.statusCode) else {
+                return .transientFailure
+            }
+            let decoded = try makeDecoder().decode(RemoteUserProfile.self, from: data)
+            return .found(decoded)
+        } catch {
+            return .transientFailure
+        }
+    }
+
     func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings) async -> Bool {
+        let pinnedUserID = normalizedUserID()
         let normalized = workoutUUID.uuidString.uppercased()
         let ok = await sendJSONStatusRequest(
             path: "api/ignored-healthkit",
             method: "POST",
             settings: settings,
+            userID: pinnedUserID,
             body: IgnoredHealthKitRequestBody(uuids: [normalized])
         )
-        if ok {
+        if ok && normalizedUserID() == pinnedUserID {
             tombstoneStore.markIgnoredHealthKitWorkoutUUIDsSynced([normalized])
         }
         return ok
     }
 
     func clearRemoteIgnoredHealthKitWorkoutUUIDs(settings: RideSettings) async -> Bool {
-        await sendJSONStatusRequest(
+        let pinnedUserID = normalizedUserID()
+        return await sendJSONStatusRequest(
             path: "api/ignored-healthkit",
             method: "DELETE",
             settings: settings,
+            userID: pinnedUserID,
             body: Optional<IgnoredHealthKitRequestBody>.none
         )
     }
@@ -1286,24 +1614,28 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             throw RideSyncError.invalidServerURL
         }
 
+        let pinnedUserID = normalizedUserID()
         let request = try makeRequest(
             path: "api/user/data",
             method: "DELETE",
-            settings: settings
+            settings: settings,
+            userID: pinnedUserID
         )
         let (_, response) = try await performRequest(request)
         guard (200..<300).contains(response.statusCode) else {
             throw RideSyncError.httpError(statusCode: response.statusCode)
         }
+        guard normalizedUserID() == pinnedUserID else {
+            throw CancellationError()
+        }
         clearIncrementalSyncCursor()
         tombstoneStore.clearPendingDeleteRideIDs()
         tombstoneStore.clearIgnoredHealthKitWorkoutUUIDs()
 
-        let activeUserID = identityStore.currentUserID()
-        userDefaults.removeObject(forKey: StorageKey.lastSyncedProfileSignature(for: normalizedUserID(activeUserID)))
-        await analysisCacheStore.clearUser(activeUserID)
+        userDefaults.removeObject(forKey: StorageKey.lastSyncedProfileSignature(for: pinnedUserID))
+        await analysisCacheStore.clearUser(pinnedUserID)
         if analysisCacheStore === RideAnalysisCacheStore.shared {
-            await RideAnalysisService.shared.clearCachedReports(forUserID: activeUserID)
+            await RideAnalysisService.shared.clearCachedReports(forUserID: pinnedUserID)
         }
     }
 
@@ -1314,8 +1646,9 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         settings: RideSettings,
         resetLocalSyncStatus: Bool = true
     ) async throws {
+        let pinnedUserID = normalizedUserID()
         try await clearRemoteUserData(settings: settings)
-        guard resetLocalSyncStatus else { return }
+        guard resetLocalSyncStatus, normalizedUserID() == pinnedUserID else { return }
 
         let localRides = try modelContext.fetch(FetchDescriptor<RideRecord>())
         var changed = false
@@ -1336,14 +1669,19 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         case failed
     }
 
-    private func deleteRemoteRideWithStatus(rideID: UUID, settings: RideSettings) async -> RemoteDeleteOutcome {
+    private func deleteRemoteRideWithStatus(
+        rideID: UUID,
+        settings: RideSettings,
+        userID: String
+    ) async -> RemoteDeleteOutcome {
         guard settings.hasConfiguredServer else { return .failed }
 
         do {
             let request = try makeRequest(
                 path: "api/rides/\(rideID.uuidString)",
                 method: "DELETE",
-                settings: settings
+                settings: settings,
+                userID: userID
             )
             let (_, response) = try await performRequest(request)
             if (200..<300).contains(response.statusCode) || response.statusCode == 404 {
@@ -1357,17 +1695,25 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         }
     }
 
-    private func syncIgnoredHealthKitUUIDs(settings: RideSettings) async {
+    private func syncIgnoredHealthKitUUIDs(
+        settings: RideSettings,
+        userID: String,
+        syncGeneration: UInt64
+    ) async {
         guard settings.hasConfiguredServer else { return }
+        guard isSyncStillValid(pinnedUserID: userID, syncGeneration: syncGeneration) else { return }
 
         var remoteSet: Set<String> = []
-        if let getRequest = try? makeRequest(path: "api/ignored-healthkit", method: "GET", settings: settings),
+        if let getRequest = try? makeRequest(path: "api/ignored-healthkit", method: "GET", settings: settings, userID: userID),
            let (data, response) = try? await performRequest(getRequest),
+           isSyncStillValid(pinnedUserID: userID, syncGeneration: syncGeneration),
            (200..<300).contains(response.statusCode),
            let decoded = try? makeDecoder().decode(IgnoredHealthKitListResponse.self, from: data) {
             remoteSet = Set(decoded.uuids.map { $0.uppercased() })
             tombstoneStore.mergeIgnoredHealthKitWorkoutUUIDs(decoded.uuids)
         }
+
+        guard isSyncStillValid(pinnedUserID: userID, syncGeneration: syncGeneration) else { return }
 
         // 推送本地尚未同步到云端的忽略 UUID（覆盖离线删除健康记录后重新联网的场景）
         let localOnly = tombstoneStore.ignoredHealthKitWorkoutUUIDs.subtracting(remoteSet)
@@ -1378,9 +1724,11 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                    path: "api/ignored-healthkit",
                    method: "POST",
                    settings: settings,
+                   userID: userID,
                    body: body
                ),
                let (postData, postResponse) = try? await performRequest(postRequest),
+               isSyncStillValid(pinnedUserID: userID, syncGeneration: syncGeneration),
                (200..<300).contains(postResponse.statusCode) {
                 tombstoneStore.markIgnoredHealthKitWorkoutUUIDsSynced(sortedToPush)
                 if let merged = try? makeDecoder().decode(IgnoredHealthKitListResponse.self, from: postData) {
@@ -1397,6 +1745,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         method: String,
         queryItems: [URLQueryItem] = [],
         settings: RideSettings,
+        userID: String,
         body: Data? = nil
     ) throws -> URLRequest {
         guard let baseURL = settings.resolvedServerBaseURL else {
@@ -1408,7 +1757,7 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             method: method,
             queryItems: queryItems,
             apiKey: settings.serverAPIKey,
-            userID: identityStore.currentUserID(),
+            userID: userID,
             timeoutInterval: Self.requestTimeoutSeconds,
             body: body
         )
@@ -1536,7 +1885,9 @@ private nonisolated struct UserProfileSyncRequestBody: Encodable, Sendable {
     }
 }
 
-/// 逆地理编码补全 `locationName` 后的本地持久化 + 轻量云端回传协调器（供列表页与详情页共用，便于单测）。
+/// 逆地理编码补全 `locationName` 与标题编辑后的本地持久化 + 轻量云端回传协调器（供列表页与详情页共用，便于单测）。
+/// 严格护栏：仅当记录在修改前本身已是 `.synced` 时才发送轻量元数据 `PATCH` 并在 200 时恢复 `.synced`；
+/// 若记录原本处于 `.pendingUpload` 或 `.failed`（如刚裁剪完路线尚未上传），仅更新本地字段并保留其待全量上传状态，绝不提前标记 `.synced`。
 @MainActor
 enum RideLocationPersistenceCoordinator {
     @discardableResult
@@ -1556,6 +1907,7 @@ enum RideLocationPersistenceCoordinator {
             return false
         }
 
+        let wasAlreadySynced = ride.syncStatus == .synced
         let previousUpdatedAt = ride.updatedAt
         ride.locationName = cleaned
         ride.updatedAt = now
@@ -1565,7 +1917,8 @@ enum RideLocationPersistenceCoordinator {
                 movingTime: ride.movingTime,
                 trackPointCount: ride.trackPointCount
             )
-        if ride.syncStatus == .synced && shouldSyncRemotely {
+        let canPatchMetadata = wasAlreadySynced && shouldSyncRemotely
+        if canPatchMetadata {
             ride.syncStatus = .pendingUpload
         }
         try? modelContext.save()
@@ -1580,7 +1933,7 @@ enum RideLocationPersistenceCoordinator {
             await analysisService.rebindCachedReportUpdatedAt(for: rideID, to: now)
         }
 
-        guard shouldSyncRemotely, settings.hasConfiguredServer else {
+        guard canPatchMetadata, settings.hasConfiguredServer else {
             return true
         }
 
@@ -1593,7 +1946,70 @@ enum RideLocationPersistenceCoordinator {
         if synced,
            !ride.isDeleted,
            ride.modelContext != nil,
-           ride.updatedAt == now {
+           ride.updatedAt == now,
+           ride.syncStatus == .pendingUpload {
+            ride.syncStatus = .synced
+            ride.syncedAt = Date()
+            try? modelContext.save()
+        }
+        return true
+    }
+
+    @discardableResult
+    static func persistAndSyncTitle(
+        _ rawTitle: String,
+        for ride: RideRecord,
+        modelContext: ModelContext,
+        settings: RideSettings,
+        syncService: any RideSyncServiceProtocol,
+        analysisService: RideAnalysisService? = RideAnalysisService.shared,
+        now: Date = Date()
+    ) async -> Bool {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != ride.title else { return false }
+        guard !ride.isDeleted, ride.modelContext != nil else { return false }
+
+        let wasAlreadySynced = ride.syncStatus == .synced
+        let previousUpdatedAt = ride.updatedAt
+        ride.title = trimmed
+        ride.updatedAt = now
+        let shouldSyncRemotely = ride.syncStatus != .localOnly
+            && !RideRecord.shouldExcludeFromCloudSync(
+                totalDistance: ride.totalDistance,
+                movingTime: ride.movingTime,
+                trackPointCount: ride.trackPointCount
+            )
+        let canPatchMetadata = wasAlreadySynced && shouldSyncRemotely
+        if canPatchMetadata {
+            ride.syncStatus = .pendingUpload
+        }
+        try? modelContext.save()
+
+        let rideID = ride.id
+        await RideRouteSnapshotStore.shared.rebindSnapshotsUpdatedAt(
+            for: rideID,
+            from: previousUpdatedAt,
+            to: now
+        )
+        if let analysisService {
+            await analysisService.rebindCachedReportUpdatedAt(for: rideID, to: now)
+        }
+
+        guard canPatchMetadata, settings.hasConfiguredServer else {
+            return true
+        }
+
+        let synced = await syncService.updateRemoteTitle(
+            rideID: rideID,
+            title: trimmed,
+            updatedAt: now,
+            settings: settings
+        )
+        if synced,
+           !ride.isDeleted,
+           ride.modelContext != nil,
+           ride.updatedAt == now,
+           ride.syncStatus == .pendingUpload {
             ride.syncStatus = .synced
             ride.syncedAt = Date()
             try? modelContext.save()

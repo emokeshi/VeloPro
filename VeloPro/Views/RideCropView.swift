@@ -724,6 +724,13 @@ struct RideCropView: View {
         let origCalories = ride.activeCalories
         let hadRemoteCopy = ride.syncStatus == .synced || (ride.serverId?.isEmpty == false)
 
+        var stagedTempURL: URL?
+        defer {
+            if let stagedTempURL {
+                try? FileManager.default.removeItem(at: stagedTempURL)
+            }
+        }
+
         do {
             let result = try await Task.detached(priority: .userInitiated) {
                 try RideCropProcessor.crop(
@@ -735,7 +742,26 @@ struct RideCropView: View {
                 )
             }.value
 
-            let savedPath = try await trackStore.saveTrackPoints(result.trackPoints, for: ride.id)
+            // 两阶段原子落盘：先将裁剪后的轨迹编码写入同目录临时文件，待 modelContext.save() 成功后原子替换原轨迹文件；
+            // 若 SwiftData 保存失败则立刻 rollback 并清理临时文件，彻底杜绝磁盘轨迹与数据库指标分叉。
+            let canonicalPath = trackStore.relativePath(for: ride.id)
+            let resolvedTargetURL = try? trackStore.resolveFileURL(relativePath: canonicalPath)
+            if let targetURL = resolvedTargetURL {
+                let encodedTrackData = try await Task.detached(priority: .userInitiated) {
+                    try TrackDateCoding.makeEncoder().encode(result.trackPoints)
+                }.value
+                let directoryURL = targetURL.deletingLastPathComponent()
+                try FileManager.default.createDirectory(
+                    at: directoryURL,
+                    withIntermediateDirectories: true
+                )
+                let tempURL = directoryURL.appending(
+                    path: "\(ride.id.uuidString).crop-\(UUID().uuidString).tmp",
+                    directoryHint: .notDirectory
+                )
+                try encodedTrackData.write(to: tempURL, options: [.atomic])
+                stagedTempURL = tempURL
+            }
 
             let didStartShiftSignificantly: Bool = {
                 guard let oldStart = points.first,
@@ -767,8 +793,11 @@ struct RideCropView: View {
             ride.activeCalories = result.activeCalories
             ride.averageCadence = result.averageCadence
             ride.maxCadence = result.maxCadence
-            ride.trackFileRelativePath = savedPath
+            ride.trackFileRelativePath = canonicalPath
             ride.trackPointCount = result.trackPoints.count
+            if ride.healthKitWorkoutUUID != nil {
+                ride.importAlgorithmVersion = HealthKitImportAlgorithm.currentVersion
+            }
             if didStartShiftSignificantly {
                 ride.locationName = nil
             }
@@ -785,9 +814,34 @@ struct RideCropView: View {
                 ride.syncedAt = nil
             }
 
-            try modelContext.save()
+            do {
+                try modelContext.save()
+            } catch {
+                modelContext.rollback()
+                throw error
+            }
+
+            if let tempURL = stagedTempURL, let targetURL = resolvedTargetURL {
+                let fileManager = FileManager.default
+                if fileManager.fileExists(atPath: targetURL.path(percentEncoded: false)) {
+                    _ = try fileManager.replaceItemAt(targetURL, withItemAt: tempURL)
+                } else {
+                    try fileManager.moveItem(at: tempURL, to: targetURL)
+                }
+                stagedTempURL = nil
+            } else {
+                let savedPath = try await trackStore.saveTrackPoints(result.trackPoints, for: ride.id)
+                if savedPath != ride.trackFileRelativePath {
+                    ride.trackFileRelativePath = savedPath
+                    try? modelContext.save()
+                }
+            }
 
             let rideID = ride.id
+            HealthKitImportStateStore.shared.markRideManuallyCropped(
+                rideID: rideID,
+                healthKitWorkoutUUID: ride.healthKitWorkoutUUID
+            )
             await RideRouteSnapshotStore.shared.removeSnapshots(for: rideID)
             await RideAnalysisService.shared.deleteCachedReport(for: rideID)
 

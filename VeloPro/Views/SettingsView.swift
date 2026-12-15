@@ -53,7 +53,8 @@ enum RideAccountSwitchCoordinator {
             throw RideSyncError.invalidResponse
         }
 
-        // 0. 第一时间取消全部在途轨迹拉取与后台 AI 预热，避免旧账号异步回调回写污染新账号
+        // 0. 第一时间取消并排空在途云端同步、轨迹拉取与后台 AI 预热，避免旧账号异步回调回写污染新账号
+        await syncService.cancelAndDrainActiveSync()
         syncService.cancelAllInFlightTrackFetches()
         analysisService.cancelAllPrefetches()
 
@@ -824,6 +825,7 @@ struct SettingsView: View {
 
         Task { @MainActor in
             RideSyncTombstoneStore.shared.clearIgnoredHealthKitWorkoutUUIDs()
+            HealthKitImportStateStore.shared.clearRepairAttemptFingerprints()
             if currentSettings.hasConfiguredServer {
                 _ = await service.clearRemoteIgnoredHealthKitWorkoutUUIDs(settings: currentSettings)
             }

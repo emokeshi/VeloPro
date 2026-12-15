@@ -1114,16 +1114,22 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
                     strokeColor: routeColor,
                     lineWidth: 4.0
                 ) {
-                    let insertionSibling = frozenRoutePolylines.first ?? frozen
+                    // 冻结分片始终插入在活跃尾部折线之下，对应白描边统一插在最底层蓝线之下，
+                    // 确保重叠折返路段上活跃蓝线绝不被冻结白描边遮挡。
+                    if let activeTail = activeTailPolyline {
+                        mapView.insert(frozen, below: activeTail)
+                    } else {
+                        mapView.add(frozen, level: .aboveLabels)
+                    }
                     frozenRoutePolylines.append(frozen)
-                    mapView.add(frozen, level: .aboveLabels)
+                    let casingSibling: any MAOverlay = frozenRoutePolylines.first ?? frozen
                     if let frozenCasing = VeloStyledPolyline.make(
                         coordinates: chunkCoords,
                         strokeColor: casingColor,
                         lineWidth: 6.2
                     ) {
                         frozenCasingPolylines.append(frozenCasing)
-                        mapView.insert(frozenCasing, below: insertionSibling)
+                        mapView.insert(frozenCasing, below: casingSibling)
                     }
                 }
                 frozenPointStartIndex = chunkEnd

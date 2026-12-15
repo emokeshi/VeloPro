@@ -83,13 +83,154 @@ struct HeartRateAndHealthKitTests {
         let zSnap = zoneProc.finalize(at: date(at: 46))
         #expect(zSnap.zoneSeconds[.z1] == 10 && zSnap.zoneSeconds[.z2] == 10 && zSnap.zoneSeconds[.z3] == 12 && zSnap.zoneSeconds[.z4] == 8 && zSnap.zoneSeconds[.z5] == 6)
 
-        // 4. 稀疏心率样本支持自定义 maxAccumulationIntervalSeconds
-        var sparseProc = HeartRateMetricsProcessor(settings: settings, signalTimeoutSeconds: 15, maxAccumulationIntervalSeconds: 120)
-        sparseProc.process(heartRate: 135, at: date(at: 0))
-        sparseProc.process(heartRate: 150, at: date(at: 30))
-        sparseProc.process(heartRate: 165, at: date(at: 60))
-        let sparseSnap = sparseProc.finalize(at: date(at: 90))
-        #expect(sparseSnap.zoneSeconds[.z1] == 30 && sparseSnap.zoneSeconds[.z2] == 30 && sparseSnap.zoneSeconds[.z3] == 30)
+        // 4. maxAccumulationIntervalSeconds 仅在 signalTimeoutSeconds 内封顶，绝不越过断流阈值放行长空窗
+        var cappedProc = HeartRateMetricsProcessor(settings: settings, signalTimeoutSeconds: 45, maxAccumulationIntervalSeconds: 20)
+        cappedProc.process(heartRate: 135, at: date(at: 0))
+        cappedProc.process(heartRate: 150, at: date(at: 30))
+        cappedProc.process(heartRate: 165, at: date(at: 60))
+        let cappedSnap = cappedProc.finalize(at: date(at: 90))
+        #expect(cappedSnap.zoneSeconds[.z1] == 20 && cappedSnap.zoneSeconds[.z2] == 20 && cappedSnap.zoneSeconds[.z3] == 20)
+    }
+
+    @Test("HeartRateMetricsProcessor pause-gap > signalTimeoutSeconds accumulates 0s and HealthKit import stops 60s loops")
+    @MainActor
+    func heartRatePauseGapZeroAccumulationAndHealthKitImportLoopProtection() async throws {
+        // 1. P0-4: pause gap > signalTimeoutSeconds accumulates 0s (never 120s) in commitActiveSample & finalize
+        let hrSettings = RideSettings(maxHeartRate: 200, restingHeartRate: 60)
+        var proc = HeartRateMetricsProcessor(
+            settings: hrSettings,
+            signalTimeoutSeconds: PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds,
+            maxAccumulationIntervalSeconds: PhysiologyBounds.offlineHeartRateMaxAccumulationGapSeconds
+        )
+        proc.process(heartRate: 160, at: date(at: 0))
+        proc.process(heartRate: 160, at: date(at: 10))
+        // 600s pause gap (> 45s signalTimeoutSeconds) MUST accumulate 0s (not 120s)
+        proc.process(heartRate: 145, at: date(at: 610))
+        proc.process(heartRate: 145, at: date(at: 620))
+        // 300s tail gap before finalize MUST also accumulate 0s (not 120s)
+        let snap = proc.finalize(at: date(at: 920))
+        #expect(snap.effectiveDuration == 20.0)
+        #expect(snap.zoneSeconds[.z3] == 10.0)
+        #expect(snap.zoneSeconds[.z2] == 10.0)
+        #expect(snap.averageHeartRate == 153)
+
+        // Verify consistency across HeartRateZoneAnalyzer.resolveZoneSeconds and RideCropProcessor.crop
+        let trackWithPause = [
+            TestSupport.makeTrackPoint(timestamp: date(at: 0), speed: 8.0, heartRate: 160, distanceFromStart: 0),
+            TestSupport.makeTrackPoint(timestamp: date(at: 10), speed: 8.0, heartRate: 160, distanceFromStart: 80),
+            TestSupport.makeTrackPoint(timestamp: date(at: 610), speed: 8.0, heartRate: 145, distanceFromStart: 80),
+            TestSupport.makeTrackPoint(timestamp: date(at: 620), speed: 8.0, heartRate: 145, distanceFromStart: 160),
+        ]
+        let resolvedZones = HeartRateZoneAnalyzer.resolveZoneSeconds(
+            persisted: [:],
+            trackPoints: trackWithPause,
+            settings: hrSettings
+        )
+        #expect(HeartRateZoneAnalyzer.totalDuration(of: resolvedZones) == 20.0)
+
+        let cropped = try RideCropProcessor.crop(
+            trackPoints: trackWithPause,
+            startIndex: 0,
+            endIndex: trackWithPause.count - 1,
+            settings: hrSettings
+        )
+        #expect(HeartRateZoneAnalyzer.totalDuration(of: cropped.heartRateZoneSeconds) == 20.0)
+        #expect(cropped.averageHeartRate == 153)
+
+        // 2. P0-7: summary-HR-only workout (0 valid HR samples), anomalous unfixable workout, and cropped workout never loop or overwrite
+        let (defaults, suite) = TestSupport.makeIsolatedUserDefaults(prefix: "HKLoopProtect")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let identity = StubUserIdentityStore(userID: "u_hkloop0001")
+        let tombstoneStore = RideSyncTombstoneStore(userDefaults: defaults, identityStore: identity)
+        let importStateStore = HealthKitImportStateStore(userDefaults: defaults, identityStore: identity)
+        let trackStore = StubTrackFileStore()
+        let context = try TestSupport.makeInMemoryModelContext()
+
+        let now = date(at: 10_000)
+        let summaryHRWorkoutID = UUID()
+        let croppedWorkoutID = UUID()
+        let anomalousWorkoutID = UUID()
+
+        let summaryHRBundle = HealthKitExternalWorkoutBundle(
+            snapshot: HealthKitExternalWorkoutSnapshot(
+                workoutUUID: summaryHRWorkoutID,
+                sourceBundleIdentifier: "com.apple.Fitness",
+                startDate: now.addingTimeInterval(-3600),
+                endDate: now.addingTimeInterval(-1800),
+                duration: 1800,
+                totalDistanceMeters: 12_000,
+                activeCaloriesKcal: 260,
+                averageHeartRate: 142,
+                maxHeartRate: 165
+            ),
+            loadLocations: { [] },
+            loadHeartRateSamples: { [] }
+        )
+        let croppedBundle = HealthKitExternalWorkoutBundle(
+            snapshot: HealthKitExternalWorkoutSnapshot(
+                workoutUUID: croppedWorkoutID,
+                sourceBundleIdentifier: "com.apple.Fitness",
+                startDate: now.addingTimeInterval(-7200),
+                endDate: now.addingTimeInterval(-5400),
+                duration: 1800,
+                totalDistanceMeters: 15_000,
+                activeCaloriesKcal: 310
+            ),
+            loadLocations: { [] },
+            loadHeartRateSamples: { [] }
+        )
+        // Unrealistic high summary speed (> 60 km/h) that keeps needsRepair == true after v3 conversion
+        let anomalousBundle = HealthKitExternalWorkoutBundle(
+            snapshot: HealthKitExternalWorkoutSnapshot(
+                workoutUUID: anomalousWorkoutID,
+                sourceBundleIdentifier: "com.apple.Fitness",
+                startDate: now.addingTimeInterval(-10_800),
+                endDate: now.addingTimeInterval(-10_700),
+                duration: 100,
+                totalDistanceMeters: 2_500,
+                activeCaloriesKcal: 80
+            ),
+            loadLocations: { [] },
+            loadHeartRateSamples: { [] }
+        )
+
+        var importSettings = RideSettings.default
+        importSettings.enableAutoSync = false
+        let importService = HealthKitRideImportService(
+            trackStore: trackStore,
+            tombstoneStore: tombstoneStore,
+            importStateStore: importStateStore,
+            cooldownInterval: 0,
+            nowProvider: { now },
+            healthDataAvailabilityCheck: { true },
+            workoutFetcher: { [summaryHRBundle, croppedBundle, anomalousBundle] }
+        )
+
+        let firstPass = await importService.importNewRidesIfAuthorized(
+            modelContext: context,
+            settings: importSettings,
+            ignoreCooldown: true,
+            triggerBackgroundSync: false
+        )
+        #expect(firstPass == 3)
+
+        // Manually crop the second ride and mark it protected
+        let records = try context.fetch(FetchDescriptor<RideRecord>())
+        let croppedRecord = try #require(records.first { $0.healthKitWorkoutUUID == croppedWorkoutID })
+        croppedRecord.totalDistance = 9_500
+        croppedRecord.importAlgorithmVersion = nil
+        try context.save()
+        importStateStore.markRideManuallyCropped(rideID: croppedRecord.id, healthKitWorkoutUUID: croppedWorkoutID)
+
+        // Second pass (simulating 60s timer): MUST import/repair 0 rides and MUST NOT overwrite cropped ride
+        let secondPass = await importService.importNewRidesIfAuthorized(
+            modelContext: context,
+            settings: importSettings,
+            ignoreCooldown: true,
+            triggerBackgroundSync: false
+        )
+        #expect(secondPass == 0)
+        #expect(croppedRecord.totalDistance == 9_500)
     }
 
     @Test("15 秒断流检测隐藏旧值且剔除断流/暂停空窗，实时与导入双链路同步滤除孤立光学毛刺")
@@ -581,7 +722,7 @@ struct HeartRateAndHealthKitTests {
             #expect(HealthKitRideImportService.needsRepair(totalDistance: v3Payload.totalDistance, averageMovingSpeed: v3Payload.averageMovingSpeed, maxSpeed: v3Payload.maxSpeed, averagePower: avgP, maxPower: maxP, normalizedPowerWatts: np, averageHeartRate: v3Payload.averageHeartRate, maxHeartRate: v3Payload.maxHeartRate, movingTime: v3Payload.movingTime, elapsedTime: v3Payload.elapsedTime, importAlgorithmVersion: oldVer, trackPoints: v3Payload.trackPoints))
         }
         #expect(!HealthKitRideImportService.needsRepair(totalDistance: v3Payload.totalDistance, averageMovingSpeed: v3Payload.averageMovingSpeed, maxSpeed: v3Payload.maxSpeed, averagePower: avgP, maxPower: maxP, normalizedPowerWatts: np, averageHeartRate: v3Payload.averageHeartRate, maxHeartRate: v3Payload.maxHeartRate, movingTime: v3Payload.movingTime, elapsedTime: v3Payload.elapsedTime, importAlgorithmVersion: 3, trackPoints: v3Payload.trackPoints))
-        #expect(HealthKitRideImportService.needsRepair(totalDistance: 8000, averageMovingSpeed: 7, maxSpeed: 35, averagePower: 220, importAlgorithmVersion: 3, trackPoints: v3Payload.trackPoints))
+        #expect(HealthKitRideImportService.needsRepair(totalDistance: 8000, averageMovingSpeed: 7, maxSpeed: 35.1, averagePower: 220, importAlgorithmVersion: 3, trackPoints: v3Payload.trackPoints))
         #expect(HealthKitRideImportService.needsRepair(totalDistance: 8000, averageMovingSpeed: 7, maxSpeed: 11, averagePower: 180, maxPower: 150, normalizedPowerWatts: 190, importAlgorithmVersion: 3, trackPoints: v3Payload.trackPoints))
     }
 

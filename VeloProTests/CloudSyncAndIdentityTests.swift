@@ -728,4 +728,165 @@ struct CloudSyncAndIdentityTests {
         #expect(localOnlySettings.resolvedServerBaseURL == nil)
         #expect(localOnlySettings.audioCueMode == .soundEffect)
     }
+
+    @Test("RideSyncService pinnedUserID / account-switch drain, transient 5xx profile guard, and metadata PATCH preserving pendingUpload")
+    @MainActor
+    func syncPinnedUserIDIsolationTransientProfileGuardAndMetadataPatchStatusPreservation() async throws {
+        let (defaults, suite) = TestSupport.makeIsolatedUserDefaults(prefix: "SyncP0Guard")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tempDir = try TestSupport.makeTempDirectory(prefix: "SyncP0Guard")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let identity = StubUserIdentityStore(userID: "u_useralpha01")
+        let trackStore = StubTrackFileStore()
+        let cacheStore = RideAnalysisCacheStore(baseDirectoryURL: tempDir)
+        let mock = MockURLProtocol.makeSession()
+        defer { mock.invalidate() }
+        let service = RideSyncService(
+            session: mock.session,
+            trackStore: trackStore,
+            tombstoneStore: RideSyncTombstoneStore(userDefaults: defaults, identityStore: identity),
+            identityStore: identity,
+            analysisCacheStore: cacheStore,
+            userDefaults: defaults
+        )
+
+        // 1. P0-6: transient 503 on GET /api/user/profile MUST return .transientFailure and NEVER trigger PUT .pushLocal
+        let profilePutCount = Mutex<Int>(0)
+        mock.setHandler { req, _ in
+            if req.httpMethod == "GET", req.url?.path == "/api/user/profile" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 503, body: Data(#"{"detail":"unavailable"}"#.utf8))
+            }
+            if req.httpMethod == "PUT", req.url?.path == "/api/user/profile" {
+                profilePutCount.withLock { $0 += 1 }
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"status":"ok"}"#.utf8))
+            }
+            return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 404)
+        }
+        #expect(await service.fetchUserProfileResult(settings: baseSettings) == .transientFailure)
+        _ = await service.reconcileUserProfile(settings: baseSettings, onRemoteProfileMerged: nil)
+        #expect(profilePutCount.withLock { $0 } == 0)
+
+        // 404 explicitly signals .notFound
+        mock.setHandler { req, _ in
+            if req.httpMethod == "GET", req.url?.path == "/api/user/profile" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 404, body: Data(#"{"detail":"not found"}"#.utf8))
+            }
+            if req.httpMethod == "PUT", req.url?.path == "/api/user/profile" {
+                profilePutCount.withLock { $0 += 1 }
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"status":"ok"}"#.utf8))
+            }
+            return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 404)
+        }
+        #expect(await service.fetchUserProfileResult(settings: baseSettings) == .notFound)
+
+        // 2. P0-8: metadata PATCH MUST NOT fire or flip .pendingUpload / .failed to .synced
+        let context = try TestSupport.makeInMemoryModelContext()
+        let start = Date(timeIntervalSince1970: 1_766_000_000)
+        let pendingRide = TestSupport.makeRideRecord(
+            title: "Cropped Ride",
+            startDate: start,
+            duration: 1200,
+            totalDistance: 9_000,
+            trackPointCount: 100,
+            syncStatus: .pendingUpload,
+            serverId: UUID().uuidString,
+            updatedAt: start.addingTimeInterval(1200)
+        )
+        let failedRide = TestSupport.makeRideRecord(
+            title: "Failed Upload Ride",
+            startDate: start.addingTimeInterval(3600),
+            duration: 1200,
+            totalDistance: 9_000,
+            trackPointCount: 100,
+            syncStatus: .failed,
+            serverId: UUID().uuidString,
+            updatedAt: start.addingTimeInterval(4800)
+        )
+        context.insert(pendingRide)
+        context.insert(failedRide)
+        try context.save()
+
+        let patchCalls = Mutex<Int>(0)
+        mock.setHandler { req, _ in
+            if req.httpMethod == "PATCH" {
+                patchCalls.withLock { $0 += 1 }
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data("{}".utf8))
+            }
+            return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data("{}".utf8))
+        }
+
+        _ = await RideLocationPersistenceCoordinator.persistAndSyncTitle(
+            "Renamed Cropped Ride",
+            for: pendingRide,
+            modelContext: context,
+            settings: baseSettings,
+            syncService: service,
+            analysisService: nil,
+            now: start.addingTimeInterval(1300)
+        )
+        _ = await RideLocationPersistenceCoordinator.persistAndSyncLocationName(
+            "West Lake",
+            for: pendingRide,
+            modelContext: context,
+            settings: baseSettings,
+            syncService: service,
+            analysisService: nil,
+            now: start.addingTimeInterval(1310)
+        )
+        _ = await RideLocationPersistenceCoordinator.persistAndSyncTitle(
+            "Renamed Failed Ride",
+            for: failedRide,
+            modelContext: context,
+            settings: baseSettings,
+            syncService: service,
+            analysisService: nil,
+            now: start.addingTimeInterval(4900)
+        )
+        #expect(patchCalls.withLock { $0 } == 0)
+        #expect(pendingRide.syncStatus == .pendingUpload && pendingRide.title == "Renamed Cropped Ride" && pendingRide.locationName == "West Lake")
+        #expect(failedRide.syncStatus == .failed && failedRide.title == "Renamed Failed Ride")
+
+        // 3. P0-5: in-flight syncAll pins userID and aborts cleanly via cancelAndDrainActiveSync on account switch
+        let switchContext = try TestSupport.makeInMemoryModelContext()
+        let userARemoteID = UUID()
+        let enteredListFetch = Mutex<Bool>(false)
+        let capturedUserHeaders = Mutex<[String]>([])
+        mock.setHandler { req, _ in
+            if let uid = req.value(forHTTPHeaderField: "X-User-Id") {
+                capturedUserHeaders.withLock { $0.append(uid) }
+            }
+            if req.url?.path == "/api/rides" {
+                enteredListFetch.withLock { $0 = true }
+                Thread.sleep(forTimeInterval: 0.12)
+                let body = """
+                [{"id":"\(userARemoteID.uuidString)","serverId":"\(userARemoteID.uuidString)","title":"Alpha Remote","startDate":"2026-12-14T00:00:00Z","endDate":"2026-12-14T00:30:00Z","totalDistance":12000,"movingTime":1800,"elapsedTime":1800,"totalElevationGain":0,"averageMovingSpeed":6.67,"maxSpeed":10.0,"activeCalories":250,"heartRateZoneSeconds":{},"trackPointCount":10,"updatedAt":"2026-12-14T00:30:00Z","syncedAt":"2026-12-14T00:30:00Z"}]
+                """
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(body.utf8))
+            }
+            if req.url?.path == "/api/ignored-healthkit" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"uuids":[]}"#.utf8))
+            }
+            if req.url?.path == "/api/user/profile" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"maxHr":190,"restHr":60,"hasCustomHr":false}"#.utf8))
+            }
+            return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data("{}".utf8))
+        }
+
+        let inFlightTask = Task { @MainActor in
+            try? await service.syncAll(modelContext: switchContext, settings: baseSettings, forceFullSync: true)
+        }
+        // Wait briefly until user A's GET /api/rides is in flight, then cancel & drain and switch to user B
+        for _ in 0..<40 where !enteredListFetch.withLock({ $0 }) {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        await service.cancelAndDrainActiveSync()
+        _ = identity.importUserID("u_userbeta002")
+        _ = await inFlightTask.value
+
+        let contaminatedRides = try switchContext.fetch(FetchDescriptor<RideRecord>())
+        #expect(contaminatedRides.isEmpty)
+        let headers = capturedUserHeaders.withLock { $0 }
+        #expect(!headers.isEmpty && headers.allSatisfy { $0 == "u_useralpha01" })
+    }
 }

@@ -108,7 +108,13 @@ nonisolated struct ShimanoDi2ButtonParser: Sendable {
                 }
                 if let previous = lastCompactTwoByteFrame, previous.payload == ch1Byte {
                     let forwardDelta = counter &- previous.counter
-                    guard forwardDelta >= 1 && forwardDelta <= Self.maxCompactCounterForwardStep else {
+                    if forwardDelta == 0 {
+                        return []
+                    }
+                    if forwardDelta > Self.maxCompactCounterForwardStep {
+                        // 计数器失步跳跃超过步进上限：静默重锚新基线（本帧不误触发按键），确保下一拍立即恢复正常响应而非锁死 240 拍
+                        lastCompactTwoByteFrame = (counter, ch1Byte)
+                        lastChannelBytes[.ch1] = ch1Byte
                         return []
                     }
                 }

@@ -856,6 +856,7 @@ struct CircularLongPressHoldButton: View {
     @State private var isPressing = false
     @State private var didTrigger = false
     @State private var holdTask: Task<Void, Never>?
+    @GestureState private var isGestureActive = false
 
     init(
         label: String,
@@ -910,6 +911,9 @@ struct CircularLongPressHoldButton: View {
             .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         let hitSize = diameter + 40
                         let center = CGPoint(x: (diameter + 14) * 0.5, y: (diameter + 14) * 0.5)
@@ -934,6 +938,12 @@ struct CircularLongPressHoldButton: View {
                 .font(.system(size: 13, weight: .semibold, design: .default))
                 .foregroundStyle(labelColor)
                 .lineLimit(1)
+        }
+        .onChange(of: isGestureActive) { _, active in
+            if !active {
+                cancelHold()
+                didTrigger = false
+            }
         }
         .onDisappear {
             cancelHold()

@@ -2062,46 +2062,19 @@ private struct RideDetailTitleRowView: View {
     private func commitTitleEdit() {
         let trimmed = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty, trimmed != ride.title {
-            let previousUpdatedAt = ride.updatedAt
-            let updateDate = Date()
-            let shouldSyncRemotely = ride.syncStatus != .localOnly
-                && !RideRecord.shouldExcludeFromCloudSync(
-                    totalDistance: ride.totalDistance,
-                    movingTime: ride.movingTime,
-                    trackPointCount: ride.trackPointCount
-                )
-            ride.title = trimmed
-            ride.updatedAt = updateDate
-            if ride.syncStatus == .synced && shouldSyncRemotely {
-                ride.syncStatus = .pendingUpload
-            }
-            try? modelContext.save()
-
+            let targetRide = ride
+            let context = modelContext
             let settings = settingsStore.settings
-            let rideID = ride.id
             let service = syncService
             Task { @MainActor in
-                await RideRouteSnapshotStore.shared.rebindSnapshotsUpdatedAt(
-                    for: rideID,
-                    from: previousUpdatedAt,
-                    to: updateDate
+                _ = await RideLocationPersistenceCoordinator.persistAndSyncTitle(
+                    trimmed,
+                    for: targetRide,
+                    modelContext: context,
+                    settings: settings,
+                    syncService: service,
+                    analysisService: RideAnalysisService.shared
                 )
-                await RideAnalysisService.shared.rebindCachedReportUpdatedAt(for: rideID, to: updateDate)
-                guard shouldSyncRemotely, settings.hasConfiguredServer else { return }
-                let synced = await service.updateRemoteTitle(
-                    rideID: rideID,
-                    title: trimmed,
-                    updatedAt: updateDate,
-                    settings: settings
-                )
-                if synced,
-                   !ride.isDeleted,
-                   ride.modelContext != nil,
-                   ride.updatedAt == updateDate {
-                    ride.syncStatus = .synced
-                    ride.syncedAt = Date()
-                    try? modelContext.save()
-                }
             }
         }
         interactionGuard.isEditingTitle = false

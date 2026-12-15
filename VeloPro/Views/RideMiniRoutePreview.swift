@@ -130,6 +130,8 @@ actor RideRouteSnapshotStore {
     private let routeRenderer: RouteSnapshotRenderer
     private var inFlightTasks: [String: InFlightEntry] = [:]
     private var diskIndexByRideID: [UUID: Set<String>]?
+    private var storeGeneration: UInt64 = 0
+    private var rideInvalidationGenerations: [UUID: UInt64] = [:]
 
     init(
         notificationCenter: NotificationCenter = .default,
@@ -288,6 +290,15 @@ actor RideRouteSnapshotStore {
         memoryCache.insert(image, forKey: key)
     }
 
+    private func isRenderStillValid(
+        rideID: UUID,
+        expectedStoreGeneration: UInt64,
+        expectedRideGeneration: UInt64
+    ) -> Bool {
+        storeGeneration == expectedStoreGeneration
+            && (rideInvalidationGenerations[rideID] ?? 0) == expectedRideGeneration
+    }
+
     /// 优先从内存/磁盘读取快照；若本地轨迹缺失且提供 `remoteTrackFetcher`，以受控并发自动向云端补拉并落盘后再渲染。
     /// 任何取消或瞬时渲染失败均绝不写入负缓存，确保再次滑回或刷新后可立即恢复。
     func snapshot(
@@ -306,6 +317,9 @@ actor RideRouteSnapshotStore {
             return cached
         }
 
+        let requestStoreGeneration = storeGeneration
+        let requestRideGeneration = rideInvalidationGenerations[rideID] ?? 0
+
         let token: UUID
         let task: Task<UIImage?, Never>
         if var existing = inFlightTasks[key] {
@@ -320,7 +334,7 @@ actor RideRouteSnapshotStore {
             let renderGate = snapshotRenderGate
             let renderer = routeRenderer
 
-            let createdTask = Task.detached(priority: .userInitiated) { () -> (UIImage, String?)? in
+            let createdTask = Task.detached(priority: .userInitiated) { [weak self] () -> (UIImage, String?)? in
                 guard !Task.isCancelled else { return nil }
 
                 // 1. 尝试读取当前时间戳磁盘缓存并在后台完成 PNG 位图预解压，杜绝主线程提交卡顿
@@ -384,6 +398,17 @@ actor RideRouteSnapshotStore {
                     return nil
                 }
 
+                // 写盘前再次核验取消态与快照存储世代，杜绝切号/删除记录后的延迟写盘复活
+                guard let store = self else { return nil }
+                let stillValidBeforeDiskWrite = await store.isRenderStillValid(
+                    rideID: rideID,
+                    expectedStoreGeneration: requestStoreGeneration,
+                    expectedRideGeneration: requestRideGeneration
+                )
+                guard stillValidBeforeDiskWrite, !Task.isCancelled else {
+                    return nil
+                }
+
                 let savedFilename = Self.saveToDisk(
                     rendered,
                     rideID: rideID,
@@ -395,15 +420,35 @@ actor RideRouteSnapshotStore {
             }
 
             let wrappedTask = Task<UIImage?, Never> { [weak self] in
-                guard let (image, savedFilename) = await createdTask.value else {
+                let outcome = await withTaskCancellationHandler {
+                    await createdTask.value
+                } onCancel: {
+                    createdTask.cancel()
+                }
+                guard !Task.isCancelled, let (image, savedFilename) = outcome else {
                     return nil
                 }
-                if let savedFilename, let self {
-                    await self.recordAndPruneDiskSnapshot(
-                        for: rideID,
-                        updatedAt: updatedAt,
-                        writtenFilename: savedFilename
+                if let self {
+                    let stillValid = await self.isRenderStillValid(
+                        rideID: rideID,
+                        expectedStoreGeneration: requestStoreGeneration,
+                        expectedRideGeneration: requestRideGeneration
                     )
+                    guard stillValid, !Task.isCancelled else {
+                        if let savedFilename, let directoryURL = self.effectiveSnapshotsDirectoryURL {
+                            try? FileManager.default.removeItem(
+                                at: directoryURL.appending(path: savedFilename, directoryHint: .notDirectory)
+                            )
+                        }
+                        return nil
+                    }
+                    if let savedFilename {
+                        await self.recordAndPruneDiskSnapshot(
+                            for: rideID,
+                            updatedAt: updatedAt,
+                            writtenFilename: savedFilename
+                        )
+                    }
                 }
                 return image
             }
@@ -438,7 +483,13 @@ actor RideRouteSnapshotStore {
             finishWaiter(forKey: key, token: token, cancelled: Task.isCancelled)
         }
 
-        if let result {
+        if let result,
+           !Task.isCancelled,
+           isRenderStillValid(
+               rideID: rideID,
+               expectedStoreGeneration: requestStoreGeneration,
+               expectedRideGeneration: requestRideGeneration
+           ) {
             let activePrefix = "\(rideID.uuidString)_u\(Self.versionTimestamp(for: updatedAt))_"
             evictStaleMemoryEntries(for: rideID, keepingPrefix: activePrefix)
             memoryCache.insert(result, forKey: key)
@@ -497,6 +548,7 @@ actor RideRouteSnapshotStore {
 
     /// 删除指定骑行活动的全部内存与磁盘快照缓存（覆盖任意历史时间戳与旧版本命名）。
     func removeSnapshots(for rideID: UUID) {
+        rideInvalidationGenerations[rideID, default: 0] &+= 1
         let ridePrefix = "\(rideID.uuidString)_"
 
         let matchingTaskKeys = inFlightTasks.keys.filter { $0.hasPrefix(ridePrefix) }
@@ -526,6 +578,8 @@ actor RideRouteSnapshotStore {
 
     /// 彻底清空全部在途渲染任务、内存位图缓存与磁盘快照目录（用于账号切换彻底隔离）。
     func clearAllSnapshots() {
+        storeGeneration &+= 1
+        rideInvalidationGenerations.removeAll()
         let allEntries = Array(inFlightTasks.values)
         inFlightTasks.removeAll()
         for entry in allEntries {

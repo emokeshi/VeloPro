@@ -13,6 +13,7 @@ import AVFAudio
 import CoreLocation
 import Foundation
 import SwiftData
+import Synchronization
 import Testing
 @testable import VeloPro
 
@@ -582,6 +583,87 @@ struct CyclingSessionAndAudioLiveTests {
         await coalTransport.setSimulateDismissed(false)
         await coalMgr.update(state: .init(averageSpeedKmh: 27, distanceKm: 17, status: .riding, movingTimerStartDate: t0), timestamp: t0.addingTimeInterval(120), force: true)
         #expect(await coalTransport.publishedStates.count == 3)
+    }
+
+    @Test("RideLiveActivityManager checkpoint staleDate from referenceDate, <30% TTL renewal, and startup retry stale cleanup guard")
+    @MainActor
+    func liveActivityCheckpointStaleDateRenewalAndStartupCleanupGuard() async {
+        // 1. P2-1: checkpoint start computes staleDate from referenceDate (not historical startDate) and renews below 30% TTL
+        let transport = MockLiveActivityTransport()
+        let manager = RideLiveActivityManager(transport: transport, throttleInterval: 6.0)
+        let historicalStart = Date(timeIntervalSince1970: 1_760_000_000)
+        let resumeReference = historicalStart.addingTimeInterval(7200)
+        let steadyState = RideActivityAttributes.ContentState(
+            averageSpeedKmh: 28.0,
+            distanceKm: 25.0,
+            status: .riding,
+            movingTimerStartDate: resumeReference.addingTimeInterval(-3000)
+        )
+        await manager.start(
+            rideID: UUID(),
+            startDate: historicalStart,
+            referenceDate: resumeReference,
+            initialState: steadyState
+        )
+        let initialStale = await transport.publishedStaleDates.first ?? nil
+        #expect(initialStale == resumeReference.addingTimeInterval(RideLiveActivityManager.activeStaleWindowSeconds))
+
+        // At +30s (remaining TTL = 90s > 36s), visually identical state is deduped
+        await manager.update(state: steadyState, timestamp: resumeReference.addingTimeInterval(30), force: false)
+        #expect(await transport.publishedStates.count == 1)
+
+        // At +85s (remaining TTL = 35s <= 36s = 30% of 120s), renewal heartbeat bypasses visual dedup
+        let renewalTime = resumeReference.addingTimeInterval(85)
+        await manager.update(state: steadyState, timestamp: renewalTime, force: false)
+        #expect(await transport.publishedStates.count == 2)
+        let renewedStale = await transport.publishedStaleDates.last ?? nil
+        #expect(renewedStale == renewalTime.addingTimeInterval(RideLiveActivityManager.activeStaleWindowSeconds))
+
+        // 2. P1-6: HealthKitSessionStartupCoordinator skips failure cleanupBeforeAttempt when generation is stale
+        let isCurrent = Mutex<Bool>(true)
+        let failureCleanupCount = Mutex<Int>(0)
+        let outcome: HealthKitSessionStartupCoordinator.Outcome<Int> = await HealthKitSessionStartupCoordinator.startWithRetry(
+            retryDelay: .milliseconds(1),
+            maxAttempts: 2,
+            isStillCurrent: { isCurrent.withLock { $0 } },
+            cleanupBeforeAttempt: { _, isFailureCleanup in
+                if isFailureCleanup {
+                    failureCleanupCount.withLock { $0 += 1 }
+                }
+            },
+            attemptStart: { _ in
+                // Session became stale while attemptStart was awaiting
+                isCurrent.withLock { $0 = false }
+                throw CancellationError()
+            }
+        )
+        #expect(outcome.status == .idle && failureCleanupCount.withLock { $0 } == 0)
+
+        // 3. P2-4: manualResume accumulates paused elapsed time since lastTickDate before updating lastTickDate
+        let clock = MutableTestClock(historicalStart)
+        let managerSession = CyclingSessionManager(
+            locationService: StubLocationService(),
+            altimeterService: StubAltimeterService(),
+            workoutService: StubWorkoutService(),
+            voiceService: StubVoiceService(),
+            cadenceService: StubCadenceSensorService(),
+            di2Service: StubDi2ControllerService(),
+            liveActivityService: StubLiveActivityService(),
+            trackStore: StubTrackFileStore(),
+            checkpointStore: StubCheckpointStore(),
+            syncService: StubSyncService(),
+            nowProvider: { clock.now },
+            autoStartTickLoop: false
+        )
+        await managerSession.startRide(settings: .default)
+        clock.advance(by: 10)
+        managerSession.stepTick(at: clock.now)
+        managerSession.manualPause()
+        clock.advance(by: 25)
+        managerSession.manualResume()
+        #expect(managerSession.liveState.elapsedTime == 35.0)
+        #expect(managerSession.liveState.movingTime == 10.0)
+        await managerSession.discardRide()
     }
 
     // MARK: - 4. 首次权限串行协调与统一 Info.plist 核心能力校验

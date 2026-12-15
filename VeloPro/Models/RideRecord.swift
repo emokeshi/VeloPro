@@ -324,7 +324,8 @@ nonisolated enum VeloProSchemaV2: VersionedSchema {
                 trackPoints: trackPoints,
                 locationName: locationName,
                 averageCadence: averageCadence,
-                maxCadence: maxCadence
+                maxCadence: maxCadence,
+                importAlgorithmVersion: importAlgorithmVersion
             )
         }
     }

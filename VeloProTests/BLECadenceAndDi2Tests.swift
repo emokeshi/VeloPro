@@ -448,9 +448,16 @@ struct BLECadenceAndDi2Tests {
         #expect(compact.parse(Data([0x15, 0x03]), at: baseDate.addingTimeInterval(0.1)).isEmpty)
         #expect(compact.parse(Data([0x16, 0x03]), at: baseDate.addingTimeInterval(1)).count == 1)
         #expect(compact.parse(Data([0x17, 0x03]), at: baseDate.addingTimeInterval(2)).count == 1)
+        // P2-2: forwardDelta > 16 静默重锚（本帧不误触发），紧接着 counter + 1 立刻恢复响应，杜绝 240 拍死锁
+        #expect(compact.parse(Data([0x40, 0x03]), at: baseDate.addingTimeInterval(3)).isEmpty)
+        #expect(compact.parse(Data([0x40, 0x03]), at: baseDate.addingTimeInterval(3.1)).isEmpty)
+        #expect(compact.parse(Data([0x41, 0x03]), at: baseDate.addingTimeInterval(4)).map(\.pressType) == [.single])
+        // 8-bit 回绕越界同样平滑重锚并立即恢复
+        #expect(compact.parse(Data([0xF8, 0x03]), at: baseDate.addingTimeInterval(5)).isEmpty)
+        #expect(compact.parse(Data([0xF9, 0x03]), at: baseDate.addingTimeInterval(6)).map(\.pressType) == [.single])
         // 未知 2 字节心跳/状态帧（非已核实 0x03 载荷）绝不误触发按键
-        #expect(compact.parse(Data([0x18, 0x05]), at: baseDate.addingTimeInterval(3)).isEmpty)
-        #expect(compact.parse(Data([0x19, 0x02]), at: baseDate.addingTimeInterval(4)).isEmpty)
+        #expect(compact.parse(Data([0x18, 0x05]), at: baseDate.addingTimeInterval(7)).isEmpty)
+        #expect(compact.parse(Data([0x19, 0x02]), at: baseDate.addingTimeInterval(8)).isEmpty)
         // 重连降频策略与电池读电策略表
         #expect(BLEDeviceConnectionGuard.reconnectBackoffDelay(forFailureCount: 1) == 1.0)
         #expect(BLEDeviceConnectionGuard.reconnectBackoffDelay(forFailureCount: 6) == 5.0)

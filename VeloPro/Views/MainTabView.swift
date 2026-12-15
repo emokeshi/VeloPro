@@ -132,6 +132,7 @@ struct MainTabView: View {
     @State private var isRecoveryAlertPresented = false
     @State private var isDiscardCheckpointConfirmPresented = false
     @State private var isResolvingCheckpoint = false
+    @State private var checkpointSaveErrorMessage: String?
     @State private var sceneActiveImportTask: Task<Void, Never>?
     @State private var lastAutoRetrySyncDate: Date?
     @State private var lastBodyProfileRefreshDate: Date?
@@ -180,19 +181,17 @@ struct MainTabView: View {
 
             await checkPendingCheckpointIfNeeded()
             let didRunInitialFlow = await InitialPermissionCoordinator.shared.runIfNeeded {
-                await refreshBodyProfile(ignoreCooldown: true)
-                await runStartupCloudRestoreAndHealthKitImport()
+                await runStartupCloudRestoreProfileAndHealthKitFlow(ignoreBodyProfileCooldown: true)
             }
             if !didRunInitialFlow {
-                await refreshBodyProfile(ignoreCooldown: false)
-                await runStartupCloudRestoreAndHealthKitImport()
+                await runStartupCloudRestoreProfileAndHealthKitFlow(ignoreBodyProfileCooldown: false)
             }
             guard !Task.isCancelled else { return }
             _ = await settingsStore.runHistoricalHeartRateCalibrationIfNeeded(modelContext: modelContext)
             guard !Task.isCancelled else { return }
             let didRunRetrySync = await triggerPendingAutoRetrySyncIfNeeded()
             if !didRunRetrySync {
-                await reconcileUserProfileIfNeeded(ignoreCooldown: true)
+                await reconcileUserProfileIfNeeded(ignoreCooldown: false)
             }
             guard !Task.isCancelled else { return }
             await VoiceTTSCacheStore.shared.cleanupLegacyNamespacesIfNeeded()
@@ -210,14 +209,14 @@ struct MainTabView: View {
             sceneActiveImportTask = Task(priority: .utility) {
                 try? await Task.sleep(for: .milliseconds(450))
                 guard !Task.isCancelled else { return }
-                await refreshBodyProfile(ignoreCooldown: false)
-                guard !Task.isCancelled else { return }
-                await triggerSilentHealthKitImport()
-                guard !Task.isCancelled else { return }
                 let didRunRetrySync = await triggerPendingAutoRetrySyncIfNeeded()
                 if !didRunRetrySync {
                     await reconcileUserProfileIfNeeded(ignoreCooldown: false)
                 }
+                guard !Task.isCancelled else { return }
+                await refreshBodyProfile(ignoreCooldown: false)
+                guard !Task.isCancelled else { return }
+                await triggerSilentHealthKitImport()
                 guard !Task.isCancelled else { return }
                 let latestSettings = settingsStore.settings
                 if !isRiding, latestSettings.hasConfiguredServer {
@@ -251,12 +250,15 @@ struct MainTabView: View {
                 isResolvingCheckpoint = true
                 Task { @MainActor in
                     defer { isResolvingCheckpoint = false }
-                    if (try? await sessionManager.finishFromCheckpoint(
-                        checkpoint,
-                        modelContext: modelContext
-                    )) != nil {
+                    do {
+                        _ = try await sessionManager.finishFromCheckpoint(
+                            checkpoint,
+                            modelContext: modelContext
+                        )
                         pendingCheckpoint = nil
                         selectedTab = .activities
+                    } catch {
+                        checkpointSaveErrorMessage = "本地保存未完成，未结束骑行已保留，请重试。"
                     }
                 }
             }
@@ -287,6 +289,29 @@ struct MainTabView: View {
             }
         } message: {
             Text("舍弃后将清除未保存的骑行。")
+        }
+        .alert(
+            "保存失败",
+            isPresented: Binding(
+                get: { checkpointSaveErrorMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        checkpointSaveErrorMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button("重试保存") {
+                checkpointSaveErrorMessage = nil
+                if pendingCheckpoint != nil {
+                    isRecoveryAlertPresented = true
+                }
+            }
+            Button("稍后处理", role: .cancel) {
+                checkpointSaveErrorMessage = nil
+            }
+        } message: {
+            Text(checkpointSaveErrorMessage ?? "本地保存未完成，请重试。")
         }
     }
 
@@ -330,8 +355,12 @@ struct MainTabView: View {
         )
     }
 
-    private func runStartupCloudRestoreAndHealthKitImport() async {
-        _ = await RideStartupSyncCoordinator.runStartupCloudRestoreThenHealthKitImport(
+    /// 冷启动顺序护栏：必须先完成云端档案双向拉取/空库全量恢复，再读取 Apple 健康身体档案与静默导入，
+    /// 彻底杜绝重装或新机首次启动时 Apple 健康写入 `profileUpdatedAt = Date()` 抢跑覆盖云端真实档案。
+    private func runStartupCloudRestoreProfileAndHealthKitFlow(ignoreBodyProfileCooldown: Bool) async {
+        let willRunCloudRestore = settingsStore.settings.hasConfiguredServer
+            && RideStartupSyncCoordinator.isLocalRideStoreEmpty(modelContext: modelContext)
+        let didRunInitialCloudRestore = await RideStartupSyncCoordinator.runStartupCloudRestoreThenHealthKitImport(
             modelContext: modelContext,
             settings: settingsStore.settings,
             syncService: syncService,
@@ -339,7 +368,14 @@ struct MainTabView: View {
                 settingsStore.applySynchronizedProfile(merged)
             }
         ) {
+            if !willRunCloudRestore {
+                await reconcileUserProfileIfNeeded(ignoreCooldown: true)
+            }
+            await refreshBodyProfile(ignoreCooldown: ignoreBodyProfileCooldown)
             await triggerSilentHealthKitImport()
+        }
+        if didRunInitialCloudRestore {
+            lastProfileReconcileDate = Date()
         }
     }
 

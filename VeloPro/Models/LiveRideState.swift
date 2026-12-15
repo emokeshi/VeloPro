@@ -168,6 +168,7 @@ nonisolated struct RideUploadPayload: Codable, Sendable, Equatable {
     let locationName: String?
     let averageCadence: Int?
     let maxCadence: Int?
+    let importAlgorithmVersion: Int?
 
     init(
         id: UUID,
@@ -193,7 +194,8 @@ nonisolated struct RideUploadPayload: Codable, Sendable, Equatable {
         trackPoints: [TrackPoint],
         locationName: String? = nil,
         averageCadence: Int? = nil,
-        maxCadence: Int? = nil
+        maxCadence: Int? = nil,
+        importAlgorithmVersion: Int? = nil
     ) {
         self.id = id
         self.title = title
@@ -219,6 +221,7 @@ nonisolated struct RideUploadPayload: Codable, Sendable, Equatable {
         self.locationName = locationName
         self.averageCadence = averageCadence
         self.maxCadence = maxCadence
+        self.importAlgorithmVersion = importAlgorithmVersion
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -230,7 +233,7 @@ nonisolated struct RideUploadPayload: Codable, Sendable, Equatable {
         case averagePower, maxPower, normalizedPowerWatts
         case activeCalories, heartRateZoneSeconds
         case healthKitWorkoutUUID, updatedAt, trackPoints, locationName
-        case averageCadence, maxCadence
+        case averageCadence, maxCadence, importAlgorithmVersion
     }
 
     init(from decoder: any Decoder) throws {
@@ -259,6 +262,7 @@ nonisolated struct RideUploadPayload: Codable, Sendable, Equatable {
         locationName = try container.decodeIfPresent(String.self, forKey: .locationName)
         averageCadence = try container.decodeIfPresent(Int.self, forKey: .averageCadence)
         maxCadence = try container.decodeIfPresent(Int.self, forKey: .maxCadence)
+        importAlgorithmVersion = try container.decodeIfPresent(Int.self, forKey: .importAlgorithmVersion)
     }
 }
 
@@ -901,6 +905,7 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
     let locationName: String?
     let averageCadence: Int?
     let maxCadence: Int?
+    let importAlgorithmVersion: Int?
 
     init(
         id: UUID,
@@ -929,7 +934,8 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         serverCursor: Date? = nil,
         locationName: String? = nil,
         averageCadence: Int? = nil,
-        maxCadence: Int? = nil
+        maxCadence: Int? = nil,
+        importAlgorithmVersion: Int? = nil
     ) {
         self.id = id
         self.serverId = serverId
@@ -958,6 +964,7 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         self.locationName = locationName
         self.averageCadence = averageCadence
         self.maxCadence = maxCadence
+        self.importAlgorithmVersion = importAlgorithmVersion
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -969,7 +976,7 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         case averagePower, maxPower, normalizedPowerWatts
         case activeCalories, heartRateZoneSeconds
         case trackPointCount, healthKitWorkoutUUID, updatedAt, syncedAt, serverCursor, locationName
-        case averageCadence, maxCadence
+        case averageCadence, maxCadence, importAlgorithmVersion
     }
 
     init(from decoder: any Decoder) throws {
@@ -1001,7 +1008,16 @@ nonisolated struct RemoteRideSummary: Codable, Sendable, Equatable {
         locationName = try container.decodeIfPresent(String.self, forKey: .locationName)
         averageCadence = try container.decodeIfPresent(Int.self, forKey: .averageCadence)
         maxCadence = try container.decodeIfPresent(Int.self, forKey: .maxCadence)
+        importAlgorithmVersion = try container.decodeIfPresent(Int.self, forKey: .importAlgorithmVersion)
     }
+}
+
+/// 远端用户档案拉取结果：严格区分「已找到」「明确缺失（404）」与「瞬时网络/5xx/超时故障」，
+/// 防止网络抖动被误判为空远端从而反向覆盖云端真实档案。
+nonisolated enum RemoteUserProfileFetchResult: Sendable, Equatable {
+    case found(RemoteUserProfile)
+    case notFound
+    case transientFailure
 }
 
 /// 服务端返回的用户生理、车辆与外设状态摘要档案快照（用于双向同步合并与切换账号恢复）。
@@ -1122,6 +1138,7 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
     func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool
     func syncUserProfile(settings: RideSettings) async -> Bool
     func fetchUserProfile(settings: RideSettings) async -> RemoteUserProfile?
+    func fetchUserProfileResult(settings: RideSettings) async -> RemoteUserProfileFetchResult
     @MainActor
     func reconcileUserProfile(
         settings: RideSettings,
@@ -1140,6 +1157,7 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
     func clearIncrementalSyncCursor()
     func cancelInFlightTrackFetch(for rideID: UUID)
     func cancelAllInFlightTrackFetches()
+    func cancelAndDrainActiveSync() async
 }
 
 extension RideSyncServiceProtocol {
@@ -1188,6 +1206,13 @@ extension RideSyncServiceProtocol {
         nil
     }
 
+    nonisolated func fetchUserProfileResult(settings: RideSettings) async -> RemoteUserProfileFetchResult {
+        if let profile = await fetchUserProfile(settings: settings) {
+            return .found(profile)
+        }
+        return .notFound
+    }
+
     @MainActor
     func reconcileUserProfile(
         settings: RideSettings,
@@ -1222,4 +1247,5 @@ extension RideSyncServiceProtocol {
     nonisolated func clearIncrementalSyncCursor() {}
     nonisolated func cancelInFlightTrackFetch(for rideID: UUID) {}
     nonisolated func cancelAllInFlightTrackFetches() {}
+    nonisolated func cancelAndDrainActiveSync() async {}
 }

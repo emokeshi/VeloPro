@@ -35,6 +35,151 @@ nonisolated struct HealthKitExternalWorkoutBundle: Sendable {
     }
 }
 
+/// Apple 健康导入保护与修复去重状态存储（按 `X-User-Id` 严格隔离，不改动冻结的 SwiftData `VeloProSchemaV1/V2`）：
+/// - 记录用户手动裁剪过的骑行 ID / HealthKit Workout UUID，防止自动导入/修复将裁剪结果回滚为原始健康数据；
+/// - 记录每条外部 HealthKit Workout 最近一次导入/修复尝试指纹，杜绝无变化异常记录陷入 60 秒无限重导与缓存失效死循环。
+nonisolated final class HealthKitImportStateStore: Sendable {
+    static let shared = HealthKitImportStateStore()
+
+    private enum StorageKey {
+        static func croppedRideIDs(for userID: String) -> String {
+            "VeloPro.HealthKitImport.CroppedRideIDs.\(userID)"
+        }
+
+        static func croppedWorkoutUUIDs(for userID: String) -> String {
+            "VeloPro.HealthKitImport.CroppedWorkoutUUIDs.\(userID)"
+        }
+
+        static func repairAttemptFingerprints(for userID: String) -> String {
+            "VeloPro.HealthKitImport.RepairAttemptFingerprints.\(userID)"
+        }
+    }
+
+    private struct UserState: Sendable {
+        var croppedRideIDs: Set<String>
+        var croppedWorkoutUUIDs: Set<String>
+        var repairAttemptFingerprints: [String: String]
+    }
+
+    private let state: Mutex<[String: UserState]>
+    private let identityStore: any RideUserIdentityStoreProtocol
+    private nonisolated(unsafe) let userDefaults: UserDefaults
+
+    init(
+        userDefaults: UserDefaults = .standard,
+        identityStore: any RideUserIdentityStoreProtocol = RideUserIdentityStore.shared
+    ) {
+        self.userDefaults = userDefaults
+        self.identityStore = identityStore
+        self.state = Mutex([:])
+    }
+
+    private func activeUserID() -> String {
+        let raw = identityStore.currentUserID().trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? "default" : raw
+    }
+
+    private func loadUserStateLocked(
+        for userID: String,
+        cache: inout [String: UserState]
+    ) -> UserState {
+        if let cached = cache[userID] {
+            return cached
+        }
+        let rideIDs = Set(userDefaults.stringArray(forKey: StorageKey.croppedRideIDs(for: userID)) ?? [])
+        let workoutUUIDs = Set(userDefaults.stringArray(forKey: StorageKey.croppedWorkoutUUIDs(for: userID)) ?? [])
+        let fingerprints = (userDefaults.dictionary(forKey: StorageKey.repairAttemptFingerprints(for: userID)) as? [String: String]) ?? [:]
+        let loaded = UserState(
+            croppedRideIDs: rideIDs,
+            croppedWorkoutUUIDs: workoutUUIDs,
+            repairAttemptFingerprints: fingerprints
+        )
+        cache[userID] = loaded
+        return loaded
+    }
+
+    func markRideManuallyCropped(rideID: UUID, healthKitWorkoutUUID: UUID?) {
+        let userID = activeUserID()
+        let rideKey = rideID.uuidString.uppercased()
+        let workoutKey = healthKitWorkoutUUID?.uuidString.uppercased()
+        state.withLock { cache in
+            var current = loadUserStateLocked(for: userID, cache: &cache)
+            var changedRides = false
+            var changedWorkouts = false
+            if current.croppedRideIDs.insert(rideKey).inserted {
+                changedRides = true
+            }
+            if let workoutKey, current.croppedWorkoutUUIDs.insert(workoutKey).inserted {
+                changedWorkouts = true
+            }
+            if changedRides || changedWorkouts {
+                cache[userID] = current
+            }
+            if changedRides {
+                userDefaults.set(current.croppedRideIDs.sorted(), forKey: StorageKey.croppedRideIDs(for: userID))
+            }
+            if changedWorkouts {
+                userDefaults.set(current.croppedWorkoutUUIDs.sorted(), forKey: StorageKey.croppedWorkoutUUIDs(for: userID))
+            }
+        }
+    }
+
+    func isManuallyCropped(rideID: UUID, workoutUUID: UUID) -> Bool {
+        let userID = activeUserID()
+        let rideKey = rideID.uuidString.uppercased()
+        let workoutKey = workoutUUID.uuidString.uppercased()
+        return state.withLock { cache in
+            let current = loadUserStateLocked(for: userID, cache: &cache)
+            return current.croppedRideIDs.contains(rideKey) || current.croppedWorkoutUUIDs.contains(workoutKey)
+        }
+    }
+
+    func clearCroppedProtection(forWorkoutUUID workoutUUID: UUID) {
+        let userID = activeUserID()
+        let workoutKey = workoutUUID.uuidString.uppercased()
+        state.withLock { cache in
+            var current = loadUserStateLocked(for: userID, cache: &cache)
+            guard current.croppedWorkoutUUIDs.remove(workoutKey) != nil else { return }
+            cache[userID] = current
+            userDefaults.set(current.croppedWorkoutUUIDs.sorted(), forKey: StorageKey.croppedWorkoutUUIDs(for: userID))
+        }
+    }
+
+    func repairAttemptFingerprint(for workoutUUID: UUID) -> String? {
+        let userID = activeUserID()
+        let workoutKey = workoutUUID.uuidString.uppercased()
+        return state.withLock { cache in
+            loadUserStateLocked(for: userID, cache: &cache).repairAttemptFingerprints[workoutKey]
+        }
+    }
+
+    func recordRepairAttemptFingerprint(_ fingerprint: String, for workoutUUID: UUID) {
+        let userID = activeUserID()
+        let workoutKey = workoutUUID.uuidString.uppercased()
+        state.withLock { cache in
+            var current = loadUserStateLocked(for: userID, cache: &cache)
+            guard current.repairAttemptFingerprints[workoutKey] != fingerprint else { return }
+            current.repairAttemptFingerprints[workoutKey] = fingerprint
+            cache[userID] = current
+            userDefaults.set(
+                current.repairAttemptFingerprints,
+                forKey: StorageKey.repairAttemptFingerprints(for: userID)
+            )
+        }
+    }
+
+    func clearRepairAttemptFingerprints() {
+        let userID = activeUserID()
+        state.withLock { cache in
+            var current = loadUserStateLocked(for: userID, cache: &cache)
+            guard !current.repairAttemptFingerprints.isEmpty else { return }
+            current.repairAttemptFingerprints.removeAll()
+            cache[userID] = current
+            userDefaults.removeObject(forKey: StorageKey.repairAttemptFingerprints(for: userID))
+        }
+    }
+}
+
 /// 负责从 Apple 健康静默拉取外部骑行记录、还原分析数据并写入本地 SwiftData 与轨迹文件。
 @MainActor
 final class HealthKitRideImportService {
@@ -47,6 +192,7 @@ final class HealthKitRideImportService {
     private let trackStore: any TrackFileStoreProtocol
     private let syncService: any RideSyncServiceProtocol
     private let tombstoneStore: RideSyncTombstoneStore
+    private let importStateStore: HealthKitImportStateStore
     private let analysisService: any RideAnalysisServiceProtocol
     private let cooldownInterval: TimeInterval
     private let nowProvider: @Sendable () -> Date
@@ -60,6 +206,7 @@ final class HealthKitRideImportService {
         trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
         syncService: any RideSyncServiceProtocol = RideSyncService.shared,
         tombstoneStore: RideSyncTombstoneStore = .shared,
+        importStateStore: HealthKitImportStateStore = .shared,
         analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared,
         cooldownInterval: TimeInterval = 60.0,
         nowProvider: @escaping @Sendable () -> Date = { Date() },
@@ -69,6 +216,7 @@ final class HealthKitRideImportService {
         self.trackStore = trackStore
         self.syncService = syncService
         self.tombstoneStore = tombstoneStore
+        self.importStateStore = importStateStore
         self.analysisService = analysisService
         self.cooldownInterval = max(0, cooldownInterval)
         self.nowProvider = nowProvider
@@ -181,6 +329,14 @@ final class HealthKitRideImportService {
             }
 
             if let existingRecord = existingByWorkoutUUID[snapshot.workoutUUID] {
+                // 0. 用户手动裁剪过的外部健康记录绝对禁止被原始 HealthKit 数据覆盖回滚
+                if importStateStore.isManuallyCropped(
+                    rideID: existingRecord.id,
+                    workoutUUID: snapshot.workoutUUID
+                ) {
+                    continue
+                }
+
                 // 1. 优先基于持久化元数据不变量与算法版本判定：已完成 v3 导入且元数据自洽的记录免去全盘读轨迹与 JSON 解码
                 var shouldRepair = Self.needsRepair(
                     totalDistance: existingRecord.totalDistance,
@@ -239,11 +395,16 @@ final class HealthKitRideImportService {
                     let existingZoneTotal = HeartRateZoneAnalyzer.totalDuration(
                         of: existingRecord.heartRateZoneSeconds
                     )
-                    let missingHeartRate = (existingRecord.averageHeartRate ?? 0) <= 0 || existingZoneTotal <= 0
+                    let hasExistingAverageHR = (existingRecord.averageHeartRate ?? 0) > 0
+                    let missingHeartRate = !hasExistingAverageHR || existingZoneTotal <= 0
                     if missingHeartRate {
                         let hrSamples = await bundle.loadHeartRateSamples()
                         prefetchedHeartRates = hrSamples
-                        if !hrSamples.isEmpty || (snapshot.averageHeartRate ?? 0) > 0 {
+                        let hasValidHRSamples = hrSamples.contains {
+                            PhysiologyBounds.isValidHeartRateSample($0.1)
+                        }
+                        // 若记录已有摘要均心率但外部仅含摘要无逐点心率样本，绝不因 snapshot.averageHeartRate > 0 陷入 60s 无限修复循环
+                        if hasValidHRSamples || (!hasExistingAverageHR && (snapshot.averageHeartRate ?? 0) > 0) {
                             shouldRepair = true
                         }
                     }
@@ -266,6 +427,17 @@ final class HealthKitRideImportService {
                 let locations = await fetchedLocations
                 let hrSamples = await fetchedHeartRates
                 let cadenceSamples = await fetchedCadences
+
+                let attemptFingerprint = Self.makeRepairAttemptFingerprint(
+                    snapshot: snapshot,
+                    locationCount: locations.count,
+                    heartRateSamples: hrSamples,
+                    cadenceSampleCount: cadenceSamples.count
+                )
+                if !forceFullRepairScan,
+                   importStateStore.repairAttemptFingerprint(for: snapshot.workoutUUID) == attemptFingerprint {
+                    continue
+                }
 
                 let payload = HealthKitWorkoutImportConverter.convert(
                     snapshot: snapshot,
@@ -313,6 +485,7 @@ final class HealthKitRideImportService {
                 existingRecord.syncStatus = isTooShort ? .localOnly : .pendingUpload
                 existingRecord.updatedAt = nowProvider()
 
+                importStateStore.recordRepairAttemptFingerprint(attemptFingerprint, for: snapshot.workoutUUID)
                 await RideRouteSnapshotStore.shared.removeSnapshots(for: existingRecord.id)
                 await analysisService.deleteCachedReport(for: existingRecord.id)
                 importedPairs.append((existingRecord, payload.trackPoints))
@@ -354,6 +527,14 @@ final class HealthKitRideImportService {
             }
 
             let record = payload.makeRideRecord(trackFileRelativePath: relativePath)
+            let initialFingerprint = Self.makeRepairAttemptFingerprint(
+                snapshot: snapshot,
+                locationCount: locations.count,
+                heartRateSamples: hrSamples,
+                cadenceSampleCount: cadenceSamples.count
+            )
+            importStateStore.clearCroppedProtection(forWorkoutUUID: snapshot.workoutUUID)
+            importStateStore.recordRepairAttemptFingerprint(initialFingerprint, for: snapshot.workoutUUID)
             modelContext.insert(record)
             importedPairs.append((record, payload.trackPoints))
             deduplicationIndex.insert(ExistingRideFingerprint(record: record))
@@ -412,7 +593,24 @@ final class HealthKitRideImportService {
         return importedPairs.count
     }
 
-    // MARK: - 异常旧记录自动修复判定
+    // MARK: - 修复尝试指纹与异常旧记录自动修复判定
+
+    nonisolated static func makeRepairAttemptFingerprint(
+        snapshot: HealthKitExternalWorkoutSnapshot,
+        locationCount: Int,
+        heartRateSamples: [(Date, Double)],
+        cadenceSampleCount: Int
+    ) -> String {
+        let validHRCount = heartRateSamples.reduce(into: 0) { count, sample in
+            if PhysiologyBounds.isValidHeartRateSample(sample.1) {
+                count += 1
+            }
+        }
+        let startSec = Int64(snapshot.startDate.timeIntervalSince1970.rounded())
+        let endSec = Int64(snapshot.endDate.timeIntervalSince1970.rounded())
+        let distRounded = Int(snapshot.totalDistanceMeters.isFinite ? snapshot.totalDistanceMeters.rounded() : 0)
+        return "\(HealthKitImportAlgorithm.currentVersion)|\(startSec)|\(endSec)|\(distRounded)|\(locationCount)|\(validHRCount)|\(cadenceSampleCount)|\(snapshot.averageHeartRate ?? -1)|\(snapshot.maxHeartRate ?? -1)"
+    }
 
     /// 判断已导入的 HealthKit 骑行记录是否属于旧算法版本（`< HealthKitImportAlgorithm.currentVersion`）
     /// 或存在数学/物理异常（均速大于极速、速度曲线被总均速平顶削波、速度全 0 / 爆表、功率异常、全程耗时误算为移动时间），
@@ -464,7 +662,7 @@ final class HealthKitRideImportService {
         if avgSpeedKmh < 0.5 || maxSpeed < 0.1 {
             return true
         }
-        if avgSpeedKmh > 60.0 || maxSpeed >= PhysiologyBounds.maxValidSpeedMetersPerSecond {
+        if avgSpeedKmh > 60.0 || maxSpeed > PhysiologyBounds.maxValidSpeedMetersPerSecond {
             return true
         }
         if let averagePower, averagePower.isFinite, averagePower > 1200.0 {
@@ -477,7 +675,7 @@ final class HealthKitRideImportService {
             }
             if trackPoints.contains(where: {
                 !$0.speed.isFinite
-                    || $0.speed >= PhysiologyBounds.maxValidSpeedMetersPerSecond
+                    || $0.speed > PhysiologyBounds.maxValidSpeedMetersPerSecond
                     || !$0.estimatedPower.isFinite
                     || $0.estimatedPower > PhysiologyBounds.maxValidPowerWatts
                     || !$0.distanceFromStart.isFinite

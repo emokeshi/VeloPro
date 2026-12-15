@@ -315,6 +315,14 @@ nonisolated enum HealthKitSessionStartupCoordinator: Sendable {
                 )
             } catch {
                 lastError = error.localizedDescription
+                guard await isStillCurrent() else {
+                    return Outcome(
+                        resource: nil,
+                        status: .idle,
+                        attempts: attempt,
+                        lastErrorDescription: lastError
+                    )
+                }
                 await cleanupBeforeAttempt(attempt, true)
 
                 if attempt < safeMaxAttempts {

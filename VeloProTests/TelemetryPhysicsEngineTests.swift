@@ -733,7 +733,29 @@ struct TelemetryPhysicsEngineTests {
         #expect(LocationFilterConfiguration.default.maxValidSpeed == PhysiologyBounds.maxValidSpeedMetersPerSecond)
         #expect(PeakPowerTracker.maxReasonablePowerWatts == PhysiologyBounds.maxValidPowerWatts)
         #expect(HeartRateBaselineCalibrator.activeMovingSpeedThresholdMetersPerSecond == RideMotionThresholds.offlineMovingSpeedMetersPerSecond)
-        #expect(HealthKitRideImportService.needsRepair(totalDistance: 5000, averageMovingSpeed: 8.0, maxSpeed: 35.0, importAlgorithmVersion: HealthKitImportAlgorithm.currentVersion, trackPoints: nil))
-        #expect(!HealthKitRideImportService.needsRepair(totalDistance: 5000, averageMovingSpeed: 8.0, maxSpeed: 34.0, importAlgorithmVersion: HealthKitImportAlgorithm.currentVersion, trackPoints: nil))
+        #expect(HealthKitRideImportService.needsRepair(totalDistance: 5000, averageMovingSpeed: 8.0, maxSpeed: 35.1, importAlgorithmVersion: HealthKitImportAlgorithm.currentVersion, trackPoints: nil))
+        #expect(!HealthKitRideImportService.needsRepair(totalDistance: 5000, averageMovingSpeed: 8.0, maxSpeed: 35.0, importAlgorithmVersion: HealthKitImportAlgorithm.currentVersion, trackPoints: nil))
+    }
+
+    @Test("PowerCalorieEstimator crash recovery healthKitCaloriesBaseOffset accumulates post-crash HealthKit calories")
+    func powerCalorieCrashRecoveryHealthKitBaseOffset() {
+        var preCrash = PowerCalorieEstimator(settings: .default)
+        _ = preCrash.updateRiding(speedMetersPerSecond: 8.5, gradePercent: 0, altitudeMeters: 10, dt: 10)
+        _ = preCrash.updateHealthKitCalories(320.0)
+        #expect(preCrash.activeCalories == 320.0)
+
+        let checkpointStats = preCrash.exportCheckpointStats()
+        var recovered = PowerCalorieEstimator(settings: .default)
+        recovered.restore(from: checkpointStats, settings: .default)
+        #expect(recovered.activeCalories == 320.0)
+        #expect(recovered.healthKitCaloriesBaseOffset == 320.0)
+
+        // New post-crash HKLiveWorkoutBuilder starts reporting from 0 kcal (15, then 42)
+        let afterFirstPostCrashHK = recovered.updateHealthKitCalories(15.0)
+        #expect(afterFirstPostCrashHK.activeCalories == 335.0)
+        #expect(afterFirstPostCrashHK.healthKitCalories == 335.0)
+
+        let afterSecondPostCrashHK = recovered.updateHealthKitCalories(42.0)
+        #expect(afterSecondPostCrashHK.activeCalories == 362.0)
     }
 }

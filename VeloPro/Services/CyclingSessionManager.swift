@@ -66,6 +66,10 @@ final class CyclingSessionManager {
     /// 若 `finishRide` 在停止传感器与结算指标后因本地落盘异常失败，标记存在待重试的已结算快照。
     private(set) var hasPendingFinalizedRide = false
     private var isStarting = false
+    /// 单调递增会话世代号（每次 `startRide` / `resumeFromCheckpoint` / `finishRide` / `discardRide` 递增），
+    /// 用于在异步启动管线的每个 `await` 后拦截过期启动，彻底杜绝启动重入与跨世代误清理。
+    @ObservationIgnored private var sessionGeneration: UInt64 = 0
+    @ObservationIgnored private var activeStartupWaiters: [CheckedContinuation<Void, Never>] = []
     /// 当骑行实测触发自适应心率基线校准更新时回调上层持久化 `RideSettingsStore`。
     var onSettingsCalibrated: ((RideSettings) -> Void)?
 
@@ -150,7 +154,7 @@ final class CyclingSessionManager {
     private var pendingHeartRateWakeupTask: Task<Void, Never>?
     private var pendingVoiceEffectTask: Task<Void, Never>?
     private enum PendingLiveActivityCommand: Sendable {
-        case start(rideID: UUID, startDate: Date, initialState: RideActivityAttributes.ContentState)
+        case start(rideID: UUID, startDate: Date, referenceDate: Date, initialState: RideActivityAttributes.ContentState)
         case update(state: RideActivityAttributes.ContentState, timestamp: Date, force: Bool)
     }
 
@@ -217,7 +221,9 @@ final class CyclingSessionManager {
     func startRide(settings: RideSettings = .default) async {
         guard !liveState.state.isActiveSession, !isStarting, !isSaving else { return }
         isStarting = true
-        defer { isStarting = false }
+        sessionGeneration &+= 1
+        let expectedGeneration = sessionGeneration
+        defer { finishStartupLifecycle() }
 
         lastErrorMessage = nil
         currentSettings = settings
@@ -225,6 +231,10 @@ final class CyclingSessionManager {
         cancelAllTasks()
 
         guard let (locationStream, altimeterStream) = await startCoreLocationAndAltimeterStreams() else {
+            return
+        }
+        guard sessionGeneration == expectedGeneration else {
+            await cleanupAbortedStartupStreams(hasAltimeterStream: altimeterStream != nil)
             return
         }
 
@@ -242,7 +252,8 @@ final class CyclingSessionManager {
             altimeterStream: altimeterStream,
             voiceCue: .rideStarted,
             liveActivityStartDate: startDate,
-            liveActivityReferenceDate: startDate
+            liveActivityReferenceDate: startDate,
+            expectedGeneration: expectedGeneration
         )
     }
 
@@ -261,6 +272,12 @@ final class CyclingSessionManager {
         guard liveState.state == .manualPaused || liveState.state == .autoPaused else { return }
 
         let resumeDate = nowProvider()
+        if let lastTick = lastTickDate {
+            let pausedElapsedDelta = max(0, resumeDate.timeIntervalSince(lastTick))
+            if pausedElapsedDelta > 0 {
+                liveState.elapsedTime += pausedElapsedDelta
+            }
+        }
         liveState.state = .riding
         lastTickDate = resumeDate
         latestAcceptedLocationSample = nil
@@ -308,6 +325,8 @@ final class CyclingSessionManager {
         if let existing = pendingFinalizedRide {
             finalized = existing
         } else {
+            sessionGeneration &+= 1
+            await waitForInFlightStartupIfNeeded()
             finalized = await finalizeActiveSessionForPersistence()
             pendingFinalizedRide = finalized
             hasPendingFinalizedRide = true
@@ -632,6 +651,9 @@ final class CyclingSessionManager {
 
     /// 彻底放弃当前骑行并释放所有传感器会话、异步任务与状态，不落盘。
     func discardRide() async {
+        sessionGeneration &+= 1
+        await waitForInFlightStartupIfNeeded()
+
         pendingFinalizedRide = nil
         hasPendingFinalizedRide = false
 
@@ -684,7 +706,9 @@ final class CyclingSessionManager {
     ) async {
         guard !liveState.state.isActiveSession, !isStarting, !isSaving else { return }
         isStarting = true
-        defer { isStarting = false }
+        sessionGeneration &+= 1
+        let expectedGeneration = sessionGeneration
+        defer { finishStartupLifecycle() }
 
         lastErrorMessage = nil
         let effectiveSettings: RideSettings
@@ -701,6 +725,10 @@ final class CyclingSessionManager {
         cancelAllTasks()
 
         guard let (locationStream, altimeterStream) = await startCoreLocationAndAltimeterStreams() else {
+            return
+        }
+        guard sessionGeneration == expectedGeneration else {
+            await cleanupAbortedStartupStreams(hasAltimeterStream: altimeterStream != nil)
             return
         }
 
@@ -767,8 +795,12 @@ final class CyclingSessionManager {
             altimeterStream: altimeterStream,
             voiceCue: .autoResumed,
             liveActivityStartDate: checkpoint.startDate,
-            liveActivityReferenceDate: resumeNow
+            liveActivityReferenceDate: resumeNow,
+            expectedGeneration: expectedGeneration
         )
+        guard sessionGeneration == expectedGeneration, liveState.state.isActiveSession else {
+            return
+        }
         enqueueCheckpointSave(at: resumeNow)
     }
 
@@ -894,7 +926,12 @@ final class CyclingSessionManager {
         )
 
         modelContext.insert(record)
-        try modelContext.save()
+        do {
+            try modelContext.save()
+        } catch {
+            modelContext.delete(record)
+            throw error
+        }
         checkpointedTrackPointCount = 0
         needsCheckpointTrackLogReset = true
         try? await checkpointStore.clearCheckpoint()
@@ -1659,6 +1696,30 @@ final class CyclingSessionManager {
         return (locationStream, altimeterStream)
     }
 
+    private func finishStartupLifecycle() {
+        isStarting = false
+        let waiters = activeStartupWaiters
+        activeStartupWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func waitForInFlightStartupIfNeeded() async {
+        guard isStarting else { return }
+        await withCheckedContinuation { continuation in
+            activeStartupWaiters.append(continuation)
+        }
+    }
+
+    private func cleanupAbortedStartupStreams(hasAltimeterStream: Bool) async {
+        stopStreamAndTickerTasks()
+        await locationService.stopTracking()
+        if hasAltimeterStream {
+            await altimeterService.stopUpdates()
+        }
+    }
+
     private func startWorkoutAndMonitoringPipeline(
         workoutStartDate: Date,
         settings: RideSettings,
@@ -1666,8 +1727,14 @@ final class CyclingSessionManager {
         altimeterStream: AsyncStream<AltimeterSample>?,
         voiceCue: VoiceCue,
         liveActivityStartDate: Date,
-        liveActivityReferenceDate: Date
+        liveActivityReferenceDate: Date,
+        expectedGeneration: UInt64
     ) async {
+        guard sessionGeneration == expectedGeneration else {
+            await cleanupAbortedStartupStreams(hasAltimeterStream: altimeterStream != nil)
+            return
+        }
+
         if let altimeterStream {
             startAltimeterTask(altimeterStream)
         }
@@ -1675,12 +1742,32 @@ final class CyclingSessionManager {
         // HealthKit 不可用或被拒绝时优雅降级为功率做功千卡，不阻塞骑行，但保留清晰可观测连接态
         liveState.heartRateSessionStatus = .connecting
         _ = try? await workoutService.requestAuthorization()
+        guard sessionGeneration == expectedGeneration else {
+            await cleanupAbortedStartupStreams(hasAltimeterStream: altimeterStream != nil)
+            return
+        }
+
         do {
             let workoutStream = try await workoutService.startOutdoorCyclingWorkout(startDate: workoutStartDate)
-            liveState.heartRateSessionStatus = await workoutService.currentHeartRateSessionStatus()
+            guard sessionGeneration == expectedGeneration else {
+                await workoutService.discardWorkout()
+                await cleanupAbortedStartupStreams(hasAltimeterStream: altimeterStream != nil)
+                return
+            }
+            let currentStatus = await workoutService.currentHeartRateSessionStatus()
+            guard sessionGeneration == expectedGeneration else {
+                await workoutService.discardWorkout()
+                await cleanupAbortedStartupStreams(hasAltimeterStream: altimeterStream != nil)
+                return
+            }
+            liveState.heartRateSessionStatus = currentStatus
             startWorkoutTask(workoutStream)
         } catch {
             let currentStatus = await workoutService.currentHeartRateSessionStatus()
+            guard sessionGeneration == expectedGeneration else {
+                await cleanupAbortedStartupStreams(hasAltimeterStream: altimeterStream != nil)
+                return
+            }
             if case .unavailable = currentStatus {
                 liveState.heartRateSessionStatus = currentStatus
             } else {
@@ -1688,9 +1775,27 @@ final class CyclingSessionManager {
             }
         }
 
+        guard sessionGeneration == expectedGeneration else {
+            await cleanupAbortedStartupStreams(hasAltimeterStream: altimeterStream != nil)
+            return
+        }
+
         startLocationTask(locationStream)
         await startCadenceMonitoringIfPaired(using: settings)
+        guard sessionGeneration == expectedGeneration else {
+            await stopCadenceMonitoringAndDisconnect()
+            await cleanupAbortedStartupStreams(hasAltimeterStream: altimeterStream != nil)
+            return
+        }
+
         await startDi2MonitoringIfPaired(using: settings)
+        guard sessionGeneration == expectedGeneration else {
+            await stopDi2MonitoringAndDisconnect()
+            await stopCadenceMonitoringAndDisconnect()
+            await cleanupAbortedStartupStreams(hasAltimeterStream: altimeterStream != nil)
+            return
+        }
+
         enqueueVoiceCue(voiceCue)
 
         let rideID = liveState.rideID
@@ -1698,6 +1803,7 @@ final class CyclingSessionManager {
         enqueueLiveActivityStart(
             rideID: rideID,
             startDate: liveActivityStartDate,
+            referenceDate: liveActivityReferenceDate,
             initialState: initialActivityState
         )
 
@@ -1957,13 +2063,15 @@ final class CyclingSessionManager {
     private func enqueueLiveActivityStart(
         rideID: UUID,
         startDate: Date,
+        referenceDate: Date,
         initialState: RideActivityAttributes.ContentState
     ) {
-        lastLiveActivityDispatchedAt = startDate
+        lastLiveActivityDispatchedAt = referenceDate
         lastLiveActivityDispatchedStatus = initialState.status
         pendingLiveActivityCommand = .start(
             rideID: rideID,
             startDate: startDate,
+            referenceDate: referenceDate,
             initialState: initialState
         )
         startLiveActivityWorkerIfNeeded()
@@ -1986,11 +2094,12 @@ final class CyclingSessionManager {
 
         let contentState = makeLiveActivityContentState(at: timestamp)
         switch pendingLiveActivityCommand {
-        case .start(let rideID, let startDate, _):
+        case .start(let rideID, let startDate, _, _):
             // 尚未执行的 start 顺带升级为最新态，避免冗余补发
             pendingLiveActivityCommand = .start(
                 rideID: rideID,
                 startDate: startDate,
+                referenceDate: timestamp,
                 initialState: contentState
             )
         case .update(_, _, let previousForce):
@@ -2018,10 +2127,11 @@ final class CyclingSessionManager {
             while !Task.isCancelled, let self, let command = self.pendingLiveActivityCommand {
                 self.pendingLiveActivityCommand = nil
                 switch command {
-                case .start(let rideID, let startDate, let initialState):
+                case .start(let rideID, let startDate, let referenceDate, let initialState):
                     await service.start(
                         rideID: rideID,
                         startDate: startDate,
+                        referenceDate: referenceDate,
                         initialState: initialState
                     )
                 case .update(let state, let timestamp, let force):

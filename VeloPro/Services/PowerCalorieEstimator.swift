@@ -460,6 +460,8 @@ nonisolated struct PowerCalorieEstimator: Sendable {
     private(set) var latestHealthKitCalories: Double?
     private(set) var activeCalories: Double = 0
     private(set) var hasActivePowerData: Bool = false
+    /// 崩溃热恢复后 HealthKit 新建体能会话的活跃千卡基准偏移量（kcal），确保恢复后增量千卡平滑累加在崩溃前总千卡之上。
+    private(set) var healthKitCaloriesBaseOffset: Double = 0
 
     private var hasSmoothedPowerSample: Bool = false
     private var previousSpeedMetersPerSecond: Double?
@@ -581,6 +583,7 @@ nonisolated struct PowerCalorieEstimator: Sendable {
         latestHealthKitCalories = nil
         activeCalories = 0
         hasActivePowerData = false
+        healthKitCaloriesBaseOffset = 0
         hasSmoothedPowerSample = false
         previousSpeedMetersPerSecond = nil
         smoothedAcceleration = 0
@@ -730,16 +733,17 @@ nonisolated struct PowerCalorieEstimator: Sendable {
         return snapshot()
     }
 
-    /// 接入 HealthKit 实时累计活跃千卡（仅有效正值会更新优先数据源，并严格保持全程不倒退）。
+    /// 接入 HealthKit 实时累计活跃千卡（仅有效正值会更新优先数据源，并在崩溃热恢复后自动叠加崩溃前基准偏移，严格保持全程不倒退）。
     @discardableResult
     mutating func updateHealthKitCalories(_ calories: Double?) -> PowerCalorieSnapshot {
         guard let calories, calories.isFinite, calories > 0 else {
             return snapshot()
         }
 
-        latestHealthKitCalories = max(latestHealthKitCalories ?? 0, calories)
+        let cumulativeCalories = healthKitCaloriesBaseOffset + calories
+        latestHealthKitCalories = max(latestHealthKitCalories ?? 0, cumulativeCalories)
         lastHealthKitUpdateClock = ridingElapsedClock
-        activeCalories = max(activeCalories, calories)
+        activeCalories = max(activeCalories, cumulativeCalories)
         activeCaloriesAtLastHealthKitUpdate = activeCalories
         powerCaloriesAtLastHealthKitUpdate = powerEstimatedCalories
         return snapshot()
@@ -808,7 +812,11 @@ nonisolated struct PowerCalorieEstimator: Sendable {
         activePowerDuration = max(0, stats.activePowerDuration)
         powerEstimatedCalories = max(0, stats.powerEstimatedCalories)
         latestHealthKitCalories = stats.latestHealthKitCalories
-        activeCalories = max(0, stats.activeCalories)
+        let restoredActiveCalories = max(0, stats.activeCalories)
+        activeCalories = restoredActiveCalories
+        // 崩溃热恢复后会启动全新的 HKLiveWorkoutBuilder（从 0 kcal 重新累计），
+        // 必须以崩溃前累计 activeCalories 作为基准偏移，避免恢复后热量长期冻结在 max(preCrash, postCrash)。
+        healthKitCaloriesBaseOffset = restoredActiveCalories
         hasActivePowerData = stats.hasActivePowerData
         hasSmoothedPowerSample = false
         previousSpeedMetersPerSecond = nil

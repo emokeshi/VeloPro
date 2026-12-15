@@ -27,7 +27,7 @@ nonisolated struct HeartRateMetricsConfiguration: Sendable, Equatable {
     var minValidHeartRate: Int
     /// 有效心率上限（bpm）。
     var maxValidHeartRate: Int
-    /// 稀疏采样（如外部导入）时单段区间允许累计的最大封顶时长（秒）；为 `nil` 时严格受 `signalTimeoutSeconds` 限制。
+    /// 单段有效连续区间（严格处于 `signalTimeoutSeconds` 内）允许累计的封顶时长（秒）；绝不越过 `signalTimeoutSeconds` 放行断流/暂停空窗。
     var maxAccumulationIntervalSeconds: TimeInterval?
 
     static let `default` = HeartRateMetricsConfiguration()
@@ -401,12 +401,9 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
         if let openHR = openIntervalHeartRate,
            let openStart = openIntervalStartTimestamp {
             let dt = timestamp.timeIntervalSince(openStart)
-            if let maxSegment = configuration.maxAccumulationIntervalSeconds {
-                if dt > 0 {
-                    accumulate(heartRate: openHR, duration: min(dt, maxSegment))
-                }
-            } else if dt > 0 && dt <= configuration.signalTimeoutSeconds {
-                accumulate(heartRate: openHR, duration: dt)
+            if dt > 0 && dt <= configuration.signalTimeoutSeconds {
+                let effectiveDuration = configuration.maxAccumulationIntervalSeconds.map { min(dt, $0) } ?? dt
+                accumulate(heartRate: openHR, duration: effectiveDuration)
             }
         }
 
@@ -733,7 +730,7 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
         // 极端兜底：例如整段移动时长为 0 或心率样本仅分布在非移动段时，按样本自身覆盖时长兜底统计
         var fallbackProcessor = HeartRateMetricsProcessor(
             settings: settings,
-            signalTimeoutSeconds: PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds,
+            signalTimeoutSeconds: effectiveBridgeGap,
             maxAccumulationIntervalSeconds: effectiveBridgeGap
         )
         for sample in validSamples {
@@ -829,12 +826,9 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
         }
 
         let dt = date.timeIntervalSince(openStart)
-        if let maxSegment = configuration.maxAccumulationIntervalSeconds {
-            if dt > 0 {
-                accumulate(heartRate: openHR, duration: min(dt, maxSegment))
-            }
-        } else if dt > 0 && dt <= configuration.signalTimeoutSeconds {
-            accumulate(heartRate: openHR, duration: dt)
+        if dt > 0 && dt <= configuration.signalTimeoutSeconds {
+            let effectiveDuration = configuration.maxAccumulationIntervalSeconds.map { min(dt, $0) } ?? dt
+            accumulate(heartRate: openHR, duration: effectiveDuration)
         }
     }
 

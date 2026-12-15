@@ -8,7 +8,15 @@ import Foundation
 
 /// 骑行锁屏实时活动（Live Activity）服务协议边界。
 nonisolated protocol RideLiveActivityServiceProtocol: Sendable {
-    /// 开始骑行时启动锁屏实时活动。
+    /// 开始骑行时启动锁屏实时活动（`referenceDate` 为当前真实时刻，避免崩溃热恢复用历史 `startDate` 导致 `staleDate` 立即过期）。
+    func start(
+        rideID: UUID,
+        startDate: Date,
+        referenceDate: Date,
+        initialState: RideActivityAttributes.ContentState
+    ) async
+
+    /// 兼容旧签名的默认入口（以 `startDate` 作为参考时刻）。
     func start(
         rideID: UUID,
         startDate: Date,
@@ -24,6 +32,17 @@ nonisolated protocol RideLiveActivityServiceProtocol: Sendable {
 
     /// 结束或舍弃骑行时立即终止并清除锁屏卡片（`.immediate`）。
     func end(finalState: RideActivityAttributes.ContentState?) async
+}
+
+extension RideLiveActivityServiceProtocol {
+    func start(
+        rideID: UUID,
+        startDate: Date,
+        referenceDate: Date,
+        initialState: RideActivityAttributes.ContentState
+    ) async {
+        await start(rideID: rideID, startDate: startDate, initialState: initialState)
+    }
 }
 
 /// 底层 ActivityKit 传输抽象（默认使用系统 `Activity<RideActivityAttributes>`，便于单元测试验证节流、staleDate、Coalescing 与清理）。
@@ -115,6 +134,8 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
     static let defaultThrottleInterval: TimeInterval = 6.0
     static let activeStaleWindowSeconds: TimeInterval = 120.0
     static let pausedStaleWindowSeconds: TimeInterval = 600.0
+    /// 距离 `staleDate` 剩余 TTL 低于该比例（30%）时，绕过视觉去重强制发送续期心跳，防止锁屏卡片变暗过期。
+    static let staleRenewalRemainingFraction: Double = 0.30
 
     private struct PendingUpdate {
         var state: RideActivityAttributes.ContentState
@@ -128,6 +149,7 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
     private var activeActivityID: String?
     private var lastPublishedState: RideActivityAttributes.ContentState?
     private var lastUpdateTimestamp: Date?
+    private var lastPublishedStaleDate: Date?
     private var pendingUpdate: PendingUpdate?
     private var isUpdatingTransport: Bool = false
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
@@ -153,6 +175,20 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
         startDate: Date,
         initialState: RideActivityAttributes.ContentState
     ) async {
+        await start(
+            rideID: rideID,
+            startDate: startDate,
+            referenceDate: startDate,
+            initialState: initialState
+        )
+    }
+
+    func start(
+        rideID: UUID,
+        startDate: Date,
+        referenceDate: Date,
+        initialState: RideActivityAttributes.ContentState
+    ) async {
         pendingUpdate = nil
         await waitForInFlightTransportIfNeeded()
 
@@ -161,11 +197,13 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
         activeActivityID = nil
         lastPublishedState = nil
         lastUpdateTimestamp = nil
+        lastPublishedStaleDate = nil
 
         guard transport.areActivitiesEnabled else { return }
 
         let attributes = RideActivityAttributes(rideID: rideID, startDate: startDate)
-        let stale = Self.staleDate(for: initialState, at: startDate)
+        let effectiveReferenceDate = max(startDate, referenceDate)
+        let stale = Self.staleDate(for: initialState, at: effectiveReferenceDate)
         guard let activityID = await transport.requestActivity(
             attributes: attributes,
             initialState: initialState,
@@ -176,7 +214,8 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
 
         activeActivityID = activityID
         lastPublishedState = initialState
-        lastUpdateTimestamp = startDate
+        lastUpdateTimestamp = effectiveReferenceDate
+        lastPublishedStaleDate = stale
     }
 
     func update(
@@ -211,6 +250,7 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
         activeActivityID = nil
         lastPublishedState = nil
         lastUpdateTimestamp = nil
+        lastPublishedStaleDate = nil
     }
 
     private func drainPendingUpdates() async {
@@ -230,16 +270,22 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
             guard let activityID = activeActivityID else { break }
 
             let statusChanged = lastPublishedState?.status != next.state.status
+            let staleWindow = next.state.status.isPaused ? Self.pausedStaleWindowSeconds : Self.activeStaleWindowSeconds
+            let needsStaleRenewal: Bool = {
+                guard let staleDate = lastPublishedStaleDate else { return false }
+                let remaining = staleDate.timeIntervalSince(next.timestamp)
+                return remaining <= staleWindow * Self.staleRenewalRemainingFraction
+            }()
             let elapsedSinceLastUpdate = lastUpdateTimestamp.map {
                 next.timestamp.timeIntervalSince($0)
             } ?? .greatestFiniteMagnitude
             let intervalReached = elapsedSinceLastUpdate >= throttleInterval
 
-            guard next.force || statusChanged || intervalReached else {
+            guard next.force || statusChanged || needsStaleRenewal || intervalReached else {
                 continue
             }
 
-            if !next.force, !statusChanged,
+            if !next.force, !statusChanged, !needsStaleRenewal,
                let lastPublishedState,
                !next.state.hasVisibleChange(comparedTo: lastPublishedState) {
                 continue
@@ -248,6 +294,7 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
             let stale = Self.staleDate(for: next.state, at: next.timestamp)
             lastPublishedState = next.state
             lastUpdateTimestamp = next.timestamp
+            lastPublishedStaleDate = stale
 
             let stillActive = await transport.updateActivity(
                 id: activityID,
@@ -259,6 +306,7 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
                 activeActivityID = nil
                 lastPublishedState = nil
                 lastUpdateTimestamp = nil
+                lastPublishedStaleDate = nil
                 pendingUpdate = nil
                 break
             }
