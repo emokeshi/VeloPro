@@ -8,6 +8,20 @@
 
 ## 中文
 
+### v3.7.0 (Build 43) — 2026-12-15
+- **iOS 骑行与传感器修复**：
+  - 暂停或心率断流超时后不再把整段空档计入心率区间时长；崩溃恢复继续骑行时会保留此前累计的 HealthKit 千卡基数。
+  - 修复 Shimano Di2 两字节报文长间隔重连后按键序号差值过大导致的无响应问题；重连已缓存的 BLE 踏频器时保留其协议校验状态。
+  - 实时高德地图冻结的分段轨迹与描边统一插在当前尾段之下，避免折返路段遮挡高亮线；长按结束骑行改用 `@GestureState`，滑动或切后台会立即中断。
+- **iOS 同步与健康导入修复**：
+  - 骑行同步改为按用户世代串行排队，切换 `X-User-Id` 时会先等待上一轮同步彻底结束，防止旧账号数据写串；本地和服务端配置均按更新时间戳（LWW）合并，冷启动遇 5xx 错误不再用默认设置覆盖本地档案。
+  - 裁剪后的骑行和删除记录会记录在按用户隔离的本地状态中，后续重新导入 Apple 健康时不会把已裁剪或已删的记录复活。
+  - 遇到存储空间不足或数据保护锁等瞬时 SwiftData 错误时保留原库并弹出降级提示；缩短灵动岛续期阈值并防止海报导出过程中受设置变更影响。
+- **后端与 `/admin` 管理后台**：
+  - 启动时的历史数据检查改为后台非阻塞任务，接口请求加了流式请求体（64 MiB）与 gzip 解压（128 MiB）上限，输入严格拒绝 `NaN`/`Infinity`。
+  - 同步游标放进 `BEGIN IMMEDIATE` 写事务内递增，避免并发上传漏拉；离线功率/NP/千卡重算会过滤 10–60 秒的红灯低速停顿。
+  - `/admin` 后台补齐 `SameSite=Strict`、`ADMIN_SECURE_COOKIE`、CSRF 头与来源校验、服务端登出吊销及 `TRUSTED_PROXY_IPS` 反代配置，并修复自定义 2x 牙盘提交与异步切换骑行详情串台问题。
+
 ### v3.6.1 (Build 42) — 2026-12-13 ~ 2026-12-14
 - 骑行实时仪表、数据网格与灵动岛切回 Apple 原生 `SF Pro` 等宽数字，消除大字号实时刷新时的数字抖动和中英混排基线偏移；活动列表、骑行详情、结算弹窗与分享海报继续使用 `Figtree` + `PingFang SC`。
 - 调整骑行主页悬浮卡布局：待命和正常骑行态去掉多余的状态标签，仅暂停态保留亮黄胶囊提示，收紧三列主数据字号并统一“开始骑行”按钮的对齐比例。
@@ -65,6 +79,20 @@
 <a id="english"></a>
 
 ## English
+
+### v3.7.0 (Build 43) — 2026-12-15
+- **iOS Ride & Sensor Fixes**:
+  - Stopped counting pause/disconnect gaps into heart rate zone durations, and preserved prior HealthKit calorie offsets when resuming from crash recovery.
+  - Fixed Shimano Di2 2-byte button frames getting stuck after large sequence jumps, and preserved protocol validation state when reusing connected BLE cadence sensors.
+  - Kept frozen AMap route chunks and outlines strictly below the active tail polyline so out-and-back routes don't cover the active path; switched long-press finish to `@GestureState` so interruptions cancel cleanly.
+- **iOS Sync & HealthKit Fixes**:
+  - Serialized ride sync per user generation and drained active syncs before switching `X-User-Id` to avoid cross-account writes; enforced last-write-wins (LWW) timestamps on profile updates and prevented 5xx startup errors from overwriting local settings.
+  - Tracked cropped rides and repair fingerprints per user so HealthKit re-imports won't overwrite trimmed tracks or resurrect deleted rides.
+  - Preserved the existing SwiftData store with an in-memory fallback banner on transient errors (e.g. disk full or data protection lock), tightened Live Activity TTL renewal, and froze poster export settings during rendering.
+- **Backend & `/admin` Console**:
+  - Moved startup maintenance to a non-blocking background task, added streaming request body (64 MiB) and gzip decompression (128 MiB) limits, and rejected `NaN`/`Infinity` floats with 422 responses.
+  - Moved sync cursor updates inside `BEGIN IMMEDIATE` write transactions to prevent missed pulls under concurrent uploads, and filtered 10–60s red-light stops out of offline power/NP/calorie recalculations.
+  - Hardened `/admin` with `SameSite=Strict`, `ADMIN_SECURE_COOKIE`, CSRF header/origin checks, server-side logout revocation, and `TRUSTED_PROXY_IPS` support, and fixed custom 2x drivetrain saving and async detail selection races.
 
 ### v3.6.1 (Build 42) — 2026-12-13 to 2026-12-14
 - Switched live riding dashboards, metric grids, and Live Activities back to native Apple `SF Pro` tabular digits to prevent jitter and baseline shifts during 1Hz updates, while keeping `Figtree` + `PingFang SC` on history, detail, finish sheet, and poster screens.

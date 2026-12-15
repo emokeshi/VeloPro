@@ -152,6 +152,10 @@ open VeloPro.xcodeproj
    | `ADMIN_PASSWORD` | 使用 `/admin` 时必填 | Web `/admin` 后台的独立登录密码。留空时后台接口默认处于关闭状态并返回 `503`（不会回退到 `VELOPRO_API_KEY`）。 |
    | `ADMIN_SESSION_SECRET` | 可选 | `/admin` 登录 Cookie 的签名密钥；留空时服务端会自动基于 `ADMIN_PASSWORD` 派生。 |
    | `ADMIN_LOGIN_FAIL_DELAY` | 可选 | `/admin` 登录失败时的退避延迟秒数（默认 `1.0`），用于防爆破。 |
+   | `ADMIN_SECURE_COOKIE` | 可选 | 是否强制为 `/admin` 登录 Cookie 添加 `Secure` 标记（`1`/`0`）；留空时根据 HTTPS 或反代头自动判断。 |
+   | `TRUSTED_PROXY_IPS` | 可选 | 逗号分隔的可信反向代理 IP（如 `127.0.0.1`），用于安全解析 `X-Forwarded-Proto` 与客户端真实 IP。 |
+   | `MAX_REQUEST_BODY_BYTES` | 可选 | 单次请求体大小上限字节数（默认 `67108864`，即 64 MiB）。 |
+   | `MAX_TRACK_DECOMPRESSED_BYTES` | 可选 | 轨迹 gzip 解压后大小上限字节数（默认 `134217728`，即 128 MiB）。 |
    | `LLM_API_KEY` | 可选 | OpenAI 兼容 LLM 接口密钥，用于生成骑行详情页的文字分析；留空则关闭 AI 分析。 |
    | `LLM_API_BASE` | 可选 | LLM 接口 Base URL，默认 `https://open.bigmodel.cn/api/paas/v4`（可换成 DeepSeek、阿里云百炼等 OpenAI 兼容地址）。 |
    | `LLM_MODEL` | 可选 | 主分析模型名称（默认 `glm-4.7-flash`）。 |
@@ -166,6 +170,8 @@ open VeloPro.xcodeproj
    | `COSYVOICE_MODEL` | 可选 | CosyVoice 模型名（默认 `cosyvoice-v3-flash`）。 |
    | `COSYVOICE_VOICE_FEMALE` / `COSYVOICE_VOICE_MALE` | 可选 | 女声 / 男声音色名称（默认 `longanhuan_v3` / `longanyang`）。 |
    | `VELOPRO_DATA_DIR` | 可选 | 数据根目录；Docker Compose 中默认映射到 `/app/data`（对应宿主机 `./data`）。 |
+
+   > **安全模型说明**：`VELOPRO_API_KEY` 与各客户端自动生成的 `X-User-Id` 组合仅用于个人或可信小圈子自托管同步（同一密钥下按 `X-User-Id` 做目录隔离，并非多租户强身份认证系统）。请妥善保管 `VELOPRO_API_KEY`，切勿对不可信公网用户共用同一密钥。
 
 3. 启动容器（默认监听 `8765` 端口，数据持久化在 `server/data/`）：
    ```bash
@@ -358,6 +364,10 @@ Deploy `server/` with Docker Compose if you want cloud sync, the `/admin` web co
    | `ADMIN_PASSWORD` | For `/admin` | Dedicated password for the `/admin` web console. When empty, `/admin` auth fails closed with `503` (never falls back to `VELOPRO_API_KEY`). |
    | `ADMIN_SESSION_SECRET` | Optional | Secret for signing `/admin` session cookies; derived from `ADMIN_PASSWORD` if omitted. |
    | `ADMIN_LOGIN_FAIL_DELAY` | Optional | Backoff delay in seconds after a failed `/admin` login (default `1.0`). |
+   | `ADMIN_SECURE_COOKIE` | Optional | Force `Secure` flag on `/admin` session cookies (`1`/`0`); auto-detected from HTTPS or proxy headers when omitted. |
+   | `TRUSTED_PROXY_IPS` | Optional | Comma-separated trusted reverse proxy IPs (e.g. `127.0.0.1`) for `X-Forwarded-Proto` and client IP headers. |
+   | `MAX_REQUEST_BODY_BYTES` | Optional | Max incoming request body size in bytes (default `67108864`, 64 MiB). |
+   | `MAX_TRACK_DECOMPRESSED_BYTES` | Optional | Max decompressed gzip track size in bytes (default `134217728`, 128 MiB). |
    | `LLM_API_KEY` | Optional | OpenAI-compatible API key for post-ride text analysis. Leave empty to disable. |
    | `LLM_API_BASE` | Optional | Base URL for the LLM provider (default `https://open.bigmodel.cn/api/paas/v4`; works with DeepSeek, DashScope compatible mode, etc.). |
    | `LLM_MODEL` | Optional | Primary LLM model ID (default `glm-4.7-flash`). |
@@ -372,6 +382,8 @@ Deploy `server/` with Docker Compose if you want cloud sync, the `/admin` web co
    | `COSYVOICE_MODEL` | Optional | CosyVoice model name (default `cosyvoice-v3-flash`). |
    | `COSYVOICE_VOICE_FEMALE` / `COSYVOICE_VOICE_MALE` | Optional | Female / male voice presets (default `longanhuan_v3` / `longanyang`). |
    | `VELOPRO_DATA_DIR` | Optional | Data storage root; mapped to `/app/data` (`./data` on host) in Docker Compose. |
+
+   > **Sync Trust Model**: The shared `VELOPRO_API_KEY` + client-generated `X-User-Id` scheme is designed for personal or trusted-circle self-hosting (directory isolation per `X-User-Id` under a shared key, not multi-tenant user authentication). Keep `VELOPRO_API_KEY` private and do not share it with untrusted public users.
 
 3. Start the server (listens on port `8765`, persists data under `server/data/`):
    ```bash
