@@ -8,6 +8,21 @@
 
 ## 中文
 
+### v3.8.0 (Build 44) — 2026-12-15
+- **骑行与界面交互优化**：
+  - 结束并保存骑行（含崩溃热恢复直接保存）后，自动切至活动列表并直达新保存的骑行详情页。
+  - 自动暂停（`.autoPaused`）状态下直接显示「继续」与「长按结束」按钮；锁屏态轻点顶部琥珀锁图标会触发轻触感并脉冲提示底部「长按解锁」。
+  - 实时地图悬浮窗与全屏码表共享 `speedDisplayMode`（平均速度 / 实时速度）同步切换；实时地图 `3D` 按钮文案统一为 `3D`。
+  - 待命快捷面板诚实展示心率授权就绪态，传感器行支持轻点直达「外接设备」；声音提示支持按需渐进披露，静音模式下绝不触发试听。
+- **详情、列表、裁剪与海报工坊**：
+  - 活动列表左滑删除与详情页菜单共用删除确认守卫；活动空态补充引导文案与「去骑行」快捷入口。
+  - 骑行详情页展开态顶栏保留居中活动标题、`<` 返回与 `地图` 收起胶囊；内联标题编辑新增清空按钮并在编辑时自动抬升抽屉；无心率数据时省略空白心率列。
+  - 结算页指标网格对齐详情页总览，顶部左侧为「返回」、右侧为「丢弃」；裁剪路线增加确认提示与成功触感反馈。
+  - 分享海报工坊新增数据项 `已选 X / Y` 上限提示；照片封面模板空态仅在预览层显示可点「轻点选择照片」，导出成片时自动剔除。
+- **设置、同步提示与全仓文案统一**：
+  - 补齐定位拒权跳转系统设置、纯本地模式数据导入入口，以及外接设备页添加/更换拆分与骑行中不可改动的页脚提示；切换备份码采用空白初值，弹窗主确认按钮统一为运动蓝。
+  - 区分离线 `网络未连接` 与服务端 `同步失败，请稍后重试` 错误提示；全仓统一 `bpm`、`kcal`、`km`、`累计爬升`、`最高速度`、`丢弃`、`蓝牙关闭`、`备份码`、`应用齿比` 等日常用语。
+
 ### v3.7.0 (Build 43) — 2026-12-15
 - **iOS 骑行与传感器修复**：
   - 暂停或心率断流超时后不再把整段空档计入心率区间时长；崩溃恢复继续骑行时会保留此前累计的 HealthKit 千卡基数。
@@ -79,6 +94,21 @@
 <a id="english"></a>
 
 ## English
+
+### v3.8.0 (Build 44) — 2026-12-15
+- **Live Ride & Controls**:
+  - Saving a finished ride (including crash-recovery direct save) now switches to the Activities tab and opens the newly saved ride detail page.
+  - `.autoPaused` now shows Resume and Long-Press Finish directly; tapping the amber lock badge while screen-locked triggers subtle haptics and pulses the bottom "Long-press to unlock" hint.
+  - Shared `speedDisplayMode` (average vs. live speed) between the floating map card and the full-screen dashboard, and unified the map perspective button label to `3D`.
+  - Standby quick panel reflects honest HealthKit heart rate readiness and links sensor rows straight to External Devices; voice cue settings expand progressively and never play previews while muted.
+- **History, Details, Crop & Share Studio**:
+  - Unified delete confirmation guards across activity swipe-to-delete and the detail menu; added an empty-state guide with a "Go Ride" shortcut.
+  - Kept the centered ride title, `<` back button, and `Map` collapse pill in the expanded detail header; added a clear button and auto-sheet lift for inline title editing, and omitted empty heart rate columns when no HR samples exist.
+  - Aligned the finish sheet metric grid with the detail overview (`Back` on the left, destructive `Discard` on the right), and added confirmation copy plus success haptics to route cropping.
+  - Added an `Selected X / Y` metric counter and limit guard in Share Studio, and kept the tappable "Tap to select photo" prompt on the preview layer only so exported posters stay clean.
+- **Settings, Sync Feedback & Copy Consistency**:
+  - Added direct Settings deep-links when location permission is denied, an Apple Health import entry for local-only mode, separate add/replace menus for external devices with an in-ride footer note, blank initial input for switching backup codes, and `athleticBlue` primary dialog confirmations.
+  - Separated offline `No network connection` from server `Sync failed, please retry later`, and standardized units/terms across the app (`bpm`, `kcal`, `km`, elevation gain, max speed, discard, Bluetooth off, backup code, apply gearing).
 
 ### v3.7.0 (Build 43) — 2026-12-15
 - **iOS Ride & Sensor Fixes**:
