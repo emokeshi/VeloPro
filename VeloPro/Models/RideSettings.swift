@@ -218,15 +218,15 @@ nonisolated enum HeartRateZone: String, Codable, CaseIterable, Sendable, Identif
         let bounds = settings.heartRateZoneBoundaries()
         switch self {
         case .z1:
-            return "<\(max(1, bounds.z2Lower)) 次/分"
+            return "<\(max(1, bounds.z2Lower)) bpm"
         case .z2:
-            return "\(bounds.z2Lower)–\(max(bounds.z2Lower, bounds.z3Lower - 1)) 次/分"
+            return "\(bounds.z2Lower)–\(max(bounds.z2Lower, bounds.z3Lower - 1)) bpm"
         case .z3:
-            return "\(bounds.z3Lower)–\(max(bounds.z3Lower, bounds.z4Lower - 1)) 次/分"
+            return "\(bounds.z3Lower)–\(max(bounds.z3Lower, bounds.z4Lower - 1)) bpm"
         case .z4:
-            return "\(bounds.z4Lower)–\(max(bounds.z4Lower, bounds.z5Lower - 1)) 次/分"
+            return "\(bounds.z4Lower)–\(max(bounds.z4Lower, bounds.z5Lower - 1)) bpm"
         case .z5:
-            return "\(bounds.z5Lower)+ 次/分"
+            return "\(bounds.z5Lower)+ bpm"
         }
     }
 

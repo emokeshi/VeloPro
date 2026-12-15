@@ -120,7 +120,7 @@ struct RideAnalysisChartView: View {
     private var speedSummaryRows: [(String, String)] {
         [
             ("平均速度", "\(RideMetricsFormatter.speedKmh(displayMetrics.averageMovingSpeed)) km/h"),
-            ("最大速度", "\(RideMetricsFormatter.speedKmh(displayMetrics.maxSpeed)) km/h"),
+            ("最高速度", "\(RideMetricsFormatter.speedKmh(displayMetrics.maxSpeed)) km/h"),
             ("移动时间", RideMetricsFormatter.detailDuration(ride.movingTime)),
             ("全程耗时", RideMetricsFormatter.detailDuration(ride.elapsedTime)),
         ]
@@ -153,7 +153,7 @@ struct RideAnalysisChartView: View {
 
     private var elevationSummaryRows: [(String, String)] {
         var rows: [(String, String)] = [
-            ("爬升海拔", "\(RideMetricsFormatter.elevationMeters(ride.totalElevationGain)) m"),
+            ("累计爬升", "\(RideMetricsFormatter.elevationMeters(ride.totalElevationGain)) m"),
         ]
         if let maxAltitude = displayMetrics.maxAltitude {
             rows.append(("最高海拔", "\(RideMetricsFormatter.altitudeMeters(maxAltitude)) m"))
@@ -268,7 +268,7 @@ struct RideAnalysisChartView: View {
                 if effectiveAverageHeartRate != nil || effectiveMaxHeartRate != nil {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         if let avgHR = effectiveAverageHeartRate {
-                            Text("平均 \(avgHR) 次/分")
+                            Text("平均 \(avgHR) bpm")
                                 .font(VeloTypography.body(size: 15, weight: .semibold))
                                 .foregroundStyle(VeloPalette.semanticHeartRate)
                         }
@@ -276,7 +276,7 @@ struct RideAnalysisChartView: View {
                         Spacer(minLength: 8)
 
                         if let maxHR = effectiveMaxHeartRate {
-                            Text("峰值 \(maxHR) 次/分")
+                            Text("峰值 \(maxHR) bpm")
                                 .font(VeloTypography.metricLabel(size: 13, weight: .medium))
                                 .foregroundStyle(.secondary)
                         }
@@ -598,7 +598,7 @@ private struct StravaSolidAreaChart: View {
     }
 
     private var yAxisUnitLabel: String {
-        metric == .heartRate ? "次/分" : metric.unit
+        metric == .heartRate ? "bpm" : metric.unit
     }
 
     private func formatYAxisValue(_ value: Double, for metric: RideChartMetric) -> String {
@@ -707,7 +707,7 @@ private struct ChartScrubOverlayView: View {
         switch metric {
         case .heartRate:
             if let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) {
-                return "\(hr) 次/分"
+                return "\(hr) bpm"
             }
             return "--"
         case .speed:

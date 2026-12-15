@@ -386,9 +386,9 @@ struct RideCropView: View {
                 }
             }
             .confirmationDialog(
-                "保存裁剪",
+                "保存裁剪路线？",
                 isPresented: $showSaveConfirmation,
-                titleVisibility: .hidden
+                titleVisibility: .visible
             ) {
                 Button("保存裁剪", role: .destructive) {
                     Task {
@@ -396,6 +396,8 @@ struct RideCropView: View {
                     }
                 }
                 Button("取消", role: .cancel) {}
+            } message: {
+                Text("将覆盖原路线并重算统计数据，无法撤销。")
             }
             .alert(
                 "裁剪保存失败",
@@ -646,18 +648,18 @@ struct RideCropView: View {
             HStack(spacing: 8) {
                 if isSaving {
                     ProgressView()
-                        .tint(VeloPalette.accentForeground)
+                        .tint(.white)
                 }
                 Text(isSaving ? "正在保存" : "保存裁剪")
                     .font(VeloTypography.body(size: 16, weight: .semibold))
             }
-            .foregroundStyle(VeloPalette.accentForeground)
+            .foregroundStyle(.white)
             .frame(maxWidth: .infinity)
             .frame(height: 50)
             .background(
                 hasCropChanges && !isSaving
-                    ? VeloPalette.accent
-                    : VeloPalette.accent.opacity(0.32),
+                    ? VeloPalette.athleticBlue
+                    : VeloPalette.athleticBlue.opacity(0.32),
                 in: Capsule()
             )
         }
@@ -865,6 +867,7 @@ struct RideCropView: View {
                 }
             }
 
+            HapticFeedback.success()
             onCropSaved()
             dismiss()
         } catch {

@@ -180,7 +180,7 @@ struct PostWorkoutHeartRateCardView: View {
 
                 Spacer(minLength: 8)
 
-                Text("-\(drop) 次/分")
+                Text("-\(drop) bpm")
                     .font(VeloTypography.custom(size: 16, weight: .semibold))
                     .foregroundStyle(VeloPalette.semanticHeartRate)
 
@@ -202,7 +202,7 @@ struct PostWorkoutHeartRateCardView: View {
 
                 Spacer(minLength: 8)
 
-                Text("\(recovery.startHeartRate) → \(recovery.endHeartRate) 次/分")
+                Text("\(recovery.startHeartRate) → \(recovery.endHeartRate) bpm")
                     .font(VeloTypography.body(size: 15, weight: .semibold))
                     .foregroundStyle(VeloPalette.semanticHeartRate)
             }
@@ -243,10 +243,10 @@ struct PostWorkoutHeartRateCardView: View {
     private var accessibilityChartSummary: String {
         if let drop = recovery.oneMinuteDropBpm, let status = recovery.recoveryStatus {
             if recovery.peakHeartRate > 0 {
-                return "体能训练后心率峰值 \(recovery.peakHeartRate) 次/分，1 分钟心率回落 \(drop) 次/分，\(status.displayName)"
+                return "体能训练后心率峰值 \(recovery.peakHeartRate) bpm，1 分钟心率回落 \(drop) bpm，\(status.displayName)"
             }
-            return "体能训练后 1 分钟心率回落 \(drop) 次/分，\(status.displayName)"
+            return "体能训练后 1 分钟心率回落 \(drop) bpm，\(status.displayName)"
         }
-        return "体能训练后心率从 \(recovery.startHeartRate) 回落至 \(recovery.endHeartRate) 次/分"
+        return "体能训练后心率从 \(recovery.startHeartRate) 回落至 \(recovery.endHeartRate) bpm"
     }
 }

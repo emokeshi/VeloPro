@@ -673,7 +673,7 @@ struct RideAIReportSectionView: View {
     private func formattedHalfMetric(speedKmh: Double, hrBpm: Double?) -> String {
         let speedStr = String(format: "%.1f km/h", max(0, speedKmh.isFinite ? speedKmh : 0))
         if let hrBpm, hrBpm.isFinite, hrBpm > 0 {
-            return "\(speedStr) · \(Int(hrBpm.rounded())) 次/分"
+            return "\(speedStr) · \(Int(hrBpm.rounded())) bpm"
         }
         return speedStr
     }

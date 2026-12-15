@@ -89,8 +89,13 @@ struct RideSplitsView: View {
             .max() ?? 0
     }
 
+    private var hasAnyHeartRate: Bool {
+        splits.contains { $0.averageHeartRate != nil }
+    }
+
     private var previewSplitsTable: some View {
         let peakSpeed = maxPreviewSpeed
+        let showHeartRate = hasAnyHeartRate
         return VStack(alignment: .leading, spacing: 13) {
             // 极简灰字表头：左对齐等宽列
             HStack(alignment: .center, spacing: 8) {
@@ -103,20 +108,22 @@ struct RideSplitsView: View {
                 Text("平均速度")
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Text("心率")
-                    .frame(width: 92, alignment: .leading)
+                if showHeartRate {
+                    Text("心率")
+                        .frame(width: 92, alignment: .leading)
+                }
             }
             .font(VeloTypography.metricLabel(size: 12, weight: .medium))
             .foregroundStyle(VeloPalette.secondaryText)
             .padding(.bottom, 2)
 
             ForEach(previewSplits) { split in
-                previewSplitRow(split, maxSpeed: peakSpeed)
+                previewSplitRow(split, maxSpeed: peakSpeed, showHeartRate: showHeartRate)
             }
         }
     }
 
-    private func previewSplitRow(_ split: RideSplit, maxSpeed: Double) -> some View {
+    private func previewSplitRow(_ split: RideSplit, maxSpeed: Double, showHeartRate: Bool) -> some View {
         let indexText: String = if split.isPartial {
             String(format: "%.1f", split.distanceMeters / 1000.0)
         } else {
@@ -125,7 +132,7 @@ struct RideSplitsView: View {
         let durationText = RideMetricsFormatter.compactDuration(split.duration)
         let speedText = "\(RideMetricsFormatter.speedKmh(split.averageSpeed)) km/h"
         let hrText: String = if let hr = split.averageHeartRate {
-            "\(hr) 次/分"
+            "\(hr) bpm"
         } else {
             "--"
         }
@@ -158,12 +165,14 @@ struct RideSplitsView: View {
                     .minimumScaleFactor(0.82)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Text(hrText)
-                    .font(VeloTypography.custom(size: 16, weight: .semibold))
-                    .foregroundStyle(split.averageHeartRate == nil ? VeloPalette.secondaryText : VeloPalette.semanticHeartRate)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-                    .frame(width: 92, alignment: .leading)
+                if showHeartRate {
+                    Text(hrText)
+                        .font(VeloTypography.custom(size: 16, weight: .semibold))
+                        .foregroundStyle(split.averageHeartRate == nil ? VeloPalette.secondaryText : VeloPalette.semanticHeartRate)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                        .frame(width: 92, alignment: .leading)
+                }
             }
             .frame(minHeight: 22)
 
@@ -201,6 +210,10 @@ struct AllRideSplitsSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     let splits: [RideSplit]
+
+    private var hasAnyHeartRate: Bool {
+        splits.contains { $0.averageHeartRate != nil }
+    }
 
     var body: some View {
         NavigationStack {
@@ -263,13 +276,15 @@ struct AllRideSplitsSheetView: View {
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
 
-            VStack(alignment: .trailing, spacing: 1) {
-                Text("心率")
-                Text("次/分")
-                    .font(VeloTypography.caption(size: 10, weight: .regular))
-                    .foregroundStyle(.secondary.opacity(0.8))
+            if hasAnyHeartRate {
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text("心率")
+                    Text("bpm")
+                        .font(VeloTypography.caption(size: 10, weight: .regular))
+                        .foregroundStyle(.secondary.opacity(0.8))
+                }
+                .frame(width: 46, alignment: .trailing)
             }
-            .frame(width: 46, alignment: .trailing)
 
             VStack(alignment: .trailing, spacing: 1) {
                 Text("功率")
@@ -337,11 +352,13 @@ struct AllRideSplitsSheetView: View {
                 .minimumScaleFactor(0.85)
                 .frame(maxWidth: .infinity, alignment: .trailing)
 
-            Text(hrText)
-                .font(VeloTypography.custom(size: 14, weight: .semibold))
-                .foregroundStyle(split.averageHeartRate == nil ? VeloPalette.secondaryText : VeloPalette.semanticHeartRate)
-                .lineLimit(1)
-                .frame(width: 46, alignment: .trailing)
+            if hasAnyHeartRate {
+                Text(hrText)
+                    .font(VeloTypography.custom(size: 14, weight: .semibold))
+                    .foregroundStyle(split.averageHeartRate == nil ? VeloPalette.secondaryText : VeloPalette.semanticHeartRate)
+                    .lineLimit(1)
+                    .frame(width: 46, alignment: .trailing)
+            }
 
             Text(powerText)
                 .font(VeloTypography.custom(size: 14, weight: .medium))

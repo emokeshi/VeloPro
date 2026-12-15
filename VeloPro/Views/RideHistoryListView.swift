@@ -112,12 +112,65 @@ private final class RideHistoryDerivedCache {
     }
 }
 
+/// 骑行活动统一删除协调器（列表左滑删除与详情页菜单删除共用唯一数据源，防孤儿轨迹/缓存与墓碑遗漏）。
+@MainActor
+enum RideDeletionCoordinator {
+    static func deleteRide(
+        _ ride: RideRecord,
+        modelContext: ModelContext,
+        settings: RideSettings,
+        trackStore: any TrackFileStoreProtocol,
+        syncService: any RideSyncServiceProtocol,
+        analysisService: any RideAnalysisServiceProtocol,
+        tombstoneStore: RideSyncTombstoneStore = .shared
+    ) {
+        let rideID = ride.id
+        let relativePath = ride.trackFileRelativePath
+        let healthKitWorkoutUUID = ride.healthKitWorkoutUUID
+        let shouldDeleteRemotely = ride.syncStatus != .localOnly
+
+        // 立即取消该骑行可能在途的云端轨迹下载任务，避免删除后后台下载完成反向回写孤儿轨迹文件
+        syncService.cancelInFlightTrackFetch(for: rideID)
+
+        if let healthKitWorkoutUUID {
+            tombstoneStore.addIgnoredHealthKitWorkoutUUID(healthKitWorkoutUUID)
+        }
+        if shouldDeleteRemotely, settings.hasConfiguredServer {
+            tombstoneStore.addPendingDeleteRideID(rideID)
+        }
+
+        modelContext.delete(ride)
+        try? modelContext.save()
+
+        Task {
+            try? await trackStore.deleteTrackFile(relativePath: relativePath)
+            await RideRouteSnapshotStore.shared.removeSnapshots(for: rideID)
+            await analysisService.deleteCachedReport(for: rideID)
+
+            if shouldDeleteRemotely, settings.hasConfiguredServer {
+                let deleted = await syncService.deleteRemoteRide(rideID: rideID, settings: settings)
+                if deleted {
+                    tombstoneStore.removePendingDeleteRideID(rideID)
+                }
+            }
+
+            if let healthKitWorkoutUUID, settings.hasConfiguredServer {
+                _ = await syncService.reportIgnoredHealthKitWorkoutUUID(
+                    healthKitWorkoutUUID,
+                    settings: settings
+                )
+            }
+        }
+    }
+}
+
 struct RideHistoryListView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(RideSettingsStore.self) private var settingsStore
     @Query(sort: \RideRecord.startDate, order: .reverse) private var rides: [RideRecord]
 
     @Binding var navigationPath: [UUID]
+    let onGoToRide: @MainActor () -> Void
     let trackStore: any TrackFileStoreProtocol
     let syncService: any RideSyncServiceProtocol
     let locationResolver: any RideLocationResolving
@@ -125,17 +178,20 @@ struct RideHistoryListView: View {
 
     @State private var syncBannerMessage: String?
     @State private var isSettingsSheetPresented = false
+    @State private var pendingDeleteRide: RideRecord?
     @State private var derivedCache = RideHistoryDerivedCache()
     @State private var snapshotRetryToken = 0
 
     init(
         navigationPath: Binding<[UUID]> = .constant([]),
+        onGoToRide: @escaping @MainActor () -> Void = {},
         trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
         syncService: any RideSyncServiceProtocol = RideSyncService.shared,
         locationResolver: any RideLocationResolving = RideLocationResolver.shared,
         analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared
     ) {
         self._navigationPath = navigationPath
+        self.onGoToRide = onGoToRide
         self.trackStore = trackStore
         self.syncService = syncService
         self.locationResolver = locationResolver
@@ -195,6 +251,33 @@ struct RideHistoryListView: View {
         .sheet(isPresented: $isSettingsSheetPresented) {
             SettingsView(syncService: syncService)
                 .presentationBackground(VeloPalette.canvasBackground)
+        }
+        .confirmationDialog(
+            "删除活动？",
+            isPresented: Binding(
+                get: { pendingDeleteRide != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        pendingDeleteRide = nil
+                    }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeleteRide
+        ) { ride in
+            Button("删除活动", role: .destructive) {
+                pendingDeleteRide = nil
+                deleteRide(ride)
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteRide = nil
+            }
+        } message: { _ in
+            Text(
+                settingsStore.settings.hasConfiguredServer
+                    ? "将从本地与云端删除该条骑行记录，无法恢复。"
+                    : "将删除该条本地骑行记录，无法恢复。"
+            )
         }
         .onChange(of: navigationPath.isEmpty) { wasEmpty, isEmpty in
             if !wasEmpty && isEmpty {
@@ -271,7 +354,8 @@ struct RideHistoryListView: View {
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
-                            deleteRide(ride)
+                            HapticFeedback.light()
+                            pendingDeleteRide = ride
                         } label: {
                             Label("删除", systemImage: "trash")
                         }
@@ -472,8 +556,28 @@ struct RideHistoryListView: View {
                         .foregroundStyle(VeloPalette.secondaryText)
 
                     Text("暂无骑行活动")
-                        .font(VeloTypography.body(size: 15, weight: .medium))
+                        .font(VeloTypography.sectionTitle(size: 17))
+                        .foregroundStyle(VeloPalette.primaryText)
+
+                    Text("完成首次骑行，或下拉导入 Apple 健康记录")
+                        .font(VeloTypography.body(size: 14, weight: .regular))
                         .foregroundStyle(VeloPalette.secondaryText)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+
+                    Button {
+                        HapticFeedback.light()
+                        onGoToRide()
+                    } label: {
+                        Text("去骑行")
+                            .font(VeloTypography.body(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 24)
+                            .frame(height: 40)
+                            .background(VeloPalette.athleticBlue, in: Capsule())
+                    }
+                    .buttonStyle(.veloTactilePress)
+                    .padding(.top, 6)
 
                     Spacer(minLength: 0)
                 }
@@ -625,57 +729,49 @@ struct RideHistoryListView: View {
                 await service.prefetchRecentReports(for: recentRides, settings: finalSettings)
             }
         } catch RideSyncError.unauthorized {
-            syncBannerMessage = "同步失败：同步凭据无效"
+            syncBannerMessage = "同步失败：服务认证失败"
         } catch {
-            syncBannerMessage = "同步失败：网络未连接"
+            syncBannerMessage = Self.isOfflineNetworkError(error)
+                ? "网络未连接"
+                : "同步失败，请稍后重试"
         }
+    }
+
+    private static func isOfflineNetworkError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff:
+                return true
+            default:
+                return false
+            }
+        }
+        if case let RideSyncError.networkError(description) = error {
+            let lower = description.lowercased()
+            if lower.contains("offline")
+                || lower.contains("not connected to the internet")
+                || lower.contains("network connection was lost")
+                || lower.contains("data is not allowed")
+                || description.contains("似乎已断开与互联网的连接")
+                || description.contains("网络连接已中断")
+                || description.contains("尚未接入互联网") {
+                return true
+            }
+        }
+        return false
     }
 
     private func deleteRide(_ ride: RideRecord) {
         let rideID = ride.id
-        let relativePath = ride.trackFileRelativePath
-        let healthKitWorkoutUUID = ride.healthKitWorkoutUUID
-        let shouldDeleteRemotely = ride.syncStatus != .localOnly
-        let settings = settingsStore.settings
-        let tombstoneStore = RideSyncTombstoneStore.shared
-
-        // 立即取消该骑行可能在途的云端轨迹下载任务，避免删除后后台下载完成反向回写孤儿轨迹文件
-        syncService.cancelInFlightTrackFetch(for: rideID)
-
-        if let healthKitWorkoutUUID {
-            tombstoneStore.addIgnoredHealthKitWorkoutUUID(healthKitWorkoutUUID)
-        }
-        if shouldDeleteRemotely, settings.hasConfiguredServer {
-            tombstoneStore.addPendingDeleteRideID(rideID)
-        }
-
         navigationPath.removeAll { $0 == rideID }
-
-        modelContext.delete(ride)
-        try? modelContext.save()
-
-        let store = trackStore
-        let service = syncService
-        let analysis = analysisService
-        Task {
-            try? await store.deleteTrackFile(relativePath: relativePath)
-            await RideRouteSnapshotStore.shared.removeSnapshots(for: rideID)
-            await analysis.deleteCachedReport(for: rideID)
-
-            if shouldDeleteRemotely, settings.hasConfiguredServer {
-                let deleted = await service.deleteRemoteRide(rideID: rideID, settings: settings)
-                if deleted {
-                    tombstoneStore.removePendingDeleteRideID(rideID)
-                }
-            }
-
-            if let healthKitWorkoutUUID, settings.hasConfiguredServer {
-                _ = await service.reportIgnoredHealthKitWorkoutUUID(
-                    healthKitWorkoutUUID,
-                    settings: settings
-                )
-            }
-        }
+        RideDeletionCoordinator.deleteRide(
+            ride,
+            modelContext: modelContext,
+            settings: settingsStore.settings,
+            trackStore: trackStore,
+            syncService: syncService,
+            analysisService: analysisService
+        )
     }
 }
 

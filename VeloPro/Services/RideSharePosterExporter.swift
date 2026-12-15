@@ -26,12 +26,8 @@ nonisolated enum RideSharePosterExportError: Error, LocalizedError, Sendable, Eq
 
     var errorDescription: String? {
         switch self {
-        case .renderFailed:
-            return "海报图像渲染失败，请重试。"
-        case .pngEncodingFailed:
-            return "海报 PNG 编码失败，请重试。"
-        case .temporaryFileWriteFailed:
-            return "无法生成临时分享图片文件。"
+        case .renderFailed, .pngEncodingFailed, .temporaryFileWriteFailed:
+            return "海报生成失败，请重试"
         case .photoLibraryUnauthorized:
             return "未获得相册写入权限，请在系统设置中允许 VeloPro 添加照片。"
         case .photoLibrarySaveFailed(let reason):

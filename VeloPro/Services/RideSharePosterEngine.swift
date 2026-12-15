@@ -243,7 +243,7 @@ nonisolated enum RideShareMetricKind: String, CaseIterable, Identifiable, Sendab
         case .movingTime: "移动时间"
         case .elevationGain: "累计爬升"
         case .averagePower: "平均功率"
-        case .calories: "活动消耗"
+        case .calories: "卡路里"
         case .averageCadence: "平均踏频"
         case .averageHeartRate: "平均心率"
         case .dominantGear: "主力齿比"

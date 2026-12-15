@@ -825,27 +825,28 @@ struct ExternalDevicesSettingsView: View {
         .navigationTitle("外接设备")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    ForEach(ExternalSensorKind.allCases) { kind in
-                        let replacing = isPaired(kind)
-                        Button {
-                            HapticFeedback.light()
-                            activeScanner = ScannerPresentation(kind: kind, isReplacing: replacing)
-                        } label: {
-                            Label(
-                                replacing ? kind.replaceActionTitle : kind.addActionTitle,
-                                systemImage: kind.systemImage
-                            )
+            if !pairedKinds.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        ForEach(pairedKinds) { kind in
+                            Button {
+                                HapticFeedback.light()
+                                activeScanner = ScannerPresentation(kind: kind, isReplacing: true)
+                            } label: {
+                                Label(
+                                    kind.replaceActionTitle,
+                                    systemImage: kind.systemImage
+                                )
+                            }
                         }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.primaryText)
                     }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.primaryText)
+                    .accessibilityLabel("更换已配对传感器")
+                    .disabled(isRidingSessionActive)
                 }
-                .accessibilityLabel("添加或更换传感器")
-                .disabled(isRidingSessionActive)
             }
         }
         .task {
@@ -961,7 +962,7 @@ struct ExternalDevicesSettingsView: View {
     // MARK: - 2. 我的传感器列表
 
     private var mySensorsSection: some View {
-        Section("我的传感器") {
+        Section {
             ForEach(pairedKinds) { kind in
                 let info = sensorOverviewInfo(for: kind)
                 NavigationLink {
@@ -997,13 +998,21 @@ struct ExternalDevicesSettingsView: View {
                 }
                 .listRowBackground(VeloPalette.cardSurface)
             }
+        } header: {
+            Text("我的传感器")
+        } footer: {
+            if isRidingSessionActive && unconfiguredKinds.isEmpty {
+                Text("骑行结束后可添加或移除设备")
+                    .font(.footnote)
+                    .foregroundStyle(VeloPalette.secondaryText)
+            }
         }
     }
 
     // MARK: - 3. 添加传感器入口
 
     private var addSensorsSection: some View {
-        Section(pairedKinds.isEmpty ? "我的传感器" : "添加传感器") {
+        Section {
             ForEach(unconfiguredKinds) { kind in
                 let tint = isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.athleticBlue
                 Button {
@@ -1028,6 +1037,14 @@ struct ExternalDevicesSettingsView: View {
                 .buttonStyle(.plain)
                 .disabled(isRidingSessionActive)
                 .listRowBackground(VeloPalette.cardSurface)
+            }
+        } header: {
+            Text("添加传感器")
+        } footer: {
+            if isRidingSessionActive {
+                Text("骑行结束后可添加或移除设备")
+                    .font(.footnote)
+                    .foregroundStyle(VeloPalette.secondaryText)
             }
         }
     }
@@ -1129,7 +1146,7 @@ struct ExternalDevicesSettingsView: View {
             case .missingEntitlement:
                 isHeartRateAuthorized = false
                 healthAuthAlertShowsSettingsAction = false
-                healthAuthAlertMessage = "当前签名未启用 Apple 健康权限"
+                healthAuthAlertMessage = "当前版本暂不支持访问 Apple 健康"
             case .deniedOrNeedsSettings:
                 isHeartRateAuthorized = false
                 healthAuthAlertShowsSettingsAction = true

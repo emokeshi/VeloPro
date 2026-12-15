@@ -995,7 +995,7 @@ nonisolated enum RideAnalysisError: Error, Sendable, Equatable {
         case .invalidServerURL:
             return "未配置有效的同步服务器地址"
         case .unauthorized:
-            return "服务器密钥验证失败"
+            return "服务认证失败"
         case .rideNotFound:
             return "云端未找到该条骑行记录"
         case .serviceUnavailable:
@@ -1004,10 +1004,10 @@ nonisolated enum RideAnalysisError: Error, Sendable, Equatable {
             return "分析生成超时或服务繁忙"
         case .uploadRequiredFailed:
             return "记录同步失败，无法生成分析"
-        case .httpError(let statusCode):
-            return "分析请求失败（\(statusCode)）"
+        case .httpError:
+            return "分析暂时不可用，请重试"
         case .invalidResponse:
-            return "分析数据格式异常"
+            return "分析暂时不可用，请重试"
         case .networkError:
             return "网络连接失败，无法获取骑行分析"
         }

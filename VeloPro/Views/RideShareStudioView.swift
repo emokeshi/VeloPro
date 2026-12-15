@@ -291,6 +291,8 @@ struct RideShareStudioView: View {
             configuration: $configuration,
             mapImage: currentMapImage,
             userPhoto: selectedPhoto,
+            selectedPhotoPickerItem: $selectedPhotoPickerItem,
+            isLoadingPhoto: isLoadingPhoto,
             isLoadingMapSnapshot: isLoadingCurrentMapSnapshot,
             colorScheme: colorScheme,
             resetGestureToken: photoGestureResetToken
@@ -313,19 +315,22 @@ struct RideShareStudioView: View {
     private var customizationPillsRow: some View {
         let loadingPhoto = isLoadingPhoto
         let hasPhoto = selectedPhoto != nil
+        let showsPhotoPicker = configuration.template == .photoStory || hasPhoto
 
         return HStack(spacing: 8) {
-            PhotosPicker(
-                selection: $selectedPhotoPickerItem,
-                matching: .images,
-                photoLibrary: .shared()
-            ) {
-                RideSharePhotoPickerLabelView(
-                    isLoading: loadingPhoto,
-                    hasSelectedPhoto: hasPhoto
-                )
+            if showsPhotoPicker {
+                PhotosPicker(
+                    selection: $selectedPhotoPickerItem,
+                    matching: .images,
+                    photoLibrary: .shared()
+                ) {
+                    RideSharePhotoPickerLabelView(
+                        isLoading: loadingPhoto,
+                        hasSelectedPhoto: hasPhoto
+                    )
+                }
+                .disabled(isLoadingPhoto)
             }
-            .disabled(isLoadingPhoto)
 
             if selectedPhoto != nil {
                 pillToolbarButton(
@@ -844,6 +849,8 @@ private struct RideShareInteractivePosterStageView: View {
     @Binding var configuration: RideSharePosterConfiguration
     let mapImage: UIImage?
     let userPhoto: UIImage?
+    @Binding var selectedPhotoPickerItem: PhotosPickerItem?
+    let isLoadingPhoto: Bool
     let isLoadingMapSnapshot: Bool
     let colorScheme: ColorScheme
     let resetGestureToken: Int
@@ -899,6 +906,20 @@ private struct RideShareInteractivePosterStageView: View {
                 x: 0,
                 y: 10
             )
+            .overlay {
+                if configuration.template == .photoStory && userPhoto == nil {
+                    PhotosPicker(
+                        selection: $selectedPhotoPickerItem,
+                        matching: .images,
+                        photoLibrary: .shared()
+                    ) {
+                        RideShareEmptyPhotoPromptLabelView(isLoading: isLoadingPhoto)
+                    }
+                    .disabled(isLoadingPhoto)
+                    .buttonStyle(.plain)
+                    .offset(y: -26)
+                }
+            }
             .overlay(alignment: .bottom) {
                 if isLoadingMapSnapshot {
                     HStack(spacing: 6) {
@@ -1132,6 +1153,10 @@ private struct RideShareMetricsPickerSheet: View {
     let template: RideSharePosterTemplate
     @Binding var selectedMetrics: [RideShareMetricKind]
 
+    private var isAtMetricCap: Bool {
+        selectedMetrics.count >= template.maxDisplayedMetrics
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center) {
@@ -1140,9 +1165,13 @@ private struct RideShareMetricsPickerSheet: View {
                         .font(VeloTypography.sectionTitle(size: 17))
                         .foregroundStyle(VeloPalette.primaryText)
 
-                    Text("最多展示 \(template.maxDisplayedMetrics) 项")
-                        .font(VeloTypography.caption(size: 12, weight: .regular))
-                        .foregroundStyle(VeloPalette.secondaryText)
+                    Text(
+                        isAtMetricCap
+                            ? "已选 \(selectedMetrics.count) / \(template.maxDisplayedMetrics) · 取消一项后可替换"
+                            : "已选 \(selectedMetrics.count) / \(template.maxDisplayedMetrics)"
+                    )
+                    .font(VeloTypography.caption(size: 12, weight: .regular))
+                    .foregroundStyle(VeloPalette.secondaryText)
                 }
 
                 Spacer(minLength: 12)
@@ -1162,7 +1191,7 @@ private struct RideShareMetricsPickerSheet: View {
                     dismiss()
                 }
                 .font(VeloTypography.body(size: 15, weight: .semibold))
-                .foregroundStyle(VeloPalette.accent)
+                .foregroundStyle(VeloPalette.athleticBlue)
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 20)
@@ -1195,8 +1224,10 @@ private struct RideShareMetricsPickerSheet: View {
         let isSelected = selectedIndex != nil
         let isDisplayedOnCurrentTemplate = (selectedIndex ?? Int.max) < template.maxDisplayedMetrics
         let isLastRemaining = isSelected && selectedMetrics.count <= 1
+        let isBlockedByCap = !isSelected && isAtMetricCap
 
         return Button {
+            guard !isBlockedByCap else { return }
             var draft = RideSharePosterConfiguration(
                 template: template,
                 selectedMetrics: selectedMetrics
@@ -1212,10 +1243,10 @@ private struct RideShareMetricsPickerSheet: View {
             HStack(spacing: 12) {
                 Text(kind.displayName)
                     .font(VeloTypography.body(size: 15, weight: .medium))
-                    .foregroundStyle(VeloPalette.primaryText)
+                    .foregroundStyle(isBlockedByCap ? VeloPalette.secondaryText.opacity(0.55) : VeloPalette.primaryText)
 
-                if let selectedIndex, !isDisplayedOnCurrentTemplate {
-                    Text("第 \(selectedIndex + 1) 项")
+                if isSelected, !isDisplayedOnCurrentTemplate {
+                    Text("超出上限")
                         .font(VeloTypography.caption(size: 11, weight: .medium))
                         .foregroundStyle(VeloPalette.secondaryText)
                 }
@@ -1224,14 +1255,14 @@ private struct RideShareMetricsPickerSheet: View {
 
                 Text(formattedPickerValue(for: kind))
                     .font(VeloTypography.body(size: 15, weight: .semibold))
-                    .foregroundStyle(VeloPalette.secondaryText)
+                    .foregroundStyle(isBlockedByCap ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.secondaryText)
 
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(
                         isSelected
-                            ? (isDisplayedOnCurrentTemplate ? VeloPalette.accent : VeloPalette.secondaryText)
-                            : VeloPalette.secondaryText.opacity(0.35)
+                            ? (isDisplayedOnCurrentTemplate ? VeloPalette.athleticBlue : VeloPalette.secondaryText)
+                            : VeloPalette.secondaryText.opacity(isBlockedByCap ? 0.20 : 0.35)
                     )
                     .opacity(isLastRemaining ? 0.55 : 1.0)
             }
@@ -1240,6 +1271,7 @@ private struct RideShareMetricsPickerSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isBlockedByCap)
         .accessibilityLabel("\(kind.displayName)，\(formattedPickerValue(for: kind))")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
@@ -1248,7 +1280,7 @@ private struct RideShareMetricsPickerSheet: View {
         guard let item = payload.metricItem(for: kind) else { return "--" }
         switch kind {
         case .averageHeartRate:
-            return "\(item.value) 次/分"
+            return "\(item.value) bpm"
         case .averageCadence:
             return "\(item.value) RPM"
         default:
@@ -1285,6 +1317,33 @@ private extension View {
                 height: height
             )
         )
+    }
+}
+
+private struct RideShareEmptyPhotoPromptLabelView: View {
+    let isLoading: Bool
+
+    var body: some View {
+        HStack(spacing: 7) {
+            if isLoading {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.white)
+            } else {
+                Image(systemName: "photo.badge.plus")
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            Text(isLoading ? "载入照片中" : "轻点选择照片")
+                .font(VeloTypography.body(size: 13.5, weight: .medium))
+        }
+        .foregroundStyle(Color.white.opacity(0.92))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.black.opacity(0.46), in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
+        }
     }
 }
 

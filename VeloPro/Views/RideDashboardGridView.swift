@@ -53,26 +53,30 @@ nonisolated enum RideSpeedDisplayMode: Equatable, Sendable {
 struct RideDashboardGridView: View {
     let liveState: LiveRideState
     let settings: RideSettings
+    @Binding var speedDisplayMode: RideSpeedDisplayMode
     let isScreenLocked: Bool
     let onCollapseToMap: () -> Void
     let onLockScreen: () -> Void
+    let onLockedTap: () -> Void
     let onOpenSettings: () -> Void
-
-    @State private var speedDisplayMode: RideSpeedDisplayMode = .defaultMode
 
     init(
         liveState: LiveRideState,
         settings: RideSettings,
+        speedDisplayMode: Binding<RideSpeedDisplayMode> = .constant(.defaultMode),
         isScreenLocked: Bool = false,
         onCollapseToMap: @escaping () -> Void = {},
         onLockScreen: @escaping () -> Void = {},
+        onLockedTap: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {}
     ) {
         self.liveState = liveState
         self.settings = settings
+        self._speedDisplayMode = speedDisplayMode
         self.isScreenLocked = isScreenLocked
         self.onCollapseToMap = onCollapseToMap
         self.onLockScreen = onLockScreen
+        self.onLockedTap = onLockedTap
         self.onOpenSettings = onOpenSettings
     }
 
@@ -160,7 +164,7 @@ struct RideDashboardGridView: View {
 
                     HairlineDivider(axis: .horizontal)
 
-                    // 第二行：估算功率 W ｜ 海拔爬升 m
+                    // 第二行：估算功率 W ｜ 累计爬升 m
                     HStack(spacing: 0) {
                         largeMetricColumn(
                             value: RideMetricsFormatter.powerWatts(liveState.currentPower),
@@ -173,7 +177,7 @@ struct RideDashboardGridView: View {
 
                         largeMetricColumn(
                             value: RideMetricsFormatter.elevationMeters(liveState.totalElevationGain),
-                            label: "海拔爬升 m",
+                            label: "累计爬升 m",
                             fontSize: metricFontSize
                         )
                         .padding(.vertical, cellVerticalPadding)
@@ -241,8 +245,11 @@ struct RideDashboardGridView: View {
                         }
 
                         Button {
-                            guard !isScreenLocked else { return }
-                            onLockScreen()
+                            if isScreenLocked {
+                                onLockedTap()
+                            } else {
+                                onLockScreen()
+                            }
                         } label: {
                             Image(systemName: isScreenLocked ? "lock.fill" : "lock.open")
                                 .font(.system(size: 15, weight: .semibold))
@@ -251,8 +258,7 @@ struct RideDashboardGridView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.veloTactilePress)
-                        .disabled(isScreenLocked)
-                        .accessibilityLabel(isScreenLocked ? "屏幕已锁定" : "锁定防误触")
+                        .accessibilityLabel(isScreenLocked ? "屏幕已锁定，长按底部解锁" : "锁定防误触")
                     }
 
                     Button {
@@ -338,7 +344,7 @@ struct RideDashboardGridView: View {
         let zoneColor = currentHeartRateZone.map { VeloPalette.heartRateZoneColor($0) }
 
         return VeloLabeledMetricBlock(
-            label: "心率 次/分",
+            label: "心率 bpm",
             value: RideMetricsFormatter.heartRate(displayHR),
             order: .valueAboveLabel,
             alignment: .center,
@@ -359,7 +365,7 @@ struct RideDashboardGridView: View {
         case .wrongModeSpeedOnly:
             "模式不符"
         case .bluetoothUnavailable:
-            "踏频 · 蓝牙不可用"
+            "踏频 · 蓝牙关闭"
         case .connecting where cadenceValue == nil:
             "踏频 · 连接中"
         default:

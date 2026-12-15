@@ -24,7 +24,7 @@ struct ContentView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 13, weight: .semibold))
-                        Text("本地数据库异常，当前处于临时内存模式，新记录重启后将丢失")
+                        Text("本地存储暂时不可用，当前记录重启后无法保留，请检查存储空间后重试")
                             .font(.footnote.weight(.medium))
                             .lineLimit(2)
                     }
@@ -38,7 +38,7 @@ struct ContentView: View {
             .alert("本地存储异常", isPresented: $isInMemoryAlertPresented) {
                 Button("知道了", role: .cancel) {}
             } message: {
-                Text("本地数据库异常，当前处于临时内存模式，新记录重启后将丢失。")
+                Text("本地存储暂时不可用，当前记录重启后无法保留，请检查存储空间后重试。")
             }
     }
 }

@@ -160,7 +160,7 @@ nonisolated enum RideFinishRoutePreviewBuilder: Sendable {
     }
 }
 
-/// 骑行结束结算页可扩展传感器附加指标项（踏频峰值与 Di2 档位/换挡汇总）。
+/// 骑行结束结算页可扩展传感器附加指标项（Di2 档位/换挡汇总）。
 nonisolated struct RideFinishExtraMetricItem: Equatable, Sendable, Identifiable {
     let id: String
     let label: String
@@ -168,7 +168,7 @@ nonisolated struct RideFinishExtraMetricItem: Equatable, Sendable, Identifiable 
     let unit: String?
 }
 
-/// 骑行结束结算页可扩展传感器指标成对构建器（消除底部单列 `Color.clear` 空洞，无数据时完全隐藏）。
+/// 骑行结束结算页可扩展传感器指标成对构建器（无数据时完全隐藏）。
 nonisolated enum RideFinishExtraMetricsBuilder: Sendable {
     struct Row: Equatable, Sendable, Identifiable {
         let id: String
@@ -177,66 +177,15 @@ nonisolated enum RideFinishExtraMetricsBuilder: Sendable {
     }
 
     static func buildRows(
-        averageCadence: Int?,
-        maxCadence: Int?,
         trackPoints: [TrackPoint],
         fallbackDrivetrain: Di2DrivetrainConfig = .default1x52
     ) -> [Row] {
-        let trackCadence = (averageCadence == nil || maxCadence == nil)
-            ? CadenceMetricsProcessor.summarize(trackPoints: trackPoints)
-            : nil
-
-        let validAvgCadence: Int? = {
-            if let avg = averageCadence, avg > 0, Double(avg) <= CadenceMetricsProcessor.maxValidRPM {
-                return avg
-            }
-            if let fallback = trackCadence?.averageCadence, fallback > 0 {
-                return fallback
-            }
-            return nil
-        }()
-
-        let validMaxCadence: Int? = {
-            let candidate: Int?
-            if let peak = maxCadence, peak > 0, Double(peak) <= CadenceMetricsProcessor.maxValidRPM {
-                candidate = peak
-            } else if let fallback = trackCadence?.maxCadence, fallback > 0 {
-                candidate = fallback
-            } else {
-                candidate = nil
-            }
-            if let avg = validAvgCadence, let peak = candidate {
-                return max(avg, peak)
-            }
-            return candidate
-        }()
-
         let gearSummary = RideGearAnalyticsProcessor.analyze(
             trackPoints: trackPoints,
             fallbackDrivetrain: fallbackDrivetrain
         )
 
         var items: [RideFinishExtraMetricItem] = []
-        if let validAvgCadence {
-            items.append(
-                RideFinishExtraMetricItem(
-                    id: "avgCadence",
-                    label: "平均踏频",
-                    value: "\(validAvgCadence)",
-                    unit: "RPM"
-                )
-            )
-        }
-        if let validMaxCadence {
-            items.append(
-                RideFinishExtraMetricItem(
-                    id: "maxCadence",
-                    label: "峰值踏频",
-                    value: "\(validMaxCadence)",
-                    unit: "RPM"
-                )
-            )
-        }
         if let gearSummary {
             let cog = gearSummary.mostUsedCog
             if let frontTeeth = cog.frontTeeth, let rearTeeth = cog.rearTeeth, cog.hasResolvedTeeth {
@@ -295,6 +244,7 @@ struct RideFinishSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     private let initialTrackPoints: [TrackPoint]?
+    private let onRideSaved: @MainActor (UUID) -> Void
 
     @State private var rideTitle: String = ""
     @State private var isSaving = false
@@ -310,8 +260,12 @@ struct RideFinishSheetView: View {
     @State private var cameraPosition: MapCameraPosition = .automatic
     #endif
 
-    init(initialTrackPoints: [TrackPoint]? = nil) {
+    init(
+        initialTrackPoints: [TrackPoint]? = nil,
+        onRideSaved: @escaping @MainActor (UUID) -> Void = { _ in }
+    ) {
         self.initialTrackPoints = initialTrackPoints
+        self.onRideSaved = onRideSaved
     }
 
     private var liveState: LiveRideState {
@@ -328,17 +282,20 @@ struct RideFinishSheetView: View {
         return "\(RideMetricsFormatter.detailDateTime(date)) · \(bikeName)"
     }
 
-    private var heartRateSummaryValue: String {
-        switch (liveState.averageHeartRate, liveState.maxHeartRate) {
-        case let (avg?, max?):
-            return "\(avg) / \(max)"
-        case let (avg?, nil):
-            return "\(avg)"
-        case let (nil, max?):
-            return "-- / \(max)"
-        case (nil, nil):
-            return "--"
+    private var validAverageHeartRate: Int? {
+        guard let avg = liveState.averageHeartRate,
+              PhysiologyBounds.isValidHeartRateSample(avg) else {
+            return nil
         }
+        return avg
+    }
+
+    private var validAverageCadence: Int? {
+        guard let avg = liveState.averageCadence,
+              PhysiologyBounds.isValidCadenceRPM(avg, allowZero: false) else {
+            return nil
+        }
+        return avg
     }
 
     private var estimatedPowerSummaryValue: String {
@@ -376,21 +333,21 @@ struct RideFinishSheetView: View {
             .toolbarBackground(VeloPalette.canvas, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("丢弃") {
-                        isTitleFocused = false
-                        isDiscardConfirmPresented = true
-                    }
-                    .foregroundStyle(VeloPalette.destructiveRed)
-                    .disabled(isSaving || sessionManager.isSaving)
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
                     Button("返回") {
                         isTitleFocused = false
                         dismiss()
                     }
                     .foregroundStyle(VeloPalette.secondaryText)
                     .disabled(isSaving || sessionManager.isSaving || sessionManager.hasPendingFinalizedRide)
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("丢弃") {
+                        isTitleFocused = false
+                        isDiscardConfirmPresented = true
+                    }
+                    .foregroundStyle(VeloPalette.destructiveRed)
+                    .disabled(isSaving || sessionManager.isSaving)
                 }
 
                 ToolbarItemGroup(placement: .keyboard) {
@@ -411,8 +368,6 @@ struct RideFinishSheetView: View {
             .task {
                 guard !hasPreparedRouteCoordinates || !hasPreparedExtraMetricRows else { return }
                 let sourcePoints = initialTrackPoints ?? liveState.trackPoints
-                let avgCadence = liveState.averageCadence
-                let maxCadence = liveState.maxCadence
                 let fallbackDrivetrain = sessionManager.currentSettings.di2DrivetrainConfig
 
                 let prepared = await Task.detached(priority: .userInitiated) {
@@ -423,8 +378,6 @@ struct RideFinishSheetView: View {
                     let fittedRegion: MKCoordinateRegion? = nil
                     #endif
                     let extraRows = RideFinishExtraMetricsBuilder.buildRows(
-                        averageCadence: avgCadence,
-                        maxCadence: maxCadence,
                         trackPoints: sourcePoints,
                         fallbackDrivetrain: fallbackDrivetrain
                     )
@@ -582,12 +535,16 @@ struct RideFinishSheetView: View {
     // MARK: - 统一精工卡片材质的核心成果展示区
 
     private var coreSummarySection: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let avgHeartRate = validAverageHeartRate
+        let avgCadence = validAverageCadence
+        let showsFourthRow = avgHeartRate != nil || avgCadence != nil
+
+        return VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .firstTextBaseline, spacing: 20) {
                 heroMetricBlock(
                     label: "距离",
                     value: RideMetricsFormatter.distanceKm(liveState.totalDistance),
-                    unit: "公里",
+                    unit: "km",
                     valueSize: 38
                 )
 
@@ -602,6 +559,7 @@ struct RideFinishSheetView: View {
             HairlineDivider(axis: .horizontal)
                 .opacity(0.6)
 
+            // 第 2 行：平均速度 ｜ 平均心率（无有效心率时由最高速度替补）
             HStack(alignment: .top, spacing: 20) {
                 secondaryMetricBlock(
                     label: "平均速度",
@@ -609,39 +567,59 @@ struct RideFinishSheetView: View {
                     unit: "km/h"
                 )
 
+                if let avgHeartRate {
+                    secondaryMetricBlock(
+                        label: "平均心率",
+                        value: "\(avgHeartRate)",
+                        unit: "bpm"
+                    )
+                } else {
+                    secondaryMetricBlock(
+                        label: "最高速度",
+                        value: RideMetricsFormatter.speedKmh(liveState.maxSpeed),
+                        unit: "km/h"
+                    )
+                }
+            }
+
+            // 第 3 行：累计爬升 ｜ 卡路里
+            HStack(alignment: .top, spacing: 20) {
                 secondaryMetricBlock(
-                    label: "海拔爬升",
+                    label: "累计爬升",
                     value: RideMetricsFormatter.elevationMeters(liveState.totalElevationGain),
                     unit: "m"
                 )
-            }
-
-            HStack(alignment: .top, spacing: 20) {
-                secondaryMetricBlock(
-                    label: "平均 / 最大心率",
-                    value: heartRateSummaryValue,
-                    unit: "bpm"
-                )
 
                 secondaryMetricBlock(
-                    label: "估算功率",
-                    value: estimatedPowerSummaryValue,
-                    unit: "W"
-                )
-            }
-
-            HStack(alignment: .top, spacing: 20) {
-                secondaryMetricBlock(
-                    label: "活跃千卡",
+                    label: "卡路里",
                     value: RideMetricsFormatter.calories(liveState.activeCalories),
                     unit: "kcal"
                 )
+            }
 
-                secondaryMetricBlock(
-                    label: "最高速度",
-                    value: RideMetricsFormatter.speedKmh(liveState.maxSpeed),
-                    unit: "km/h"
-                )
+            // 第 4 行（与详情页总览对齐：有踏频时展示「平均功率 ｜ 平均踏频」，无踏频但有心率时展示「平均功率 ｜ 最高速度」）
+            if showsFourthRow {
+                HStack(alignment: .top, spacing: 20) {
+                    secondaryMetricBlock(
+                        label: "平均功率",
+                        value: estimatedPowerSummaryValue,
+                        unit: estimatedPowerSummaryValue == "--" ? nil : "W"
+                    )
+
+                    if let avgCadence {
+                        secondaryMetricBlock(
+                            label: "平均踏频",
+                            value: "\(avgCadence)",
+                            unit: "RPM"
+                        )
+                    } else {
+                        secondaryMetricBlock(
+                            label: "最高速度",
+                            value: RideMetricsFormatter.speedKmh(liveState.maxSpeed),
+                            unit: "km/h"
+                        )
+                    }
+                }
             }
 
             ForEach(cachedExtraMetricRows) { row in
@@ -772,7 +750,7 @@ struct RideFinishSheetView: View {
 
         Task { @MainActor in
             do {
-                _ = try await sessionManager.finishRide(
+                let savedRecord = try await sessionManager.finishRide(
                     modelContext: modelContext,
                     customTitle: finalTitle
                 )
@@ -780,6 +758,7 @@ struct RideFinishSheetView: View {
                 sessionManager.resetToIdle()
                 isSaving = false
                 dismiss()
+                onRideSaved(savedRecord.id)
             } catch {
                 isSaving = false
                 saveErrorMessage = "保存失败，请重试"

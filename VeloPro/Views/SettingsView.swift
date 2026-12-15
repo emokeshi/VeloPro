@@ -319,6 +319,9 @@ struct SettingsView: View {
     // MARK: - 3. 数据分组
 
     private var cloudSyncStatus: (text: String, highlighted: Bool, isError: Bool) {
+        if !settingsStore.settings.hasConfiguredServer {
+            return ("未启用", false, false)
+        }
         if isSyncingNow {
             return ("同步中", true, false)
         }
@@ -385,7 +388,10 @@ struct SettingsView: View {
     // MARK: - 声音提示弹窗
 
     private var audioCueActionSheet: some View {
-        NavigationStack {
+        let hasPairedDi2 = settingsStore.settings.pairedDi2Device != nil
+        let showsVoiceSpeakerStyle = settingsStore.settings.audioCueMode == .voice || hasPairedDi2
+
+        return NavigationStack {
             List {
                 Section {
                     VeloSegmentedPickerRow(
@@ -405,39 +411,41 @@ struct SettingsView: View {
                     )
                     .listRowBackground(VeloPalette.cardSurface)
 
-                    VeloSegmentedPickerRow(
-                        title: "播报人声",
-                        options: VoiceCueSpeakerStyle.allCases,
-                        pickerMaxWidth: 164,
-                        selection: Binding(
-                            get: { settingsStore.settings.voiceCueSpeakerStyle },
-                            set: { newStyle in
-                                guard newStyle != settingsStore.settings.voiceCueSpeakerStyle else { return }
-                                selectVoiceSpeakerStyle(newStyle)
-                            }
-                        ),
-                        optionTitle: \.displayName
-                    )
-                    .listRowBackground(VeloPalette.cardSurface)
+                    if showsVoiceSpeakerStyle {
+                        VeloSegmentedPickerRow(
+                            title: "播报人声",
+                            options: VoiceCueSpeakerStyle.allCases,
+                            pickerMaxWidth: 164,
+                            selection: Binding(
+                                get: { settingsStore.settings.voiceCueSpeakerStyle },
+                                set: { newStyle in
+                                    guard newStyle != settingsStore.settings.voiceCueSpeakerStyle else { return }
+                                    selectVoiceSpeakerStyle(newStyle)
+                                }
+                            ),
+                            optionTitle: \.displayName
+                        )
+                        .listRowBackground(VeloPalette.cardSurface)
+                    }
 
-                    VeloSegmentedPickerRow(
-                        title: "播报速度",
-                        options: Di2SpeedAnnouncementMode.allCases,
-                        pickerMaxWidth: 184,
-                        selection: Binding(
-                            get: { settingsStore.settings.di2SpeedAnnouncementMode },
-                            set: { newMode in
-                                guard newMode != settingsStore.settings.di2SpeedAnnouncementMode else { return }
-                                HapticFeedback.selection()
-                                settingsStore.settings.di2SpeedAnnouncementMode = newMode
-                                sessionManager.syncPreferences(settingsStore.settings)
-                            }
-                        ),
-                        optionTitle: \.displayName
-                    )
-                    .listRowBackground(VeloPalette.cardSurface)
-                } header: {
-                    Text("当前模式：\(audioCueStatusText)")
+                    if hasPairedDi2 {
+                        VeloSegmentedPickerRow(
+                            title: "播报速度",
+                            options: Di2SpeedAnnouncementMode.allCases,
+                            pickerMaxWidth: 184,
+                            selection: Binding(
+                                get: { settingsStore.settings.di2SpeedAnnouncementMode },
+                                set: { newMode in
+                                    guard newMode != settingsStore.settings.di2SpeedAnnouncementMode else { return }
+                                    HapticFeedback.selection()
+                                    settingsStore.settings.di2SpeedAnnouncementMode = newMode
+                                    sessionManager.syncPreferences(settingsStore.settings)
+                                }
+                            ),
+                            optionTitle: \.displayName
+                        )
+                        .listRowBackground(VeloPalette.cardSurface)
+                    }
                 }
             }
             .listStyle(.insetGrouped)
@@ -451,7 +459,7 @@ struct SettingsView: View {
                         isAudioCueSheetPresented = false
                     }
                     .fontWeight(.semibold)
-                    .foregroundStyle(VeloPalette.primaryText)
+                    .foregroundStyle(VeloPalette.athleticBlue)
                 }
             }
         }
@@ -465,8 +473,10 @@ struct SettingsView: View {
         let service = voiceService
 
         voicePreviewTask?.cancel()
-        voicePreviewTask = Task {
-            await service.previewSpeakerStyle(newStyle, serverSettings: activeSettings)
+        if activeSettings.audioCueMode != .off {
+            voicePreviewTask = Task {
+                await service.previewSpeakerStyle(newStyle, serverSettings: activeSettings)
+            }
         }
 
         if activeSettings.hasConfiguredServer {
@@ -503,6 +513,7 @@ struct SettingsView: View {
     }
 
     private var cloudSyncActionSheet: some View {
+        let hasServer = settingsStore.settings.hasConfiguredServer
         let activeStatusText = cloudSyncSheetStatusMessage ?? cloudSyncStatus.text
         let isBusy = isSyncingNow || isReimportingHealthKit || isClearingRemoteData
         let isRideActive = sessionManager.liveState.state.isActiveSession
@@ -510,38 +521,40 @@ struct SettingsView: View {
 
         return NavigationStack {
             List {
-                Section {
-                    HStack {
-                        Text("同步状态")
-                            .font(.body)
-                            .foregroundStyle(VeloPalette.primaryText)
-                        Spacer()
-                        Text(activeStatusText)
-                            .font(VeloTypography.body(size: 14, weight: .medium))
-                            .foregroundStyle(activeCloudSyncSheetStatusColor)
-                    }
-                    .listRowBackground(VeloPalette.cardSurface)
-
-                    Button(action: performTwoWayCloudSync) {
-                        HStack(spacing: 12) {
-                            Text(isSyncingNow ? "同步中" : "立即同步")
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(
-                                    isBusy
-                                        ? VeloPalette.athleticBlue.opacity(0.45)
-                                        : VeloPalette.athleticBlue
-                                )
+                if hasServer {
+                    Section {
+                        HStack {
+                            Text("同步状态")
+                                .font(.body)
+                                .foregroundStyle(VeloPalette.primaryText)
                             Spacer()
-                            if isSyncingNow {
-                                ProgressView()
-                                    .tint(VeloPalette.athleticBlue)
-                            }
+                            Text(activeStatusText)
+                                .font(VeloTypography.body(size: 14, weight: .medium))
+                                .foregroundStyle(activeCloudSyncSheetStatusColor)
                         }
-                        .contentShape(Rectangle())
+                        .listRowBackground(VeloPalette.cardSurface)
+
+                        Button(action: performTwoWayCloudSync) {
+                            HStack(spacing: 12) {
+                                Text(isSyncingNow ? "同步中" : "立即同步")
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(
+                                        isBusy
+                                            ? VeloPalette.athleticBlue.opacity(0.45)
+                                            : VeloPalette.athleticBlue
+                                    )
+                                Spacer()
+                                if isSyncingNow {
+                                    ProgressView()
+                                        .tint(VeloPalette.athleticBlue)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusy)
+                        .listRowBackground(VeloPalette.cardSurface)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy)
-                    .listRowBackground(VeloPalette.cardSurface)
                 }
 
                 Section {
@@ -557,6 +570,10 @@ struct SettingsView: View {
                             Spacer()
                             if isReimportingHealthKit {
                                 ProgressView()
+                            } else if !hasServer, let statusMessage = cloudSyncSheetStatusMessage {
+                                Text(statusMessage)
+                                    .font(VeloTypography.body(size: 14, weight: .medium))
+                                    .foregroundStyle(activeCloudSyncSheetStatusColor)
                             }
                         }
                         .contentShape(Rectangle())
@@ -565,53 +582,63 @@ struct SettingsView: View {
                     .disabled(isBusy)
                     .listRowBackground(VeloPalette.cardSurface)
 
-                    NavigationLink {
-                        backupCodeDetailView(
-                            displayUserID: displayUserID,
-                            isBusy: isBusy,
-                            isRideActive: isRideActive
-                        )
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "key")
-                                .font(.system(size: 16, weight: .regular))
-                                .foregroundStyle(VeloPalette.primaryText)
-                                .frame(width: 24)
-                            Text("换机备份码")
-                                .font(.body)
-                                .foregroundStyle(VeloPalette.primaryText)
+                    if hasServer {
+                        NavigationLink {
+                            backupCodeDetailView(
+                                displayUserID: displayUserID,
+                                isBusy: isBusy,
+                                isRideActive: isRideActive
+                            )
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "key")
+                                    .font(.system(size: 16, weight: .regular))
+                                    .foregroundStyle(VeloPalette.primaryText)
+                                    .frame(width: 24)
+                                Text("换机备份码")
+                                    .font(.body)
+                                    .foregroundStyle(VeloPalette.primaryText)
+                            }
                         }
+                        .listRowBackground(VeloPalette.cardSurface)
                     }
-                    .listRowBackground(VeloPalette.cardSurface)
+                } footer: {
+                    if !hasServer {
+                        Text("当前为本地模式，骑行记录仅保存在本机。")
+                            .font(.footnote)
+                            .foregroundStyle(VeloPalette.secondaryText)
+                    }
                 }
 
-                Section {
-                    Button(role: .destructive) {
-                        triggerLightHaptic()
-                        isClearRemoteDataAlertPresented = true
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if isClearingRemoteData {
-                                ProgressView()
-                                    .tint(VeloPalette.destructiveRed)
-                            } else {
-                                Text("清空云端数据")
-                                    .font(.body)
-                                    .foregroundStyle(VeloPalette.destructiveRed)
+                if hasServer {
+                    Section {
+                        Button(role: .destructive) {
+                            triggerLightHaptic()
+                            isClearRemoteDataAlertPresented = true
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if isClearingRemoteData {
+                                    ProgressView()
+                                        .tint(VeloPalette.destructiveRed)
+                                } else {
+                                    Text("清空云端数据")
+                                        .font(.body)
+                                        .foregroundStyle(VeloPalette.destructiveRed)
+                                }
+                                Spacer()
                             }
-                            Spacer()
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
+                        .disabled(isBusy)
+                        .listRowBackground(VeloPalette.cardSurface)
                     }
-                    .disabled(isBusy)
-                    .listRowBackground(VeloPalette.cardSurface)
                 }
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(VeloPalette.canvasBackground.ignoresSafeArea())
-            .navigationTitle("云端同步")
+            .navigationTitle(hasServer ? "云端同步" : "数据导入")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -696,7 +723,7 @@ struct SettingsView: View {
             Section {
                 Button {
                     triggerLightHaptic()
-                    switchUserIDInput = displayUserID
+                    switchUserIDInput = ""
                     isSwitchUserIDAlertPresented = true
                 } label: {
                     HStack {
@@ -716,7 +743,7 @@ struct SettingsView: View {
                 .listRowBackground(VeloPalette.cardSurface)
             } footer: {
                 if isRideActive {
-                    Text("骑行进行中无法切换备份码。")
+                    Text("骑行中无法切换备份码。")
                         .font(.footnote)
                         .foregroundStyle(VeloPalette.secondaryText)
                 }
@@ -844,12 +871,15 @@ struct SettingsView: View {
             refreshPendingUploadCount()
             if importedCount > 0 {
                 syncTransientIsHighlighted = true
-                syncTransientStatus = currentSettings.hasConfiguredServer ? "已导入 \(importedCount) 条" : "待同步 \(importedCount) 条"
+                syncTransientStatus = "已导入 \(importedCount) 条"
                 cloudSyncSheetStatusTone = .highlighted
                 cloudSyncSheetStatusMessage = "已导入 \(importedCount) 条"
-            } else {
+            } else if currentSettings.hasConfiguredServer {
                 cloudSyncSheetStatusTone = .highlighted
                 cloudSyncSheetStatusMessage = pendingUploadCount > 0 ? "待同步 \(pendingUploadCount) 条" : "已同步"
+            } else {
+                cloudSyncSheetStatusTone = .secondary
+                cloudSyncSheetStatusMessage = "无新增记录"
             }
             isReimportingHealthKit = false
         }
@@ -869,14 +899,14 @@ struct SettingsView: View {
         guard !sessionManager.liveState.state.isActiveSession else {
             syncTransientIsHighlighted = false
             cloudSyncSheetStatusTone = .error
-            cloudSyncSheetStatusMessage = "骑行中无法切换账号"
+            cloudSyncSheetStatusMessage = "骑行中无法切换备份码"
             return
         }
         let previousUserID = identityStore.currentUserID()
         guard let normalized = RideUserIdentityStore.normalizedValidUserID(from: switchUserIDInput) else {
             syncTransientIsHighlighted = false
             cloudSyncSheetStatusTone = .error
-            cloudSyncSheetStatusMessage = "ID 格式无效"
+            cloudSyncSheetStatusMessage = "备份码格式无效"
             return
         }
         if normalized == previousUserID {
@@ -884,7 +914,7 @@ struct SettingsView: View {
                 await RideAnalysisService.shared.cleanupLegacyFlatCache()
             }
             cloudSyncSheetStatusTone = .secondary
-            cloudSyncSheetStatusMessage = "当前已使用该 ID"
+            cloudSyncSheetStatusMessage = "当前已使用该备份码"
             return
         }
         pendingSwitchUserID = normalized
@@ -896,7 +926,7 @@ struct SettingsView: View {
         guard !sessionManager.liveState.state.isActiveSession else {
             syncTransientIsHighlighted = false
             cloudSyncSheetStatusTone = .error
-            cloudSyncSheetStatusMessage = "骑行中无法切换账号"
+            cloudSyncSheetStatusMessage = "骑行中无法切换备份码"
             return
         }
         let targetUserID = pendingSwitchUserID.isEmpty ? switchUserIDInput : pendingSwitchUserID
@@ -904,7 +934,7 @@ struct SettingsView: View {
         guard let normalizedTarget = RideUserIdentityStore.normalizedValidUserID(from: targetUserID) else {
             syncTransientIsHighlighted = false
             cloudSyncSheetStatusTone = .error
-            cloudSyncSheetStatusMessage = "ID 格式无效"
+            cloudSyncSheetStatusMessage = "备份码格式无效"
             return
         }
 
@@ -933,13 +963,13 @@ struct SettingsView: View {
                 )
                 currentSyncUserID = result.newUserID
                 syncTransientIsHighlighted = true
-                syncTransientStatus = result.didSyncRemotely ? "已切换并同步" : "已切换 ID"
+                syncTransientStatus = result.didSyncRemotely ? "已切换并同步" : "已切换备份码"
                 cloudSyncSheetStatusTone = .highlighted
-                cloudSyncSheetStatusMessage = result.didSyncRemotely ? "已切换并同步" : "已切换 ID"
+                cloudSyncSheetStatusMessage = result.didSyncRemotely ? "已切换并同步" : "已切换备份码"
             } catch RideAccountSwitchCoordinator.SwitchError.activeRideInProgress {
                 syncTransientIsHighlighted = false
                 cloudSyncSheetStatusTone = .error
-                cloudSyncSheetStatusMessage = "骑行中无法切换账号"
+                cloudSyncSheetStatusMessage = "骑行中无法切换备份码"
             } catch {
                 currentSyncUserID = activeIdentityStore.currentUserID()
                 syncTransientIsHighlighted = false
@@ -1642,7 +1672,7 @@ private struct DrivetrainChainringEditorSheet: View {
                         dismiss()
                     }
                     .fontWeight(.semibold)
-                    .foregroundStyle(VeloPalette.primaryText)
+                    .foregroundStyle(VeloPalette.athleticBlue)
                 }
             }
         }
@@ -1773,7 +1803,7 @@ private struct DrivetrainCassetteEditorSheet: View {
                             HapticFeedback.medium()
                             applyCustomCogs(parsed)
                         } label: {
-                            Text("应用序列")
+                            Text("应用齿比")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(canApply ? .white : VeloPalette.secondaryText)
                                 .padding(.horizontal, 14)
@@ -1801,7 +1831,7 @@ private struct DrivetrainCassetteEditorSheet: View {
                         dismiss()
                     }
                     .fontWeight(.semibold)
-                    .foregroundStyle(VeloPalette.primaryText)
+                    .foregroundStyle(VeloPalette.athleticBlue)
                 }
             }
             .onAppear {

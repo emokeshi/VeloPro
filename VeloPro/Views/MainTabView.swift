@@ -157,14 +157,24 @@ struct MainTabView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             Tab("骑行", systemImage: "bicycle", value: AppTab.ride) {
-                RideScreenView()
-                    .toolbarVisibility(isRiding ? .hidden : .automatic, for: .tabBar)
+                RideScreenView(
+                    onRideSaved: { rideID in
+                        selectedTab = .activities
+                        activityNavigationPath = [rideID]
+                    }
+                )
+                .toolbarVisibility(isRiding ? .hidden : .automatic, for: .tabBar)
             }
 
             Tab("活动", systemImage: "map", value: AppTab.activities) {
                 NavigationStack(path: $activityNavigationPath) {
-                    RideHistoryListView(navigationPath: $activityNavigationPath)
-                        .toolbarVisibility(shouldHideActivitiesTabBar ? .hidden : .automatic, for: .tabBar)
+                    RideHistoryListView(
+                        navigationPath: $activityNavigationPath,
+                        onGoToRide: {
+                            selectedTab = .ride
+                        }
+                    )
+                    .toolbarVisibility(shouldHideActivitiesTabBar ? .hidden : .automatic, for: .tabBar)
                 }
             }
         }
@@ -251,12 +261,13 @@ struct MainTabView: View {
                 Task { @MainActor in
                     defer { isResolvingCheckpoint = false }
                     do {
-                        _ = try await sessionManager.finishFromCheckpoint(
+                        let savedRide = try await sessionManager.finishFromCheckpoint(
                             checkpoint,
                             modelContext: modelContext
                         )
                         pendingCheckpoint = nil
                         selectedTab = .activities
+                        activityNavigationPath = [savedRide.id]
                     } catch {
                         checkpointSaveErrorMessage = "本地保存未完成，未结束骑行已保留，请重试。"
                     }
@@ -264,7 +275,7 @@ struct MainTabView: View {
             }
             .disabled(isResolvingCheckpoint || sessionManager.isSaving)
 
-            Button("舍弃", role: .destructive) {
+            Button("丢弃", role: .destructive) {
                 isDiscardCheckpointConfirmPresented = true
             }
             .disabled(isResolvingCheckpoint || sessionManager.isSaving)
@@ -272,11 +283,11 @@ struct MainTabView: View {
             Text("\(RideMetricsFormatter.distanceKm(checkpoint.totalDistance)) km · \(RideMetricsFormatter.duration(checkpoint.movingTime))")
         }
         .confirmationDialog(
-            "舍弃未结束的骑行？",
+            "丢弃未结束的骑行？",
             isPresented: $isDiscardCheckpointConfirmPresented,
             titleVisibility: .visible
         ) {
-            Button("舍弃", role: .destructive) {
+            Button("丢弃", role: .destructive) {
                 pendingCheckpoint = nil
                 Task { @MainActor in
                     await sessionManager.discardPendingCheckpoint()
@@ -288,7 +299,7 @@ struct MainTabView: View {
                 }
             }
         } message: {
-            Text("舍弃后将清除未保存的骑行。")
+            Text("丢弃后将清除未保存的骑行。")
         }
         .alert(
             "保存失败",

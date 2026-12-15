@@ -407,6 +407,26 @@ nonisolated struct RideDetailSheetStateMachine: Equatable, Sendable {
         )
     }
 
+    /// 开始内联编辑标题时自动将非展开态抽屉抬升至展开态，避免键盘遮挡输入框。
+    mutating func liftForTitleEdit(isGestureCurrentlyAlive: Bool = false) -> RideDetailSheetCommitOutcome? {
+        guard detent != .expanded else { return nil }
+        let previous = detent
+        let hadActiveDrag = isDragging || dragTranslation != 0 || isScrollPullHandoffActive || activeSource != nil
+        detent = .expanded
+        resetTransientState(keepSuppressed: isGestureCurrentlyAlive)
+
+        return RideDetailSheetCommitOutcome(
+            previousDetent: previous,
+            detent: .expanded,
+            didChangeDetent: true,
+            didCancelActiveDrag: hadActiveDrag,
+            shouldRefitCamera: false,
+            shouldStopPlayback: true,
+            shouldResetScrollToTop: false,
+            shouldDismissKeyboard: false
+        )
+    }
+
     private mutating func resetTransientState(keepSuppressed: Bool) {
         dragTranslation = 0
         isDragging = false
@@ -521,15 +541,17 @@ struct RideDetailView: View {
     @State private var committedSheetDetent: RideDetailSheetDetent = .medium
     @State private var safeInsets = EdgeInsets()
     @State private var titleEditResetTrigger = 0
+    @State private var liftSheetForTitleEditToken = 0
     @State private var interactionGuard = RideDetailInteractionGuardBox()
 
-    // GPX 导出、海报工坊与裁剪弹窗
+    // GPX 导出、海报工坊、裁剪与删除弹窗
     @State private var isExportingGPX = false
     @State private var exportedShareItem: ExportedGPXShareItem?
     @State private var pendingCleanupGPXFileURL: URL?
     @State private var exportErrorMessage: String?
     @State private var isPresentingCropSheet = false
     @State private var isPresentingPosterStudio = false
+    @State private var isDeleteConfirmPresented = false
 
     init(
         ride: RideRecord,
@@ -631,6 +653,7 @@ struct RideDetailView: View {
 
                         // 2. 独立三段式拖拽舞台（仅此层订阅 120Hz 拖拽像素偏移；内容子视图以值透传 0 重绘）
                         RideDetailSheetStage(
+                            rideTitle: ride.title,
                             totalWidth: totalWidth,
                             totalHeight: totalHeight,
                             safeTop: safeTop,
@@ -645,6 +668,7 @@ struct RideDetailView: View {
                             playbackModel: playbackModel,
                             scrubState: scrubState,
                             interactionGuard: interactionGuard,
+                            liftToExpandedToken: liftSheetForTitleEditToken,
                             isExportingGPX: isExportingGPX,
                             canCropRoute: !isLoadingTrack && analytics.trackPoints.count >= 4,
                             canExportGPX: !isLoadingTrack && !analytics.trackPoints.isEmpty,
@@ -664,6 +688,9 @@ struct RideDetailView: View {
                                 Task {
                                     await exportGPX()
                                 }
+                            },
+                            onRequestDeleteRide: {
+                                isDeleteConfirmPresented = true
                             },
                             onRetryTrackLoad: {
                                 Task {
@@ -705,6 +732,9 @@ struct RideDetailView: View {
                                 analysisService: analysisService,
                                 titleEditResetTrigger: titleEditResetTrigger,
                                 interactionGuard: interactionGuard,
+                                onBeginTitleEdit: {
+                                    liftSheetForTitleEditToken += 1
+                                },
                                 onRefreshPostWorkoutRecovery: {
                                     await refreshPostWorkoutHeartRateRecoveryIfMissing()
                                 },
@@ -766,6 +796,22 @@ struct RideDetailView: View {
                 }
             } message: {
                 Text(exportErrorMessage ?? "")
+            }
+            .confirmationDialog(
+                "删除活动？",
+                isPresented: $isDeleteConfirmPresented,
+                titleVisibility: .visible
+            ) {
+                Button("删除活动", role: .destructive) {
+                    deleteCurrentRide()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text(
+                    settingsStore.settings.hasConfiguredServer
+                        ? "将从本地与云端删除该条骑行记录，无法恢复。"
+                        : "将删除该条本地骑行记录，无法恢复。"
+                )
             }
             .task(id: ride.id) {
                 async let recoveryTask: Void = loadPostWorkoutHeartRateRecovery()
@@ -989,6 +1035,20 @@ struct RideDetailView: View {
             exportErrorMessage = "导出失败，请重试。"
         }
     }
+
+    private func deleteCurrentRide() {
+        playbackModel.stop()
+        HapticFeedback.medium()
+        RideDeletionCoordinator.deleteRide(
+            ride,
+            modelContext: modelContext,
+            settings: settingsStore.settings,
+            trackStore: trackStore,
+            syncService: syncService,
+            analysisService: analysisService
+        )
+        dismiss()
+    }
 }
 
 // MARK: - 独立地图隔离层（不订阅任何 Sheet 拖拽状态，仅响应轨迹加载、档位落定与图表游标）
@@ -1040,6 +1100,7 @@ private enum RideDetailSheetStageMetrics {
 private struct RideDetailSheetStage<SheetContent: View>: View {
     @Environment(\.colorScheme) private var colorScheme
 
+    let rideTitle: String
     let totalWidth: CGFloat
     let totalHeight: CGFloat
     let safeTop: CGFloat
@@ -1055,6 +1116,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
     let playbackModel: RideRoutePlaybackModel
     let scrubState: RideDetailScrubState
     let interactionGuard: RideDetailInteractionGuardBox
+    let liftToExpandedToken: Int
 
     let isExportingGPX: Bool
     let canCropRoute: Bool
@@ -1066,6 +1128,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
     let onRequestCrop: @MainActor () -> Void
     let onRequestSharePoster: @MainActor () -> Void
     let onRequestExportGPX: @MainActor () -> Void
+    let onRequestDeleteRide: @MainActor () -> Void
     let onRetryTrackLoad: @MainActor () -> Void
     let onDismissRequested: @MainActor () -> Void
     let onCancelTitleEdit: @MainActor () -> Void
@@ -1195,6 +1258,16 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                 handleExternalGestureCancellation(source: .body)
             }
         }
+        .onChange(of: liftToExpandedToken) { _, _ in
+            var nextMachine = sheetMachine
+            guard let outcome = nextMachine.liftForTitleEdit(isGestureCurrentlyAlive: isAnyDragGestureAlive) else {
+                return
+            }
+            withAnimation(RideDetailSheetStageMetrics.sheetSpringAnimation) {
+                sheetMachine = nextMachine
+            }
+            applyCommitSideEffects(outcome)
+        }
     }
 
     // MARK: - 顶部拖拽条与展开态通栏导航（整个头部随时可直接下拉收起）
@@ -1233,36 +1306,57 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
         .contentShape(Rectangle())
     }
 
+    private var displayExpandedTitle: String {
+        let trimmed = rideTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "骑行详情" : trimmed
+    }
+
     private var expandedNavigationHeader: some View {
         VStack(spacing: 0) {
-            ZStack {
-                Text("骑行")
-                    .font(VeloTypography.sectionTitle(size: 17))
+            HStack(alignment: .center, spacing: 8) {
+                Button {
+                    handleBackButtonTap()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(VeloPalette.cardSurface)
+                            .frame(width: 36, height: 36)
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(VeloPalette.primaryText)
+                            .offset(x: -1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回")
+
+                Button {
+                    handleCollapseButtonTap()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("地图")
+                            .font(VeloTypography.caption(size: 12.5, weight: .semibold))
+                    }
                     .foregroundStyle(VeloPalette.primaryText)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(VeloPalette.cardSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("收起详情查看地图")
 
-                HStack(alignment: .center) {
-                    Button {
-                        handleCollapseButtonTap()
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(VeloPalette.cardSurface)
-                                .frame(width: 38, height: 38)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(VeloPalette.primaryText)
-                                .offset(y: 0.5)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("收起详情面板")
+                Text(displayExpandedTitle)
+                    .font(VeloTypography.sectionTitle(size: 16))
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .center)
 
-                    Spacer(minLength: 8)
-
-                    HStack(spacing: 8) {
-                        sharePosterButton(diameter: 38, useFloatingChrome: false)
-                        moreMenuButton(diameter: 38, useFloatingChrome: false)
-                    }
+                HStack(spacing: 6) {
+                    sharePosterButton(diameter: 36, useFloatingChrome: false)
+                    moreMenuButton(diameter: 36, useFloatingChrome: false)
                 }
             }
             .padding(.horizontal, 16)
@@ -1458,6 +1552,16 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                             }
                             .disabled(isDisabled)
                         }
+                    }
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        HapticFeedback.light()
+                        dismissKeyboardAndTitleEdit()
+                        onRequestDeleteRide()
+                    } label: {
+                        Label("删除活动", systemImage: "trash")
                     }
                 } label: {
                     if useFloatingChrome {
@@ -1722,6 +1826,7 @@ private struct RideDetailSheetContentView: View {
     let analysisService: any RideAnalysisServiceProtocol
     let titleEditResetTrigger: Int
     let interactionGuard: RideDetailInteractionGuardBox
+    let onBeginTitleEdit: @MainActor () -> Void
     let onRefreshPostWorkoutRecovery: @MainActor () async -> PostWorkoutHeartRateRecovery?
     let onSelectPoint: @MainActor (TrackPoint?) -> Void
 
@@ -1786,7 +1891,8 @@ private struct RideDetailSheetContentView: View {
                 ride: ride,
                 syncService: syncService,
                 resetTrigger: titleEditResetTrigger,
-                interactionGuard: interactionGuard
+                interactionGuard: interactionGuard,
+                onBeginEdit: onBeginTitleEdit
             )
             .padding(.horizontal, 4)
             .padding(.top, 10)
@@ -1871,8 +1977,8 @@ private struct RideDetailSheetContentView: View {
                 }
             }
 
-            // 第 3 行（爬升与消耗）：爬升海拔 ｜ 卡路里
-            coreMetricCell(label: "爬升海拔") {
+            // 第 3 行（爬升与消耗）：累计爬升 ｜ 卡路里
+            coreMetricCell(label: "累计爬升") {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.elevationMeters(ride.totalElevationGain),
                     unit: "m",
@@ -1885,7 +1991,7 @@ private struct RideDetailSheetContentView: View {
             coreMetricCell(label: "卡路里") {
                 VeloMetricValueText(
                     value: RideMetricsFormatter.calories(ride.activeCalories),
-                    unit: "千卡",
+                    unit: "kcal",
                     valueFontSize: 24,
                     unitFontSize: 13.5,
                     unitSpacing: 2
@@ -1968,6 +2074,7 @@ private struct RideDetailTitleRowView: View {
     let syncService: any RideSyncServiceProtocol
     let resetTrigger: Int
     let interactionGuard: RideDetailInteractionGuardBox
+    let onBeginEdit: @MainActor () -> Void
 
     @State private var isEditingTitle = false
     @State private var draftTitle = ""
@@ -1977,30 +2084,44 @@ private struct RideDetailTitleRowView: View {
         Group {
             if isEditingTitle {
                 HStack(spacing: 10) {
-                    TextField("骑行标题", text: $draftTitle)
-                        .veloPageTitleStyle(size: 24)
-                        .foregroundStyle(VeloPalette.primaryText)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($isTitleFieldFocused)
-                        .submitLabel(.done)
-                        .onSubmit {
-                            commitTitleEdit()
+                    HStack(spacing: 6) {
+                        TextField("骑行标题", text: $draftTitle)
+                            .veloPageTitleStyle(size: 24)
+                            .foregroundStyle(VeloPalette.primaryText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($isTitleFieldFocused)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                commitTitleEdit()
+                            }
+
+                        if !draftTitle.isEmpty {
+                            Button {
+                                draftTitle = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(VeloPalette.secondaryText)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清空标题")
                         }
-                        .padding(.horizontal, 10)
-                        .frame(height: 42)
-                        .background(VeloPalette.cardSurface)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(VeloPalette.accent, lineWidth: 1)
-                        )
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 42)
+                    .background(VeloPalette.cardSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(VeloPalette.athleticBlue, lineWidth: 1)
+                    )
 
                     Button("完成") {
                         commitTitleEdit()
                     }
                     .font(VeloTypography.body(size: 15, weight: .semibold))
-                    .foregroundStyle(VeloPalette.accent)
+                    .foregroundStyle(VeloPalette.athleticBlue)
                     .buttonStyle(.plain)
 
                     Button("取消") {
@@ -2050,6 +2171,7 @@ private struct RideDetailTitleRowView: View {
         draftTitle = ride.title
         interactionGuard.isEditingTitle = true
         isEditingTitle = true
+        onBeginEdit()
         isTitleFieldFocused = true
     }
 

@@ -21,6 +21,9 @@ enum RideDisplayMode: Equatable {
 struct RideScreenView: View {
     @Environment(CyclingSessionManager.self) private var sessionManager
     @Environment(RideSettingsStore.self) private var settingsStore
+    @Environment(\.openURL) private var openURL
+
+    let onRideSaved: @MainActor (UUID) -> Void
 
     @State private var displayMode: RideDisplayMode = .map
     @State private var isSatelliteMapEnabled = false
@@ -28,13 +31,21 @@ struct RideScreenView: View {
     @State private var mapTrackingMode: MapTrackingMode = .followLocation
     @State private var floatingSpeedDisplayMode: RideSpeedDisplayMode = .defaultMode
     @State private var isScreenLocked = false
+    @State private var isUnlockControlPulsing = false
+    @State private var unlockPulseTask: Task<Void, Never>?
     @State private var isStartingRide = false
     @State private var isFinishSheetPresented = false
     @State private var isSettingsSheetPresented = false
+    @State private var isExternalDevicesSheetPresented = false
+    @State private var isHealthHeartRateAuthorized = false
     @State private var isQuickPanelExpanded = false
     @State private var bottomPanelHeight: CGFloat = 220
     @State private var headingTracker = CompassHeadingTracker()
     @State private var standbyTracker = ForegroundStandbyLocationTracker()
+
+    init(onRideSaved: @escaping @MainActor (UUID) -> Void = { _ in }) {
+        self.onRideSaved = onRideSaved
+    }
 
     private var liveState: LiveRideState {
         sessionManager.liveState
@@ -91,18 +102,52 @@ struct RideScreenView: View {
             }
         }
         .onDisappear {
+            unlockPulseTask?.cancel()
             if RideIdleTimerPolicy.shouldResetIdleTimerOnDisappear(for: liveState.state) {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
         }
+        .task {
+            isHealthHeartRateAuthorized = await HealthKitWorkoutService.shared.isWorkoutAuthorized()
+        }
+        .onChange(of: isQuickPanelExpanded) { _, expanded in
+            guard expanded else { return }
+            Task { @MainActor in
+                isHealthHeartRateAuthorized = await HealthKitWorkoutService.shared.isWorkoutAuthorized()
+            }
+        }
+        .onChange(of: isExternalDevicesSheetPresented) { _, presented in
+            guard !presented else { return }
+            Task { @MainActor in
+                isHealthHeartRateAuthorized = await HealthKitWorkoutService.shared.isWorkoutAuthorized()
+            }
+        }
         .sheet(isPresented: $isFinishSheetPresented) {
-            RideFinishSheetView(initialTrackPoints: sessionManager.liveState.trackPoints)
-                .presentationDragIndicator(.visible)
-                .presentationBackground(VeloPalette.canvas)
+            RideFinishSheetView(
+                initialTrackPoints: sessionManager.liveState.trackPoints,
+                onRideSaved: onRideSaved
+            )
+            .presentationDragIndicator(.visible)
+            .presentationBackground(VeloPalette.canvas)
         }
         .sheet(isPresented: $isSettingsSheetPresented) {
             SettingsView()
                 .presentationBackground(VeloPalette.canvas)
+        }
+        .sheet(isPresented: $isExternalDevicesSheetPresented) {
+            NavigationStack {
+                ExternalDevicesSettingsView()
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("完成") {
+                                isExternalDevicesSheetPresented = false
+                            }
+                            .fontWeight(.semibold)
+                            .foregroundStyle(VeloPalette.athleticBlue)
+                        }
+                    }
+            }
+            .presentationBackground(VeloPalette.canvasBackground)
         }
     }
 
@@ -121,6 +166,7 @@ struct RideScreenView: View {
                 isVisible: displayMode == .map,
                 bottomInset: bottomPanelHeight,
                 onLockScreen: lockScreenAction,
+                onLockedTap: pulseUnlockControlAction,
                 onOpenSettings: openSettingsAction
             )
 
@@ -162,6 +208,7 @@ struct RideScreenView: View {
             RideDashboardGridView(
                 liveState: liveState,
                 settings: activeSettings,
+                speedDisplayMode: $floatingSpeedDisplayMode,
                 isScreenLocked: isScreenLocked,
                 onCollapseToMap: {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
@@ -169,6 +216,7 @@ struct RideScreenView: View {
                     }
                 },
                 onLockScreen: lockScreenAction,
+                onLockedTap: pulseUnlockControlAction,
                 onOpenSettings: openSettingsAction
             )
 
@@ -191,7 +239,9 @@ struct RideScreenView: View {
     // MARK: - 顶部悬浮错误提示条
 
     private func floatingErrorBanner(message: String) -> some View {
-        HStack(spacing: 8) {
+        let isLocationDenied = message == "未获得定位权限"
+
+        return HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(VeloPalette.destructiveRed)
@@ -203,13 +253,24 @@ struct RideScreenView: View {
 
             Spacer(minLength: 6)
 
+            if isLocationDenied {
+                Button("前往设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        openURL(url)
+                    }
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(VeloPalette.athleticBlue)
+                .buttonStyle(.plain)
+            }
+
             Button("关闭") {
                 withAnimation(.easeOut(duration: 0.2)) {
                     sessionManager.clearErrorMessage()
                 }
             }
             .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(VeloPalette.accent)
+            .foregroundStyle(VeloPalette.secondaryText)
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
@@ -248,7 +309,9 @@ struct RideScreenView: View {
                 ) {
                     isScreenLocked = false
                 }
-            } else if liveState.state == .manualPaused {
+                .scaleEffect(isUnlockControlPulsing ? 1.08 : 1.0)
+                .animation(.spring(response: 0.22, dampingFraction: 0.62), value: isUnlockControlPulsing)
+            } else if liveState.state == .manualPaused || liveState.state == .autoPaused {
                 pausedControlsRow
             } else {
                 ridingPauseControl
@@ -507,7 +570,8 @@ struct RideScreenView: View {
                     detail: settingsStore.settings.audioCueStatusText,
                     detailColor: settingsStore.settings.audioCueMode.isEnabled
                         ? VeloPalette.primaryText
-                        : VeloPalette.secondaryText
+                        : VeloPalette.secondaryText,
+                    trailingSymbol: "chevron.up.chevron.down"
                 )
                 .contentShape(Rectangle())
             }
@@ -515,15 +579,20 @@ struct RideScreenView: View {
 
             quickPanelSeparator
 
-            // 3. 心率传感器（独立子视图收敛 1Hz 心率观测，绝不暴露具体设备硬件型号）
-            HeartRateQuickStatusRowView(liveState: liveState)
+            // 3. 心率传感器（独立子视图收敛 1Hz 心率观测，待命态诚实呈现 Apple 健康授权就绪态，轻点直达外接设备）
+            HeartRateQuickStatusRowView(
+                liveState: liveState,
+                isHealthAuthorized: isHealthHeartRateAuthorized,
+                onTap: openExternalDevicesAction
+            )
 
             // 4. 踏频传感器（仅已绑定且启用的踏频传感器展示，独立子视图收敛 1Hz 观测，停用/未绑定用户 0 干扰）
             if let pairedCadenceSensor = settingsStore.settings.activeCadenceSensor {
                 quickPanelSeparator
                 CadenceQuickStatusRowView(
                     liveState: liveState,
-                    pairedSensor: pairedCadenceSensor
+                    pairedSensor: pairedCadenceSensor,
+                    onTap: openExternalDevicesAction
                 )
             }
 
@@ -533,7 +602,8 @@ struct RideScreenView: View {
                 Di2QuickStatusRowView(
                     liveState: liveState,
                     pairedDevice: pairedDi2Device,
-                    drivetrainConfig: settingsStore.settings.di2DrivetrainConfig
+                    drivetrainConfig: settingsStore.settings.di2DrivetrainConfig,
+                    onTap: openExternalDevicesAction
                 )
             }
         }
@@ -568,7 +638,8 @@ struct RideScreenView: View {
         iconColor: Color,
         title: String,
         detail: String,
-        detailColor: Color
+        detailColor: Color,
+        trailingSymbol: String? = nil
     ) -> some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
@@ -582,10 +653,18 @@ struct RideScreenView: View {
 
             Spacer(minLength: 8)
 
-            Text(detail)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(detailColor)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                Text(detail)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(detailColor)
+                    .lineLimit(1)
+
+                if let trailingSymbol {
+                    Image(systemName: trailingSymbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
         }
         .padding(.horizontal, 16)
         .frame(height: 54)
@@ -625,12 +704,31 @@ struct RideScreenView: View {
         isSettingsSheetPresented = true
     }
 
+    private func openExternalDevicesAction() {
+        guard !isScreenLocked else { return }
+        HapticFeedback.light()
+        isQuickPanelExpanded = false
+        isExternalDevicesSheetPresented = true
+    }
+
     private func lockScreenAction() {
         guard liveState.state.isActiveSession, !isScreenLocked else { return }
         HapticFeedback.medium()
         withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
             isQuickPanelExpanded = false
             isScreenLocked = true
+        }
+    }
+
+    private func pulseUnlockControlAction() {
+        guard isScreenLocked else { return }
+        HapticFeedback.light()
+        unlockPulseTask?.cancel()
+        isUnlockControlPulsing = true
+        unlockPulseTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
+            isUnlockControlPulsing = false
         }
     }
 
@@ -846,6 +944,8 @@ private struct FloatingRideMetricsContentView: View {
 /// 快捷面板心率传感器状态行（独立收敛 1Hz 心率观测，不触发外层 `RideScreenView` 重建）。
 private struct HeartRateQuickStatusRowView: View {
     let liveState: LiveRideState
+    let isHealthAuthorized: Bool
+    let onTap: () -> Void
 
     private var statusDisplay: (text: String, iconTint: Color, textTint: Color) {
         switch liveState.heartRateSignalStatus {
@@ -857,6 +957,12 @@ private struct HeartRateQuickStatusRowView: View {
         case .stale:
             return ("心率中断", VeloPalette.statusAmber, VeloPalette.statusAmber)
         case .noSignal:
+            if !liveState.state.isActiveSession {
+                if isHealthAuthorized {
+                    return ("已就绪", VeloPalette.statusGreen, VeloPalette.primaryText)
+                }
+                return ("未授权", .secondary, .secondary)
+            }
             return ("未连接", .secondary, .secondary)
         }
     }
@@ -864,25 +970,35 @@ private struct HeartRateQuickStatusRowView: View {
     var body: some View {
         let status = statusDisplay
 
-        HStack(spacing: 12) {
-            Image(systemName: liveState.heartRateSignalStatus == .active ? "heart.fill" : "heart")
-                .font(.system(size: 17, weight: .regular))
-                .foregroundStyle(status.iconTint)
-                .frame(width: 24)
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                Image(systemName: liveState.heartRateSignalStatus == .active ? "heart.fill" : "heart")
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(status.iconTint)
+                    .frame(width: 24)
 
-            Text("心率传感器")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
+                Text("心率传感器")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.primary)
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-            Text(status.text)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(status.textTint)
-                .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(status.text)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(status.textTint)
+                        .lineLimit(1)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 54)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 16)
-        .frame(height: 54)
+        .buttonStyle(.plain)
     }
 }
 
@@ -895,7 +1011,7 @@ private struct LiveCadenceCompactStripView: View {
         case .wrongModeSpeedOnly:
             return ("模式不符", VeloPalette.statusAmber)
         case .bluetoothUnavailable:
-            return ("蓝牙不可用", VeloPalette.statusAmber)
+            return ("蓝牙关闭", VeloPalette.statusAmber)
         case .connecting where liveState.currentCadence == nil:
             return ("连接中", VeloPalette.secondaryText)
         default:
@@ -942,6 +1058,7 @@ private struct LiveCadenceCompactStripView: View {
 private struct CadenceQuickStatusRowView: View {
     let liveState: LiveRideState
     let pairedSensor: CadenceSensorBinding
+    let onTap: () -> Void
 
     private var statusDisplay: (text: String, iconTint: Color, textTint: Color) {
         switch liveState.cadenceConnectionState {
@@ -970,26 +1087,36 @@ private struct CadenceQuickStatusRowView: View {
     var body: some View {
         let status = statusDisplay
 
-        HStack(spacing: 12) {
-            Image(systemName: "dial.medium")
-                .font(.system(size: 17, weight: .regular))
-                .foregroundStyle(status.iconTint)
-                .frame(width: 24)
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                Image(systemName: "dial.medium")
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(status.iconTint)
+                    .frame(width: 24)
 
-            Text("踏频传感器")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
+                Text("踏频传感器")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.primary)
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-            Text(status.text)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(status.textTint)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                HStack(spacing: 6) {
+                    Text(status.text)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(status.textTint)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 54)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 16)
-        .frame(height: 54)
+        .buttonStyle(.plain)
     }
 }
 
@@ -1067,6 +1194,7 @@ private struct Di2QuickStatusRowView: View {
     let liveState: LiveRideState
     let pairedDevice: Di2DeviceBinding
     let drivetrainConfig: Di2DrivetrainConfig
+    let onTap: () -> Void
 
     private var resolvedDisplay: (text: String, iconTint: Color, textTint: Color) {
         let formatted = Di2QuickStatusFormatter.format(
@@ -1093,26 +1221,36 @@ private struct Di2QuickStatusRowView: View {
     var body: some View {
         let status = resolvedDisplay
 
-        HStack(spacing: 12) {
-            Image(systemName: "gearshape.2")
-                .font(.system(size: 17, weight: .regular))
-                .foregroundStyle(status.iconTint)
-                .frame(width: 24)
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                Image(systemName: "gearshape.2")
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(status.iconTint)
+                    .frame(width: 24)
 
-            Text("电变状态")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
+                Text("电变状态")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.primary)
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-            Text(status.text)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(status.textTint)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                HStack(spacing: 6) {
+                    Text(status.text)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(status.textTint)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 54)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 16)
-        .frame(height: 54)
+        .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("电变状态，\(status.text)")
     }

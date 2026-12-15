@@ -635,12 +635,11 @@ struct BLECadenceAndDi2Tests {
         let custom13sSummary = try #require(RideGearAnalyticsProcessor.analyze(trackPoints: outOfRangePts, fallbackDrivetrain: custom13s))
         #expect(custom13sSummary.mostUsedCog.frontTeeth == 28 && custom13sSummary.mostUsedCog.rearTeeth == 10)
 
-        // 1C. 结算页附加指标对称成对构建（踏频峰值 + Di2 主力齿比/总换挡；无数据隐藏）
-        let finishRows = RideFinishExtraMetricsBuilder.buildRows(averageCadence: 88, maxCadence: 105, trackPoints: gearPts, fallbackDrivetrain: .default1x52)
-        #expect(finishRows.count == 2)
-        #expect(finishRows[0].leading.value == "88" && finishRows[0].trailing?.value == "105")
-        #expect(finishRows[1].leading.value == "52×17" && finishRows[1].trailing?.value == "1")
-        #expect(RideFinishExtraMetricsBuilder.buildRows(averageCadence: nil, maxCadence: nil, trackPoints: []).isEmpty)
+        // 1C. 结算页附加指标对称成对构建（Di2 主力齿比/总换挡；无数据隐藏）
+        let finishRows = RideFinishExtraMetricsBuilder.buildRows(trackPoints: gearPts, fallbackDrivetrain: .default1x52)
+        #expect(finishRows.count == 1)
+        #expect(finishRows[0].leading.value == "52×17" && finishRows[0].trailing?.value == "1")
+        #expect(RideFinishExtraMetricsBuilder.buildRows(trackPoints: []).isEmpty)
 
         // 裁剪/心率补捞/图表快照 100% 透传档位
         let cropped = try RideCropProcessor.crop(trackPoints: gearPts, startIndex: 0, endIndex: 5, settings: .default)

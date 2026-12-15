@@ -1342,6 +1342,7 @@ struct LiveRideMapView: View {
     let isVisible: Bool
     let bottomInset: CGFloat
     let onLockScreen: () -> Void
+    let onLockedTap: () -> Void
     let onOpenSettings: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
@@ -1376,6 +1377,7 @@ struct LiveRideMapView: View {
         isVisible: Bool = true,
         bottomInset: CGFloat = 0,
         onLockScreen: @escaping () -> Void = {},
+        onLockedTap: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {}
     ) {
         self.liveState = liveState
@@ -1388,6 +1390,7 @@ struct LiveRideMapView: View {
         self.isVisible = isVisible
         self.bottomInset = bottomInset
         self.onLockScreen = onLockScreen
+        self.onLockedTap = onLockedTap
         self.onOpenSettings = onOpenSettings
 
         let shouldDeferStandby = InitialPermissionCoordinator.shared.shouldDeferStandbyLocation
@@ -1476,6 +1479,7 @@ struct LiveRideMapView: View {
                 standbyHorizontalAccuracy: standbyHorizontalAccuracy,
                 isScreenLocked: isScreenLocked,
                 onLockScreen: onLockScreen,
+                onLockedTap: onLockedTap,
                 onOpenSettings: onOpenSettings
             )
 
@@ -1817,10 +1821,10 @@ struct LiveRideMapView: View {
             }
 
             floatingCircularMapButton(
-                accessibilityLabel: is3DEnabled ? "切换 2D 平面视角" : "切换 3D 立体视角",
+                accessibilityLabel: is3DEnabled ? "关闭 3D 视角" : "开启 3D 立体视角",
                 action: toggle3DMode
             ) {
-                Text(is3DEnabled ? "2D" : "3D")
+                Text("3D")
                     .font(VeloTypography.custom(size: 14, weight: .semibold))
                     .foregroundStyle(is3DEnabled ? VeloPalette.mapRouteBlue : VeloPalette.primaryText)
             }
@@ -2078,6 +2082,7 @@ private struct TopLeftLiveMapOverlayView: View {
     let standbyHorizontalAccuracy: Double?
     let isScreenLocked: Bool
     let onLockScreen: () -> Void
+    let onLockedTap: () -> Void
     let onOpenSettings: () -> Void
 
     private var isGpsReady: Bool {
@@ -2125,8 +2130,11 @@ private struct TopLeftLiveMapOverlayView: View {
 
     private var topLeftLockButton: some View {
         Button {
-            guard !isScreenLocked else { return }
-            onLockScreen()
+            if isScreenLocked {
+                onLockedTap()
+            } else {
+                onLockScreen()
+            }
         } label: {
             Image(systemName: isScreenLocked ? "lock.fill" : "lock.open")
                 .font(.system(size: 15, weight: .semibold))
@@ -2134,8 +2142,7 @@ private struct TopLeftLiveMapOverlayView: View {
                 .veloFloatingGlassCircle(diameter: 40)
         }
         .buttonStyle(.veloTactilePress)
-        .disabled(isScreenLocked)
-        .accessibilityLabel(isScreenLocked ? "屏幕已锁定" : "锁定防误触")
+        .accessibilityLabel(isScreenLocked ? "屏幕已锁定，长按底部解锁" : "锁定防误触")
     }
 
     private var standbyGpsPill: some View {
