@@ -18,7 +18,11 @@ export class ApiError extends Error {
 
 async function request(path, options = {}) {
   const { method = "GET", json, body, skipAuthRedirect = false, signal } = options;
+  const normalizedMethod = String(method || "GET").toUpperCase();
   const headers = new Headers(options.headers || {});
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(normalizedMethod)) {
+    headers.set("X-Requested-With", "VeloProAdmin");
+  }
   let reqBody = body;
   if (json !== undefined) {
     headers.set("Content-Type", "application/json");
@@ -26,7 +30,7 @@ async function request(path, options = {}) {
   }
 
   const res = await fetch(path, {
-    method,
+    method: normalizedMethod,
     headers,
     body: reqBody,
     credentials: "same-origin",

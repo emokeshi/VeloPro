@@ -573,6 +573,7 @@
               <option value="34-50">50-34T</option>
               <option value="36-52">52-36T</option>
               <option value="40-54">54-40T</option>
+              <option value="custom">自定义齿数</option>
             </select>
           </div>
           <div class="field-group">
@@ -582,6 +583,32 @@
               <option value="shimano12s11to30">11-30T</option>
               <option value="shimano12s11to36">11-36T</option>
             </select>
+          </div>
+        </div>
+        <div id="profile-double-custom-row" class="form-grid-2" hidden>
+          <div class="field-group">
+            <label class="field-label" for="profile-double-large-teeth">大盘齿数 (21–65T)</label>
+            <input
+              id="profile-double-large-teeth"
+              type="number"
+              step="1"
+              min="21"
+              max="65"
+              class="input-control tabular"
+              value="52"
+            >
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="profile-double-small-teeth">小盘齿数 (20–64T)</label>
+            <input
+              id="profile-double-small-teeth"
+              type="number"
+              step="1"
+              min="20"
+              max="64"
+              class="input-control tabular"
+              value="36"
+            >
           </div>
         </div>
         <p class="field-hint">档位分析与骑行分析优先采用此处与手机端双向同步的牙盘及飞轮齿比。</p>

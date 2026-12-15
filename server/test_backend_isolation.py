@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import os
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 import xml.etree.ElementTree as ET
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
@@ -174,6 +179,10 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                 "ADMIN_PASSWORD",
                 "ADMIN_SESSION_SECRET",
                 "ADMIN_LOGIN_FAIL_DELAY",
+                "ADMIN_SECURE_COOKIE",
+                "TRUSTED_PROXY_IPS",
+                "MAX_REQUEST_BODY_BYTES",
+                "MAX_TRACK_DECOMPRESSED_BYTES",
                 "LLM_API_KEY",
                 "LLM_API_BASE",
                 "LLM_MODEL",
@@ -189,6 +198,10 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         os.environ["ADMIN_SESSION_SECRET"] = "unit-test-session-secret-xyz"
         os.environ["ADMIN_LOGIN_FAIL_DELAY"] = "0.02"
         for k in (
+            "ADMIN_SECURE_COOKIE",
+            "TRUSTED_PROXY_IPS",
+            "MAX_REQUEST_BODY_BYTES",
+            "MAX_TRACK_DECOMPRESSED_BYTES",
             "LLM_API_KEY",
             "LLM_API_BASE",
             "LLM_MODEL",
@@ -199,8 +212,9 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         ):
             os.environ.pop(k, None)
 
-        # Reset mutable global rate-limit, storage, gear, TTS, audit & backup caches between tests
+        # Reset mutable global rate-limit, revocation, storage, gear, TTS, audit & backup caches between tests
         server_main._admin_login_failures.clear()
+        server_main._admin_revoked_tokens.clear()
         server_main._last_backup_at_by_user.clear()
         server_main._backup_user_locks.clear()
         server_main.invalidate_user_storage_ready_cache()
@@ -210,7 +224,10 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         server_main._admin_audit_line_count = None
         server_main._admin_audit_tracked_path = None
 
-        self._client_cm = TestClient(server_main.app)
+        self._client_cm = TestClient(
+            server_main.app,
+            headers={server_main.ADMIN_CSRF_HEADER_NAME: server_main.ADMIN_CSRF_HEADER_VALUE},
+        )
         self.client = self._client_cm.__enter__()
 
     def tearDown(self) -> None:
@@ -272,35 +289,37 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         r_wrong = self.client.post("/api/admin/login", json={"password": "wrong-password"})
         self.assertEqual(r_wrong.status_code, 401)
 
-        # Correct password -> 200 + HttpOnly SameSite=Lax cookie (NO plaintext token in JSON body)
+        # Correct password -> 200 + HttpOnly SameSite=Strict cookie (NO plaintext token in JSON body)
         login_res = self.client.post("/api/admin/login", json={"password": self.ADMIN_PW})
         self.assertEqual(login_res.status_code, 200)
         set_cookie_header = login_res.headers.get("set-cookie", "")
         self.assertIn("velopro_admin_session=", set_cookie_header)
         self.assertIn("httponly", set_cookie_header.lower())
-        self.assertIn("samesite=lax", set_cookie_header.lower())
+        self.assertIn("samesite=strict", set_cookie_header.lower())
         self.assertNotIn("token", login_res.json())
         self.assertTrue(login_res.json()["authenticated"])
         self.assertTrue(login_res.json()["expiresAt"])
         token = login_res.cookies.get(server_main.ADMIN_SESSION_COOKIE_NAME)
         self.assertTrue(token)
 
-        # Cookie auth works
+        # Cookie auth and X-Admin-Token header both work while session is active
         sess_ok = self.client.get("/api/admin/session")
         self.assertTrue(sess_ok.json()["authenticated"])
         self.assertEqual(sess_ok.json()["authMethod"], "cookie")
         self.assertEqual(self.client.get("/api/admin/users").status_code, 200)
+        self.assertEqual(
+            self.client.get("/api/admin/users", headers={"X-Admin-Token": token}).status_code,
+            200,
+        )
 
-        # Logout clears cookie
+        # Logout clears cookie AND revokes token server-side immediately
         logout_res = self.client.post("/api/admin/logout")
         self.assertEqual(logout_res.status_code, 200)
         self.assertFalse(self.client.get("/api/admin/session").json()["authenticated"])
         self.assertEqual(self.client.get("/api/admin/users").status_code, 401)
-
-        # X-Admin-Token header works
         self.assertEqual(
             self.client.get("/api/admin/users", headers={"X-Admin-Token": token}).status_code,
-            200,
+            401,
         )
 
         # Client VELOPRO_API_KEY MUST be rejected on /api/admin/* endpoints
@@ -529,7 +548,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         # Verify admin_meta.db is isolated from user's velopro.db
         self.assertTrue((self.data_dir / "admin_meta.db").exists())
         user_db_path = self.data_dir / "users" / self.USER_A / "velopro.db"
-        with sqlite3.connect(user_db_path) as conn:
+        with closing(sqlite3.connect(user_db_path)) as conn:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()}
         self.assertNotIn("user_meta", tables)
 
@@ -1219,7 +1238,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         legacy_ride_id = str(uuid.uuid4()).upper()
         now_iso = _iso(datetime(2026, 11, 20, 8, 0, 0, tzinfo=timezone.utc))
         # 构造缺少 average_cadence / max_cadence 列的老版本 SQLite 数据库与历史数据行
-        with sqlite3.connect(paths.db_path) as conn:
+        with closing(sqlite3.connect(paths.db_path)) as conn:
             conn.execute(
                 """
                 CREATE TABLE rides (
@@ -1295,7 +1314,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         server_main.ensure_user_storage_ready(legacy_user)
         server_main.ensure_user_storage_ready(legacy_user)
 
-        with sqlite3.connect(paths.db_path) as conn:
+        with closing(sqlite3.connect(paths.db_path)) as conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(rides);").fetchall()}
             self.assertIn("average_cadence", cols)
             self.assertIn("max_cadence", cols)
@@ -1694,7 +1713,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         lpaths.backups_dir.mkdir(parents=True, exist_ok=True)
         old_iso = "2026-11-12T08:00:00Z"
         old_rid = str(uuid.uuid4()).upper()
-        with sqlite3.connect(lpaths.db_path) as conn:
+        with closing(sqlite3.connect(lpaths.db_path)) as conn:
             conn.execute(
                 """
                 CREATE TABLE rides (
@@ -1720,7 +1739,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             )
             conn.commit()
         server_main.ensure_user_storage_ready(legacy_uid)
-        with sqlite3.connect(lpaths.db_path) as conn:
+        with closing(sqlite3.connect(lpaths.db_path)) as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(rides);").fetchall()}
             self.assertIn("synced_at", cols)
             synced_val = conn.execute("SELECT synced_at FROM rides WHERE id = ?;", (old_rid,)).fetchone()[0]
@@ -2065,7 +2084,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         paths.backups_dir.mkdir(parents=True, exist_ok=True)
 
         # Simulate a legacy SQLite DB whose user_profile table only has minimal old columns
-        with sqlite3.connect(paths.db_path) as conn:
+        with closing(sqlite3.connect(paths.db_path)) as conn:
             conn.execute(
                 """
                 CREATE TABLE user_profile (
@@ -4893,6 +4912,704 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                 ).fetchall()
             }
         self.assertTrue({"rides", "user_profile", "ride_ai_reports", "deleted_rides"}.issubset(tables))
+
+    # MARK: - Red-Team Fix Batch 2 Regression Suites (P0 / P1 / P2)
+
+    def test_61_readonly_endpoints_never_create_storage_for_nonexistent_users(self) -> None:
+        ghost_uid = "u_ghostuser999"
+        ghost_paths = server_main.get_user_storage_paths(ghost_uid)
+        self.assertFalse(ghost_paths.root_dir.exists())
+        fake_ride_id = str(uuid.uuid4()).upper()
+        headers = self._sync_headers(ghost_uid)
+
+        # 1. GET /api/health
+        res_health = self.client.get("/api/health", headers=headers)
+        self.assertEqual(res_health.status_code, 200)
+        self.assertEqual(res_health.json(), {"status": "ok"})
+        self.assertFalse(ghost_paths.root_dir.exists())
+
+        # 2. GET /api/rides (list + envelope)
+        res_rides = self.client.get("/api/rides", headers=headers)
+        self.assertEqual(res_rides.status_code, 200)
+        self.assertEqual(res_rides.json(), [])
+        self.assertTrue(res_rides.headers.get("X-Server-Cursor"))
+        res_env = self.client.get("/api/rides?format=envelope", headers=headers)
+        self.assertEqual(res_env.status_code, 200)
+        self.assertEqual(res_env.json()["rides"], [])
+        self.assertEqual(res_env.json()["deletedRideIds"], [])
+        self.assertFalse(ghost_paths.root_dir.exists())
+
+        # 3. GET /api/user/profile -> 404 (aligns with iOS Batch 1 .notFound)
+        res_prof = self.client.get("/api/user/profile", headers=headers)
+        self.assertEqual(res_prof.status_code, 404)
+        self.assertFalse(ghost_paths.root_dir.exists())
+
+        # 4. GET /api/ignored-healthkit -> empty list
+        res_hk = self.client.get("/api/ignored-healthkit", headers=headers)
+        self.assertEqual(res_hk.status_code, 200)
+        self.assertEqual(res_hk.json(), {"uuids": []})
+        self.assertFalse(ghost_paths.root_dir.exists())
+
+        # 5. GET /api/rides/{id}/tracks & /analysis -> 404
+        self.assertEqual(self.client.get(f"/api/rides/{fake_ride_id}/tracks", headers=headers).status_code, 404)
+        self.assertEqual(self.client.get(f"/api/rides/{fake_ride_id}/analysis", headers=headers).status_code, 404)
+        self.assertFalse(ghost_paths.root_dir.exists())
+
+        # 6. PATCH/DELETE non-existent ride and DELETE ignored-healthkit also avoid creating empty dirs
+        self.assertEqual(
+            self.client.patch(f"/api/rides/{fake_ride_id}", json={"title": "ghost"}, headers=headers).status_code,
+            404,
+        )
+        self.assertEqual(self.client.delete(f"/api/rides/{fake_ride_id}", headers=headers).status_code, 404)
+        self.assertEqual(self.client.delete("/api/ignored-healthkit", headers=headers).status_code, 200)
+        self.assertFalse(ghost_paths.root_dir.exists())
+
+    def test_62_reject_nan_infinity_float_poisoning_and_sanitize_legacy_sqlite_reads(self) -> None:
+        base_dt = datetime(2026, 12, 7, 8, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=6, step_seconds=5, speed_mps=7.0)
+        base_payload = _make_ride_payload(title="正常骑行", start_dt=base_dt, track_points=pts)
+
+        # 1. Raw JSON with NaN / Infinity in ride upload top-level, trackPoints, and heartRateZoneSeconds -> 422
+        raw_nan_body = json.dumps(base_payload).replace(
+            f'"totalDistance": {base_payload["totalDistance"]}',
+            '"totalDistance": NaN',
+            1,
+        )
+        r_nan = self.client.post(
+            "/api/rides",
+            content=raw_nan_body.encode("utf-8"),
+            headers={**self._sync_headers(self.USER_A), "Content-Type": "application/json"},
+        )
+        self.assertEqual(r_nan.status_code, 422, r_nan.text)
+
+        raw_inf_pt = json.dumps(base_payload).replace('"speed": 7.0', '"speed": Infinity', 1)
+        r_inf = self.client.post(
+            "/api/rides",
+            content=raw_inf_pt.encode("utf-8"),
+            headers={**self._sync_headers(self.USER_A), "Content-Type": "application/json"},
+        )
+        self.assertEqual(r_inf.status_code, 422, r_inf.text)
+
+        zone_payload = dict(base_payload)
+        zone_payload["heartRateZoneSeconds"] = {"Z2": "__INF_PLACEHOLDER__"}
+        raw_zone_inf = json.dumps(zone_payload).replace('"__INF_PLACEHOLDER__"', "Infinity")
+        r_zone = self.client.post(
+            "/api/rides",
+            content=raw_zone_inf.encode("utf-8"),
+            headers={**self._sync_headers(self.USER_A), "Content-Type": "application/json"},
+        )
+        self.assertEqual(r_zone.status_code, 422, r_zone.text)
+
+        # 2. normalize_hr_zone_seconds rejects Infinity and NaN cleanly
+        norm_z = server_main.normalize_hr_zone_seconds(
+            {"Z1": float("inf"), "Z2": float("nan"), "Z3": float("-inf"), "Z4": 120.5}
+        )
+        self.assertEqual(norm_z, {"Z1": 0.0, "Z2": 0.0, "Z3": 0.0, "Z4": 120.5, "Z5": 0.0})
+
+        # 3. PUT /api/user/profile rejects NaN / Infinity -> 422
+        r_prof_nan = self.client.put(
+            "/api/user/profile",
+            content=b'{"riderWeightKg": NaN, "bikeType": "road"}',
+            headers={**self._sync_headers(self.USER_A), "Content-Type": "application/json"},
+        )
+        self.assertEqual(r_prof_nan.status_code, 422, r_prof_nan.text)
+
+        # 4. Legacy SQLite row containing Inf (9e999) never triggers HTTP 500 on GET /api/rides or /api/admin/users
+        ride_id = self._upload_ride(self.USER_A, base_payload)
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        with server_main.get_user_db(paths) as conn:
+            conn.execute(
+                "UPDATE rides SET total_distance = 9e999, average_power = 9e999, active_calories = -9e999 WHERE id = ?;",
+                (ride_id,),
+            )
+            conn.commit()
+
+        r_list = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(r_list.status_code, 200, r_list.text)
+        summary = r_list.json()[0]
+        self.assertEqual(summary["totalDistance"], 0.0)
+        self.assertIsNone(summary["averagePower"])
+        self.assertEqual(summary["activeCalories"], 0.0)
+
+        self._login_admin()
+        r_users = self.client.get("/api/admin/users")
+        self.assertEqual(r_users.status_code, 200, r_users.text)
+        self.assertEqual(r_users.json()["users"][0]["totalDistanceKm"], 0.0)
+
+    def test_63_streaming_size_caps_gzip_bomb_guard_and_nonblocking_startup(self) -> None:
+        # 1. Global MAX_REQUEST_BODY_BYTES cap rejects both Content-Length and chunked (no Content-Length) bodies with 413
+        os.environ["MAX_REQUEST_BODY_BYTES"] = "1024"
+        big_body = b"{" + b'"x":"' + (b"a" * 2048) + b'"}'
+        r_cl = self.client.post(
+            "/api/rides",
+            content=big_body,
+            headers={**self._sync_headers(self.USER_A), "Content-Type": "application/json"},
+        )
+        self.assertEqual(r_cl.status_code, 413, r_cl.text)
+
+        def _chunked_gen():
+            for _ in range(16):
+                yield b"a" * 256
+
+        r_chunked = self.client.post(
+            "/api/rides",
+            content=_chunked_gen(),
+            headers={**self._sync_headers(self.USER_A), "Content-Type": "application/json"},
+        )
+        self.assertEqual(r_chunked.status_code, 413, r_chunked.text)
+        os.environ.pop("MAX_REQUEST_BODY_BYTES", None)
+
+        # 2. MAX_TRACK_DECOMPRESSED_BYTES blocks gzip bombs cleanly with 413
+        base_dt = datetime(2026, 12, 7, 9, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=40, step_seconds=2, speed_mps=7.0)
+        ride_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="Gzip炸弹防线测试", start_dt=base_dt, track_points=pts),
+        )
+        os.environ["MAX_TRACK_DECOMPRESSED_BYTES"] = "512"
+        r_bomb = self.client.get(
+            f"/api/rides/{ride_id}/tracks",
+            headers={**self._sync_headers(self.USER_A), "Accept-Encoding": "identity"},
+        )
+        self.assertEqual(r_bomb.status_code, 413, r_bomb.text)
+        os.environ.pop("MAX_TRACK_DECOMPRESSED_BYTES", None)
+
+        # 3. admin_import_gpx enforces streaming cap BEFORE request.form() on chunked multipart without Content-Length
+        self._login_admin()
+        orig_gpx_limit = server_main.MAX_GPX_UPLOAD_BYTES
+        try:
+            server_main.MAX_GPX_UPLOAD_BYTES = 1024
+            boundary = "----VeloProBoundaryTest"
+
+            def _multipart_stream():
+                yield f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"huge.gpx\"\r\nContent-Type: application/gpx+xml\r\n\r\n".encode()
+                for _ in range(12):
+                    yield b"X" * (64 * 1024)
+                yield f"\r\n--{boundary}--\r\n".encode()
+
+            with mock.patch.object(
+                server_main.Request,
+                "form",
+                side_effect=AssertionError("request.form() must NOT be called before streaming size cap!"),
+            ):
+                r_gpx = self.client.post(
+                    f"/api/admin/users/{self.USER_A}/import-gpx",
+                    content=_multipart_stream(),
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                )
+            self.assertEqual(r_gpx.status_code, 413, r_gpx.text)
+        finally:
+            server_main.MAX_GPX_UPLOAD_BYTES = orig_gpx_limit
+
+        # 4. Startup lifespan yields immediately without waiting for slow per-user backup maintenance
+        entered_backup = threading.Event()
+        release_backup = threading.Event()
+
+        def _slow_maintain(_uid: str) -> None:
+            entered_backup.set()
+            release_backup.wait(timeout=3.0)
+
+        async def _check_nonblocking_lifespan() -> float:
+            isolated_sched = server_main.RideAnalysisScheduler()
+            with (
+                mock.patch.object(server_main, "_analysis_scheduler", isolated_sched),
+                mock.patch.object(server_main, "_maintain_single_user_sync", side_effect=_slow_maintain),
+            ):
+                t0 = time.monotonic()
+                async with server_main.lifespan(server_main.app):
+                    elapsed = time.monotonic() - t0
+                    await asyncio.sleep(0.05)
+                    release_backup.set()
+                return elapsed
+
+        try:
+            startup_elapsed = asyncio.run(_check_nonblocking_lifespan())
+            self.assertLess(startup_elapsed, 1.0, "Lifespan must not block on startup backups")
+            self.assertTrue(entered_backup.is_set(), "Background maintenance task should run after yield")
+        finally:
+            release_backup.set()
+
+    def test_64_profile_strict_lww_rejects_older_updated_at(self) -> None:
+        t_newer = "2026-12-10T10:00:00Z"
+        t_older = "2026-12-09T10:00:00Z"
+        t_newest = "2026-12-11T10:00:00Z"
+
+        # 1. Store newer profile
+        r1 = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "maxHr": 192,
+                "restHr": 51,
+                "bikeType": "gravel",
+                "riderWeightKg": 74.5,
+                "bikeWeightKg": 9.8,
+                "updatedAt": t_newer,
+            },
+        )
+        self.assertEqual(r1.status_code, 200, r1.text)
+        self.assertEqual(r1.json()["updatedAt"], t_newer)
+
+        # 2. Stale client sends older updatedAt with different values -> MUST NOT overwrite or bump updatedAt
+        r_stale = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "maxHr": 180,
+                "restHr": 64,
+                "bikeType": "mountain",
+                "riderWeightKg": 95.0,
+                "bikeWeightKg": 14.0,
+                "updatedAt": t_older,
+            },
+        )
+        self.assertEqual(r_stale.status_code, 200, r_stale.text)
+        stale_body = r_stale.json()
+        self.assertEqual(stale_body["maxHr"], 192)
+        self.assertEqual(stale_body["restHr"], 51)
+        self.assertEqual(stale_body["bikeType"], "gravel")
+        self.assertAlmostEqual(stale_body["riderWeightKg"], 74.5)
+        self.assertAlmostEqual(stale_body["bikeWeightKg"], 9.8)
+        self.assertEqual(stale_body["updatedAt"], t_newer)
+
+        # 3. Newer updatedAt overwrites cleanly
+        r_new = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={
+                "maxHr": 194,
+                "restHr": 49,
+                "bikeType": "road",
+                "riderWeightKg": 72.0,
+                "bikeWeightKg": 7.8,
+                "updatedAt": t_newest,
+            },
+        )
+        self.assertEqual(r_new.status_code, 200, r_new.text)
+        self.assertEqual(r_new.json()["bikeType"], "road")
+        self.assertEqual(r_new.json()["updatedAt"], t_newest)
+
+    def test_65_import_algorithm_version_roundtrip_and_preserved_across_admin_ops(self) -> None:
+        base_dt = datetime(2026, 12, 8, 7, 0, 0, tzinfo=timezone.utc)
+        pts1 = _make_track_points(start_dt=base_dt, count=15, step_seconds=5, speed_mps=7.5)
+        payload1 = _make_ride_payload(title="健康导入骑行1", start_dt=base_dt, track_points=pts1)
+        payload1["importAlgorithmVersion"] = 3
+        ride_id_1 = self._upload_ride(self.USER_A, payload1)
+
+        # 1. GET /api/rides returns importAlgorithmVersion=3
+        rides = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()
+        self.assertEqual(rides[0]["importAlgorithmVersion"], 3)
+
+        # 2. Legacy upsert omitting importAlgorithmVersion preserves stored 3 via COALESCE
+        payload1_legacy = dict(payload1)
+        payload1_legacy.pop("importAlgorithmVersion")
+        payload1_legacy["title"] = "健康导入骑行1-更新"
+        self._upload_ride(self.USER_A, payload1_legacy)
+        rides_after = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()
+        self.assertEqual(rides_after[0]["importAlgorithmVersion"], 3)
+
+        # 3. Preserved across admin copy, crop, and merge
+        self._login_admin()
+        r_copy = self.client.post(
+            "/api/admin/rides/copy",
+            json={
+                "sourceUserId": self.USER_A,
+                "sourceRideId": ride_id_1,
+                "targetUserId": self.USER_B,
+                "clearHeartRate": True,
+            },
+        )
+        self.assertEqual(r_copy.status_code, 200, r_copy.text)
+        self.assertEqual(r_copy.json()["ride"]["importAlgorithmVersion"], 3)
+
+        r_crop = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/{ride_id_1}/crop",
+            json={"startIndex": 2, "endIndex": 12},
+        )
+        self.assertEqual(r_crop.status_code, 200, r_crop.text)
+        self.assertEqual(r_crop.json()["ride"]["importAlgorithmVersion"], 3)
+
+        pts2 = _make_track_points(start_dt=base_dt + timedelta(hours=1), count=10, step_seconds=5, speed_mps=7.5)
+        payload2 = _make_ride_payload(title="健康导入骑行2", start_dt=base_dt + timedelta(hours=1), track_points=pts2)
+        payload2["importAlgorithmVersion"] = 2
+        ride_id_2 = self._upload_ride(self.USER_A, payload2)
+
+        r_merge = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/merge",
+            json={"rideIds": [ride_id_1, ride_id_2], "deleteOriginals": False},
+        )
+        self.assertEqual(r_merge.status_code, 200, r_merge.text)
+        self.assertEqual(r_merge.json()["ride"]["importAlgorithmVersion"], 3)
+
+    def test_66_transactional_sync_cursor_and_bounded_deleted_ride_ids_envelope(self) -> None:
+        base_dt = datetime(2026, 12, 9, 6, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=8, step_seconds=5, speed_mps=7.0)
+
+        # 1. Verify synced_at is assigned INSIDE BEGIN IMMEDIATE AFTER gzip write completes
+        orig_write_gz = server_main.write_tracks_gzip_atomic
+        post_gzip_iso_holder: list[str] = []
+
+        def _slow_write_gz(paths, ride_id, points):
+            orig_write_gz(paths, ride_id, points)
+            time.sleep(1.1)
+            post_gzip_iso_holder.append(server_main.utc_now_iso())
+
+        with mock.patch.object(server_main, "write_tracks_gzip_atomic", side_effect=_slow_write_gz):
+            r_up = self.client.post(
+                "/api/rides",
+                json=_make_ride_payload(title="事务游标验证", start_dt=base_dt, track_points=pts),
+                headers=self._sync_headers(self.USER_A),
+            )
+        self.assertEqual(r_up.status_code, 200, r_up.text)
+        self.assertGreaterEqual(r_up.json()["syncedAt"], post_gzip_iso_holder[0])
+
+        # 2. Seed 260 deleted_rides tombstones -> header capped <= 4096 bytes AND JSON envelope delivers all 260 IDs
+        paths = server_main.ensure_user_storage_ready(self.USER_A)
+        since_cursor = "2026-12-09T00:00:00Z"
+        deleted_at = "2026-12-09T12:00:00Z"
+        expected_deleted = [str(uuid.uuid4()).upper() for _ in range(260)]
+        with server_main._write_transaction(paths) as conn:
+            for rid in expected_deleted:
+                server_main._record_deleted_ride_tombstone(conn, rid, deleted_at)
+
+        r_inc = self.client.get(
+            f"/api/rides?since={since_cursor}",
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(r_inc.status_code, 200, r_inc.text)
+        hdr_val = r_inc.headers.get("X-Deleted-Ride-Ids", "")
+        self.assertLessEqual(len(hdr_val.encode("ascii")), server_main.MAX_DELETED_RIDE_IDS_HEADER_BYTES)
+        self.assertEqual(r_inc.headers.get("X-Deleted-Ride-Ids-Truncated"), "true")
+        # Ensure header never slices a UUID mid-string
+        for tok in hdr_val.split(","):
+            uuid.UUID(tok)
+
+        body = r_inc.json()
+        self.assertIsInstance(body, dict)
+        self.assertEqual(body["serverCursor"], r_inc.headers["X-Server-Cursor"])
+        self.assertEqual(set(body["deletedRideIds"]), set(expected_deleted))
+        self.assertEqual(len(body["deletedRideIds"]), 260)
+
+    def test_67_analysis_scheduler_disconnect_shield_force_coalesce_and_stale_updated_at_guard(self) -> None:
+        base_dt = datetime(2026, 12, 10, 7, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=30, step_seconds=5, speed_mps=8.0, hr_base=145)
+        ride_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(title="并发AI防重计费测试", start_dt=base_dt, track_points=pts),
+        )
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        with server_main.get_user_db(paths) as conn:
+            orig_updated_at = str(
+                conn.execute("SELECT updated_at FROM rides WHERE id = ?;", (ride_id,)).fetchone()["updated_at"]
+            )
+
+        os.environ["LLM_API_KEY"] = "test-llm-key-scheduler"
+
+        async def _run_concurrency_scenario() -> tuple[int, bool]:
+            llm_calls = 0
+            llm_started = asyncio.Event()
+            llm_release = asyncio.Event()
+
+            async def _fake_llm(_features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+                nonlocal llm_calls
+                llm_calls += 1
+                llm_started.set()
+                await llm_release.wait()
+                return (
+                    {
+                        "tag": "稳态有氧",
+                        "summary": "整体配速稳定，心率维持在有氧区间，体能分配比较均匀，后半程没有明显掉速。",
+                        "insights": [
+                            {
+                                "category": "配速",
+                                "headline": "配速控制稳定",
+                                "metric": "28.8 km/h",
+                                "metricLabel": "均速",
+                                "detail": "巡航速度波动小。",
+                                "tone": "green",
+                            },
+                            {
+                                "category": "心率",
+                                "headline": "心率处于有氧稳态",
+                                "metric": "148 bpm",
+                                "metricLabel": "均心率",
+                                "detail": "心率响应平稳。",
+                                "tone": "blue",
+                            },
+                            {
+                                "category": "功率",
+                                "headline": "踩踏输出均匀",
+                                "metric": "185 W",
+                                "metricLabel": "均功率",
+                                "detail": "输出平稳无大幅衰减。",
+                                "tone": "neutral",
+                            },
+                        ],
+                        "highlights": ["配速控制：稳定", "心率响应：稳态", "踩踏输出：均匀"],
+                        "nextRideTarget": {
+                            "title": "下次目标",
+                            "target": "保持当前巡航配速并拉长 10 分钟。",
+                            "tone": "blue",
+                        },
+                        "advice": "下次可保持同等节奏延长稳态巡航时间。",
+                    },
+                    "mock-glm-flash",
+                )
+
+            sched = server_main.RideAnalysisScheduler()
+            loop = asyncio.get_running_loop()
+            await sched.start(loop)
+            try:
+                with mock.patch.object(server_main, "generate_ride_analysis_with_llm", side_effect=_fake_llm):
+                    # Caller 1 starts force=True generation and disconnects mid-flight
+                    caller1 = asyncio.create_task(
+                        sched.request_foreground(
+                            user_id=self.USER_A,
+                            ride_id=ride_id,
+                            force=True,
+                            max_hr=None,
+                            rest_hr=None,
+                            bike_type=None,
+                        )
+                    )
+                    await asyncio.wait_for(llm_started.wait(), timeout=2.0)
+                    caller1.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await caller1
+
+                    # _inflight entry MUST still exist after caller1 disconnects
+                    self.assertIn((self.USER_A, ride_id), sched._inflight)
+
+                    # Caller 2 (retry) AND Caller 3 (concurrent force=True) must coalesce onto the single LLM task
+                    caller2 = asyncio.create_task(
+                        sched.request_foreground(
+                            user_id=self.USER_A,
+                            ride_id=ride_id,
+                            force=False,
+                            max_hr=None,
+                            rest_hr=None,
+                            bike_type=None,
+                        )
+                    )
+                    caller3 = asyncio.create_task(
+                        sched.request_foreground(
+                            user_id=self.USER_A,
+                            ride_id=ride_id,
+                            force=True,
+                            max_hr=None,
+                            rest_hr=None,
+                            bike_type=None,
+                        )
+                    )
+                    await asyncio.sleep(0.05)
+                    llm_release.set()
+                    res2, res3 = await asyncio.gather(caller2, caller3)
+                    self.assertEqual(res2.model, "mock-glm-flash")
+                    self.assertEqual(res3.model, "mock-glm-flash")
+
+                    # Wait briefly for done_callback cleanup
+                    await asyncio.sleep(0.02)
+                    self.assertNotIn((self.USER_A, ride_id), sched._inflight)
+            finally:
+                await sched.stop()
+
+            # Optimistic concurrency lock: simulate ride updated_at advancing (e.g. cropped) before stale persist
+            new_updated_at = server_main._bump_updated_at_iso(orig_updated_at)
+            with server_main._write_transaction(paths) as conn:
+                conn.execute("UPDATE rides SET updated_at = ? WHERE id = ?;", (new_updated_at, ride_id))
+                conn.execute("DELETE FROM ride_ai_reports WHERE ride_id = ?;", (ride_id,))
+
+            stale_persisted = server_main.RideAnalysisScheduler._persist_analysis_report_sync(
+                paths=paths,
+                ride_id=ride_id,
+                ride_updated_at=orig_updated_at,
+                used_model="stale-model",
+                report_json_str="{}",
+                generated_at=server_main.utc_now_iso(),
+                expected_fingerprint="fp",
+            )
+            return llm_calls, stale_persisted
+
+        llm_calls, stale_persisted = asyncio.run(_run_concurrency_scenario())
+        self.assertEqual(llm_calls, 1)
+        self.assertFalse(stale_persisted)
+        with server_main.get_user_db(paths) as conn:
+            self.assertIsNone(
+                conn.execute("SELECT 1 FROM ride_ai_reports WHERE ride_id = ?;", (ride_id,)).fetchone()
+            )
+
+    def test_68_admin_csrf_secure_cookie_logout_revocation_and_trusted_proxy_ip(self) -> None:
+        # 1. Login without X-Requested-With header is rejected with 403
+        r_no_csrf_login = self.client.post(
+            "/api/admin/login",
+            json={"password": self.ADMIN_PW},
+            headers={server_main.ADMIN_CSRF_HEADER_NAME: ""},
+        )
+        self.assertEqual(r_no_csrf_login.status_code, 403)
+
+        # 2. Mismatched Origin / Referer on state-changing admin request is rejected with 403
+        r_bad_origin = self.client.post(
+            "/api/admin/login",
+            json={"password": self.ADMIN_PW},
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(r_bad_origin.status_code, 403)
+
+        # 3. ADMIN_SECURE_COOKIE=1 sets Secure + SameSite=Strict cookie
+        os.environ["ADMIN_SECURE_COOKIE"] = "1"
+        r_sec_login = self.client.post(
+            "/api/admin/login",
+            json={"password": self.ADMIN_PW},
+            headers={"Origin": "http://testserver"},
+        )
+        self.assertEqual(r_sec_login.status_code, 200, r_sec_login.text)
+        sc = r_sec_login.headers.get("set-cookie", "").lower()
+        self.assertIn("samesite=strict", sc)
+        self.assertIn("secure", sc)
+        os.environ.pop("ADMIN_SECURE_COOKIE", None)
+
+        # 4. Authenticated mutation without CSRF header returns 403
+        base_dt = datetime(2026, 12, 11, 7, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=8, step_seconds=5, speed_mps=7.0)
+        self._upload_ride(self.USER_A, _make_ride_payload(title="CSRF校验骑行", start_dt=base_dt, track_points=pts))
+
+        r_login = self.client.post("/api/admin/login", json={"password": self.ADMIN_PW})
+        self.assertEqual(r_login.status_code, 200)
+        active_token = r_login.cookies.get(server_main.ADMIN_SESSION_COOKIE_NAME)
+        self.assertTrue(active_token)
+
+        r_patch_no_csrf = self.client.patch(
+            f"/api/admin/users/{self.USER_A}",
+            json={"alias": "hacked"},
+            headers={server_main.ADMIN_CSRF_HEADER_NAME: ""},
+        )
+        self.assertEqual(r_patch_no_csrf.status_code, 403)
+
+        r_patch_bad_ref = self.client.patch(
+            f"/api/admin/users/{self.USER_A}",
+            json={"alias": "hacked"},
+            headers={"Referer": "https://attacker.example/csrf.html"},
+        )
+        self.assertEqual(r_patch_bad_ref.status_code, 403)
+
+        # 5. Logout revokes cookie immediately: replaying saved cookie returns 401
+        r_logout = self.client.post("/api/admin/logout")
+        self.assertEqual(r_logout.status_code, 200)
+        r_replay = self.client.get(
+            "/api/admin/users",
+            headers={"Cookie": f"{server_main.ADMIN_SESSION_COOKIE_NAME}={active_token}"},
+        )
+        self.assertEqual(r_replay.status_code, 401)
+
+        # 6. TRUSTED_PROXY_IPS isolates per-client rate-limit buckets and blocks untrusted XFF spoofing
+        server_main._admin_login_failures.clear()
+        os.environ.pop("TRUSTED_PROXY_IPS", None)
+        # Without TRUSTED_PROXY_IPS, X-Forwarded-For is ignored (all requests share peer "testclient")
+        for idx in range(server_main.ADMIN_LOGIN_MAX_FAILURES):
+            r_f = self.client.post(
+                "/api/admin/login",
+                json={"password": "wrong"},
+                headers={"X-Forwarded-For": f"203.0.113.{idx + 1}"},
+            )
+            self.assertEqual(r_f.status_code, 401)
+        r_blocked = self.client.post(
+            "/api/admin/login",
+            json={"password": self.ADMIN_PW},
+            headers={"X-Forwarded-For": "198.51.100.77"},
+        )
+        self.assertEqual(r_blocked.status_code, 429)
+
+        # With TRUSTED_PROXY_IPS=testclient, distinct clients get isolated buckets & rightmost untrusted hop wins
+        server_main._admin_login_failures.clear()
+        os.environ["TRUSTED_PROXY_IPS"] = "testclient"
+        for _ in range(server_main.ADMIN_LOGIN_MAX_FAILURES):
+            r_a = self.client.post(
+                "/api/admin/login",
+                json={"password": "wrong"},
+                headers={"X-Forwarded-For": "1.1.1.1, 203.0.113.10"},
+            )
+            self.assertEqual(r_a.status_code, 401)
+        # Client 203.0.113.10 is blocked even if attacker changes spoofed leftmost IP
+        r_a_blocked = self.client.post(
+            "/api/admin/login",
+            json={"password": self.ADMIN_PW},
+            headers={"X-Forwarded-For": "9.9.9.9, 203.0.113.10"},
+        )
+        self.assertEqual(r_a_blocked.status_code, 429)
+        # Separate client 203.0.113.20 behind same proxy is NOT blocked
+        r_b_ok = self.client.post(
+            "/api/admin/login",
+            json={"password": self.ADMIN_PW},
+            headers={"X-Forwarded-For": "203.0.113.20"},
+        )
+        self.assertEqual(r_b_ok.status_code, 200, r_b_ok.text)
+
+    def test_69_offline_recompute_skips_10_to_60s_pause_gaps_for_power_calories_and_np(self) -> None:
+        base_dt = datetime(2026, 12, 12, 8, 0, 0, tzinfo=timezone.utc)
+
+        def _build_ride_points(*, pause_seconds: int) -> list[dict[str, Any]]:
+            raw: list[dict[str, Any]] = []
+            t = base_dt
+            dist = 0.0
+            # First moving segment: 45s @ 8 m/s, 220 W
+            for i in range(45):
+                raw.append(
+                    {
+                        "timestamp": server_main.format_iso8601_utc(t),
+                        "latitude": 31.23 + dist * 1e-5,
+                        "longitude": 121.47,
+                        "altitude": 10.0,
+                        "horizontalAccuracy": 5.0,
+                        "speed": 8.0,
+                        "estimatedPower": 220.0,
+                        "grade": 0.0,
+                        "distanceFromStart": dist,
+                    }
+                )
+                t += timedelta(seconds=1)
+                dist += 8.0
+            # Optional red-light pause gap (15-55s with 0m movement -> seg_speed = 0 < 0.7 m/s)
+            if pause_seconds > 0:
+                t += timedelta(seconds=pause_seconds)
+            # Second moving segment: 45s @ 8 m/s, 220 W
+            for i in range(45):
+                raw.append(
+                    {
+                        "timestamp": server_main.format_iso8601_utc(t),
+                        "latitude": 31.23 + dist * 1e-5,
+                        "longitude": 121.47,
+                        "altitude": 10.0,
+                        "horizontalAccuracy": 5.0,
+                        "speed": 8.0,
+                        "estimatedPower": 220.0,
+                        "grade": 0.0,
+                        "distanceFromStart": dist,
+                    }
+                )
+                t += timedelta(seconds=1)
+                dist += 8.0
+            return server_main._normalize_raw_track_for_recompute(raw)
+
+        pts_no_pause = _build_ride_points(pause_seconds=0)
+        pts_45s_pause = _build_ride_points(pause_seconds=45)
+
+        m_clean = server_main._recompute_ride_metrics(pts_no_pause)
+        m_paused = server_main._recompute_ride_metrics(pts_45s_pause)
+
+        # Red-light 45s pause must NOT inflate moving_time, mechanical work/calories, average power, or NP
+        self.assertAlmostEqual(m_paused["moving_time"], m_clean["moving_time"], delta=2.0)
+        self.assertAlmostEqual(m_paused["active_calories"], m_clean["active_calories"], delta=0.5)
+        self.assertAlmostEqual(m_paused["average_power"], m_clean["average_power"], delta=1.0)
+        self.assertAlmostEqual(m_paused["normalized_power_watts"], m_clean["normalized_power_watts"], delta=1.0)
+
+        # Genuine moving tunnel gap (25s with 150m movement -> seg_speed = 6.0 m/s >= 0.7) IS still integrated
+        tunnel_pts = [
+            {"ts": base_dt, "distance": 0.0, "speed": 6.0, "cadence": 85},
+            {"ts": base_dt + timedelta(seconds=25), "distance": 150.0, "speed": 6.0, "cadence": 85},
+        ]
+        work_j, dur_s = server_main._compute_mechanical_work(tunnel_pts, [200.0, 200.0])
+        self.assertAlmostEqual(work_j, 5000.0, delta=1.0)
+        self.assertAlmostEqual(dur_s, 25.0, delta=0.1)
 
 
 if __name__ == "__main__":

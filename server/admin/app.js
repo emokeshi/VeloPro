@@ -678,11 +678,54 @@ function formatDrivetrainProfile(drivetrain) {
   };
 }
 
+const DOUBLE_CHAINRING_PRESETS = ["34-50", "36-52", "40-54"];
+
+function normalizeDrivetrainForCompare(drivetrain) {
+  if (!drivetrain || typeof drivetrain !== "object" || !drivetrain.chainring) {
+    return null;
+  }
+  const cr = drivetrain.chainring;
+  const cassettePreset = drivetrain.cassettePreset || "shimano12s11to34";
+  const normalized = {
+    chainring:
+      cr.kind === "double2x"
+        ? {
+            kind: "double2x",
+            smallTeeth: Number(cr.smallTeeth),
+            largeTeeth: Number(cr.largeTeeth),
+          }
+        : {
+            kind: "single1x",
+            teeth: Number(cr.teeth),
+          },
+    cassettePreset,
+  };
+  if (Array.isArray(drivetrain.customCassetteCogs) && drivetrain.customCassetteCogs.length >= 8) {
+    normalized.customCassetteCogs = drivetrain.customCassetteCogs.map((n) => Number(n));
+  }
+  return normalized;
+}
+
 function updateDrivetrainDialogFields() {
   const kind = document.getElementById("profile-chainring-kind").value;
   const isDouble = kind === "double2x";
   document.getElementById("profile-single-teeth-group").hidden = isDouble;
   document.getElementById("profile-double-preset-group").hidden = !isDouble;
+  const presetVal = document.getElementById("profile-double-preset").value;
+  const customRow = document.getElementById("profile-double-custom-row");
+  if (customRow) {
+    customRow.hidden = !(isDouble && presetVal === "custom");
+  }
+}
+
+function handleDoublePresetChange() {
+  const presetVal = document.getElementById("profile-double-preset").value;
+  if (DOUBLE_CHAINRING_PRESETS.includes(presetVal)) {
+    const [smallStr, largeStr] = presetVal.split("-");
+    document.getElementById("profile-double-small-teeth").value = smallStr;
+    document.getElementById("profile-double-large-teeth").value = largeStr;
+  }
+  updateDrivetrainDialogFields();
 }
 
 function updateTotalWeightPreview() {
@@ -721,17 +764,30 @@ function openEditProfileDialog() {
   document.getElementById("profile-resthr-input").value = profile.restHr ?? 60;
   document.getElementById("profile-resthr-locked").checked = Boolean(profile.restHrLocked);
 
-  const drivetrain = profile.di2Drivetrain || {
-    chainring: { kind: "single1x", teeth: 52 },
-    cassettePreset: "shimano12s11to34",
-  };
+  const hasPersistedDrivetrain = Boolean(profile.di2Drivetrain && profile.di2Drivetrain.chainring);
+  const drivetrain = hasPersistedDrivetrain
+    ? profile.di2Drivetrain
+    : {
+        chainring: { kind: "single1x", teeth: 52 },
+        cassettePreset: "shimano12s11to34",
+      };
   const cr = drivetrain.chainring || { kind: "single1x", teeth: 52 };
   const isDouble = cr.kind === "double2x";
   document.getElementById("profile-chainring-kind").value = isDouble ? "double2x" : "single1x";
   document.getElementById("profile-single-teeth").value = isDouble ? 52 : (Number(cr.teeth) || 52);
-  const doubleKey = `${Number(cr.smallTeeth) || 36}-${Number(cr.largeTeeth) || 52}`;
+  const smallTeeth = Number.isFinite(Number(cr.smallTeeth)) ? Math.round(Number(cr.smallTeeth)) : 36;
+  const largeTeeth = Number.isFinite(Number(cr.largeTeeth)) ? Math.round(Number(cr.largeTeeth)) : 52;
+  const doubleKey = `${smallTeeth}-${largeTeeth}`;
   const doubleSelect = document.getElementById("profile-double-preset");
-  doubleSelect.value = ["34-50", "36-52", "40-54"].includes(doubleKey) ? doubleKey : "36-52";
+  if (isDouble && !DOUBLE_CHAINRING_PRESETS.includes(doubleKey)) {
+    doubleSelect.value = "custom";
+  } else if (isDouble) {
+    doubleSelect.value = doubleKey;
+  } else {
+    doubleSelect.value = "36-52";
+  }
+  document.getElementById("profile-double-small-teeth").value = isDouble ? smallTeeth : 36;
+  document.getElementById("profile-double-large-teeth").value = isDouble ? largeTeeth : 52;
   document.getElementById("profile-cassette-preset").value =
     drivetrain.cassettePreset || "shimano12s11to34";
   updateDrivetrainDialogFields();
@@ -740,6 +796,27 @@ function openEditProfileDialog() {
   const colorVal = user.tagColor || "#007AFF";
   document.getElementById("user-color-input").value = colorVal;
   renderColorSwatches(colorVal);
+
+  state.editingUserSnapshot = {
+    userId: user.userId,
+    bikeType: profile.bikeType || null,
+    riderWeightKg:
+      profile.riderWeightKg !== null && profile.riderWeightKg !== undefined
+        ? Math.round(Number(profile.riderWeightKg) * 10) / 10
+        : null,
+    bikeWeightKg:
+      profile.bikeWeightKg !== null && profile.bikeWeightKg !== undefined
+        ? Math.round(Number(profile.bikeWeightKg) * 10) / 10
+        : null,
+    maxHr: Number(profile.maxHr ?? 190),
+    maxHrLocked: Boolean(profile.maxHrLocked),
+    restHr: Number(profile.restHr ?? 60),
+    restHrLocked: Boolean(profile.restHrLocked),
+    hasPersistedDrivetrain,
+    initialDrivetrain: normalizeDrivetrainForCompare(drivetrain),
+    alias: (user.alias || "").trim(),
+    tagColor: colorVal.trim().toLowerCase(),
+  };
 
   const errEl = document.getElementById("profile-form-error");
   errEl.hidden = true;
@@ -824,16 +901,38 @@ async function handleSaveUserProfile(e) {
   const chainringKind = document.getElementById("profile-chainring-kind").value;
   let di2Drivetrain = null;
   const cassettePreset = document.getElementById("profile-cassette-preset").value || "shimano12s11to34";
-  const currentUser = getSelectedUser();
+  const currentUser = state.users.find((u) => u.userId === userId) || getSelectedUser();
   const existingCustomCogs = currentUser?.userProfile?.di2Drivetrain?.customCassetteCogs;
   const existingPreset = currentUser?.userProfile?.di2Drivetrain?.cassettePreset || "shimano12s11to34";
   if (chainringKind === "double2x") {
-    const [smallStr, largeStr] = (document.getElementById("profile-double-preset").value || "36-52").split("-");
+    const presetVal = document.getElementById("profile-double-preset").value;
+    let smallTeeth;
+    let largeTeeth;
+    if (presetVal === "custom") {
+      smallTeeth = Number.parseInt(document.getElementById("profile-double-small-teeth").value.trim(), 10);
+      largeTeeth = Number.parseInt(document.getElementById("profile-double-large-teeth").value.trim(), 10);
+      if (!Number.isInteger(smallTeeth) || smallTeeth < 20 || smallTeeth > 64) {
+        showFormErr("双盘小盘齿数须为 20 至 64 之间的整数");
+        return;
+      }
+      if (!Number.isInteger(largeTeeth) || largeTeeth < 21 || largeTeeth > 65) {
+        showFormErr("双盘大盘齿数须为 21 至 65 之间的整数");
+        return;
+      }
+      if (smallTeeth >= largeTeeth) {
+        showFormErr("双盘大盘齿数须大于小盘齿数");
+        return;
+      }
+    } else {
+      const [smallStr, largeStr] = (presetVal || "36-52").split("-");
+      smallTeeth = Number.parseInt(smallStr, 10) || 36;
+      largeTeeth = Number.parseInt(largeStr, 10) || 52;
+    }
     di2Drivetrain = {
       chainring: {
         kind: "double2x",
-        smallTeeth: Number.parseInt(smallStr, 10) || 36,
-        largeTeeth: Number.parseInt(largeStr, 10) || 52,
+        smallTeeth,
+        largeTeeth,
       },
       cassettePreset,
     };
@@ -855,34 +954,59 @@ async function handleSaveUserProfile(e) {
     di2Drivetrain.customCassetteCogs = existingCustomCogs;
   }
 
-  const payload = {
-    bikeType: document.getElementById("profile-bike-select").value || null,
-    riderWeightKg,
-    bikeWeightKg,
-    maxHr,
-    maxHrLocked: document.getElementById("profile-maxhr-locked").checked,
-    restHr,
-    restHrLocked: document.getElementById("profile-resthr-locked").checked,
-    di2Drivetrain,
-    alias: document.getElementById("user-alias-input").value.trim(),
-    tagColor: document.getElementById("user-color-input").value.trim(),
-  };
+  const nextBikeType = document.getElementById("profile-bike-select").value || null;
+  const nextMaxHrLocked = document.getElementById("profile-maxhr-locked").checked;
+  const nextRestHrLocked = document.getElementById("profile-resthr-locked").checked;
+  const nextAlias = document.getElementById("user-alias-input").value.trim();
+  const nextTagColor = document.getElementById("user-color-input").value.trim();
+  const snap = state.editingUserSnapshot && state.editingUserSnapshot.userId === userId
+    ? state.editingUserSnapshot
+    : null;
 
+  const payload = {};
+  if (!snap || nextBikeType !== snap.bikeType) payload.bikeType = nextBikeType;
+  if (!snap || riderWeightKg !== snap.riderWeightKg) payload.riderWeightKg = riderWeightKg;
+  if (!snap || bikeWeightKg !== snap.bikeWeightKg) payload.bikeWeightKg = bikeWeightKg;
+  if (!snap || maxHr !== snap.maxHr) payload.maxHr = maxHr;
+  if (!snap || nextMaxHrLocked !== snap.maxHrLocked) payload.maxHrLocked = nextMaxHrLocked;
+  if (!snap || restHr !== snap.restHr) payload.restHr = restHr;
+  if (!snap || nextRestHrLocked !== snap.restHrLocked) payload.restHrLocked = nextRestHrLocked;
+
+  const normalizedNextDrivetrain = normalizeDrivetrainForCompare(di2Drivetrain);
+  const drivetrainChanged =
+    !snap ||
+    JSON.stringify(normalizedNextDrivetrain) !== JSON.stringify(snap.initialDrivetrain);
+  if (drivetrainChanged) {
+    payload.di2Drivetrain = di2Drivetrain;
+  }
+
+  if (!snap || nextAlias !== snap.alias) payload.alias = nextAlias;
+  if (!snap || nextTagColor.toLowerCase() !== snap.tagColor) payload.tagColor = nextTagColor;
+
+  if (Object.keys(payload).length === 0) {
+    document.getElementById("dialog-user-profile").close();
+    showToast("未检测到字段改动");
+    return;
+  }
+
+  const targetUserId = userId;
   const btn = document.getElementById("btn-save-profile");
   await withBusyButton(
     btn,
     async () => {
       try {
-        const updatedUser = await api.patchUser(userId, payload);
-        rideDetailCache.invalidateUser(userId);
-        const idx = state.users.findIndex((u) => u.userId === userId);
+        const updatedUser = await api.patchUser(targetUserId, payload);
+        rideDetailCache.invalidateUser(targetUserId);
+        const idx = state.users.findIndex((u) => u.userId === targetUserId);
         if (idx >= 0) {
           state.users[idx] = updatedUser;
         }
         document.getElementById("dialog-user-profile").close();
         renderUsersStrip();
-        renderRiderProfile(updatedUser);
-        updateRidesHeaderTitle();
+        if (state.selectedUserId === targetUserId) {
+          renderRiderProfile(updatedUser);
+          updateRidesHeaderTitle();
+        }
         showToast("骑行者档案已保存，手机端下次同步自动更新", "success");
       } catch (err) {
         showFormErr(err.message);
@@ -2050,21 +2174,35 @@ function renderAiReport(report) {
 
 async function handleRegenerateAiReport() {
   if (!state.selectedUserId || !state.selectedRideId) return;
+  const targetUserId = state.selectedUserId;
+  const targetRideId = state.selectedRideId;
   const btn = document.getElementById("btn-ai-regenerate");
   await withBusyButton(
     btn,
     async () => {
       try {
-        const report = await api.generateRideAnalysis(state.selectedUserId, state.selectedRideId, true);
-        if (state.rideDetail && state.rideDetail.ride.id === state.selectedRideId) {
+        const report = await api.generateRideAnalysis(targetUserId, targetRideId, true);
+        const cachedDetail = rideDetailCache.get(targetUserId, targetRideId);
+        if (cachedDetail) {
+          cachedDetail.aiReport = report;
+          rideDetailCache.set(targetUserId, targetRideId, cachedDetail);
+        }
+        const isStillSameDetail =
+          state.selectedUserId === targetUserId &&
+          state.selectedRideId === targetRideId &&
+          state.rideDetail &&
+          state.rideDetail.ride.id === targetRideId;
+        if (isStillSameDetail) {
           state.rideDetail.aiReport = report;
-          rideDetailCache.set(state.selectedUserId, state.selectedRideId, state.rideDetail);
+          rideDetailCache.set(targetUserId, targetRideId, state.rideDetail);
           renderAiReport(report);
         }
-        const targetRide = state.rides.find((r) => r.id === state.selectedRideId);
-        if (targetRide) {
-          targetRide.hasAiReport = true;
-          updateRideRowMetadataInPlace(targetRide);
+        if (state.selectedUserId === targetUserId) {
+          const targetRide = state.rides.find((r) => r.id === targetRideId);
+          if (targetRide) {
+            targetRide.hasAiReport = true;
+            updateRideRowMetadataInPlace(targetRide);
+          }
         }
         showToast("AI 骑行分析已更新", "success");
       } catch (err) {
@@ -2151,6 +2289,8 @@ function syncCropPreview() {
 
 async function handleApplyCrop() {
   if (!state.cropMode || !state.rideDetail || !state.selectedUserId || !state.selectedRideId) return;
+  const targetUserId = state.selectedUserId;
+  const targetRideId = state.selectedRideId;
   const pts = state.rideDetail.previewTrackPoints;
   const startOrig = pts[state.cropStartPreviewIdx]?.index ?? state.cropStartPreviewIdx;
   const endOrig = pts[state.cropEndPreviewIdx]?.index ?? state.cropEndPreviewIdx;
@@ -2165,12 +2305,19 @@ async function handleApplyCrop() {
     btn,
     async () => {
       try {
-        const res = await api.cropRide(state.selectedUserId, state.selectedRideId, startOrig, endOrig);
-        rideDetailCache.invalidate(state.selectedUserId, state.selectedRideId);
-        exitCropMode();
+        const res = await api.cropRide(targetUserId, targetRideId, startOrig, endOrig);
+        rideDetailCache.invalidate(targetUserId, targetRideId);
+        if (state.selectedUserId === targetUserId && state.selectedRideId === targetRideId) {
+          exitCropMode();
+        }
         showToast(`裁剪完成：保留 ${res.croppedPointCount} / ${res.originalPointCount} 点`, "success");
-        await Promise.all([loadUsers(false), loadUserRides()]);
-        await selectRide(state.selectedRideId, { forceRefresh: true });
+        await loadUsers(false);
+        if (state.selectedUserId === targetUserId) {
+          await loadUserRides();
+          if (state.selectedRideId === targetRideId) {
+            await selectRide(targetRideId, { forceRefresh: true });
+          }
+        }
       } catch (err) {
         showToast(`裁剪失败：${err.message}`, "error");
         btn.disabled = false;
@@ -2213,14 +2360,16 @@ async function handleSubmitCopyRide(e) {
   const customTitle = document.getElementById("copy-custom-title").value.trim() || null;
   const clearHeartRate = document.getElementById("copy-clear-hr").checked;
 
+  const sourceUserId = state.selectedUserId;
+  const sourceRideId = state.rideDetail.ride.id;
   const btn = document.getElementById("btn-submit-copy");
   await withBusyButton(
     btn,
     async () => {
       try {
         const res = await api.copyRide({
-          sourceUserId: state.selectedUserId,
-          sourceRideId: state.rideDetail.ride.id,
+          sourceUserId,
+          sourceRideId,
           targetUserId,
           clearHeartRate,
           customTitle,
@@ -2378,27 +2527,48 @@ async function handleSubmitEditRide(e) {
     return;
   }
 
+  const targetUserId = state.selectedUserId;
+  const targetRideId = orig.id;
   const btn = document.getElementById("btn-submit-edit");
   const changedKeys = Object.keys(payload);
   const isMetadataOnlyPatch = changedKeys.every((k) => k === "title" || k === "locationName");
   await withBusyButton(btn, async () => {
     try {
-      const updatedRide = await api.patchRide(state.selectedUserId, orig.id, payload);
+      const updatedRide = await api.patchRide(targetUserId, targetRideId, payload);
       document.getElementById("dialog-edit-ride").close();
       showToast("骑行记录已更新", "success");
-      if (isMetadataOnlyPatch && updatedRide && state.rideDetail && state.rideDetail.ride.id === orig.id) {
-        state.rideDetail.ride = { ...state.rideDetail.ride, ...updatedRide };
-        rideDetailCache.set(state.selectedUserId, orig.id, state.rideDetail);
-        renderRideDetail(state.rideDetail);
-        const listRide = state.rides.find((r) => r.id === orig.id);
-        if (listRide) {
-          Object.assign(listRide, updatedRide);
-          updateRideRowMetadataInPlace(listRide);
+      const isSameDetail =
+        state.selectedUserId === targetUserId &&
+        state.selectedRideId === targetRideId &&
+        state.rideDetail &&
+        state.rideDetail.ride.id === targetRideId;
+      if (isMetadataOnlyPatch && updatedRide) {
+        const cachedDetail = rideDetailCache.get(targetUserId, targetRideId);
+        if (cachedDetail) {
+          cachedDetail.ride = { ...cachedDetail.ride, ...updatedRide };
+          rideDetailCache.set(targetUserId, targetRideId, cachedDetail);
+        }
+        if (isSameDetail) {
+          state.rideDetail.ride = { ...state.rideDetail.ride, ...updatedRide };
+          rideDetailCache.set(targetUserId, targetRideId, state.rideDetail);
+          renderRideDetail(state.rideDetail);
+        }
+        if (state.selectedUserId === targetUserId) {
+          const listRide = state.rides.find((r) => r.id === targetRideId);
+          if (listRide) {
+            Object.assign(listRide, updatedRide);
+            updateRideRowMetadataInPlace(listRide);
+          }
         }
       } else {
-        rideDetailCache.invalidate(state.selectedUserId, orig.id);
-        await Promise.all([loadUsers(false), loadUserRides()]);
-        await selectRide(orig.id, { forceRefresh: true });
+        rideDetailCache.invalidate(targetUserId, targetRideId);
+        await loadUsers(false);
+        if (state.selectedUserId === targetUserId) {
+          await loadUserRides();
+          if (state.selectedRideId === targetRideId) {
+            await selectRide(targetRideId, { forceRefresh: true });
+          }
+        }
       }
     } catch (err) {
       showToast(`更新失败：${err.message}`, "error");
@@ -2419,22 +2589,28 @@ function openDeleteRideDialog() {
 
 async function handleConfirmDeleteRide() {
   if (!state.rideDetail || !state.selectedUserId) return;
-  const rideId = state.rideDetail.ride.id;
+  const targetUserId = state.selectedUserId;
+  const targetRideId = state.rideDetail.ride.id;
   const recordTombstone = document.getElementById("delete-record-tombstone").checked;
   const btn = document.getElementById("btn-confirm-delete-ride");
   await withBusyButton(btn, async () => {
     try {
-      const res = await api.deleteRide(state.selectedUserId, rideId, recordTombstone);
-      rideDetailCache.invalidate(state.selectedUserId, rideId);
+      const res = await api.deleteRide(targetUserId, targetRideId, recordTombstone);
+      rideDetailCache.invalidate(targetUserId, targetRideId);
       document.getElementById("dialog-delete-ride").close();
-      state.selectedRideId = null;
-      state.rideDetail = null;
-      setActiveView("rides");
+      if (state.selectedUserId === targetUserId && state.selectedRideId === targetRideId) {
+        state.selectedRideId = null;
+        state.rideDetail = null;
+        setActiveView("rides");
+      }
       showToast(
         res.tombstoneRecorded ? "骑行已删除并加入健康忽略列表" : "骑行已删除",
         "success"
       );
-      await Promise.all([loadUsers(false), loadUserRides()]);
+      await loadUsers(false);
+      if (state.selectedUserId === targetUserId) {
+        await loadUserRides();
+      }
     } catch (err) {
       showToast(`删除失败：${err.message}`, "error");
     }
@@ -2877,6 +3053,7 @@ function bindEvents() {
   document.getElementById("profile-rider-weight").addEventListener("input", updateTotalWeightPreview);
   document.getElementById("profile-bike-weight").addEventListener("input", updateTotalWeightPreview);
   document.getElementById("profile-chainring-kind").addEventListener("change", updateDrivetrainDialogFields);
+  document.getElementById("profile-double-preset").addEventListener("change", handleDoublePresetChange);
   document.getElementById("user-color-input").addEventListener("input", (e) => {
     renderColorSwatches(e.target.value);
   });
