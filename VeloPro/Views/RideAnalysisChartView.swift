@@ -566,7 +566,7 @@ private struct StravaSolidAreaChart: View {
                             x: .value("距离", item.distanceKm),
                             yStart: .value("基线", domain.lowerBound),
                             yEnd: .value(metric.title, item.value),
-                            series: .value("图层", "\(metric.rawValue)_area")
+                            series: .value("图层", "\(metric.rawValue)_area_\(item.segmentID)")
                         )
                         .foregroundStyle(areaGradient)
                         .interpolationMethod(.monotone)
@@ -576,7 +576,7 @@ private struct StravaSolidAreaChart: View {
                         LineMark(
                             x: .value("距离", item.distanceKm),
                             y: .value(metric.title, item.value),
-                            series: .value("图层", "\(metric.rawValue)_line")
+                            series: .value("图层", "\(metric.rawValue)_line_\(item.segmentID)")
                         )
                         .foregroundStyle(fillColor)
                         .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))

@@ -597,6 +597,59 @@ struct RideAnalyticsCropAndExportTests {
         #expect((values2.min() ?? 0) >= 140.0 - 1e-6 && (values2.max() ?? 0) <= 143.0 + 1e-6)
         #expect(abs((values2.max() ?? 0) - 143.0) < 1e-6)
         #expect(snap2.robustMaxHeartRate == 143)
+
+        // Case 3: 34.2 km 城市骑行（10 处 60–120s 红灯暂停，同距离心率从 175 跌至 120 + 5 处随机 nil 丢点 + 181 bpm 峰值）
+        // 必须保持单一连续视觉分段、零平顶阶梯、精确保峰 181.00 且零重复横坐标断崖
+        var urbanTrack: [TrackPoint] = []
+        urbanTrack.reserveCapacity(4_500)
+        var tSec = 0.0
+        var distM = 0.0
+        let totalTargetDistM = 34_200.0
+        let stepDistM = 8.0 // ~28.8 km/h
+        let ridingSteps = Int(totalTargetDistM / stepDistM) // 4275 steps
+        let pauseSteps: Set<Int> = [350, 750, 1150, 1550, 1950, 2350, 2750, 3150, 3550, 3950]
+        let nilSteps: Set<Int> = [500, 1300, 2100, 2900, 3700]
+        let peakStep = 2200
+
+        for step in 0...ridingSteps {
+            let hrVal: Int?
+            if nilSteps.contains(step) {
+                hrVal = nil
+            } else if step == peakStep || step == peakStep + 1 {
+                hrVal = 181
+            } else {
+                // 模拟光学心率 5 秒量化持值平台 + 自然波动（148~175 bpm）
+                let quantizedBucket = step / 5
+                hrVal = 158 + Int((sin(Double(quantizedBucket) * 0.17) * 14.0).rounded())
+            }
+            urbanTrack.append(makePoint(second: tSec, distanceMeters: distM, speed: 8.0, heartRate: hrVal))
+
+            if pauseSteps.contains(step) {
+                let pauseDuration = 60.0 + Double((step / 400) % 4) * 20.0 // 60–120s
+                // 红灯暂停前/中/后在同一距离坐标，心率从 175 缓降至 120
+                urbanTrack.append(makePoint(second: tSec + 1.0, distanceMeters: distM, speed: 0.0, heartRate: 175))
+                tSec += pauseDuration
+                urbanTrack.append(makePoint(second: tSec, distanceMeters: distM, speed: 0.0, heartRate: 120))
+            }
+
+            tSec += 1.0
+            distM += stepDistM
+        }
+
+        let urbanSnap = RideAnalyticsSnapshot.build(from: urbanTrack)
+        let urbanChart = urbanSnap.preparedChart(for: .heartRate)
+        let urbanSeries = urbanChart?.validMetricSeries ?? []
+        let urbanValues = urbanSeries.map(\.value)
+        let urbanFlats = countFlatRuns(urbanValues)
+        let urbanSegmentCount = Set(urbanSeries.map(\.segmentID)).count
+        let duplicateXCount = zip(urbanSeries, urbanSeries.dropFirst()).filter { $1.distanceKm <= $0.distanceKm + 1e-6 }.count
+
+        #expect(urbanSegmentCount == 1)
+        #expect(urbanFlats.ge2 == 0 && urbanFlats.ge3 == 0)
+        #expect(abs((urbanValues.max() ?? 0) - 181.0) < 1e-6)
+        #expect(urbanSnap.robustMaxHeartRate == 181)
+        #expect(duplicateXCount == 0)
+        #expect(urbanChart?.interpolatedValue(atDistanceKm: 15.6) != nil)
     }
 }
 

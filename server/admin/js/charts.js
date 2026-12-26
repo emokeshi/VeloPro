@@ -106,15 +106,18 @@ const PAD_BOTTOM = 24;
 const CANVAS_FONT_STACK = '"Figtree", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
 const HR_DISPLAY_MAX_GAP_SEC = 45.0;
 const HR_DISPLAY_TARGET_BINS = 140;
+const HR_DISPLAY_SPATIAL_BLACKOUT_MIN_METERS = 1000.0;
+const HR_DISPLAY_SPATIAL_BLACKOUT_FRACTION = 0.08;
 const HR_MIN_VALID_BPM = 30;
 const HR_MAX_VALID_BPM = 230;
 
 /**
  * 纯展示层心率 Double 精度平滑管线（绝不修改原始 points 或平均/峰值统计）：
- * 1. 孤立单点光学毛刺剔除；
- * 2. 按暂停/断流阈值（45s）分段，全平台 Double 连续去阶梯线性插值（移除 >=2 bpm 跳变门限，偶长峰锚吸附）；
- * 3. 按距离/横轴分桶 Double 均值降采样（~140 桶，精确保留全局峰值桶且不跨段合并）；
- * 4. 2 轮 Double 精度 3 点二项平滑 [0.25, 0.50, 0.25]（保护段首尾与全局峰值）。
+ * 1. 过滤有效心率点（跳过 nil/无效值）并执行孤立单点光学毛刺剔除；
+ * 2. 仅在 > 45s 时间暂停处阻止去阶梯跨暂停造假斜坡，全部结果保留在单一连续距离有序数组中（绝不因红灯暂停或瞬时 nil 丢点切碎距离轴曲线）；
+ * 3. 仅当出现真实大跨度空间断流（> max(1.0 km, totalDistanceKm * 0.08) 且零心率样本）时切分视觉分段；
+ * 4. 合并同横轴重合点（消除红灯同坐标垂直断崖），统一按距离等宽分桶求 Double 均值（~140 桶）并精确保留全局峰值桶；
+ * 5. 1 轮轻度 Double 精度 3 点二项平滑 [0.25, 0.50, 0.25]（保护段首尾与全局峰值）。
  *
  * @param {Array<object>} points
  * @param {Array<number>} xFractions
@@ -127,9 +130,9 @@ export function buildSmoothHeartRateDisplaySeries(points, xFractions, options = 
 
   const targetBins = Math.max(20, Number(options.targetBins) || HR_DISPLAY_TARGET_BINS);
   const maxGapSeconds = Number.isFinite(options.maxGapSeconds) ? options.maxGapSeconds : HR_DISPLAY_MAX_GAP_SEC;
-  const smoothingPasses = Number.isFinite(options.smoothingPasses) ? Math.max(0, options.smoothingPasses) : 2;
+  const smoothingPasses = Number.isFinite(options.smoothingPasses) ? Math.max(0, options.smoothingPasses) : 1;
 
-  // 提取有效心率点与时间戳/横轴位置
+  // 提取有效心率点与时间戳/距离/横轴位置（跳过 nil/无效心率点）
   const rawValid = [];
   for (let i = 0; i < n; i++) {
     const pt = points[i];
@@ -137,8 +140,12 @@ export function buildSmoothHeartRateDisplaySeries(points, xFractions, options = 
     if (!Number.isFinite(hr) || hr < HR_MIN_VALID_BPM || hr > HR_MAX_VALID_BPM) continue;
     const ms = Date.parse(pt.timestamp || "");
     const tSec = Number.isFinite(ms) ? ms / 1000 : null;
+    const rawDist = pt.distanceFromStart;
+    const distMeters = rawDist !== null && rawDist !== undefined && Number.isFinite(Number(rawDist))
+      ? Math.max(0, Number(rawDist))
+      : null;
     const xFrac = Number.isFinite(xFractions?.[i]) ? xFractions[i] : (n > 1 ? i / (n - 1) : 0);
-    rawValid.push({ index: i, tSec, xFrac, bpm: hr });
+    rawValid.push({ index: i, tSec, distMeters, xFrac, bpm: hr });
   }
   if (rawValid.length === 0) return [];
 
@@ -166,71 +173,82 @@ export function buildSmoothHeartRateDisplaySeries(points, xFractions, options = 
     }
   }
 
-  // 按断流或大时间间隙切分连续段
-  const rawSegments = [];
-  let seg = [despiked[0]];
+  // 计算真实空间断流阈值：仅当距离有效且存在 > max(1.0 km, totalDistance * 0.08) 的大跨度零样本空白时才切分视觉段
+  const allHaveDist = despiked.every((s) => s.distMeters !== null);
+  const totalDistMeters = allHaveDist
+    ? Math.max(0, despiked[despiked.length - 1].distMeters - despiked[0].distMeters)
+    : 0;
+  const spatialBlackoutMeters = Math.max(
+    HR_DISPLAY_SPATIAL_BLACKOUT_MIN_METERS,
+    totalDistMeters * HR_DISPLAY_SPATIAL_BLACKOUT_FRACTION
+  );
+  const enableSpatialSplit = allHaveDist && totalDistMeters > spatialBlackoutMeters;
+
+  // 2. 按时间暂停（> 45s）仅切分去阶梯子块（防止跨红灯暂停造假斜坡），但将全部结果合并回单一连续有序数组
+  const deStaircaseChunks = [];
+  let chunk = [despiked[0]];
   for (let i = 1; i < despiked.length; i++) {
     const prev = despiked[i - 1];
     const curr = despiked[i];
-    const indexGap = curr.index - prev.index;
-    const hasNullBetween = indexGap > 1 && points.slice(prev.index + 1, curr.index).some(
-      (p) => p == null || p.heartRate === null || p.heartRate === undefined || Number(p.heartRate) < HR_MIN_VALID_BPM
-    );
     const hasTimes = prev.tSec !== null && curr.tSec !== null;
     const dt = hasTimes ? curr.tSec - prev.tSec : 1;
-    if (hasNullBetween || dt < 0 || dt > maxGapSeconds) {
-      rawSegments.push(seg);
-      seg = [curr];
+    const isSpatialBlackout = enableSpatialSplit && (curr.distMeters - prev.distMeters) > spatialBlackoutMeters;
+    if (dt < 0 || dt > maxGapSeconds || isSpatialBlackout) {
+      deStaircaseChunks.push(chunk);
+      chunk = [curr];
     } else {
-      seg.push(curr);
+      chunk.push(curr);
     }
   }
-  rawSegments.push(seg);
+  deStaircaseChunks.push(chunk);
 
-  // 2. 段内 Double 精度连续去阶梯线性插值（无 >=2 bpm 跳变门限）
-  const deStaircasedSegments = rawSegments.map((segment) => {
-    if (segment.length < 2) return segment.map((s) => ({ ...s }));
+  const continuousPoints = [];
+  for (const seg of deStaircaseChunks) {
+    if (seg.length < 2) {
+      continuousPoints.push({ ...seg[0] });
+      continue;
+    }
     const runs = [];
     let runStart = 0;
-    let runVal = segment[0].bpm;
-    for (let i = 1; i < segment.length; i++) {
-      if (Math.abs(segment[i].bpm - runVal) > 1e-9) {
+    let runVal = seg[0].bpm;
+    for (let i = 1; i < seg.length; i++) {
+      if (Math.abs(seg[i].bpm - runVal) > 1e-9) {
         runs.push({ start: runStart, end: i - 1, bpm: runVal, length: i - runStart });
         runStart = i;
-        runVal = segment[i].bpm;
+        runVal = seg[i].bpm;
       }
     }
-    runs.push({ start: runStart, end: segment.length - 1, bpm: runVal, length: segment.length - runStart });
+    runs.push({ start: runStart, end: seg.length - 1, bpm: runVal, length: seg.length - runStart });
 
     if (runs.length < 2 || !runs.some((r) => r.length >= 2)) {
-      return segment.map((s) => ({ ...s }));
+      for (const s of seg) continuousPoints.push({ ...s });
+      continue;
     }
 
-    const useTimeAxis = segment.every((s) => s.tSec !== null) &&
-      (segment[segment.length - 1].tSec - segment[0].tSec) > 1e-6;
+    const useTimeAxis = seg.every((s) => s.tSec !== null) &&
+      (seg[seg.length - 1].tSec - seg[0].tSec) > 1e-6;
     const coordOf = (s) => (useTimeAxis ? s.tSec : s.xFrac);
 
     const anchors = runs.map((run, idx) => {
       let c;
       if (idx === 0) {
-        c = coordOf(segment[run.start]);
+        c = coordOf(seg[run.start]);
       } else if (idx === runs.length - 1) {
-        c = coordOf(segment[run.end]);
+        c = coordOf(seg[run.end]);
       } else {
         const isInteriorPeak = run.bpm > runs[idx - 1].bpm && run.bpm > runs[idx + 1].bpm;
-        if (isInteriorPeak && run.length % 2 === 0) {
-          c = coordOf(segment[run.start + (run.length >> 1)]);
+        if (isInteriorPeak) {
+          c = coordOf(seg[run.start + (run.length >> 1)]);
         } else {
-          c = 0.5 * (coordOf(segment[run.start]) + coordOf(segment[run.end]));
+          c = 0.5 * (coordOf(seg[run.start]) + coordOf(seg[run.end]));
         }
       }
       return { c, bpm: run.bpm };
     });
 
-    const out = new Array(segment.length);
     let cursor = 0;
-    for (let i = 0; i < segment.length; i++) {
-      const c = coordOf(segment[i]);
+    for (let i = 0; i < seg.length; i++) {
+      const c = coordOf(seg[i]);
       while (cursor + 1 < anchors.length && anchors[cursor + 1].c <= c) {
         cursor += 1;
       }
@@ -246,30 +264,51 @@ export function buildSmoothHeartRateDisplaySeries(points, xFractions, options = 
         const frac = gap > 1e-9 ? Math.min(1, Math.max(0, (c - left.c) / gap)) : 0.5;
         bpm = left.bpm + (right.bpm - left.bpm) * frac;
       }
-      out[i] = { ...segment[i], bpm };
+      continuousPoints.push({ ...seg[i], bpm });
     }
-    return out;
-  });
+  }
+
+  // 仅按真实大跨度空间断流切分视觉段（常规城市骑行恒为 1 段）
+  const spatialSegments = [];
+  let currentSeg = [continuousPoints[0]];
+  for (let i = 1; i < continuousPoints.length; i++) {
+    const prev = continuousPoints[i - 1];
+    const curr = continuousPoints[i];
+    if (enableSpatialSplit && (curr.distMeters - prev.distMeters) > spatialBlackoutMeters) {
+      spatialSegments.push(currentSeg);
+      currentSeg = [curr];
+    } else {
+      currentSeg.push(curr);
+    }
+  }
+  spatialSegments.push(currentSeg);
 
   let globalPeak = -Infinity;
   let totalValid = 0;
-  for (const s of deStaircasedSegments) {
+  for (const s of spatialSegments) {
     totalValid += s.length;
     for (const pt of s) {
       if (pt.bpm > globalPeak) globalPeak = pt.bpm;
     }
   }
 
-  // 3. 按段等宽横轴（距离）分桶 Double 均值降采样 + 精确保留全局峰值桶
-  const binnedSegments = deStaircasedSegments.map((segment) => {
-    // 合并同横轴重合点
+  // 3. 统一全段等宽横轴（距离）分桶 Double 均值降采样 + 精确保留全局峰值桶
+  const binnedSegments = spatialSegments.map((segment) => {
+    // 合并同横轴重合点（消除红灯停顿同距离垂直断崖）
     const deduped = [];
     let i = 0;
     while (i < segment.length) {
       const start = i;
       const anchorX = segment[i].xFrac;
+      const anchorDist = segment[i].distMeters;
       let end = i;
-      while (end + 1 < segment.length && Math.abs(segment[end + 1].xFrac - anchorX) < 1e-5) {
+      while (
+        end + 1 < segment.length &&
+        (Math.abs(segment[end + 1].xFrac - anchorX) < 1e-5 ||
+          (anchorDist !== null &&
+            segment[end + 1].distMeters !== null &&
+            (segment[end + 1].distMeters - anchorDist) < 0.5))
+      ) {
         end += 1;
       }
       if (start === end) {
@@ -364,7 +403,7 @@ export function buildSmoothHeartRateDisplaySeries(points, xFractions, options = 
     return out;
   });
 
-  // 4. Double 精度 3 点二项平滑 [0.25, 0.50, 0.25]（保护段首尾与全局峰值）
+  // 4. 1 轮轻度 Double 精度 3 点二项平滑 [0.25, 0.50, 0.25]（保护段首尾与全局峰值）
   return binnedSegments.map((segment) => {
     if (segment.length < 3 || smoothingPasses <= 0) return segment;
     let cur = segment.map((p) => ({ ...p }));
@@ -380,7 +419,7 @@ export function buildSmoothHeartRateDisplaySeries(points, xFractions, options = 
   });
 }
 
-function interpolateDisplaySegments(segments, xFrac) {
+function interpolateDisplaySegments(segments, xFrac, requireInBounds = false) {
   if (!Array.isArray(segments) || segments.length === 0 || !Number.isFinite(xFrac)) return null;
   let best = null;
   let bestDist = Infinity;
@@ -388,7 +427,7 @@ function interpolateDisplaySegments(segments, xFrac) {
     if (!seg.length) continue;
     if (seg.length === 1) {
       const d = Math.abs(xFrac - seg[0].xFrac);
-      if (d < bestDist) {
+      if (!requireInBounds && d < bestDist) {
         bestDist = d;
         best = seg[0].bpm;
       }
@@ -409,6 +448,7 @@ function interpolateDisplaySegments(segments, xFrac) {
       const frac = span > 1e-9 ? Math.min(1, Math.max(0, (xFrac - p0.xFrac) / span)) : 0;
       return p0.bpm + (p1.bpm - p0.bpm) * frac;
     }
+    if (requireInBounds) continue;
     const dStart = Math.abs(xFrac - seg[0].xFrac);
     if (dStart < bestDist) {
       bestDist = dStart;
@@ -1002,11 +1042,17 @@ export class TelemetryChartsPanel {
     ctx.stroke();
 
     const hv = ch.values[this.hoverIndex];
-    if (hv !== null && hv !== undefined) {
-      const displayVal =
-        ch.cfg.key === "hr" && Array.isArray(ch.displaySegments) && ch.displaySegments.length > 0
-          ? interpolateDisplaySegments(ch.displaySegments, this.xFractions[this.hoverIndex] ?? 0) ?? hv
-          : hv;
+    const hoverXFrac = this.xFractions[this.hoverIndex] ?? 0;
+    const hrInterpVal =
+      ch.cfg.key === "hr" && Array.isArray(ch.displaySegments) && ch.displaySegments.length > 0
+        ? interpolateDisplaySegments(ch.displaySegments, hoverXFrac, hv === null || hv === undefined)
+        : null;
+    const displayVal =
+      ch.cfg.key === "hr" && hrInterpVal !== null
+        ? hrInterpVal
+        : hv;
+    const labelVal = hv !== null && hv !== undefined ? hv : hrInterpVal;
+    if (displayVal !== null && displayVal !== undefined && labelVal !== null && labelVal !== undefined) {
       const hy = yOf(displayVal);
       ctx.beginPath();
       ctx.arc(hx, hy, 4, 0, Math.PI * 2);
@@ -1017,7 +1063,7 @@ export class TelemetryChartsPanel {
       ctx.stroke();
 
       const distKm = ((Number(this.points[this.hoverIndex]?.distanceFromStart) || 0) / 1000).toFixed(2);
-      const formattedVal = ch.cfg.key === "hr" ? Math.round(hv).toString() : hv.toFixed(ch.cfg.digits);
+      const formattedVal = ch.cfg.key === "hr" ? Math.round(labelVal).toString() : labelVal.toFixed(ch.cfg.digits);
       const bubbleText = this.useDistanceAxis
         ? `${formattedVal} ${ch.cfg.unit} · ${distKm} km`
         : `${formattedVal} ${ch.cfg.unit}`;
