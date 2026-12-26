@@ -195,7 +195,7 @@ struct SettingsView: View {
                     Text("数据")
                 } footer: {
                     Text(Self.formattedAppVersion())
-                        .font(VeloTypography.caption(size: 12.5, weight: .regular))
+                        .font(.footnote)
                         .foregroundStyle(VeloPalette.secondaryText)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 16)
@@ -361,7 +361,7 @@ struct SettingsView: View {
                 }
                 Spacer(minLength: 8)
                 Text(status.text)
-                    .font(VeloTypography.body(size: 14, weight: .regular))
+                    .font(.subheadline)
                     .foregroundStyle(status.isError ? VeloPalette.destructiveRed : VeloPalette.secondaryText)
                     .lineLimit(1)
                 Image(systemName: "chevron.right")
@@ -531,7 +531,7 @@ struct SettingsView: View {
                                 .foregroundStyle(VeloPalette.primaryText)
                             Spacer()
                             Text(activeStatusText)
-                                .font(VeloTypography.body(size: 14, weight: .medium))
+                                .font(.subheadline.weight(.medium))
                                 .foregroundStyle(activeCloudSyncSheetStatusColor)
                         }
                         .listRowBackground(VeloPalette.cardSurface)
@@ -574,7 +574,7 @@ struct SettingsView: View {
                                 ProgressView()
                             } else if !hasServer, let statusMessage = cloudSyncSheetStatusMessage {
                                 Text(statusMessage)
-                                    .font(VeloTypography.body(size: 14, weight: .medium))
+                                    .font(.subheadline.weight(.medium))
                                     .foregroundStyle(activeCloudSyncSheetStatusColor)
                             }
                         }
@@ -1412,7 +1412,7 @@ private struct BodyAndBikeSettingsView: View {
                     .foregroundStyle(VeloPalette.primaryText)
                 Spacer(minLength: 8)
                 Text(summary)
-                    .font(VeloTypography.body(size: 14, weight: .regular))
+                    .font(.subheadline)
                     .foregroundStyle(VeloPalette.secondaryText)
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
@@ -1846,7 +1846,7 @@ private struct DrivetrainCassetteEditorSheet: View {
                            let maxCog = parsed.first,
                            let minCog = parsed.last {
                             Text("\(parsed.count) 速 · \(minCog)-\(maxCog)T")
-                                .font(VeloTypography.body(size: 14, weight: .regular))
+                                .font(.subheadline)
                                 .foregroundStyle(VeloPalette.secondaryText)
                         } else {
                             Text("需 8–13 个不重复齿数，范围 9–60T")

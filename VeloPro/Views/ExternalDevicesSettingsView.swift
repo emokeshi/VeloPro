@@ -840,7 +840,7 @@ struct ExternalDevicesSettingsView: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "plus")
+                        Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.primaryText)
                     }
@@ -922,9 +922,9 @@ struct ExternalDevicesSettingsView: View {
 
         return Section("心率通道") {
             HStack(spacing: 12) {
-                Image(systemName: "heart")
+                Image(systemName: isActive ? "heart.fill" : "heart")
                     .font(.system(size: 17, weight: .regular))
-                    .foregroundStyle(isActive ? VeloPalette.destructiveRed : VeloPalette.primaryText)
+                    .foregroundStyle(isActive ? VeloPalette.semanticHeartRate : VeloPalette.primaryText)
                     .frame(width: 24)
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -933,7 +933,7 @@ struct ExternalDevicesSettingsView: View {
                         .foregroundStyle(VeloPalette.primaryText)
                     if let liveBpm {
                         Text("实时心率 \(liveBpm) bpm")
-                            .font(VeloTypography.body(size: 14, weight: .regular))
+                            .font(.subheadline)
                             .foregroundStyle(VeloPalette.secondaryText)
                     }
                 }
@@ -948,7 +948,7 @@ struct ExternalDevicesSettingsView: View {
                     HStack {
                         Text("授权访问")
                             .font(.body.weight(.medium))
-                            .foregroundStyle(VeloPalette.primaryText)
+                            .foregroundStyle(VeloPalette.athleticBlue)
                         Spacer()
                         if isRequestingHealthAuth {
                             ProgressView()
@@ -990,7 +990,7 @@ struct ExternalDevicesSettingsView: View {
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             Text(info.subtitle)
-                                .font(VeloTypography.body(size: 14, weight: .regular))
+                                .font(.subheadline)
                                 .foregroundStyle(VeloPalette.secondaryText)
                                 .lineLimit(1)
                                 .truncationMode(.tail)

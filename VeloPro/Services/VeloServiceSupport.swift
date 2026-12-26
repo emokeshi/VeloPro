@@ -127,6 +127,25 @@ nonisolated final class MutexLRUCache<Key: Hashable & Sendable, Value: Sendable>
         }
     }
 
+    func rekeyEntries(_ transform: (Key) -> Key?) {
+        storage.withLock { state in
+            var updatedEntries: [Key: Value] = [:]
+            updatedEntries.reserveCapacity(state.entries.count)
+            var updatedOrder: [Key] = []
+            updatedOrder.reserveCapacity(state.accessOrder.count)
+
+            for key in state.accessOrder {
+                guard let value = state.entries[key] else { continue }
+                let targetKey = transform(key) ?? key
+                updatedEntries[targetKey] = value
+                updatedOrder.removeAll { $0 == targetKey }
+                updatedOrder.append(targetKey)
+            }
+            state.entries = updatedEntries
+            state.accessOrder = updatedOrder
+        }
+    }
+
     func removeAll() {
         storage.withLock { state in
             state.entries.removeAll(keepingCapacity: false)

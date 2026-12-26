@@ -679,21 +679,35 @@ struct MapRouteAndDetailUITests {
         #expect(region != nil && region!.span.latitudeDelta >= 0.004)
     }
 
-    @Test("RideRouteSnapshotStore 内存警告清空 LRU 并保留 crisp_v9 磁盘、updatedAt 清理旧文件、云端补轨与无负缓存")
+    @Test("RideRouteSnapshotStore 内存警告清空 LRU 并保留 crisp_v10 磁盘、尺寸桶量化、updatedAt 清理旧文件与无负缓存")
     func snapshotStoreMemoryWarningLRUStaleCleanupBackfillAndNoNegativeCache() async throws {
         let tempDir = try TestSupport.makeTempDirectory(prefix: "SnapshotStore")
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        // 1. 内存警告清空内存缓存但保留 crisp_v9 磁盘缓存，且命中磁盘恢复
+        #expect(RideRouteSnapshotStore.diskCacheVersionTag == "crisp_v10")
+
+        // 0. 卡片宽度按 16pt 桶量化，保持真实高度 184pt
+        let s375 = RideRouteSnapshotStore.quantizedSnapshotSize(containerWidth: 335, height: 184)
+        let s393 = RideRouteSnapshotStore.quantizedSnapshotSize(containerWidth: 353, height: 184)
+        let s440 = RideRouteSnapshotStore.quantizedSnapshotSize(containerWidth: 400, height: 184)
+        #expect(s375 == CGSize(width: 336, height: 184))
+        #expect(s393 == CGSize(width: 352, height: 184))
+        #expect(s440 == CGSize(width: 400, height: 184))
+        #expect(RideRouteSnapshotStore.sizeToken(for: s393) == "w352x184")
+        #expect(RideRouteSnapshotStore.quantizedSnapshotSize(containerWidth: 180, height: 184).width == 240)
+        #expect(RideRouteSnapshotStore.quantizedSnapshotSize(containerWidth: 500, height: 184).width == 440)
+
+        // 1. 内存警告清空内存缓存但保留 crisp_v10 磁盘缓存，且命中磁盘恢复
         let center = NotificationCenter()
         let store = RideRouteSnapshotStore(notificationCenter: center, snapshotsDirectory: tempDir, maxMemoryEntries: 2)
         let rideID = UUID()
         let updatedAt = baseDate
         let img = Self.makeTinyImage()
+        let testSize = CGSize(width: 352, height: 184)
 
-        let diskURL = try #require(RideRouteSnapshotStore.cacheFileURL(for: rideID, updatedAt: updatedAt, isDarkMode: false, in: tempDir))
+        let diskURL = try #require(RideRouteSnapshotStore.cacheFileURL(for: rideID, updatedAt: updatedAt, isDarkMode: false, size: testSize, in: tempDir))
         try #require(img.pngData()).write(to: diskURL, options: [.atomic])
-        store.storeInMemoryCache(img, for: rideID, updatedAt: updatedAt, isDarkMode: false)
+        store.storeInMemoryCache(img, for: rideID, updatedAt: updatedAt, isDarkMode: false, size: testSize)
         #expect(store.memoryCacheCount == 1)
 
         center.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
@@ -701,33 +715,38 @@ struct MapRouteAndDetailUITests {
 
         let recovered = await store.snapshot(
             for: rideID, updatedAt: updatedAt, trackRelativePath: "unused.json",
-            trackStore: FailingTrackStore(), size: CGSize(width: 360, height: 196), scale: 2.0, isDarkMode: false
+            trackStore: FailingTrackStore(), size: testSize, scale: 2.0, isDarkMode: false
         )
         #expect(recovered != nil && store.memoryCacheCount == 1)
 
         // 2. LRU 容量上限=2 淘汰最久未用
         let id2 = UUID(); let id3 = UUID()
-        store.storeInMemoryCache(img, for: id2, updatedAt: updatedAt, isDarkMode: false)
-        store.storeInMemoryCache(img, for: id3, updatedAt: updatedAt, isDarkMode: false)
+        store.storeInMemoryCache(img, for: id2, updatedAt: updatedAt, isDarkMode: false, size: testSize)
+        store.storeInMemoryCache(img, for: id3, updatedAt: updatedAt, isDarkMode: false, size: testSize)
         #expect(store.memoryCacheCount == 2)
-        #expect(store.cachedSnapshotIfAvailable(for: rideID, updatedAt: updatedAt, isDarkMode: false) == nil)
-        #expect(store.cachedSnapshotIfAvailable(for: id3, updatedAt: updatedAt, isDarkMode: false) != nil)
+        #expect(store.cachedSnapshotIfAvailable(for: rideID, updatedAt: updatedAt, isDarkMode: false, size: testSize) == nil)
+        #expect(store.cachedSnapshotIfAvailable(for: id3, updatedAt: updatedAt, isDarkMode: false, size: testSize) != nil)
 
-        // 3. updatedAt 整秒缓存键与同 rideID 旧文件清理
+        // 3. updatedAt 整秒缓存键与旧代际（crisp_v9 / crisp_v8）文件自动清理
         let oldDate = Date(timeIntervalSince1970: 1_764_300_000.2)
         let newDate = Date(timeIntervalSince1970: 1_764_300_125.9)
-        let oldName = RideRouteSnapshotStore.cacheFilename(for: id2, updatedAt: oldDate, isDarkMode: false)
-        let newName = RideRouteSnapshotStore.cacheFilename(for: id2, updatedAt: newDate, isDarkMode: false)
-        let legacyName = "\(id2.uuidString)_crisp_v8.png"
-        let otherName = RideRouteSnapshotStore.cacheFilename(for: id3, updatedAt: oldDate, isDarkMode: false)
-        for name in [oldName, newName, legacyName, otherName] {
+        let oldName = RideRouteSnapshotStore.cacheFilename(for: id2, updatedAt: oldDate, isDarkMode: false, size: testSize)
+        let newName = RideRouteSnapshotStore.cacheFilename(for: id2, updatedAt: newDate, isDarkMode: false, size: testSize)
+        let legacyV9Name = "\(id2.uuidString)_u1764300125_crisp_v9.png"
+        let legacyV8Name = "\(id2.uuidString)_crisp_v8.png"
+        let otherName = RideRouteSnapshotStore.cacheFilename(for: id3, updatedAt: oldDate, isDarkMode: false, size: testSize)
+        for name in [oldName, newName, legacyV9Name, legacyV8Name, otherName] {
             try Data([0x89, 0x50]).write(to: tempDir.appending(path: name))
         }
+        RideRouteSnapshotStore.cleanupLegacyVersionSnapshots(in: tempDir)
+        let afterLegacyCleanup = Set(try FileManager.default.contentsOfDirectory(atPath: tempDir.path))
+        #expect(!afterLegacyCleanup.contains(legacyV9Name) && !afterLegacyCleanup.contains(legacyV8Name) && afterLegacyCleanup.contains(newName))
+
         RideRouteSnapshotStore.cleanupStaleDiskSnapshots(for: id2, keepingFilenames: [newName], in: tempDir)
         let remaining = Set(try FileManager.default.contentsOfDirectory(atPath: tempDir.path))
-        #expect(!remaining.contains(oldName) && !remaining.contains(legacyName) && remaining.contains(newName) && remaining.contains(otherName))
+        #expect(!remaining.contains(oldName) && remaining.contains(newName) && remaining.contains(otherName))
 
-        // 4. 本地轨缺失自动触发云端补拉 + rebindSnapshotsUpdatedAt 无损延续
+        // 4. 本地轨缺失自动触发云端补拉 + rebindSnapshotsUpdatedAt 跨尺寸桶无损延续
         let samplePoints = [makePoint(second: 0, speed: 7), makePoint(second: 5, latOffset: 0.0015, lonOffset: 0.002, speed: 8)]
         let remoteCalls = Mutex<Int>(0)
         let attemptCounter = Mutex<Int>(0)
@@ -744,21 +763,21 @@ struct MapRouteAndDetailUITests {
         let targetID = UUID()
         let firstFail = await backfillStore.snapshot(
             for: targetID, updatedAt: updatedAt, trackRelativePath: "missing.json",
-            trackStore: FailingTrackStore(), size: CGSize(width: 360, height: 196), scale: 2.0, isDarkMode: false,
+            trackStore: FailingTrackStore(), size: testSize, scale: 2.0, isDarkMode: false,
             remoteTrackFetcher: { remoteCalls.withLock { $0 += 1 }; return samplePoints }
         )
-        #expect(firstFail == nil && backfillStore.cachedSnapshotIfAvailable(for: targetID, updatedAt: updatedAt, isDarkMode: false) == nil)
+        #expect(firstFail == nil && backfillStore.cachedSnapshotIfAvailable(for: targetID, updatedAt: updatedAt, isDarkMode: false, size: testSize) == nil)
 
         let secondOk = await backfillStore.snapshot(
             for: targetID, updatedAt: updatedAt, trackRelativePath: "missing.json",
-            trackStore: FailingTrackStore(), size: CGSize(width: 360, height: 196), scale: 2.0, isDarkMode: false,
+            trackStore: FailingTrackStore(), size: testSize, scale: 2.0, isDarkMode: false,
             remoteTrackFetcher: { remoteCalls.withLock { $0 += 1 }; return samplePoints }
         )
         #expect(secondOk != nil && remoteCalls.withLock { $0 } == 2)
 
         let renamedAt = updatedAt.addingTimeInterval(60)
         await backfillStore.rebindSnapshotsUpdatedAt(for: targetID, from: updatedAt, to: renamedAt)
-        #expect(backfillStore.cachedSnapshotIfAvailable(for: targetID, updatedAt: renamedAt, isDarkMode: false) != nil)
+        #expect(backfillStore.cachedSnapshotIfAvailable(for: targetID, updatedAt: renamedAt, isDarkMode: false, size: testSize) != nil)
 
         // 5. 详情图表寻点浮标档位文本对齐（含齿数 / 仅索引 / 无档位）
         let gearPoint = TestSupport.makeTrackPoint(timestamp: updatedAt, speed: 9.0, rearGearIndex: 7, frontGearTeeth: 52, rearGearTeeth: 17)
@@ -767,6 +786,27 @@ struct MapRouteAndDetailUITests {
         #expect(ChartScrubCalloutLayout.calloutText(distanceText: "12.30 km", valueText: "32.4 km/h", point: gearPoint) == "12.30 km · 32.4 km/h · 52×17T")
         #expect(ChartScrubCalloutLayout.calloutText(distanceText: "12.30 km", valueText: "32.4 km/h", point: indexOnlyGearPoint) == "12.30 km · 32.4 km/h · 13档")
         #expect(ChartScrubCalloutLayout.calloutText(distanceText: "12.30 km", valueText: "32.4 km/h", point: plainPoint) == "12.30 km · 32.4 km/h")
+    }
+
+    @Test("RideCropRangeSliderMath 钳位与防死锁归属及速度 Y 轴整数去零")
+    func cropRangeSliderMathAndSpeedYAxisFormatting() {
+        #expect(RideCropRangeSliderMath.clampedStartIndex(proposed: -5, currentEnd: 20, maxIndex: 100) == 0)
+        #expect(RideCropRangeSliderMath.clampedStartIndex(proposed: 25, currentEnd: 20, maxIndex: 100) == 19)
+        #expect(RideCropRangeSliderMath.clampedEndIndex(proposed: 15, currentStart: 20, maxIndex: 100) == 21)
+        #expect(RideCropRangeSliderMath.clampedEndIndex(proposed: 140, currentStart: 20, maxIndex: 100) == 100)
+
+        #expect(RideCropRangeSliderMath.preferredThumb(touchX: 40, startX: 100, endX: 200) == .start)
+        #expect(RideCropRangeSliderMath.preferredThumb(touchX: 260, startX: 100, endX: 200) == .end)
+        #expect(RideCropRangeSliderMath.preferredThumb(touchX: 99, startX: 100, endX: 100) == .start)
+        #expect(RideCropRangeSliderMath.preferredThumb(touchX: 101, startX: 100, endX: 100) == .end)
+
+        #expect(RideCropRangeSliderMath.index(forFraction: 0.5, maxIndex: 100) == 50)
+        #expect(RideCropRangeSliderMath.fraction(forIndex: 25, maxIndex: 100) == 0.25)
+
+        #expect(ChartScrubCalloutLayout.formatYAxisValue(10.0, for: .speed) == "10")
+        #expect(ChartScrubCalloutLayout.formatYAxisValue(20.02, for: .speed) == "20")
+        #expect(ChartScrubCalloutLayout.formatYAxisValue(7.5, for: .speed) == "7.5")
+        #expect(ChartScrubCalloutLayout.formatYAxisValue(148.4, for: .heartRate) == "148")
     }
 
     @Test("Figtree 4 个静态字重已正确注册且中英同字重级联可用")

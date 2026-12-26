@@ -250,16 +250,6 @@ struct RideAnalysisChartView: View {
                     }
                 }
 
-                if let maxHR = effectiveMaxHeartRate, hasHeartRateChart {
-                    HStack {
-                        Spacer()
-                        Text("\(maxHR)")
-                            .font(VeloTypography.metricLabel(size: 13, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.bottom, 4)
-                }
-
                 metricChartArea(
                     metric: .heartRate,
                     fillColor: VeloPalette.chartHeartRateFill,
@@ -438,13 +428,54 @@ nonisolated enum ChartScrubCalloutLayout {
         }
         return "\(distanceText) · \(valueText)"
     }
+
+    /// 格式化图表 Y 轴数值刻度（速度整数刻度去除冗余 `.0`，其余指标取整）。
+    static func formatYAxisValue(_ value: Double, for metric: RideChartMetric) -> String {
+        guard value.isFinite else { return "0" }
+        switch metric {
+        case .speed:
+            let rounded = value.rounded()
+            if abs(value - rounded) < 0.05 {
+                return String(Int(rounded))
+            }
+            return String(format: "%.1f", value)
+        case .heartRate, .power, .cadence, .altitude:
+            return String(Int(value.rounded()))
+        }
+    }
+
+    /// 格式化图表悬浮气泡读数。
+    @MainActor
+    static func formatScrubValue(for point: TrackPoint, metric: RideChartMetric) -> String {
+        switch metric {
+        case .heartRate:
+            if let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) {
+                return "\(hr) bpm"
+            }
+            return "--"
+        case .speed:
+            return "\(RideMetricsFormatter.speedKmh(point.speed)) km/h"
+        case .power:
+            let effectivePower = point.cadence == 0 ? 0.0 : point.estimatedPower
+            return "\(RideMetricsFormatter.powerWatts(effectivePower)) W"
+        case .cadence:
+            if let rpm = point.cadence, PhysiologyBounds.isValidCadenceRPM(rpm, allowZero: true) {
+                return "\(rpm) RPM"
+            }
+            return "--"
+        case .altitude:
+            return "\(RideMetricsFormatter.altitudeMeters(point.altitude)) m"
+        }
+    }
 }
 
-/// 单张面积图局部搓擦隔离状态：仅由 `.chartOverlay` 子视图观测，避免 120Hz 手指拖动触发外层 `Chart` 520+ `AreaMark` 重 diff。
+/// 单张面积图局部搓擦隔离状态：仅由顶部读数槽与 `.chartOverlay` 子视图观测，避免 120Hz 手指拖动触发外层 `Chart` 520+ `AreaMark` 重 diff。
 @MainActor
 @Observable
 private final class ChartScrubLocalState {
     var scrubbedDistanceKm: Double?
+    var plotMinX: CGFloat = 0
+    var plotWidth: CGFloat = 0
     @ObservationIgnored var lastHapticKilometer: Int?
 
     func reset() {
@@ -498,105 +529,114 @@ private struct StravaSolidAreaChart: View {
             endPoint: .bottom
         )
 
-        Chart {
-            // 1. 底层浅灰海拔山影轮廓（仅在心率/速度/功率图且海拔极差 >= 1m 时显示）
-            if showElevationSilhouette && model.hasMeaningfulElevation {
-                ForEach(model.elevationSilhouetteSeries, id: \.offset) { item in
-                    AreaMark(
-                        x: .value("距离", item.distanceKm),
-                        yStart: .value("基线", domain.lowerBound),
-                        yEnd: .value("海拔山影", item.mappedAlt),
-                        series: .value("图层", "elevation_silhouette")
-                    )
-                    .foregroundStyle(VeloPalette.stravaElevationSilhouette.opacity(0.5))
-                    .interpolationMethod(.monotone)
-                }
-            }
-
-            // 2. 通透线性渐变面积 + 顶部 2pt 清晰实线描边（纯静态图层，零搓擦 Mark 依赖，120Hz 搓擦不触发重 diff）
-            if model.validMetricSeries.count == 1, let single = model.validMetricSeries.first {
-                PointMark(
-                    x: .value("距离", single.distanceKm),
-                    y: .value(metric.title, single.value)
-                )
-                .symbolSize(40)
-                .foregroundStyle(fillColor)
-            } else {
-                ForEach(model.validMetricSeries, id: \.offset) { item in
-                    AreaMark(
-                        x: .value("距离", item.distanceKm),
-                        yStart: .value("基线", domain.lowerBound),
-                        yEnd: .value(metric.title, item.value),
-                        series: .value("图层", "\(metric.rawValue)_area")
-                    )
-                    .foregroundStyle(areaGradient)
-                    .interpolationMethod(.monotone)
-                }
-
-                ForEach(model.validMetricSeries, id: \.offset) { item in
-                    LineMark(
-                        x: .value("距离", item.distanceKm),
-                        y: .value(metric.title, item.value),
-                        series: .value("图层", "\(metric.rawValue)_line")
-                    )
-                    .foregroundStyle(fillColor)
-                    .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.monotone)
-                }
-            }
-        }
-        .chartXScale(domain: 0...maxKm)
-        .chartYScale(domain: domain)
-        .chartXSelection(value: scrubSelectionBinding)
-        .chartOverlay { proxy in
-            ChartScrubOverlayView(
-                proxy: proxy,
+        VStack(alignment: .leading, spacing: 4) {
+            ChartScrubHeaderPillView(
                 localScrub: localScrub,
                 metric: metric,
-                preparedModel: model,
-                fillColor: fillColor
+                preparedModel: model
             )
-        }
-        .chartLegend(.hidden)
-        .chartXAxis {
-            AxisMarks(values: model.allXTicks) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(VeloPalette.chartGridLine)
-                AxisValueLabel(
-                    anchor: ((value.as(Double.self) ?? 0) / max(maxKm, 1e-6)) > 0.86 ? .topTrailing : .top
-                ) {
-                    if let km = value.as(Double.self),
-                       km > 1e-4,
-                       abs(km - maxKm) > 1e-4 {
-                        Text(ChartAxisTicks.formatDistanceTick(km, step: model.xTickStep))
-                            .font(VeloTypography.caption(size: 11, weight: .regular))
-                            .foregroundStyle(.secondary)
+            .frame(height: 26)
+
+            Chart {
+                // 1. 底层浅灰海拔山影轮廓（仅在心率/速度/功率图且海拔极差 >= 1m 时显示）
+                if showElevationSilhouette && model.hasMeaningfulElevation {
+                    ForEach(model.elevationSilhouetteSeries, id: \.offset) { item in
+                        AreaMark(
+                            x: .value("距离", item.distanceKm),
+                            yStart: .value("基线", domain.lowerBound),
+                            yEnd: .value("海拔山影", item.mappedAlt),
+                            series: .value("图层", "elevation_silhouette")
+                        )
+                        .foregroundStyle(VeloPalette.stravaElevationSilhouette.opacity(0.5))
+                        .interpolationMethod(.monotone)
+                    }
+                }
+
+                // 2. 通透线性渐变面积 + 顶部 2pt 清晰实线描边（纯静态图层，零搓擦 Mark 依赖，120Hz 搓擦不触发重 diff）
+                if model.validMetricSeries.count == 1, let single = model.validMetricSeries.first {
+                    PointMark(
+                        x: .value("距离", single.distanceKm),
+                        y: .value(metric.title, single.value)
+                    )
+                    .symbolSize(40)
+                    .foregroundStyle(fillColor)
+                } else {
+                    ForEach(model.validMetricSeries, id: \.offset) { item in
+                        AreaMark(
+                            x: .value("距离", item.distanceKm),
+                            yStart: .value("基线", domain.lowerBound),
+                            yEnd: .value(metric.title, item.value),
+                            series: .value("图层", "\(metric.rawValue)_area")
+                        )
+                        .foregroundStyle(areaGradient)
+                        .interpolationMethod(.monotone)
+                    }
+
+                    ForEach(model.validMetricSeries, id: \.offset) { item in
+                        LineMark(
+                            x: .value("距离", item.distanceKm),
+                            y: .value(metric.title, item.value),
+                            series: .value("图层", "\(metric.rawValue)_line")
+                        )
+                        .foregroundStyle(fillColor)
+                        .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+                        .interpolationMethod(.monotone)
                     }
                 }
             }
-        }
-        .chartYAxis {
-            AxisMarks(position: .leading, values: model.allYTicks) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(VeloPalette.chartGridLine)
-                AxisValueLabel {
-                    if let num = value.as(Double.self) {
-                        if abs(num - domain.lowerBound) < 1e-4 {
-                            Text(yAxisUnitLabel)
-                                .font(VeloTypography.caption(size: 11, weight: .regular))
-                                .foregroundStyle(.secondary)
-                        } else if abs(num - domain.upperBound) >= 1e-4 {
-                            Text(formatYAxisValue(num, for: metric))
+            .chartXScale(domain: 0...maxKm)
+            .chartYScale(domain: domain)
+            .chartXSelection(value: scrubSelectionBinding)
+            .chartOverlay { proxy in
+                ChartScrubOverlayView(
+                    proxy: proxy,
+                    localScrub: localScrub,
+                    metric: metric,
+                    preparedModel: model,
+                    fillColor: fillColor
+                )
+            }
+            .chartLegend(.hidden)
+            .chartXAxis {
+                AxisMarks(values: model.allXTicks) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(VeloPalette.chartGridLine)
+                    AxisValueLabel(
+                        anchor: ((value.as(Double.self) ?? 0) / max(maxKm, 1e-6)) > 0.86 ? .topTrailing : .top
+                    ) {
+                        if let km = value.as(Double.self),
+                           km > 1e-4,
+                           abs(km - maxKm) > 1e-4 {
+                            Text(ChartAxisTicks.formatDistanceTick(km, step: model.xTickStep))
                                 .font(VeloTypography.caption(size: 11, weight: .regular))
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
             }
+            .chartYAxis {
+                AxisMarks(position: .leading, values: model.allYTicks) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(VeloPalette.chartGridLine)
+                    AxisValueLabel {
+                        if let num = value.as(Double.self) {
+                            if abs(num - domain.lowerBound) < 1e-4 {
+                                Text(yAxisUnitLabel)
+                                    .font(VeloTypography.caption(size: 11, weight: .regular))
+                                    .foregroundStyle(.secondary)
+                            } else if abs(num - domain.upperBound) >= 1e-4 {
+                                Text(ChartScrubCalloutLayout.formatYAxisValue(num, for: metric))
+                                    .font(VeloTypography.caption(size: 11, weight: .regular))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: chartHeight)
+            .contentShape(Rectangle())
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: chartHeight)
-        .contentShape(Rectangle())
         .onChange(of: dataVersion) { _, _ in
             localScrub.reset()
         }
@@ -605,26 +645,15 @@ private struct StravaSolidAreaChart: View {
     private var yAxisUnitLabel: String {
         metric == .heartRate ? "bpm" : metric.unit
     }
-
-    private func formatYAxisValue(_ value: Double, for metric: RideChartMetric) -> String {
-        switch metric {
-        case .speed:
-            return String(format: "%.1f", value)
-        case .heartRate, .power, .cadence, .altitude:
-            return String(Int(value.rounded()))
-        }
-    }
 }
 
-/// 独立 120Hz 搓擦覆盖层：将竖直准星、高亮点圆环与边缘钳位悬浮读数气泡完全隔离在 `.chartOverlay` 中绘制。
-private struct ChartScrubOverlayView: View {
+/// 图表顶部预留 26pt 搓擦读数气泡槽：与 `plotFrame.minY` 物理分离，拖过峰值也绝不遮挡曲线高点，并保持 120Hz `Chart` 零重绘。
+private struct ChartScrubHeaderPillView: View {
     private static let calloutUIFont = VeloTypography.uiFont(size: 12, weight: .semibold)
 
-    let proxy: ChartProxy
     let localScrub: ChartScrubLocalState
     let metric: RideChartMetric
     let preparedModel: PreparedSolidAreaChartModel
-    let fillColor: Color
 
     @State private var measuredCalloutLabel: String = ""
     @State private var measuredCalloutWidth: CGFloat = 0
@@ -636,30 +665,91 @@ private struct ChartScrubOverlayView: View {
         }()
 
         GeometryReader { geometry in
-            if let point = activePoint,
-               let plotAnchor = proxy.plotFrame {
-                let plotFrame = geometry[plotAnchor]
-                let maxKm = preparedModel.maxDistanceKm
-                let domain = preparedModel.domain
+            if let point = activePoint {
+                let maxKm = max(preparedModel.maxDistanceKm, 1e-6)
                 let activeKm = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart / 1000.0) : 0
-                let clampedActiveKm = min(max(activeKm, 0), maxKm)
+                let clampedFraction = min(max(activeKm / maxKm, 0), 1)
+                let anchorX: CGFloat = localScrub.plotWidth > 1
+                    ? localScrub.plotMinX + localScrub.plotWidth * CGFloat(clampedFraction)
+                    : geometry.size.width * CGFloat(clampedFraction)
 
-                if let xInPlot = proxy.position(forX: clampedActiveKm) {
-                    let anchorX = plotFrame.minX + xInPlot
-                    let labelText = calloutLabelText(for: point)
-                    let estimatedWidth = ((labelText as NSString).size(withAttributes: [.font: Self.calloutUIFont]).width).rounded(.up) + 22.0
-                    let effectiveWidth = labelText == measuredCalloutLabel
-                        ? max(estimatedWidth, measuredCalloutWidth)
-                        : estimatedWidth
-                    let clampedCenterX = ChartScrubCalloutLayout.clampedCenterX(
-                        anchorX: anchorX,
-                        calloutWidth: effectiveWidth,
-                        containerWidth: geometry.size.width,
-                        edgeInset: 2
-                    )
-                    let pillCenterY = max(14, plotFrame.minY + 12)
+                let distText = "\(RideMetricsFormatter.distanceKm(point.distanceFromStart)) km"
+                let valueText = ChartScrubCalloutLayout.formatScrubValue(for: point, metric: metric)
+                let labelText = ChartScrubCalloutLayout.calloutText(
+                    distanceText: distText,
+                    valueText: valueText,
+                    point: point
+                )
+                let estimatedWidth = ((labelText as NSString).size(withAttributes: [.font: Self.calloutUIFont]).width).rounded(.up) + 22.0
+                let effectiveWidth = labelText == measuredCalloutLabel
+                    ? max(estimatedWidth, measuredCalloutWidth)
+                    : estimatedWidth
+                let clampedCenterX = ChartScrubCalloutLayout.clampedCenterX(
+                    anchorX: anchorX,
+                    calloutWidth: effectiveWidth,
+                    containerWidth: geometry.size.width,
+                    edgeInset: 2
+                )
 
-                    ZStack {
+                Text(labelText)
+                    .font(VeloTypography.caption(size: 12, weight: .semibold))
+                    .foregroundStyle(VeloPalette.accentForeground)
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(VeloPalette.accent, in: Capsule())
+                    .shadow(color: VeloPalette.softShadow, radius: 6, x: 0, y: 2)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { pillProxy in
+                        pillProxy.size.width
+                    } action: { newWidth in
+                        if newWidth > 0, (measuredCalloutLabel != labelText || abs(newWidth - measuredCalloutWidth) > 0.5) {
+                            measuredCalloutLabel = labelText
+                            measuredCalloutWidth = newWidth
+                        }
+                    }
+                    .position(x: clampedCenterX, y: geometry.size.height * 0.5)
+            } else {
+                Color.clear
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// 独立 120Hz 搓擦覆盖层：仅在绘图区内渲染竖直准星与高亮点圆环（浮标已迁移至顶部独立预留槽），并同步 `plotFrame` 供顶部气泡对齐。
+private struct ChartScrubOverlayView: View {
+    private struct PlotBounds: Equatable {
+        let minX: CGFloat
+        let width: CGFloat
+    }
+
+    let proxy: ChartProxy
+    let localScrub: ChartScrubLocalState
+    let metric: RideChartMetric
+    let preparedModel: PreparedSolidAreaChartModel
+    let fillColor: Color
+
+    var body: some View {
+        let activePoint: TrackPoint? = {
+            guard let km = localScrub.scrubbedDistanceKm else { return nil }
+            return ChartDownsampler.nearestPoint(in: preparedModel.scrubSourcePoints, toDistanceKm: km)
+        }()
+
+        GeometryReader { geometry in
+            let plotFrame: CGRect? = proxy.plotFrame.map { geometry[$0] }
+            let plotBounds = plotFrame.map { PlotBounds(minX: $0.minX, width: $0.width) }
+
+            ZStack {
+                if let point = activePoint, let plotFrame {
+                    let maxKm = preparedModel.maxDistanceKm
+                    let domain = preparedModel.domain
+                    let activeKm = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart / 1000.0) : 0
+                    let clampedActiveKm = min(max(activeKm, 0), maxKm)
+
+                    if let xInPlot = proxy.position(forX: clampedActiveKm) {
+                        let anchorX = plotFrame.minX + xInPlot
+
                         Rectangle()
                             .fill(VeloPalette.accent.opacity(0.75))
                             .frame(width: 1.0, height: plotFrame.height)
@@ -679,65 +769,20 @@ private struct ChartScrubOverlayView: View {
                                 }
                                 .position(x: anchorX, y: dotY)
                         }
-
-                        scrubCalloutPill(labelText: labelText)
-                            .fixedSize(horizontal: true, vertical: true)
-                            .onGeometryChange(for: CGFloat.self) { pillProxy in
-                                pillProxy.size.width
-                            } action: { newWidth in
-                                if newWidth > 0, (measuredCalloutLabel != labelText || abs(newWidth - measuredCalloutWidth) > 0.5) {
-                                    measuredCalloutLabel = labelText
-                                    measuredCalloutWidth = newWidth
-                                }
-                            }
-                            .position(x: clampedCenterX, y: pillCenterY)
                     }
-                    .allowsHitTesting(false)
                 }
             }
-        }
-    }
-
-    private func calloutLabelText(for point: TrackPoint) -> String {
-        let distText = "\(RideMetricsFormatter.distanceKm(point.distanceFromStart)) km"
-        let valueText = formatScrubValue(for: point)
-        return ChartScrubCalloutLayout.calloutText(
-            distanceText: distText,
-            valueText: valueText,
-            point: point
-        )
-    }
-
-    private func scrubCalloutPill(labelText: String) -> some View {
-        Text(labelText)
-            .font(VeloTypography.caption(size: 12, weight: .semibold))
-            .foregroundStyle(VeloPalette.accentForeground)
-            .lineLimit(1)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(VeloPalette.accent, in: Capsule())
-            .shadow(color: VeloPalette.softShadow, radius: 6, x: 0, y: 2)
-    }
-
-    private func formatScrubValue(for point: TrackPoint) -> String {
-        switch metric {
-        case .heartRate:
-            if let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) {
-                return "\(hr) bpm"
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .allowsHitTesting(false)
+            .onChange(of: plotBounds, initial: true) { _, newBounds in
+                guard let newBounds, newBounds.width > 1 else { return }
+                if abs(localScrub.plotMinX - newBounds.minX) > 0.5 {
+                    localScrub.plotMinX = newBounds.minX
+                }
+                if abs(localScrub.plotWidth - newBounds.width) > 0.5 {
+                    localScrub.plotWidth = newBounds.width
+                }
             }
-            return "--"
-        case .speed:
-            return "\(RideMetricsFormatter.speedKmh(point.speed)) km/h"
-        case .power:
-            let effectivePower = point.cadence == 0 ? 0.0 : point.estimatedPower
-            return "\(RideMetricsFormatter.powerWatts(effectivePower)) W"
-        case .cadence:
-            if let rpm = point.cadence, PhysiologyBounds.isValidCadenceRPM(rpm, allowZero: true) {
-                return "\(rpm) RPM"
-            }
-            return "--"
-        case .altitude:
-            return "\(RideMetricsFormatter.altitudeMeters(point.altitude)) m"
         }
     }
 }

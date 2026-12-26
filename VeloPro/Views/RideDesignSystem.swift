@@ -131,8 +131,11 @@ enum VeloPalette {
     static let intensityTempo = adaptiveRGB(light: (255, 149, 0, 1), dark: (255, 159, 10, 1))
     static let intensityAnaerobic = semanticHeartRate
 
+    /// WCAG AA 琥珀文字色（浅色 `#9A5D00`，白底 5.3:1 / 浅胶囊底 ≥4.7:1；深色 `#FF9F0A`），专用于文字与徽标文案。
+    static let amberText = adaptiveRGB(light: (154, 93, 0, 1), dark: (255, 159, 10, 1))
+
     /// 踏频效率 3 段湖水青阶梯（<70 淡雾青灰 / 70–95 活力湖水青 / >95 亮电光蓝）。
-    static let cadenceLowMist = adaptiveRGB(light: (168, 204, 210, 1), dark: (84, 122, 130, 1))
+    static let cadenceLowMist = adaptiveRGB(light: (126, 168, 176, 1), dark: (84, 122, 130, 1))
     static let cadenceEfficientTeal = chartCadenceFill
     static let cadenceHighBlue = athleticBlue
 
@@ -599,6 +602,7 @@ struct VeloLabeledMetricBlock: View {
     var labelColor: Color = VeloPalette.secondaryText
     var placeholderDimOpacity: Double = 0.60
     var leadingDotColor: Color? = nil
+    var leadingDotSize: CGFloat = 6
     var isLiveTicking: Bool = false
 
     private var resolvedValueColor: Color {
@@ -641,7 +645,7 @@ struct VeloLabeledMetricBlock: View {
             if let leadingDotColor {
                 Circle()
                     .fill(leadingDotColor)
-                    .frame(width: 6, height: 6)
+                    .frame(width: leadingDotSize, height: leadingDotSize)
             }
 
             VeloCondensedValueText(

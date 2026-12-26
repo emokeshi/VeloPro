@@ -143,6 +143,21 @@ struct RideAIReportSectionView: View {
         }
     }
 
+    private func toneTextColor(_ tone: RideAnalysisTone, neutralFallback: Color = VeloPalette.secondaryText) -> Color {
+        switch tone {
+        case .orange:
+            return VeloPalette.amberText
+        case .green:
+            return VeloPalette.athleticGreen
+        case .blue:
+            return VeloPalette.athleticBlue
+        case .red:
+            return VeloPalette.semanticHeartRate
+        case .neutral:
+            return neutralFallback
+        }
+    }
+
     // MARK: - 第 2 层：默认展示态（定调顶行 + 3 列无框速览 + 精炼总评 + 核心微可视化）
 
     private func reportContent(_ report: RideAnalysisReport) -> some View {
@@ -352,6 +367,23 @@ struct RideAIReportSectionView: View {
         }
     }
 
+    private func baselineDeltaTextColor(
+        for delta: RideAnalysisBaselineDelta,
+        direction: RideAnalysisDeltaDirection
+    ) -> Color {
+        if delta.tone != .neutral {
+            return toneTextColor(delta.tone)
+        }
+        switch direction {
+        case .positive:
+            return VeloPalette.athleticGreen
+        case .negative:
+            return VeloPalette.athleticBlue
+        case .neutral:
+            return VeloPalette.secondaryText
+        }
+    }
+
     private func baselineDeltasSection(_ deltas: [RideAnalysisBaselineDelta]) -> some View {
         let scaleReference = RideAnalysisVisualGeometry.baselineScaleReference(for: deltas)
         let progress: CGFloat = hasAppearedVisuals ? 1.0 : 0.0
@@ -369,6 +401,7 @@ struct RideAIReportSectionView: View {
                         scaleReferencePct: scaleReference
                     )
                     let accentColor = baselineDeltaColor(for: delta, direction: direction)
+                    let textAccentColor = baselineDeltaTextColor(for: delta, direction: direction)
 
                     HStack(alignment: .center, spacing: 10) {
                         Text(delta.label)
@@ -416,7 +449,7 @@ struct RideAIReportSectionView: View {
 
                         Text(delta.valueText)
                             .font(VeloTypography.custom(size: 13, weight: .medium))
-                            .foregroundStyle(accentColor)
+                            .foregroundStyle(textAccentColor)
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                             .contentTransition(.numericText())
@@ -826,7 +859,7 @@ struct RideAIReportSectionView: View {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(insight.metric)
                         .font(VeloTypography.sectionTitle(size: 17))
-                        .foregroundStyle(toneColor(insight.tone, neutralFallback: VeloPalette.primaryText))
+                        .foregroundStyle(toneTextColor(insight.tone, neutralFallback: VeloPalette.primaryText))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
 

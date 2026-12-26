@@ -556,16 +556,18 @@ final class VeloUserRadarAnnotationView: MAAnnotationView {
     }
 }
 
-/// 带样式属性的 `MAPolyline` 容器，便于在 `rendererForOverlay` 中精确还原线宽与颜色。
+/// 带样式属性的 `MAPolyline` 容器，便于在 `rendererForOverlay` 中精确还原线宽、虚线样式与颜色。
 nonisolated final class VeloStyledPolyline: MAPolyline {
     var veloStrokeColor: UIColor = UIColor(red: 0.0, green: 122.0 / 255.0, blue: 1.0, alpha: 1.0)
     var veloLineWidth: CGFloat = 3.8
+    var veloLineDashType: MALineDashType = kMALineDashTypeNone
 
     @MainActor
     static func make(
         coordinates: [CLLocationCoordinate2D],
         strokeColor: UIColor,
-        lineWidth: CGFloat
+        lineWidth: CGFloat,
+        lineDashType: MALineDashType = kMALineDashTypeNone
     ) -> VeloStyledPolyline? {
         var mutable = AmapMapConfiguration.deduplicateConsecutiveCoordinates(coordinates)
         guard mutable.count >= 2 else { return nil }
@@ -574,6 +576,7 @@ nonisolated final class VeloStyledPolyline: MAPolyline {
         }
         polyline.veloStrokeColor = strokeColor
         polyline.veloLineWidth = lineWidth
+        polyline.veloLineDashType = lineDashType
         return polyline
     }
 }
@@ -723,6 +726,7 @@ enum AmapMapStyleHelper {
             let renderer = MAPolylineRenderer(polyline: styled)
             renderer?.strokeColor = styled.veloStrokeColor
             renderer?.lineWidth = styled.veloLineWidth
+            renderer?.lineDashType = styled.veloLineDashType
             renderer?.lineJoinType = kMALineJoinRound
             renderer?.lineCapType = kMALineCapRound
             return renderer
@@ -863,6 +867,7 @@ enum AmapMapStyleHelper {
         coordinates: ArraySlice<CLLocationCoordinate2D>,
         strokeColor: UIColor,
         lineWidth: CGFloat,
+        lineDashType: MALineDashType = kMALineDashTypeNone,
         insertBelow sibling: (any MAOverlay)? = nil,
         on mapView: MAMapView
     ) {
@@ -881,7 +886,8 @@ enum AmapMapStyleHelper {
         if let created = VeloStyledPolyline.make(
             coordinates: buffer,
             strokeColor: strokeColor,
-            lineWidth: lineWidth
+            lineWidth: lineWidth,
+            lineDashType: lineDashType
         ) {
             slot = created
             if let sibling {

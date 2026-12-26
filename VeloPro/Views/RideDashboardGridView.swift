@@ -134,8 +134,15 @@ struct RideDashboardGridView: View {
             let midSpacerMin: CGFloat = if isUltraCompactCadence { 6 } else if isCompactHeight { 10 } else { showCadence ? 14 : 24 }
 
             VStack(spacing: 0) {
+                if pausedStatusText != nil {
+                    Rectangle()
+                        .fill(VeloPalette.pausedYellow)
+                        .frame(height: 3)
+                        .accessibilityHidden(true)
+                }
+
                 topBar
-                    .padding(.top, 8)
+                    .padding(.top, pausedStatusText != nil ? 5 : 8)
                     .padding(.bottom, 6)
 
                 HairlineDivider(axis: .horizontal)
@@ -160,7 +167,7 @@ struct RideDashboardGridView: View {
 
                         HairlineDivider(axis: .vertical)
 
-                        heartRateMetricColumn(fontSize: metricFontSize)
+                        heartRateMetricColumn(fontSize: metricFontSize, isCompactHeight: isCompactHeight)
                             .padding(.vertical, cellVerticalPadding)
                     }
                     .fixedSize(horizontal: false, vertical: true)
@@ -342,25 +349,60 @@ struct RideDashboardGridView: View {
             valueColor: VeloPalette.primaryText,
             isLiveTicking: true
         )
+        .padding(.horizontal, 12)
     }
 
-    private func heartRateMetricColumn(fontSize: CGFloat) -> some View {
+    private func heartRateMetricColumn(fontSize: CGFloat, isCompactHeight: Bool) -> some View {
         let displayHR: Int? = liveState.heartRateSignalStatus == .active ? liveState.currentHeartRate : nil
-        let zoneColor = currentHeartRateZone.map { VeloPalette.heartRateZoneColor($0) }
+        let activeZone = currentHeartRateZone
+        let zoneColor = activeZone.map { VeloPalette.heartRateZoneColor($0) }
+        let dotSize: CGFloat = isCompactHeight ? 9 : 10
 
-        return VeloLabeledMetricBlock(
-            label: "心率 bpm",
-            value: RideMetricsFormatter.heartRate(displayHR),
-            order: .valueAboveLabel,
-            alignment: .center,
-            valueSize: fontSize,
-            valueWeight: .semibold,
-            valueTracking: -0.4,
-            labelWeight: .regular,
-            placeholderDimOpacity: 0.55,
-            leadingDotColor: zoneColor,
-            isLiveTicking: true
-        )
+        return VStack(alignment: .center, spacing: 5) {
+            HStack(alignment: .center, spacing: 7) {
+                if let zoneColor {
+                    Circle()
+                        .fill(zoneColor)
+                        .frame(width: dotSize, height: dotSize)
+                }
+
+                VeloCondensedValueText(
+                    text: RideMetricsFormatter.heartRate(displayHR),
+                    size: fontSize,
+                    weight: .semibold,
+                    tracking: -0.4,
+                    color: displayHR == nil
+                        ? VeloPalette.secondaryText.opacity(0.55)
+                        : VeloPalette.primaryText,
+                    minimumScaleFactor: 0.65,
+                    isLiveTicking: true
+                )
+            }
+
+            HStack(alignment: .center, spacing: 5) {
+                VeloMetricCaptionText(
+                    text: "心率 bpm",
+                    size: 12.5,
+                    weight: .regular,
+                    color: VeloPalette.secondaryText,
+                    useSystemFont: true
+                )
+
+                if let activeZone, let zoneColor {
+                    Text(activeZone.rawValue)
+                        .font(.system(size: 11, weight: .bold, design: .default))
+                        .foregroundStyle(zoneColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(zoneColor.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.horizontal, 12)
     }
 
     private func cadenceMetricColumn(fontSize: CGFloat) -> some View {
@@ -392,6 +434,7 @@ struct RideDashboardGridView: View {
             placeholderDimOpacity: 0.55,
             isLiveTicking: true
         )
+        .padding(.horizontal, 12)
     }
 
     private func averageCadenceMetricColumn(fontSize: CGFloat) -> some View {
@@ -406,6 +449,7 @@ struct RideDashboardGridView: View {
             placeholderDimOpacity: 0.55,
             isLiveTicking: true
         )
+        .padding(.horizontal, 12)
     }
 }
 

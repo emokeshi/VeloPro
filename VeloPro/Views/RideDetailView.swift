@@ -29,7 +29,7 @@ nonisolated enum RideDetailSheetDetent: Int, CaseIterable, Equatable, Sendable {
 
 /// 三段式 Sheet 几何定位与速度惯性吸附纯逻辑（`nonisolated Sendable`，支持单元测试）。
 nonisolated enum RideDetailSheetLayout: Sendable {
-    static let collapsedContentHeight: CGFloat = 105.0
+    static let collapsedContentHeight: CGFloat = 128.0
     static let mediumMapRatio: CGFloat = 0.44
     static let rubberBandFactor: CGFloat = 0.22
 
@@ -716,7 +716,17 @@ struct RideDetailView: View {
                                     cameraFitTrigger += 1
                                 }
                             },
-                            sheetContent: RideDetailSheetContentView(
+                            headerSummary: RideDetailSheetHeaderSummaryView(
+                                ride: ride,
+                                totalWidth: totalWidth,
+                                syncService: syncService,
+                                titleEditResetTrigger: titleEditResetTrigger,
+                                interactionGuard: interactionGuard,
+                                onBeginTitleEdit: {
+                                    liftSheetForTitleEditToken += 1
+                                }
+                            ),
+                            bodyCards: RideDetailSheetBodyCardsView(
                                 ride: ride,
                                 analytics: analytics,
                                 analyticsVersion: analyticsVersion,
@@ -730,13 +740,7 @@ struct RideDetailView: View {
                                 isLoadingTrack: isLoadingTrack,
                                 totalWidth: totalWidth,
                                 safeBottom: safeBottom,
-                                syncService: syncService,
                                 analysisService: analysisService,
-                                titleEditResetTrigger: titleEditResetTrigger,
-                                interactionGuard: interactionGuard,
-                                onBeginTitleEdit: {
-                                    liftSheetForTitleEditToken += 1
-                                },
                                 onRefreshPostWorkoutRecovery: {
                                     await refreshPostWorkoutHeartRateRecoveryIfMissing()
                                 },
@@ -1123,7 +1127,7 @@ private enum RideDetailSheetStageMetrics {
     static let sheetSpringAnimation: Animation = .spring(response: 0.36, dampingFraction: 0.86)
 }
 
-private struct RideDetailSheetStage<SheetContent: View>: View {
+private struct RideDetailSheetStage<HeaderSummary: View, BodyCards: View>: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let rideTitle: String
@@ -1159,11 +1163,14 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
     let onDismissRequested: @MainActor () -> Void
     let onCancelTitleEdit: @MainActor () -> Void
     let onDetentCommitted: @MainActor (RideDetailSheetCommitOutcome) -> Void
-    let sheetContent: SheetContent
+    let headerSummary: HeaderSummary
+    let bodyCards: BodyCards
 
     @State private var sheetMachine = RideDetailSheetStateMachine(initialDetent: .medium)
     @State private var scrollMetrics = RideDetailScrollMetricsBox()
     @State private var scrollToTopToken = 0
+    @State private var expandedLeadingWidth: CGFloat = 112
+    @State private var expandedTrailingWidth: CGFloat = 88
 
     // @GestureState 在手势被系统取消、侧滑返回或按钮打断时必然自动归位 false，彻底杜绝残留偏移
     @GestureState private var isHeaderDragAlive = false
@@ -1179,6 +1186,11 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
             totalHeight: totalHeight,
             safeBottom: safeBottom
         )
+        let collapsedY = RideDetailSheetLayout.topY(
+            for: .collapsed,
+            totalHeight: totalHeight,
+            safeBottom: safeBottom
+        )
         let effectiveSheetY = sheetMachine.effectiveSheetY(
             totalHeight: totalHeight,
             safeBottom: safeBottom
@@ -1186,6 +1198,9 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 
         // 0.0（半开/收起态） -> 1.0（全屏展开态）
         let expandProgress = min(max(1.0 - (effectiveSheetY / max(1.0, mediumY)), 0.0), 1.0)
+        // 0.0（半开/展开态） -> 1.0（收起态），平滑淡出总览卡片与后续内容避免底部截断残影
+        let collapseProgress = min(max((effectiveSheetY - mediumY) / max(1.0, collapsedY - mediumY), 0.0), 1.0)
+        let bodyCardsOpacity = max(0.0, 1.0 - collapseProgress * 1.45)
         let mapChromeOpacity = max(0.0, 1.0 - expandProgress * 1.85)
         let expandedNavOpacity = max(0.0, (expandProgress - 0.55) / 0.45)
 
@@ -1230,7 +1245,11 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                                 .frame(height: 0)
                                 .id(RideDetailSheetStageMetrics.scrollTopAnchorID)
 
-                            sheetContent
+                            headerSummary
+
+                            bodyCards
+                                .opacity(bodyCardsOpacity)
+                                .allowsHitTesting(bodyCardsOpacity > 0.05)
                         }
                     }
                     .onScrollGeometryChange(for: CGFloat.self) { geo in
@@ -1340,55 +1359,77 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 
     private var expandedNavigationHeader: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 2) {
-                Button {
-                    handleBackButtonTap()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(VeloPalette.cardSurface)
-                            .frame(width: 36, height: 36)
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(VeloPalette.primaryText)
-                            .offset(x: -1)
-                    }
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("返回")
+            ZStack {
+                HStack(alignment: .center, spacing: 0) {
+                    HStack(alignment: .center, spacing: 2) {
+                        Button {
+                            handleBackButtonTap()
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(VeloPalette.cardSurface)
+                                    .frame(width: 36, height: 36)
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(VeloPalette.primaryText)
+                                    .offset(x: -1)
+                            }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("返回")
 
-                Button {
-                    handleCollapseButtonTap()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("地图")
-                            .font(VeloTypography.caption(size: 12.5, weight: .semibold))
+                        Button {
+                            handleCollapseButtonTap()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("地图")
+                                    .font(VeloTypography.caption(size: 12.5, weight: .semibold))
+                            }
+                            .foregroundStyle(VeloPalette.primaryText)
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                            .background(VeloPalette.cardSurface, in: Capsule())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("收起详情查看地图")
                     }
-                    .foregroundStyle(VeloPalette.primaryText)
-                    .padding(.horizontal, 10)
-                    .frame(height: 32)
-                    .background(VeloPalette.cardSurface, in: Capsule())
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width
+                    } action: { newWidth in
+                        if newWidth > 0, abs(newWidth - expandedLeadingWidth) > 0.5 {
+                            expandedLeadingWidth = newWidth
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+
+                    HStack(spacing: 0) {
+                        sharePosterButton(diameter: 36, useFloatingChrome: false)
+                        moreMenuButton(diameter: 36, useFloatingChrome: false)
+                    }
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width
+                    } action: { newWidth in
+                        if newWidth > 0, abs(newWidth - expandedTrailingWidth) > 0.5 {
+                            expandedTrailingWidth = newWidth
+                        }
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("收起详情查看地图")
 
                 Text(displayExpandedTitle)
                     .font(VeloTypography.sectionTitle(size: 16))
                     .foregroundStyle(VeloPalette.primaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .padding(.horizontal, max(expandedLeadingWidth, expandedTrailingWidth) + 8)
                     .frame(maxWidth: .infinity, alignment: .center)
-
-                HStack(spacing: 0) {
-                    sharePosterButton(diameter: 36, useFloatingChrome: false)
-                    moreMenuButton(diameter: 36, useFloatingChrome: false)
-                }
+                    .allowsHitTesting(false)
             }
             .padding(.horizontal, 10)
             .frame(height: 52)
@@ -1842,9 +1883,51 @@ private struct RideDetailPlaybackToggleButtonView: View {
     }
 }
 
-// MARK: - 独立 Sheet 滚动内容层（完全不感知拖拽像素偏移，拖拽每帧 4 张 Swift Charts 0 重绘）
+// MARK: - 独立 Sheet 滚动内容层（拆分为 headerSummary 与 bodyCards，收起态平滑淡出总览卡片且零图表重绘）
 
-private struct RideDetailSheetContentView: View {
+private struct RideDetailSheetHeaderSummaryView: View {
+    let ride: RideRecord
+    let totalWidth: CGFloat
+    let syncService: any RideSyncServiceProtocol
+    let titleEditResetTrigger: Int
+    let interactionGuard: RideDetailInteractionGuardBox
+    let onBeginTitleEdit: @MainActor () -> Void
+
+    private var metaLineText: String {
+        let dateTime = RideMetricsFormatter.detailDateTime(ride.startDate)
+        if let location = RideMetricsFormatter.cleanedLocationName(ride.locationName) {
+            return "\(dateTime) · \(location)"
+        }
+        return dateTime
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(metaLineText)
+                .font(VeloTypography.metricLabel(size: 13, weight: .regular))
+                .foregroundStyle(VeloPalette.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
+
+            RideDetailTitleRowView(
+                ride: ride,
+                syncService: syncService,
+                resetTrigger: titleEditResetTrigger,
+                interactionGuard: interactionGuard,
+                onBeginEdit: onBeginTitleEdit
+            )
+            .padding(.horizontal, 4)
+            .padding(.top, 10)
+        }
+        .padding(.top, 12)
+        .padding(.horizontal, 16)
+        .frame(width: totalWidth, alignment: .leading)
+    }
+}
+
+private struct RideDetailSheetBodyCardsView: View {
     let ride: RideRecord
     let analytics: RideAnalyticsSnapshot
     let analyticsVersion: Int
@@ -1858,26 +1941,16 @@ private struct RideDetailSheetContentView: View {
     let isLoadingTrack: Bool
     let totalWidth: CGFloat
     let safeBottom: CGFloat
-    let syncService: any RideSyncServiceProtocol
     let analysisService: any RideAnalysisServiceProtocol
-    let titleEditResetTrigger: Int
-    let interactionGuard: RideDetailInteractionGuardBox
-    let onBeginTitleEdit: @MainActor () -> Void
     let onRefreshPostWorkoutRecovery: @MainActor () async -> PostWorkoutHeartRateRecovery?
     let onSelectPoint: @MainActor (TrackPoint?) -> Void
 
-    private var metaLineText: String {
-        let dateTime = RideMetricsFormatter.detailDateTime(ride.startDate)
-        if let location = RideMetricsFormatter.cleanedLocationName(ride.locationName) {
-            return "\(dateTime) · \(location)"
-        }
-        return dateTime
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
-            editorialSummarySection
-                .padding(.top, 12)
+            RideDetailCard(innerPadding: 20) {
+                coreMetricsGrid
+            }
+            .padding(.top, 18)
 
             if shouldShowRideAnalysisSection {
                 RideAIReportSectionView(
@@ -1913,33 +1986,6 @@ private struct RideDetailSheetContentView: View {
         .padding(.bottom, safeBottom + 40)
     }
 
-    private var editorialSummarySection: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(metaLineText)
-                .font(VeloTypography.metricLabel(size: 13, weight: .regular))
-                .foregroundStyle(VeloPalette.secondaryText)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 4)
-
-            RideDetailTitleRowView(
-                ride: ride,
-                syncService: syncService,
-                resetTrigger: titleEditResetTrigger,
-                interactionGuard: interactionGuard,
-                onBeginEdit: onBeginTitleEdit
-            )
-            .padding(.horizontal, 4)
-            .padding(.top, 10)
-
-            RideDetailCard(innerPadding: 20) {
-                coreMetricsGrid
-            }
-            .padding(.top, 18)
-        }
-    }
-
     private var coreMetricsGrid: some View {
         let columns = [
             GridItem(.flexible(), spacing: 20, alignment: .leading),
@@ -1958,111 +2004,51 @@ private struct RideDetailSheetContentView: View {
         }()
         let showsFourthRow = validAverageCadence != nil || validAverageHeartRate != nil
 
-        return LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
-            // 第 1 行（核心）：距离 ｜ 移动时间
-            coreMetricCell(label: "距离") {
-                VeloMetricValueText(
-                    value: RideMetricsFormatter.distanceKm(ride.totalDistance),
-                    unit: "km",
-                    valueFontSize: 24,
-                    unitFontSize: 13.5,
-                    unitSpacing: 2
-                )
-            }
-
-            coreMetricCell(label: "移动时间") {
-                VeloMetricValueText(
-                    segments: RideMetricsFormatter.stravaFeedDurationSegments(ride.movingTime),
-                    valueFontSize: 24,
-                    unitFontSize: 13.5,
-                    unitSpacing: 1.5,
-                    segmentSpacing: 3.5
-                )
-            }
-
-            // 第 2 行（速度与心率）：平均速度 ｜ 平均心率（无有效心率时由最高速度替补）
-            coreMetricCell(label: "平均速度") {
-                VeloMetricValueText(
-                    value: RideMetricsFormatter.speedKmh(displayMetrics.averageMovingSpeed),
-                    unit: "km/h",
-                    valueFontSize: 24,
-                    unitFontSize: 13.5,
-                    unitSpacing: 2
-                )
-            }
-
-            if let avgHeartRate = validAverageHeartRate {
-                coreMetricCell(label: "平均心率") {
+        return VStack(alignment: .leading, spacing: 16) {
+            // 第 1 行（视觉核心层级 28pt Semibold，共享底基线）：距离 ｜ 移动时间
+            HStack(alignment: .lastTextBaseline, spacing: 20) {
+                coreMetricCell(label: "距离") {
                     VeloMetricValueText(
-                        value: "\(avgHeartRate)",
-                        unit: "bpm",
-                        valueFontSize: 24,
-                        unitFontSize: 13.5,
+                        value: RideMetricsFormatter.distanceKm(ride.totalDistance),
+                        unit: "km",
+                        valueFontSize: 28,
+                        unitFontSize: 14,
                         unitSpacing: 2
                     )
                 }
-            } else {
-                coreMetricCell(label: "最高速度") {
+
+                coreMetricCell(label: "移动时间") {
                     VeloMetricValueText(
-                        value: RideMetricsFormatter.speedKmh(displayMetrics.maxSpeed),
+                        segments: RideMetricsFormatter.stravaFeedDurationSegments(ride.movingTime),
+                        valueFontSize: 28,
+                        unitFontSize: 14,
+                        unitSpacing: 1.5,
+                        segmentSpacing: 3.5
+                    )
+                }
+            }
+
+            HairlineDivider(axis: .horizontal)
+                .opacity(0.6)
+
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 20) {
+                // 第 2 行（速度与心率）：平均速度 ｜ 平均心率（无有效心率时由最高速度替补）
+                coreMetricCell(label: "平均速度") {
+                    VeloMetricValueText(
+                        value: RideMetricsFormatter.speedKmh(displayMetrics.averageMovingSpeed),
                         unit: "km/h",
-                        valueFontSize: 24,
+                        valueFontSize: 22,
                         unitFontSize: 13.5,
                         unitSpacing: 2
                     )
                 }
-            }
 
-            // 第 3 行（爬升与消耗）：累计爬升 ｜ 卡路里
-            coreMetricCell(label: "累计爬升") {
-                VeloMetricValueText(
-                    value: RideMetricsFormatter.elevationMeters(ride.totalElevationGain),
-                    unit: "m",
-                    valueFontSize: 24,
-                    unitFontSize: 13.5,
-                    unitSpacing: 2
-                )
-            }
-
-            coreMetricCell(label: "卡路里") {
-                VeloMetricValueText(
-                    value: RideMetricsFormatter.calories(ride.activeCalories),
-                    unit: "kcal",
-                    valueFontSize: 24,
-                    unitFontSize: 13.5,
-                    unitSpacing: 2
-                )
-            }
-
-            // 第 4 行（进阶输出，保证永不出现孤立单格）：
-            // 有有效平均踏频时显示「平均功率 ｜ 平均踏频」；
-            // 无踏频且第 2 行已展示平均心率时，显示「平均功率 ｜ 最高速度」满格对称；
-            // 无心率且无踏频时收口为干净的 3×2 网格。
-            if showsFourthRow {
-                coreMetricCell(label: "平均功率") {
-                    if let validPowerWatts {
+                if let avgHeartRate = validAverageHeartRate {
+                    coreMetricCell(label: "平均心率") {
                         VeloMetricValueText(
-                            value: validPowerWatts,
-                            unit: "W",
-                            valueFontSize: 24,
-                            unitFontSize: 13.5,
-                            unitSpacing: 2
-                        )
-                    } else {
-                        VeloMetricValueText(
-                            value: "--",
-                            valueFontSize: 24,
-                            valueColor: VeloPalette.secondaryText.opacity(0.55)
-                        )
-                    }
-                }
-
-                if let avgCadence = validAverageCadence {
-                    coreMetricCell(label: "平均踏频") {
-                        VeloMetricValueText(
-                            value: "\(avgCadence)",
-                            unit: "RPM",
-                            valueFontSize: 24,
+                            value: "\(avgHeartRate)",
+                            unit: "bpm",
+                            valueFontSize: 22,
                             unitFontSize: 13.5,
                             unitSpacing: 2
                         )
@@ -2072,10 +2058,77 @@ private struct RideDetailSheetContentView: View {
                         VeloMetricValueText(
                             value: RideMetricsFormatter.speedKmh(displayMetrics.maxSpeed),
                             unit: "km/h",
-                            valueFontSize: 24,
+                            valueFontSize: 22,
                             unitFontSize: 13.5,
                             unitSpacing: 2
                         )
+                    }
+                }
+
+                // 第 3 行（爬升与消耗）：累计爬升 ｜ 卡路里
+                coreMetricCell(label: "累计爬升") {
+                    VeloMetricValueText(
+                        value: RideMetricsFormatter.elevationMeters(ride.totalElevationGain),
+                        unit: "m",
+                        valueFontSize: 22,
+                        unitFontSize: 13.5,
+                        unitSpacing: 2
+                    )
+                }
+
+                coreMetricCell(label: "卡路里") {
+                    VeloMetricValueText(
+                        value: RideMetricsFormatter.calories(ride.activeCalories),
+                        unit: "kcal",
+                        valueFontSize: 22,
+                        unitFontSize: 13.5,
+                        unitSpacing: 2
+                    )
+                }
+
+                // 第 4 行（进阶输出，保证永不出现孤立单格）：
+                // 有有效平均踏频时显示「平均功率 ｜ 平均踏频」；
+                // 无踏频且第 2 行已展示平均心率时，显示「平均功率 ｜ 最高速度」满格对称；
+                // 无心率且无踏频时收口为干净的 3×2 网格。
+                if showsFourthRow {
+                    coreMetricCell(label: "平均功率") {
+                        if let validPowerWatts {
+                            VeloMetricValueText(
+                                value: validPowerWatts,
+                                unit: "W",
+                                valueFontSize: 22,
+                                unitFontSize: 13.5,
+                                unitSpacing: 2
+                            )
+                        } else {
+                            VeloMetricValueText(
+                                value: "--",
+                                valueFontSize: 22,
+                                valueColor: VeloPalette.secondaryText.opacity(0.55)
+                            )
+                        }
+                    }
+
+                    if let avgCadence = validAverageCadence {
+                        coreMetricCell(label: "平均踏频") {
+                            VeloMetricValueText(
+                                value: "\(avgCadence)",
+                                unit: "RPM",
+                                valueFontSize: 22,
+                                unitFontSize: 13.5,
+                                unitSpacing: 2
+                            )
+                        }
+                    } else {
+                        coreMetricCell(label: "最高速度") {
+                            VeloMetricValueText(
+                                value: RideMetricsFormatter.speedKmh(displayMetrics.maxSpeed),
+                                unit: "km/h",
+                                valueFontSize: 22,
+                                unitFontSize: 13.5,
+                                unitSpacing: 2
+                            )
+                        }
                     }
                 }
             }
@@ -2186,7 +2239,7 @@ private struct RideDetailTitleRowView: View {
                     } label: {
                         Image(systemName: "pencil")
                             .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(VeloPalette.secondaryText.opacity(0.72))
+                            .foregroundStyle(VeloPalette.secondaryText)
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }

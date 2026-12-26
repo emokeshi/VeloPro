@@ -18,6 +18,7 @@ struct PostWorkoutHeartRateCardView: View {
     let recovery: PostWorkoutHeartRateRecovery
     private let chartBins: [RecoveryChartBin]
     private let yDomain: ClosedRange<Double>
+    private let allYTicks: [Double]
 
     private struct RecoveryChartBin: Identifiable {
         let id: Int
@@ -29,7 +30,10 @@ struct PostWorkoutHeartRateCardView: View {
     init(recovery: PostWorkoutHeartRateRecovery) {
         self.recovery = recovery
         self.chartBins = Self.buildChartBins(from: recovery)
-        self.yDomain = Self.buildYDomain(from: recovery)
+        let domain = Self.buildYDomain(from: recovery)
+        self.yDomain = domain
+        let interiorTicks = ChartAxisTicks.yAxisTicks(domain: domain, desiredCount: 3)
+        self.allYTicks = [domain.lowerBound] + interiorTicks + [domain.upperBound]
     }
 
     /// 将 0~180s 原始恢复样本按 5 秒分桶（还原苹果健身竖条/圆点节奏，同时稀疏采样时保留每个点）。
@@ -76,10 +80,17 @@ struct PostWorkoutHeartRateCardView: View {
         let bpms = recovery.samples.map(\.bpm)
         let minVal = Double(bpms.min() ?? recovery.endHeartRate)
         let maxVal = Double(bpms.max() ?? recovery.peakHeartRate)
-        let span = max(12.0, maxVal - minVal)
-        let lower = max(35.0, (minVal - max(6.0, span * 0.20)).rounded(.down))
-        let upper = (maxVal + max(5.0, span * 0.16)).rounded(.up)
-        return lower...max(lower + 15.0, upper)
+        let minSpan = 30.0
+        var lower = max(35.0, minVal - 6.0)
+        var upper = maxVal + 6.0
+        if upper - lower < minSpan {
+            let center = (minVal + maxVal) * 0.5
+            lower = max(35.0, center - minSpan * 0.5)
+            upper = max(upper, lower + minSpan)
+        }
+        lower = max(35.0, (lower / 5.0).rounded(.down) * 5.0)
+        upper = max(lower + minSpan, (upper / 5.0).rounded(.up) * 5.0)
+        return lower...upper
     }
 
     var body: some View {
@@ -89,15 +100,6 @@ struct PostWorkoutHeartRateCardView: View {
             RideDetailCard {
                 VStack(alignment: .leading, spacing: 14) {
                     if !chartBins.isEmpty {
-                        // 右上角初始/窗口峰值标注（如 139）
-                        HStack {
-                            Spacer()
-                            Text("\(recovery.peakHeartRate)")
-                                .font(VeloTypography.metricLabel(size: 13, weight: .medium))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.bottom, -6)
-
                         recoveryChart
 
                         HairlineDivider(axis: .horizontal)
@@ -149,7 +151,25 @@ struct PostWorkoutHeartRateCardView: View {
         .chartXScale(domain: 0.0...180.0)
         .chartYScale(domain: domain)
         .chartLegend(.hidden)
-        .chartYAxis(.hidden)
+        .chartYAxis {
+            AxisMarks(position: .leading, values: allYTicks) { value in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                    .foregroundStyle(VeloPalette.chartGridLine)
+                AxisValueLabel {
+                    if let num = value.as(Double.self) {
+                        if abs(num - domain.lowerBound) < 1e-4 {
+                            Text("bpm")
+                                .font(VeloTypography.caption(size: 11, weight: .regular))
+                                .foregroundStyle(.secondary)
+                        } else if abs(num - domain.upperBound) >= 1e-4 {
+                            Text("\(Int(num.rounded()))")
+                                .font(VeloTypography.caption(size: 11, weight: .regular))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
         .chartXAxis {
             AxisMarks(values: axisTicks) { value in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
@@ -172,7 +192,8 @@ struct PostWorkoutHeartRateCardView: View {
     @ViewBuilder
     private var summaryFooterRow: some View {
         if let drop = recovery.oneMinuteDropBpm, let status = recovery.recoveryStatus {
-            let badgeColor = statusColor(for: status)
+            let badgeTextColor = statusTextColor(for: status)
+            let badgeFillColor = statusFillColor(for: status)
             HStack(alignment: .center, spacing: 10) {
                 Text("1 分钟心率回落")
                     .font(VeloTypography.body(size: 14, weight: .regular))
@@ -186,11 +207,11 @@ struct PostWorkoutHeartRateCardView: View {
 
                 Text(status.displayName)
                     .font(VeloTypography.caption(size: 12, weight: .semibold))
-                    .foregroundStyle(badgeColor)
+                    .foregroundStyle(badgeTextColor)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(
-                        badgeColor.opacity(colorScheme == .dark ? 0.18 : 0.12),
+                        badgeFillColor.opacity(colorScheme == .dark ? 0.18 : 0.12),
                         in: Capsule()
                     )
             }
@@ -229,7 +250,18 @@ struct PostWorkoutHeartRateCardView: View {
         return .top
     }
 
-    private func statusColor(for status: HeartRateRecoveryStatus) -> Color {
+    private func statusTextColor(for status: HeartRateRecoveryStatus) -> Color {
+        switch status {
+        case .slow:
+            return VeloPalette.amberText
+        case .normal:
+            return VeloPalette.mapRouteBlue
+        case .fast:
+            return VeloPalette.statusGreen
+        }
+    }
+
+    private func statusFillColor(for status: HeartRateRecoveryStatus) -> Color {
         switch status {
         case .slow:
             return VeloPalette.statusAmber

@@ -61,7 +61,6 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
 
         if coordinator.lastSliceKey != sliceRevisionKey || coordinator.lastColorScheme != colorScheme {
             coordinator.lastSliceKey = sliceRevisionKey
-            coordinator.lastColorScheme = colorScheme
             coordinator.syncOverlays(
                 on: mapView,
                 fullCoordinates: fullCoordinates,
@@ -69,6 +68,7 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
                 displayEndIndex: displayEndIndex,
                 colorScheme: colorScheme
             )
+            coordinator.lastColorScheme = colorScheme
             coordinator.syncEndpoints(
                 on: mapView,
                 start: keptStartCoordinate,
@@ -114,7 +114,11 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
         var startAnnotation: VeloAmapPointAnnotation?
         var endAnnotation: VeloAmapPointAnnotation?
 
-        private let trimmedGrayColor = UIColor.systemGray2.withAlphaComponent(0.45)
+        private func trimmedStrokeColor(for colorScheme: ColorScheme) -> UIColor {
+            colorScheme == .dark
+                ? UIColor(white: 0.78, alpha: 0.68)
+                : UIColor(white: 0.34, alpha: 0.68)
+        }
 
         func syncOverlays(
             on mapView: MAMapView,
@@ -124,10 +128,31 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
             colorScheme: ColorScheme
         ) {
             let count = fullCoordinates.count
-            let coordsChanged = count != lastCoordinatesCount
+            let schemeChanged = lastColorScheme != nil && lastColorScheme != colorScheme
+            if schemeChanged {
+                AmapMapStyleHelper.removeOverlay(&leadingPolyline, on: mapView)
+                AmapMapStyleHelper.removeOverlay(&trailingPolyline, on: mapView)
+                AmapMapStyleHelper.removeOverlay(&keptPolyline, on: mapView)
+            }
+
+            let coordsChanged = schemeChanged || count != lastCoordinatesCount
             let startChanged = coordsChanged || displayStartIndex != lastDisplayStartIndex
             let endChanged = coordsChanged || displayEndIndex != lastDisplayEndIndex
 
+            if startChanged || endChanged || keptPolyline == nil {
+                let kept: ArraySlice<CLLocationCoordinate2D> = (displayStartIndex >= 0 && displayStartIndex < displayEndIndex && displayEndIndex < count)
+                    ? fullCoordinates[displayStartIndex...displayEndIndex]
+                    : fullCoordinates[0..<0]
+                AmapMapStyleHelper.upsertStyledPolyline(
+                    &keptPolyline,
+                    coordinates: kept,
+                    strokeColor: VeloAmapMarkerImages.mapRouteBlueUIColor(for: colorScheme),
+                    lineWidth: 3.8,
+                    on: mapView
+                )
+            }
+
+            let trimmedColor = trimmedStrokeColor(for: colorScheme)
             if startChanged {
                 let leading: ArraySlice<CLLocationCoordinate2D> = (displayStartIndex > 0 && displayStartIndex < count)
                     ? fullCoordinates[0...displayStartIndex]
@@ -135,8 +160,10 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
                 AmapMapStyleHelper.upsertStyledPolyline(
                     &leadingPolyline,
                     coordinates: leading,
-                    strokeColor: trimmedGrayColor,
-                    lineWidth: 2.5,
+                    strokeColor: trimmedColor,
+                    lineWidth: 3.0,
+                    lineDashType: kMALineDashTypeDot,
+                    insertBelow: keptPolyline,
                     on: mapView
                 )
             }
@@ -148,21 +175,10 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
                 AmapMapStyleHelper.upsertStyledPolyline(
                     &trailingPolyline,
                     coordinates: trailing,
-                    strokeColor: trimmedGrayColor,
-                    lineWidth: 2.5,
-                    on: mapView
-                )
-            }
-
-            if startChanged || endChanged || keptPolyline == nil {
-                let kept: ArraySlice<CLLocationCoordinate2D> = (displayStartIndex >= 0 && displayStartIndex < displayEndIndex && displayEndIndex < count)
-                    ? fullCoordinates[displayStartIndex...displayEndIndex]
-                    : fullCoordinates[0..<0]
-                AmapMapStyleHelper.upsertStyledPolyline(
-                    &keptPolyline,
-                    coordinates: kept,
-                    strokeColor: VeloAmapMarkerImages.mapRouteBlueUIColor(for: colorScheme),
-                    lineWidth: 3.8,
+                    strokeColor: trimmedColor,
+                    lineWidth: 3.0,
+                    lineDashType: kMALineDashTypeDot,
+                    insertBelow: keptPolyline,
                     on: mapView
                 )
             }
@@ -305,6 +321,48 @@ nonisolated struct RideCropDisplayRouteMap: Sendable {
             }
         }
         return min(max(0, low - 1), rawTrackIndices.count - 1)
+    }
+}
+
+/// 双端裁剪滑块范围与触控归属纯数学逻辑（支持确定性单元测试）。
+nonisolated enum RideCropRangeSliderMath: Sendable {
+    enum Thumb: Equatable, Sendable {
+        case start
+        case end
+    }
+
+    static func clampedStartIndex(proposed: Int, currentEnd: Int, maxIndex: Int) -> Int {
+        let safeMax = max(1, maxIndex)
+        let safeEnd = min(max(1, currentEnd), safeMax)
+        return min(max(0, proposed), max(0, safeEnd - 1))
+    }
+
+    static func clampedEndIndex(proposed: Int, currentStart: Int, maxIndex: Int) -> Int {
+        let safeMax = max(1, maxIndex)
+        let safeStart = min(max(0, currentStart), safeMax - 1)
+        return max(min(safeMax, proposed), safeStart + 1)
+    }
+
+    static func fraction(forIndex index: Int, maxIndex: Int) -> Double {
+        let safeMax = max(1, maxIndex)
+        return min(max(Double(index) / Double(safeMax), 0.0), 1.0)
+    }
+
+    static func index(forFraction fraction: Double, maxIndex: Int) -> Int {
+        guard fraction.isFinite else { return 0 }
+        let safeMax = max(1, maxIndex)
+        let clamped = min(max(fraction, 0.0), 1.0)
+        return Int((clamped * Double(safeMax)).rounded())
+    }
+
+    /// 选定距离手指最近的滑块；当两滑块几乎重合时，按触摸方向破局（左侧归起点、右侧归终点），防止死锁。
+    static func preferredThumb(touchX: CGFloat, startX: CGFloat, endX: CGFloat) -> Thumb {
+        let distStart = abs(touchX - startX)
+        let distEnd = abs(touchX - endX)
+        if abs(distStart - distEnd) < 0.5 {
+            return touchX < startX ? .start : .end
+        }
+        return distStart < distEnd ? .start : .end
     }
 }
 
@@ -555,19 +613,36 @@ struct RideCropView: View {
             )
             #else
             Map(position: $cameraPosition, interactionModes: [.pan, .zoom]) {
+                let trimmedCasingColor: Color = colorScheme == .dark
+                    ? Color.black.opacity(0.55)
+                    : Color.white.opacity(0.82)
+                let trimmedDashColor: Color = colorScheme == .dark
+                    ? Color(white: 0.78).opacity(0.68)
+                    : Color(white: 0.34).opacity(0.68)
+
                 if trimmedLeadingCoordinates.count >= 2 {
                     MapPolyline(coordinates: trimmedLeadingCoordinates)
                         .stroke(
-                            Color(uiColor: .systemGray2).opacity(0.45),
-                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
+                            trimmedCasingColor,
+                            style: StrokeStyle(lineWidth: 4.8, lineCap: .round, lineJoin: .round)
+                        )
+                    MapPolyline(coordinates: trimmedLeadingCoordinates)
+                        .stroke(
+                            trimmedDashColor,
+                            style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round, dash: [6, 5])
                         )
                 }
 
                 if trimmedTrailingCoordinates.count >= 2 {
                     MapPolyline(coordinates: trimmedTrailingCoordinates)
                         .stroke(
-                            Color(uiColor: .systemGray2).opacity(0.45),
-                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
+                            trimmedCasingColor,
+                            style: StrokeStyle(lineWidth: 4.8, lineCap: .round, lineJoin: .round)
+                        )
+                    MapPolyline(coordinates: trimmedTrailingCoordinates)
+                        .stroke(
+                            trimmedDashColor,
+                            style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round, dash: [6, 5])
                         )
                 }
 
@@ -676,86 +751,85 @@ struct RideCropView: View {
             .frame(width: 0.5, height: 34)
     }
 
-    // MARK: - 起终点双滑块
+    // MARK: - 起终点单轨双滑块（蓝条高亮保留区间，绿/红端点对齐地图标记）
 
     private var slidersSection: some View {
-        VStack(spacing: 16) {
-            sliderRow(
-                title: "起点",
-                accentColor: VeloPalette.statusGreen,
-                timestamp: trackPoints.indices.contains(startIndex) ? trackPoints[startIndex].timestamp : ride.startDate,
-                distanceMeters: isPreviewReady
-                    ? (trackPoints.indices.contains(startIndex) ? previewPrefix.distance(at: startIndex) : 0)
-                    : 0,
-                value: Binding(
-                    get: { Double(startIndex) },
-                    set: { newValue in
-                        let clamped = min(max(0, Int(newValue.rounded())), max(0, endIndex - 1))
-                        if clamped != startIndex {
-                            startIndex = clamped
-                        }
-                    }
-                ),
-                range: 0...Double(max(1, maxPointIndex - 1))
-            )
+        let startTimestamp = trackPoints.indices.contains(startIndex) ? trackPoints[startIndex].timestamp : ride.startDate
+        let endTimestamp = trackPoints.indices.contains(endIndex) ? trackPoints[endIndex].timestamp : ride.endDate
+        let startDistance = isPreviewReady
+            ? (trackPoints.indices.contains(startIndex) ? previewPrefix.distance(at: startIndex) : 0)
+            : 0
+        let endDistance = isPreviewReady
+            ? (trackPoints.indices.contains(endIndex) ? previewPrefix.distance(at: endIndex) : ride.totalDistance)
+            : ride.totalDistance
 
-            sliderRow(
-                title: "终点",
-                accentColor: VeloPalette.destructiveRed,
-                timestamp: trackPoints.indices.contains(endIndex) ? trackPoints[endIndex].timestamp : ride.endDate,
-                distanceMeters: isPreviewReady
-                    ? (trackPoints.indices.contains(endIndex) ? previewPrefix.distance(at: endIndex) : ride.totalDistance)
-                    : ride.totalDistance,
-                value: Binding(
-                    get: { Double(endIndex) },
-                    set: { newValue in
-                        let clamped = max(min(maxPointIndex, Int(newValue.rounded())), min(maxPointIndex, startIndex + 1))
-                        if clamped != endIndex {
-                            endIndex = clamped
-                        }
-                    }
-                ),
-                range: 1...Double(maxPointIndex)
+        return VStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                endpointSummaryLabel(
+                    title: "起点",
+                    accentColor: VeloPalette.statusGreen,
+                    timestamp: startTimestamp,
+                    distanceMeters: startDistance,
+                    alignment: .leading
+                )
+
+                Spacer(minLength: 8)
+
+                endpointSummaryLabel(
+                    title: "终点",
+                    accentColor: VeloPalette.destructiveRed,
+                    timestamp: endTimestamp,
+                    distanceMeters: endDistance,
+                    alignment: .trailing
+                )
+            }
+
+            RideCropDualThumbRangeSlider(
+                startIndex: $startIndex,
+                endIndex: $endIndex,
+                maxIndex: maxPointIndex,
+                isDisabled: isSaving,
+                startAccessibilityValue: "\(RideMetricsFormatter.distanceKm(startDistance)) km",
+                endAccessibilityValue: "\(RideMetricsFormatter.distanceKm(endDistance)) km"
             )
         }
     }
 
-    private func sliderRow(
+    private func endpointSummaryLabel(
         title: String,
         accentColor: Color,
         timestamp: Date,
         distanceMeters: Double,
-        value: Binding<Double>,
-        range: ClosedRange<Double>
+        alignment: HorizontalAlignment
     ) -> some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(accentColor)
-                    .frame(width: 8, height: 8)
-
-                Text(title)
-                    .font(VeloTypography.metricLabel(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-
-                Spacer(minLength: 0)
-
-                Text(timestamp, format: .dateTime.hour().minute().second())
-                    .font(VeloTypography.caption(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-
-                Text("·")
-                    .font(VeloTypography.caption(size: 12, weight: .regular))
-                    .foregroundStyle(.secondary)
-
-                Text("\(RideMetricsFormatter.distanceKm(distanceMeters)) km")
-                    .font(VeloTypography.caption(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
+        VStack(alignment: alignment, spacing: 3) {
+            HStack(spacing: 6) {
+                if alignment == .leading {
+                    Circle()
+                        .fill(accentColor)
+                        .frame(width: 8, height: 8)
+                    Text(title)
+                        .font(VeloTypography.metricLabel(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                } else {
+                    Text(title)
+                        .font(VeloTypography.metricLabel(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Circle()
+                        .fill(accentColor)
+                        .frame(width: 8, height: 8)
+                }
             }
 
-            Slider(value: value, in: range, step: 1)
-                .tint(VeloPalette.accent)
-                .disabled(isSaving)
+            HStack(spacing: 4) {
+                Text(timestamp, format: .dateTime.hour().minute().second())
+                Text("·")
+                Text("\(RideMetricsFormatter.distanceKm(distanceMeters)) km")
+            }
+            .font(VeloTypography.caption(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
         }
     }
 
@@ -974,5 +1048,174 @@ struct RideCropView: View {
             }
             saveErrorMessage = "无法保存裁剪后的路线，请重试。"
         }
+    }
+}
+
+// MARK: - 单轨双端裁剪滑块（蓝条高亮保留区间，绿/红端点对齐地图标记，>= 44pt 热区 + 边界触感 + VoiceOver）
+
+private struct RideCropDualThumbRangeSlider: View {
+    @Binding var startIndex: Int
+    @Binding var endIndex: Int
+    let maxIndex: Int
+    let isDisabled: Bool
+    let startAccessibilityValue: String
+    let endAccessibilityValue: String
+
+    @State private var activeThumb: RideCropRangeSliderMath.Thumb?
+    @State private var hitBoundaryLastUpdate = false
+
+    private let trackHeight: CGFloat = 6
+    private let thumbDiameter: CGFloat = 26
+
+    var body: some View {
+        let safeMax = max(1, maxIndex)
+        let startFraction = CGFloat(RideCropRangeSliderMath.fraction(forIndex: startIndex, maxIndex: safeMax))
+        let endFraction = CGFloat(RideCropRangeSliderMath.fraction(forIndex: endIndex, maxIndex: safeMax))
+        let stepSize = max(1, safeMax / 20)
+
+        GeometryReader { proxy in
+            let horizontalInset = thumbDiameter * 0.5
+            let usableWidth = max(1, proxy.size.width - thumbDiameter)
+            let startX = horizontalInset + usableWidth * startFraction
+            let endX = horizontalInset + usableWidth * endFraction
+            let spanWidth = max(0, endX - startX)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(VeloPalette.secondarySurface)
+                    .frame(height: trackHeight)
+                    .padding(.horizontal, horizontalInset)
+
+                Capsule()
+                    .fill(VeloPalette.athleticBlue)
+                    .frame(width: spanWidth, height: trackHeight)
+                    .offset(x: startX)
+
+                thumbView(
+                    color: VeloPalette.statusGreen,
+                    isActive: activeThumb == .start
+                )
+                .position(x: startX, y: proxy.size.height * 0.5)
+                .zIndex(activeThumb == .start ? 2 : 1)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("裁剪起点")
+                .accessibilityValue(startAccessibilityValue)
+                .accessibilityAdjustableAction { direction in
+                    guard !isDisabled else { return }
+                    let proposed = direction == .increment ? startIndex + stepSize : startIndex - stepSize
+                    let clamped = RideCropRangeSliderMath.clampedStartIndex(
+                        proposed: proposed,
+                        currentEnd: endIndex,
+                        maxIndex: safeMax
+                    )
+                    if clamped != startIndex {
+                        startIndex = clamped
+                        HapticFeedback.selection()
+                    }
+                }
+
+                thumbView(
+                    color: VeloPalette.destructiveRed,
+                    isActive: activeThumb == .end
+                )
+                .position(x: endX, y: proxy.size.height * 0.5)
+                .zIndex(activeThumb == .end ? 2 : 1)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("裁剪终点")
+                .accessibilityValue(endAccessibilityValue)
+                .accessibilityAdjustableAction { direction in
+                    guard !isDisabled else { return }
+                    let proposed = direction == .increment ? endIndex + stepSize : endIndex - stepSize
+                    let clamped = RideCropRangeSliderMath.clampedEndIndex(
+                        proposed: proposed,
+                        currentStart: startIndex,
+                        maxIndex: safeMax
+                    )
+                    if clamped != endIndex {
+                        endIndex = clamped
+                        HapticFeedback.selection()
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard !isDisabled else { return }
+                        let currentThumb: RideCropRangeSliderMath.Thumb
+                        if let existing = activeThumb {
+                            currentThumb = existing
+                        } else {
+                            let picked = RideCropRangeSliderMath.preferredThumb(
+                                touchX: value.startLocation.x,
+                                startX: startX,
+                                endX: endX
+                            )
+                            activeThumb = picked
+                            hitBoundaryLastUpdate = false
+                            currentThumb = picked
+                        }
+
+                        let rawFraction = Double((value.location.x - horizontalInset) / usableWidth)
+                        let proposed = RideCropRangeSliderMath.index(forFraction: rawFraction, maxIndex: safeMax)
+
+                        switch currentThumb {
+                        case .start:
+                            let clamped = RideCropRangeSliderMath.clampedStartIndex(
+                                proposed: proposed,
+                                currentEnd: endIndex,
+                                maxIndex: safeMax
+                            )
+                            let atBoundary = proposed != clamped || clamped == 0 || clamped == max(0, endIndex - 1)
+                            if clamped != startIndex {
+                                startIndex = clamped
+                            }
+                            if atBoundary && !hitBoundaryLastUpdate {
+                                HapticFeedback.medium()
+                            }
+                            hitBoundaryLastUpdate = atBoundary
+                        case .end:
+                            let clamped = RideCropRangeSliderMath.clampedEndIndex(
+                                proposed: proposed,
+                                currentStart: startIndex,
+                                maxIndex: safeMax
+                            )
+                            let atBoundary = proposed != clamped || clamped == safeMax || clamped == min(safeMax, startIndex + 1)
+                            if clamped != endIndex {
+                                endIndex = clamped
+                            }
+                            if atBoundary && !hitBoundaryLastUpdate {
+                                HapticFeedback.medium()
+                            }
+                            hitBoundaryLastUpdate = atBoundary
+                        }
+                    }
+                    .onEnded { _ in
+                        activeThumb = nil
+                        hitBoundaryLastUpdate = false
+                    }
+            )
+            .opacity(isDisabled ? 0.5 : 1.0)
+        }
+        .frame(height: 44)
+    }
+
+    private func thumbView(color: Color, isActive: Bool) -> some View {
+        Circle()
+            .fill(VeloPalette.cardSurface)
+            .frame(width: thumbDiameter, height: thumbDiameter)
+            .overlay {
+                Circle()
+                    .strokeBorder(color, lineWidth: 2.5)
+            }
+            .overlay {
+                Circle()
+                    .fill(color)
+                    .frame(width: 10, height: 10)
+            }
+            .shadow(color: Color.black.opacity(0.16), radius: isActive ? 5 : 3, x: 0, y: 1.5)
+            .scaleEffect(isActive ? 1.12 : 1.0)
+            .animation(.spring(response: 0.2, dampingFraction: 0.72), value: isActive)
     }
 }

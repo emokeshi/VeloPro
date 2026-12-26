@@ -68,11 +68,18 @@ struct RideSplitsView: View {
                 isShowingAllSplits = true
             } label: {
                 RideDetailSectionHeader("分段") {
+                    Spacer(minLength: 8)
+                    if splits.count > 5 {
+                        Text("共 \(splits.count) 段")
+                            .font(VeloTypography.metricLabel(size: 13, weight: .medium))
+                            .foregroundStyle(VeloPalette.secondaryText)
+                            .lineLimit(1)
+                    }
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(VeloPalette.secondaryText)
                 }
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -110,7 +117,7 @@ struct RideSplitsView: View {
 
                 if showHeartRate {
                     Text("心率")
-                        .frame(width: 92, alignment: .leading)
+                        .frame(width: 78, alignment: .trailing)
                 }
             }
             .font(VeloTypography.metricLabel(size: 12, weight: .medium))
@@ -175,7 +182,7 @@ struct RideSplitsView: View {
                         .foregroundStyle(split.averageHeartRate == nil ? VeloPalette.secondaryText : VeloPalette.semanticHeartRate)
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
-                        .frame(width: 92, alignment: .leading)
+                        .frame(width: 78, alignment: .trailing)
                 }
             }
             .frame(minHeight: 22)

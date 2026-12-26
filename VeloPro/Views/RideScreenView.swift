@@ -374,7 +374,7 @@ struct RideScreenView: View {
                 speedDisplayMode: $floatingSpeedDisplayMode,
                 isScreenLocked: isScreenLocked,
                 hasPairedCadenceSensor: activeSettings.activeCadenceSensor != nil,
-                topPadding: 0,
+                topPadding: 8,
                 bottomPadding: 12,
                 onExpandDashboard: expandDashboardAction
             )
@@ -812,8 +812,8 @@ private struct FloatingRideMetricsCardView: View {
             speedDisplayMode: $speedDisplayMode,
             isScreenLocked: isScreenLocked,
             hasPairedCadenceSensor: hasPairedCadenceSensor,
-            topPadding: 10,
-            bottomPadding: 15,
+            topPadding: 14,
+            bottomPadding: 14,
             onExpandDashboard: onExpandDashboard
         )
         .frame(maxWidth: .infinity)
@@ -841,6 +841,10 @@ private struct FloatingRideMetricsContentView: View {
             || liveState.currentCadence != nil
     }
 
+    private var isPaused: Bool {
+        liveState.state == .autoPaused || liveState.state == .manualPaused
+    }
+
     var body: some View {
         let speedText = RideMetricsFormatter.speedKmh(
             speedDisplayMode.resolvedSpeedMetersPerSecond(
@@ -850,30 +854,11 @@ private struct FloatingRideMetricsContentView: View {
         )
 
         VStack(spacing: 0) {
-            ZStack {
+            if isPaused {
                 floatingCardHeader
-
-                HStack {
-                    Spacer()
-
-                    Button {
-                        guard !isScreenLocked else { return }
-                        onExpandDashboard()
-                    } label: {
-                        DiagonalResizeGlyph(mode: .expand, size: 15)
-                            .foregroundStyle(isScreenLocked ? Color.secondary.opacity(0.45) : Color.primary)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.veloTactilePress)
-                    .disabled(isScreenLocked)
-                    .accessibilityLabel("展开全屏大字码表")
-                }
+                    .padding(.top, topPadding)
+                    .padding(.bottom, 6)
             }
-            .frame(minHeight: 28)
-            .padding(.trailing, 8)
-            .padding(.leading, 14)
-            .padding(.top, topPadding)
 
             VStack(spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -920,7 +905,7 @@ private struct FloatingRideMetricsContentView: View {
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.top, 2)
+            .padding(.top, isPaused ? 2 : topPadding)
             .padding(.bottom, shouldShowCadenceStrip ? 12 : bottomPadding)
 
             if shouldShowCadenceStrip {
@@ -931,6 +916,22 @@ private struct FloatingRideMetricsContentView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 9)
             }
+        }
+        .overlay(alignment: .topTrailing) {
+            Button {
+                guard !isScreenLocked else { return }
+                onExpandDashboard()
+            } label: {
+                DiagonalResizeGlyph(mode: .expand, size: 15)
+                    .foregroundStyle(isScreenLocked ? Color.secondary.opacity(0.45) : Color.primary)
+                    .padding(.top, isPaused ? max(6, topPadding - 2) : max(6, topPadding - 4))
+                    .padding(.trailing, 12)
+                    .frame(minWidth: 44, minHeight: 44, alignment: .topTrailing)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.veloTactilePress)
+            .disabled(isScreenLocked)
+            .accessibilityLabel("展开全屏大字码表")
         }
     }
 
@@ -999,9 +1000,9 @@ private struct HeartRateQuickStatusRowView: View {
         switch liveState.heartRateSignalStatus {
         case .active:
             if let hr = liveState.currentHeartRate {
-                return ("\(hr) bpm · 已连接", VeloPalette.destructiveRed, VeloPalette.statusGreen)
+                return ("\(hr) bpm · 已连接", VeloPalette.semanticHeartRate, VeloPalette.statusGreen)
             }
-            return ("已连接", VeloPalette.destructiveRed, VeloPalette.statusGreen)
+            return ("已连接", VeloPalette.semanticHeartRate, VeloPalette.statusGreen)
         case .stale:
             return ("心率中断", VeloPalette.statusAmber, VeloPalette.statusAmber)
         case .noSignal:

@@ -248,7 +248,12 @@ struct RideShareStudioView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(VeloPalette.primaryText)
-                        .veloFloatingGlassCircle(diameter: 34, material: .regularMaterial)
+                        .frame(width: 34, height: 34)
+                        .background(VeloPalette.cardSurface, in: Circle())
+                        .overlay {
+                            Circle()
+                                .strokeBorder(VeloPalette.hairline, lineWidth: 0.5)
+                        }
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
@@ -1178,9 +1183,18 @@ private struct RideShareTemplateStripView: View, Equatable {
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 .overlay {
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(VeloPalette.hairline, lineWidth: 0.5)
+                                }
+                                .padding(3)
+                                .background(
+                                    VeloPalette.canvasBackground,
+                                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                )
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
                                         .strokeBorder(
-                                            isSelected ? VeloPalette.accent : VeloPalette.hairline,
-                                            lineWidth: isSelected ? 2 : 0.75
+                                            isSelected ? VeloPalette.accent : Color.clear,
+                                            lineWidth: 2
                                         )
                                 }
 
@@ -1200,7 +1214,7 @@ private struct RideShareTemplateStripView: View, Equatable {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 2)
+                .padding(.vertical, 4)
             }
             .onChange(of: selectedTemplate) { _, newTemplate in
                 withAnimation(.easeInOut(duration: 0.22)) {
@@ -1384,7 +1398,11 @@ private struct RideShareCapsuleChromeModifier: ViewModifier {
         content
             .padding(.horizontal, horizontalPadding)
             .frame(minWidth: minWidth, minHeight: height)
-            .veloFloatingGlassCapsule(material: .regularMaterial)
+            .background(VeloPalette.cardSurface, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(VeloPalette.hairline, lineWidth: 0.5)
+            }
     }
 }
 

@@ -433,6 +433,7 @@ private struct PaperPrintPosterView: View {
         let secondary = PosterPalette.secondaryText(for: tone)
         let hairline = PosterPalette.hairline(for: tone)
         let outerPadding: CGFloat = isStory ? 24 : 26
+        let hasRoute = payload.routeGeometry.hasDrawablePath || payload.routeGeometry.isSinglePoint
 
         ZStack {
             PosterPalette.surfaceBackground(for: tone)
@@ -461,47 +462,53 @@ private struct PaperPrintPosterView: View {
                 // 骑行主标题
                 PosterTitleText(
                     text: payload.title,
-                    size: isStory ? 22 : 21,
+                    size: hasRoute ? (isStory ? 22 : 21) : (isStory ? 30 : 28),
                     color: primary,
                     minimumScaleFactor: 0.70
                 )
 
-                // 超大留白锐利矢量轨迹（完全零地图干扰）
-                PosterVectorRouteView(
-                    geometry: payload.routeGeometry,
-                    lineWidth: isStory ? 3.5 : 3.3,
-                    strokeColor: primary,
-                    casingColor: nil,
-                    startFillColor: secondary,
-                    endFillColor: PosterPalette.routeAccentEndColor(for: tone),
-                    ringColor: PosterPalette.surfaceBackground(for: tone)
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: isStory ? 268 : 196)
-                .padding(.vertical, isStory ? 18 : 12)
-
-                // 精致低饱和海拔剖面剪影
-                VStack(alignment: .leading, spacing: 5) {
-                    PosterElevationSilhouetteView(
-                        profile: payload.elevationProfile,
-                        fillColor: PosterPalette.elevationFill(for: tone),
-                        strokeColor: PosterPalette.elevationStroke(for: tone)
+                if hasRoute {
+                    // 超大留白锐利矢量轨迹（完全零地图干扰）
+                    PosterVectorRouteView(
+                        geometry: payload.routeGeometry,
+                        lineWidth: isStory ? 3.5 : 3.3,
+                        strokeColor: primary,
+                        casingColor: nil,
+                        startFillColor: secondary,
+                        endFillColor: PosterPalette.routeAccentEndColor(for: tone),
+                        ringColor: PosterPalette.surfaceBackground(for: tone)
                     )
-                    .frame(height: isStory ? 44 : 36)
-
-                    HStack {
-                        Text("海拔剖面")
-                            .font(VeloTypography.caption(size: 9, weight: .medium))
-                            .foregroundStyle(secondary)
-
-                        Spacer(minLength: 8)
-
-                        Text("爬升 \(Int(payload.elevationGainMeters.rounded())) m")
-                            .font(VeloTypography.caption(size: 9.5, weight: .semibold))
-                            .foregroundStyle(secondary)
-                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: isStory ? 268 : 196)
+                    .padding(.vertical, isStory ? 18 : 12)
+                } else {
+                    Spacer(minLength: isStory ? 28 : 20)
                 }
-                .padding(.bottom, isStory ? 18 : 14)
+
+                // 精致低饱和海拔剖面剪影（无轨迹且无有效海拔时一并收起避免空盒）
+                if hasRoute || payload.elevationProfile.isDrawable {
+                    VStack(alignment: .leading, spacing: 5) {
+                        PosterElevationSilhouetteView(
+                            profile: payload.elevationProfile,
+                            fillColor: PosterPalette.elevationFill(for: tone),
+                            strokeColor: PosterPalette.elevationStroke(for: tone)
+                        )
+                        .frame(height: isStory ? 44 : 36)
+
+                        HStack {
+                            Text("海拔剖面")
+                                .font(VeloTypography.caption(size: 9, weight: .medium))
+                                .foregroundStyle(secondary)
+
+                            Spacer(minLength: 8)
+
+                            Text("爬升 \(Int(payload.elevationGainMeters.rounded())) m")
+                                .font(VeloTypography.caption(size: 9.5, weight: .semibold))
+                                .foregroundStyle(secondary)
+                        }
+                    }
+                    .padding(.bottom, isStory ? 18 : 14)
+                }
 
                 PosterHorizontalRule(color: hairline)
                     .padding(.bottom, isStory ? 16 : 12)
@@ -517,7 +524,7 @@ private struct PaperPrintPosterView: View {
                     labelColor: secondary
                 )
 
-                Spacer(minLength: 0)
+                Spacer(minLength: hasRoute ? 0 : 18)
 
                 // 极简底部版权与时间归档行
                 HStack {
@@ -558,6 +565,8 @@ private struct TrackPosterView: View {
         let cardLayout = RideSharePosterTemplate.trackCardLayoutMetrics(for: configuration.aspectRatio)
         let horizontalPadding = cardLayout.horizontalPadding
         let cardHeight = cardLayout.cardHeight
+        let hasRoute = payload.routeGeometry.hasDrawablePath || payload.routeGeometry.isSinglePoint
+        let showsMapCard = mapImage != nil || hasRoute
 
         ZStack {
             // 1. 哑光碳黑质感底
@@ -592,48 +601,52 @@ private struct TrackPosterView: View {
 
                 Spacer(minLength: isStory ? 20 : 14)
 
-                // 居中大圆角无字地图卡（无地图时优雅展示深石墨矢量轨迹卡）
-                let cardWidth = canvasSize.width - horizontalPadding * 2
-                ZStack {
-                    if let mapImage {
-                        PosterFullBleedImageView(
-                            image: mapImage,
-                            targetSize: CGSize(width: cardWidth, height: cardHeight)
-                        )
-                    } else {
-                        ZStack {
-                            PosterPalette.graphiteCard
-                            PosterSubtleTechnicalGrid()
-                                .stroke(Color.white.opacity(0.05), lineWidth: 0.5)
-                            PosterVectorRouteView(
-                                geometry: payload.routeGeometry,
-                                lineWidth: 3.4,
-                                strokeColor: PosterPalette.lightPrimary,
-                                casingColor: PosterPalette.carbonCanvas.opacity(0.75),
-                                startFillColor: PosterPalette.lightSecondary,
-                                endFillColor: PosterPalette.appleBlueDark,
-                                ringColor: PosterPalette.graphiteCard
+                if showsMapCard {
+                    // 居中大圆角无字地图卡（无地图时优雅展示深石墨矢量轨迹卡）
+                    let cardWidth = canvasSize.width - horizontalPadding * 2
+                    ZStack {
+                        if let mapImage {
+                            PosterFullBleedImageView(
+                                image: mapImage,
+                                targetSize: CGSize(width: cardWidth, height: cardHeight)
                             )
-                            .padding(24)
+                        } else {
+                            ZStack {
+                                PosterPalette.graphiteCard
+                                PosterSubtleTechnicalGrid()
+                                    .stroke(Color.white.opacity(0.05), lineWidth: 0.5)
+                                PosterVectorRouteView(
+                                    geometry: payload.routeGeometry,
+                                    lineWidth: 3.4,
+                                    strokeColor: PosterPalette.lightPrimary,
+                                    casingColor: PosterPalette.carbonCanvas.opacity(0.75),
+                                    startFillColor: PosterPalette.lightSecondary,
+                                    endFillColor: PosterPalette.appleBlueDark,
+                                    ringColor: PosterPalette.graphiteCard
+                                )
+                                .padding(24)
+                            }
+                            .frame(width: cardWidth, height: cardHeight)
                         }
-                        .frame(width: cardWidth, height: cardHeight)
                     }
-                }
-                .frame(width: cardWidth, height: cardHeight)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
-                }
+                    .frame(width: cardWidth, height: cardHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                    }
 
-                Spacer(minLength: isStory ? 24 : 16)
+                    Spacer(minLength: isStory ? 24 : 16)
+                } else {
+                    Spacer(minLength: isStory ? 36 : 24)
+                }
 
                 // 下方标题与核心三列数据
                 VStack(alignment: .leading, spacing: isStory ? 12 : 10) {
                     HStack(alignment: .center, spacing: 8) {
                         Rectangle()
                             .fill(PosterPalette.lightPrimary)
-                            .frame(width: 24, height: 2.5)
+                            .frame(width: showsMapCard ? 24 : 36, height: 2.5)
                         Text(payload.timeText)
                             .font(VeloTypography.caption(size: 10.5, weight: .semibold))
                             .tracking(0.6)
@@ -642,7 +655,7 @@ private struct TrackPosterView: View {
 
                     PosterTitleText(
                         text: payload.title,
-                        size: isStory ? 23 : 22,
+                        size: showsMapCard ? (isStory ? 23 : 22) : (isStory ? 32 : 30),
                         color: PosterPalette.lightPrimary,
                         minimumScaleFactor: 0.70
                     )
@@ -651,7 +664,7 @@ private struct TrackPosterView: View {
 
                     PosterMetricsRow(
                         metrics: metrics,
-                        valueSize: isStory ? 25 : 26,
+                        valueSize: showsMapCard ? (isStory ? 25 : 26) : (isStory ? 30 : 31),
                         unitSize: 11,
                         labelSize: 9.5,
                         valueColor: PosterPalette.lightPrimary,
@@ -687,6 +700,7 @@ private struct EditorialReceiptPosterView: View {
         let secondary = PosterPalette.secondaryText(for: tone)
         let hairline = PosterPalette.hairline(for: tone)
         let outerPadding: CGFloat = isStory ? 26 : 28
+        let hasRoute = payload.routeGeometry.hasDrawablePath || payload.routeGeometry.isSinglePoint
 
         ZStack {
             PosterPalette.surfaceBackground(for: tone)
@@ -737,25 +751,30 @@ private struct EditorialReceiptPosterView: View {
                     )
                 }
 
-                // 居中高反差矢量路线印记
-                PosterVectorRouteView(
-                    geometry: payload.routeGeometry,
-                    lineWidth: 2.9,
-                    strokeColor: primary,
-                    casingColor: nil,
-                    startFillColor: secondary,
-                    endFillColor: PosterPalette.routeAccentEndColor(for: tone),
-                    ringColor: PosterPalette.surfaceBackground(for: tone)
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: isStory ? 174 : 114)
-                .padding(.vertical, isStory ? 20 : 12)
+                if hasRoute {
+                    // 居中高反差矢量路线印记
+                    PosterVectorRouteView(
+                        geometry: payload.routeGeometry,
+                        lineWidth: 2.9,
+                        strokeColor: primary,
+                        casingColor: nil,
+                        startFillColor: secondary,
+                        endFillColor: PosterPalette.routeAccentEndColor(for: tone),
+                        ringColor: PosterPalette.surfaceBackground(for: tone)
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: isStory ? 174 : 114)
+                    .padding(.vertical, isStory ? 20 : 12)
+                } else {
+                    Spacer(minLength: isStory ? 22 : 16)
+                        .frame(maxHeight: isStory ? 34 : 22)
+                }
 
                 PosterDottedDivider(color: secondary.opacity(0.42), lineWidth: 0.9, dashGap: 3.6)
                     .padding(.bottom, isStory ? 18 : 12)
 
                 // 复古等宽点状引导线指标清单（最多 6 项）
-                VStack(spacing: isStory ? 14 : 10) {
+                VStack(spacing: hasRoute ? (isStory ? 14 : 10) : (isStory ? 18 : 14)) {
                     ForEach(metrics) { item in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(item.label)

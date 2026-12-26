@@ -4,7 +4,7 @@
 //
 //  活动动态流对齐圆角路线快照：
 //  - 后台基于 MKMapSnapshotter 渲染清透默认标准底图（零 POI / 零路况 / 零建筑遮挡），并使用 CoreGraphics 复用 `RouteColorizer` 速度色阶绘制丝滑彩色轨迹（3.0pt）与精致起终点标
-//  - 内置内存 + 磁盘二级缓存（Caches/VeloPro/Snapshots/<id>_crisp_v9.png），保障列表 120Hz 丝滑滑动
+//  - 内置内存 + 磁盘二级缓存（Caches/VeloPro/Snapshots/<id>_u<ts>_w<W>x<H>_crisp_v10.png），保障列表 120Hz 丝滑滑动
 //  - 无有效轨迹点时自动隐藏预览区，不占位、不闪白
 //
 
@@ -108,13 +108,14 @@ private actor AsyncConcurrencyGate {
 
 /// 轨迹快照内存与磁盘缓存管理器（Swift 6 严格并发安全）。
 /// - 监听 `UIApplication.didReceiveMemoryWarningNotification`，收到内存警告时立即清空内存位图 LRU 缓存，
-///   同时完整保留 `crisp_v9` 磁盘缓存，防止长途骑行或浏览历史列表时被系统因内存峰值杀后台。
+///   同时完整保留 `crisp_v10` 磁盘缓存，防止长途骑行或浏览历史列表时被系统因内存峰值杀后台。
 /// - 内置云端补轨与 `MKMapSnapshotter` 双有界并发门控、按等待者计数的取消清理与瞬时失败重试，杜绝列表缩略图永久灰屏。
 actor RideRouteSnapshotStore {
     typealias RouteSnapshotRenderer = @Sendable (ColoredRouteGradient, CGSize, CGFloat, Bool) async -> UIImage?
 
     static let shared = RideRouteSnapshotStore()
-    nonisolated static let diskCacheVersionTag = "crisp_v9"
+    nonisolated static let diskCacheVersionTag = "crisp_v10"
+    nonisolated static let defaultSnapshotSize = CGSize(width: 320, height: 184)
 
     private struct InFlightEntry {
         let token: UUID
@@ -186,20 +187,49 @@ actor RideRouteSnapshotStore {
         return Int64(floor(seconds))
     }
 
-    /// 生成指定活动、版本时间戳与外观模式对应的磁盘快照文件名。
+    /// 将列表卡片宽度量化为 16pt 桶（240...440pt）× 实际卡片高度（120...320pt），
+    /// 确保 375–440pt iPhone 渲染 1:1 Retina 路线缩略图，消除水平裁切并控制缓存键基数。
+    nonisolated static func quantizedSnapshotSize(
+        containerWidth: CGFloat,
+        height: CGFloat
+    ) -> CGSize {
+        let resolvedWidth: CGFloat
+        if containerWidth.isFinite, containerWidth > 10 {
+            let clamped = min(max(containerWidth, 240), 440)
+            resolvedWidth = (clamped / 16.0).rounded() * 16.0
+        } else {
+            resolvedWidth = defaultSnapshotSize.width
+        }
+        let resolvedHeight: CGFloat
+        if height.isFinite, height > 10 {
+            resolvedHeight = min(max(height.rounded(), 120), 320)
+        } else {
+            resolvedHeight = defaultSnapshotSize.height
+        }
+        return CGSize(width: resolvedWidth, height: resolvedHeight)
+    }
+
+    nonisolated static func sizeToken(for size: CGSize) -> String {
+        let quantized = quantizedSnapshotSize(containerWidth: size.width, height: size.height)
+        return "w\(Int(quantized.width))x\(Int(quantized.height))"
+    }
+
+    /// 生成指定活动、版本时间戳、尺寸桶与外观模式对应的磁盘快照文件名。
     nonisolated static func cacheFilename(
         for rideID: UUID,
         updatedAt: Date,
-        isDarkMode: Bool
+        isDarkMode: Bool,
+        size: CGSize = defaultSnapshotSize
     ) -> String {
         let stamp = versionTimestamp(for: updatedAt)
+        let bucket = sizeToken(for: size)
         if isDarkMode {
-            return "\(rideID.uuidString)_u\(stamp)_\(diskCacheVersionTag)_dark.png"
+            return "\(rideID.uuidString)_u\(stamp)_\(bucket)_\(diskCacheVersionTag)_dark.png"
         }
-        return "\(rideID.uuidString)_u\(stamp)_\(diskCacheVersionTag).png"
+        return "\(rideID.uuidString)_u\(stamp)_\(bucket)_\(diskCacheVersionTag).png"
     }
 
-    /// 清理快照目录中所有旧版本（如 `crisp_v8` 及更早代际）磁盘残留文件，仅保留当前 `crisp_v9` 快照。
+    /// 清理快照目录中所有旧版本（如 `crisp_v9` 及更早代际）磁盘残留文件，仅保留当前 `crisp_v10` 快照。
     nonisolated static func cleanupLegacyVersionSnapshots(in directoryURL: URL? = snapshotsDirectoryURL()) {
         guard let directoryURL else { return }
         let fileManager = FileManager.default
@@ -222,10 +252,11 @@ actor RideRouteSnapshotStore {
         for rideID: UUID,
         updatedAt: Date,
         isDarkMode: Bool,
+        size: CGSize = defaultSnapshotSize,
         in directoryURL: URL? = snapshotsDirectoryURL()
     ) -> URL? {
         directoryURL?.appending(
-            path: cacheFilename(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode),
+            path: cacheFilename(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode, size: size),
             directoryHint: .notDirectory
         )
     }
@@ -233,10 +264,12 @@ actor RideRouteSnapshotStore {
     nonisolated static func cacheKey(
         for rideID: UUID,
         updatedAt: Date,
-        isDarkMode: Bool
+        isDarkMode: Bool,
+        size: CGSize = defaultSnapshotSize
     ) -> String {
         let stamp = versionTimestamp(for: updatedAt)
-        return "\(rideID.uuidString)_u\(stamp)_\(isDarkMode ? "dark" : "light")"
+        let bucket = sizeToken(for: size)
+        return "\(rideID.uuidString)_u\(stamp)_\(bucket)_\(isDarkMode ? "dark" : "light")"
     }
 
     /// 清理磁盘上同一 `rideID` 的旧时间戳与历史版本快照文件，仅保留当前有效时间戳的浅色/深色文件。
@@ -268,9 +301,10 @@ actor RideRouteSnapshotStore {
     nonisolated func cachedSnapshotIfAvailable(
         for rideID: UUID,
         updatedAt: Date,
-        isDarkMode: Bool
+        isDarkMode: Bool,
+        size: CGSize = defaultSnapshotSize
     ) -> UIImage? {
-        let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
+        let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode, size: size)
         return memoryCache.value(forKey: key)
     }
 
@@ -284,9 +318,10 @@ actor RideRouteSnapshotStore {
         _ image: UIImage,
         for rideID: UUID,
         updatedAt: Date,
-        isDarkMode: Bool
+        isDarkMode: Bool,
+        size: CGSize = defaultSnapshotSize
     ) {
-        let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
+        let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode, size: size)
         memoryCache.insert(image, forKey: key)
     }
 
@@ -311,7 +346,8 @@ actor RideRouteSnapshotStore {
         isDarkMode: Bool,
         remoteTrackFetcher: (@Sendable () async -> [TrackPoint]?)? = nil
     ) async -> UIImage? {
-        let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
+        let quantizedSize = Self.quantizedSnapshotSize(containerWidth: size.width, height: size.height)
+        let key = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode, size: quantizedSize)
 
         if let cached = memoryCache.value(forKey: key, touchOnHit: true) {
             return cached
@@ -337,11 +373,12 @@ actor RideRouteSnapshotStore {
             let createdTask = Task.detached(priority: .userInitiated) { [weak self] () -> (UIImage, String?)? in
                 guard !Task.isCancelled else { return nil }
 
-                // 1. 尝试读取当前时间戳磁盘缓存并在后台完成 PNG 位图预解压，杜绝主线程提交卡顿
+                // 1. 尝试读取当前时间戳与尺寸桶磁盘缓存并在后台完成 PNG 位图预解压，杜绝主线程提交卡顿
                 if let diskImage = Self.loadFromDisk(
                     rideID: rideID,
                     updatedAt: updatedAt,
                     isDarkMode: isDarkMode,
+                    size: quantizedSize,
                     scale: scale,
                     in: directoryURL
                 ) {
@@ -391,7 +428,7 @@ actor RideRouteSnapshotStore {
                 // 3. 受控并发后台渲染底图并绘制白描边彩色渐变轨迹，避免并发冲击 MKMapSnapshotter
                 let acquiredRender = await renderGate.acquire()
                 guard acquiredRender else { return nil }
-                let rendered = await renderer(gradient, size, scale, isDarkMode)
+                let rendered = await renderer(gradient, quantizedSize, scale, isDarkMode)
                 await renderGate.release()
 
                 guard !Task.isCancelled, let rendered else {
@@ -414,6 +451,7 @@ actor RideRouteSnapshotStore {
                     rideID: rideID,
                     updatedAt: updatedAt,
                     isDarkMode: isDarkMode,
+                    size: quantizedSize,
                     in: directoryURL
                 )
                 return (rendered.preparingForDisplay() ?? rendered, savedFilename)
@@ -512,7 +550,7 @@ actor RideRouteSnapshotStore {
         }
     }
 
-    /// 当仅发生标题/地名或非几何指标更新（轨迹未变）导致 `updatedAt` 递增时，原地重绑已有内存与磁盘快照缓存，避免无谓重绘与灰屏闪烁。
+    /// 当仅发生标题/地名或非几何指标更新（轨迹未变）导致 `updatedAt` 递增时，原地重绑已有内存与磁盘快照缓存（覆盖全部尺寸桶与外观），避免无谓重绘与灰屏闪烁。
     func rebindSnapshotsUpdatedAt(
         for rideID: UUID,
         from previousUpdatedAt: Date,
@@ -522,26 +560,43 @@ actor RideRouteSnapshotStore {
         let newStamp = Self.versionTimestamp(for: updatedAt)
         guard oldStamp != newStamp else { return }
 
-        let directoryURL = effectiveSnapshotsDirectoryURL
-        for isDarkMode in [false, true] {
-            let oldKey = Self.cacheKey(for: rideID, updatedAt: previousUpdatedAt, isDarkMode: isDarkMode)
-            let newKey = Self.cacheKey(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode)
-            if let cachedImage = memoryCache.value(forKey: oldKey) {
-                memoryCache.insert(cachedImage, forKey: newKey)
-                memoryCache.removeEntries { $0 == oldKey }
-            }
+        let oldPrefix = "\(rideID.uuidString)_u\(oldStamp)_"
+        let newPrefix = "\(rideID.uuidString)_u\(newStamp)_"
 
-            if let oldURL = Self.cacheFileURL(for: rideID, updatedAt: previousUpdatedAt, isDarkMode: isDarkMode, in: directoryURL),
-               let newURL = Self.cacheFileURL(for: rideID, updatedAt: updatedAt, isDarkMode: isDarkMode, in: directoryURL),
-               FileManager.default.fileExists(atPath: oldURL.path(percentEncoded: false)),
-               !FileManager.default.fileExists(atPath: newURL.path(percentEncoded: false)) {
-                if (try? FileManager.default.moveItem(at: oldURL, to: newURL)) != nil,
-                   diskIndexByRideID != nil {
-                    var names = diskIndexByRideID?[rideID] ?? []
-                    names.remove(oldURL.lastPathComponent)
-                    names.insert(newURL.lastPathComponent)
-                    diskIndexByRideID?[rideID] = names
-                }
+        memoryCache.rekeyEntries { key in
+            guard key.hasPrefix(oldPrefix) else { return nil }
+            return newPrefix + key.dropFirst(oldPrefix.count)
+        }
+
+        guard let directoryURL = effectiveSnapshotsDirectoryURL else { return }
+        let fileManager = FileManager.default
+        let candidateNames: [String]
+        if let indexed = diskIndexByRideID?[rideID] {
+            candidateNames = Array(indexed)
+        } else if let items = try? fileManager.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            candidateNames = items.map(\.lastPathComponent)
+        } else {
+            return
+        }
+
+        for name in candidateNames where name.hasPrefix(oldPrefix) && name.hasSuffix(".png") {
+            let newName = newPrefix + name.dropFirst(oldPrefix.count)
+            let oldURL = directoryURL.appending(path: name, directoryHint: .notDirectory)
+            let newURL = directoryURL.appending(path: newName, directoryHint: .notDirectory)
+            guard fileManager.fileExists(atPath: oldURL.path(percentEncoded: false)),
+                  !fileManager.fileExists(atPath: newURL.path(percentEncoded: false)) else {
+                continue
+            }
+            if (try? fileManager.moveItem(at: oldURL, to: newURL)) != nil,
+               diskIndexByRideID != nil {
+                var names = diskIndexByRideID?[rideID] ?? []
+                names.remove(name)
+                names.insert(newName)
+                diskIndexByRideID?[rideID] = names
             }
         }
     }
@@ -626,13 +681,13 @@ actor RideRouteSnapshotStore {
             diskIndexByRideID = index
         }
 
-        let keepNames: Set<String> = [
-            Self.cacheFilename(for: rideID, updatedAt: updatedAt, isDarkMode: false),
-            Self.cacheFilename(for: rideID, updatedAt: updatedAt, isDarkMode: true),
-        ]
+        let currentStampPrefix = "\(rideID.uuidString)_u\(Self.versionTimestamp(for: updatedAt))_"
+        let currentVersionMarker = "_\(Self.diskCacheVersionTag)"
         var names = diskIndexByRideID?[rideID] ?? []
         names.insert(writtenFilename)
-        let staleNames = names.subtracting(keepNames)
+        let staleNames = names.filter { name in
+            !(name.hasPrefix(currentStampPrefix) && name.contains(currentVersionMarker))
+        }
         if !staleNames.isEmpty {
             let fileManager = FileManager.default
             for staleName in staleNames {
@@ -658,6 +713,7 @@ actor RideRouteSnapshotStore {
         rideID: UUID,
         updatedAt: Date,
         isDarkMode: Bool,
+        size: CGSize,
         scale: CGFloat,
         in directoryURL: URL?
     ) -> UIImage? {
@@ -665,6 +721,7 @@ actor RideRouteSnapshotStore {
             for: rideID,
             updatedAt: updatedAt,
             isDarkMode: isDarkMode,
+            size: size,
             in: directoryURL
         ),
               let data = try? Data(contentsOf: fileURL),
@@ -680,6 +737,7 @@ actor RideRouteSnapshotStore {
         rideID: UUID,
         updatedAt: Date,
         isDarkMode: Bool,
+        size: CGSize,
         in directoryURL: URL?
     ) -> String? {
         guard let directoryURL,
@@ -687,6 +745,7 @@ actor RideRouteSnapshotStore {
                   for: rideID,
                   updatedAt: updatedAt,
                   isDarkMode: isDarkMode,
+                  size: size,
                   in: directoryURL
               ),
               let pngData = image.pngData() else {
@@ -897,6 +956,9 @@ struct RideMiniRoutePreview: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
 
+    @MainActor private static var lastMeasuredCardWidth: CGFloat = 0
+
+    @State private var measuredWidth: CGFloat = RideMiniRoutePreview.lastMeasuredCardWidth
     @State private var snapshotImage: UIImage?
     @State private var loadedSnapshotKey: String?
     @State private var loadState: LoadState = .idle
@@ -912,12 +974,17 @@ struct RideMiniRoutePreview: View {
         RideRouteSnapshotStore.versionTimestamp(for: updatedAt)
     }
 
+    private var targetSnapshotSize: CGSize {
+        RideRouteSnapshotStore.quantizedSnapshotSize(containerWidth: measuredWidth, height: height)
+    }
+
     private var canFetchRemotely: Bool {
         syncStatus != .localOnly && syncService != nil && (settings?.hasConfiguredServer ?? false)
     }
 
     private var taskKey: String {
-        "\(rideID.uuidString)-\(updatedAtStamp)-\(trackPointCount)-\(colorScheme == .dark ? "dark" : "light")-\(canFetchRemotely ? "c" : "l")-\(localRetryCount)"
+        let sizeToken = measuredWidth > 10 ? RideRouteSnapshotStore.sizeToken(for: targetSnapshotSize) : "unmeasured"
+        return "\(rideID.uuidString)-\(updatedAtStamp)-\(trackPointCount)-\(sizeToken)-\(colorScheme == .dark ? "dark" : "light")-\(canFetchRemotely ? "c" : "l")-\(localRetryCount)"
     }
 
     private var borderColor: Color {
@@ -929,11 +996,15 @@ struct RideMiniRoutePreview: View {
             let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             let isDark = colorScheme == .dark
             let currentKey = taskKey
-            let memoryCached = RideRouteSnapshotStore.shared.cachedSnapshotIfAvailable(
-                for: rideID,
-                updatedAt: updatedAt,
-                isDarkMode: isDark
-            )
+            let currentSize = targetSnapshotSize
+            let memoryCached: UIImage? = measuredWidth > 10
+                ? RideRouteSnapshotStore.shared.cachedSnapshotIfAvailable(
+                    for: rideID,
+                    updatedAt: updatedAt,
+                    isDarkMode: isDark,
+                    size: currentSize
+                )
+                : nil
             let resolvedImage: UIImage? = if loadedSnapshotKey == currentKey, let snapshotImage {
                 snapshotImage
             } else {
@@ -958,6 +1029,19 @@ struct RideMiniRoutePreview: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: height)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                guard newWidth.isFinite, newWidth > 10 else { return }
+                let prevBucket = measuredWidth > 10
+                    ? RideRouteSnapshotStore.sizeToken(for: CGSize(width: measuredWidth, height: height))
+                    : ""
+                let nextBucket = RideRouteSnapshotStore.sizeToken(for: CGSize(width: newWidth, height: height))
+                Self.lastMeasuredCardWidth = newWidth
+                if prevBucket != nextBucket {
+                    measuredWidth = newWidth
+                }
+            }
             .clipShape(shape)
             .overlay {
                 shape.strokeBorder(borderColor, lineWidth: 0.5)
@@ -989,12 +1073,15 @@ struct RideMiniRoutePreview: View {
             loadState = .unavailable
             return
         }
+        guard measuredWidth > 10 else { return }
 
         let isDark = colorScheme == .dark
+        let targetSize = targetSnapshotSize
         if let memoryCached = RideRouteSnapshotStore.shared.cachedSnapshotIfAvailable(
             for: rideID,
             updatedAt: updatedAt,
-            isDarkMode: isDark
+            isDarkMode: isDark,
+            size: targetSize
         ) {
             if snapshotImage !== memoryCached || loadedSnapshotKey != expectedKey {
                 snapshotImage = memoryCached
@@ -1005,7 +1092,6 @@ struct RideMiniRoutePreview: View {
         }
 
         let scale = max(1.0, displayScale)
-        let targetSize = CGSize(width: 360, height: 196)
         let remoteFetcher: (@Sendable () async -> [TrackPoint]?)? = {
             guard syncStatus != .localOnly,
                   let service = syncService,

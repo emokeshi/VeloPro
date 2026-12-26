@@ -9,6 +9,12 @@ import Foundation
 import SwiftUI
 
 struct RideGearUsageCardView: View {
+    private enum GearScrubAxisLock {
+        case undecided
+        case horizontal
+        case rejected
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -16,6 +22,9 @@ struct RideGearUsageCardView: View {
 
     @State private var selectedCogID: String?
     @State private var hasAppeared = false
+    @State private var scrubAxisLock: GearScrubAxisLock = .undecided
+    @State private var groupRowWidths: [String: CGFloat] = [:]
+    @GestureState private var isScrubGestureAlive = false
 
     private var selectedCog: RideGearCogStat? {
         guard let selectedCogID else { return nil }
@@ -25,6 +34,10 @@ struct RideGearUsageCardView: View {
             }
         }
         return nil
+    }
+
+    private var displayedCog: RideGearCogStat {
+        selectedCog ?? summary.mostUsedCog
     }
 
     private var maxCogUsagePercentage: Double {
@@ -51,9 +64,7 @@ struct RideGearUsageCardView: View {
 
                     HairlineDivider(axis: .horizontal)
 
-                    if let cog = selectedCog {
-                        selectedCogDetailStrip(cog)
-                    }
+                    selectedCogDetailStrip(displayedCog)
 
                     VStack(alignment: .leading, spacing: 18) {
                         ForEach(summary.groups) { group in
@@ -79,6 +90,11 @@ struct RideGearUsageCardView: View {
         .onChange(of: summary.groups.flatMap(\.cogs).map(\.id)) { _, _ in
             if selectedCogID != nil && selectedCog == nil {
                 selectedCogID = nil
+            }
+        }
+        .onChange(of: isScrubGestureAlive) { _, alive in
+            if !alive {
+                scrubAxisLock = .undecided
             }
         }
     }
@@ -157,7 +173,7 @@ struct RideGearUsageCardView: View {
         }
     }
 
-    // MARK: - 选中飞轮柱单行联动明细
+    // MARK: - 固定高度单行飞轮明细槽（默认展示主力齿比，点选或横向拖动零跳动切换）
 
     private func selectedCogDetailStrip(_ cog: RideGearCogStat) -> some View {
         HStack(spacing: 8) {
@@ -173,14 +189,15 @@ struct RideGearUsageCardView: View {
 
             Spacer(minLength: 0)
         }
-        .frame(minHeight: 18)
-        .transition(.opacity)
+        .frame(height: 22)
     }
 
-    // MARK: - E-TUBE 12 速飞轮使用率柱状图
+    // MARK: - E-TUBE 12 速飞轮使用率柱状图（支持水平轴锁定拖选）
 
     private func chainringGroupChart(_ group: RideGearChainringGroup) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let totalCogs = group.cogs.count
+
+        return VStack(alignment: .leading, spacing: 8) {
             if !summary.isSingleChainring {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(group.title)
@@ -196,20 +213,71 @@ struct RideGearUsageCardView: View {
             }
 
             HStack(alignment: .bottom, spacing: 4) {
-                ForEach(group.cogs) { cog in
-                    cogBarColumn(cog)
+                ForEach(Array(group.cogs.enumerated()), id: \.element.id) { index, cog in
+                    cogBarColumn(cog, index: index, totalCount: totalCogs)
                 }
             }
             .frame(maxWidth: .infinity)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                if newWidth > 1, abs((groupRowWidths[group.id] ?? 0) - newWidth) > 0.5 {
+                    groupRowWidths[group.id] = newWidth
+                }
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 8, coordinateSpace: .local)
+                    .updating($isScrubGestureAlive) { _, state, _ in
+                        state = true
+                    }
+                    .onChanged { value in
+                        guard !group.cogs.isEmpty else { return }
+                        if scrubAxisLock == .undecided {
+                            let dx = abs(value.translation.width)
+                            let dy = abs(value.translation.height)
+                            if dx >= 8, dx > dy * 1.25 {
+                                scrubAxisLock = .horizontal
+                            } else if dy >= 8 {
+                                scrubAxisLock = .rejected
+                            } else {
+                                return
+                            }
+                        }
+                        guard scrubAxisLock == .horizontal else { return }
+                        let width = max(1, groupRowWidths[group.id] ?? 300)
+                        let fraction = min(max(value.location.x / width, 0), 0.9999)
+                        let idx = min(max(0, Int(floor(fraction * Double(group.cogs.count)))), group.cogs.count - 1)
+                        let cog = group.cogs[idx]
+                        if selectedCogID != cog.id {
+                            selectedCogID = cog.id
+                            HapticFeedback.selection()
+                        }
+                    }
+                    .onEnded { _ in
+                        scrubAxisLock = .undecided
+                    }
+            )
         }
     }
 
-    private func cogBarColumn(_ cog: RideGearCogStat) -> some View {
+    private func cogBarColumn(
+        _ cog: RideGearCogStat,
+        index: Int,
+        totalCount: Int
+    ) -> some View {
         let isMostUsed = cog.id == summary.mostUsedCog.id && cog.durationSeconds > 0
         let activeSelection = selectedCog
         let isSelected = activeSelection?.id == cog.id
         let hasSelection = activeSelection != nil
         let hasUsage = cog.durationSeconds > 0
+        let showsPeakLabel = hasUsage && (isSelected || (!hasSelection && isMostUsed))
+        let labelAlignment: Alignment = if index == 0 {
+            .leading
+        } else if index >= totalCount - 1 {
+            .trailing
+        } else {
+            .center
+        }
 
         let maxBarHeight: CGFloat = 104
         let normalizedRatio: Double = if maxCogUsagePercentage > 0 && hasUsage {
@@ -247,24 +315,18 @@ struct RideGearUsageCardView: View {
             }
         } label: {
             VStack(spacing: 5) {
-                // 柱顶占比（克制仅在有使用时显示）
-                Group {
-                    if hasUsage {
-                        Text(RideGearDetailFormatter.percentageText(cog.usagePercentage))
-                            .font(VeloTypography.caption(size: 9.5, weight: (isMostUsed || isSelected) ? .semibold : .medium))
-                            .foregroundStyle(
-                                (isMostUsed || isSelected)
-                                    ? VeloPalette.athleticBlue
-                                    : VeloPalette.secondaryText
-                            )
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.72)
-                    } else {
-                        Text(" ")
-                            .font(VeloTypography.caption(size: 9.5, weight: .medium))
+                // 仅在主力柱（默认）或当前选中柱上方展示清晰的 10.5pt 百分比标签，避免挤成微字
+                Color.clear
+                    .frame(height: 16)
+                    .overlay(alignment: labelAlignment) {
+                        if showsPeakLabel {
+                            Text(RideGearDetailFormatter.percentageText(cog.usagePercentage))
+                                .font(VeloTypography.caption(size: 10.5, weight: .semibold))
+                                .foregroundStyle(VeloPalette.athleticBlue)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
-                }
-                .frame(height: 13)
 
                 // 固定高度柱槽（极淡刻度底槽 + 鲜活电光蓝/通透浅蓝飞轮柱，所有柱底严格齐平）
                 ZStack(alignment: .bottom) {
@@ -334,6 +396,6 @@ struct RideGearUsageCardView: View {
             Text("重 · 小飞轮")
         }
         .font(VeloTypography.caption(size: 10.5, weight: .regular))
-        .foregroundStyle(VeloPalette.secondaryText.opacity(0.75))
+        .foregroundStyle(VeloPalette.secondaryText)
     }
 }

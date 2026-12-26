@@ -441,7 +441,7 @@ struct RideHistoryListView: View {
             // 副标题行：13pt 次级灰精简日期时间、地名与显著爬升（>= 30 m）
             Text(metaLineText(for: ride))
                 .font(VeloTypography.metricLabel(size: 13, weight: .regular))
-                .foregroundStyle(VeloPalette.secondaryText.opacity(0.92))
+                .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .padding(.top, 6)
@@ -503,7 +503,7 @@ struct RideHistoryListView: View {
                     unit: "km",
                     valueFontSize: 20,
                     unitFontSize: 13,
-                    unitColor: VeloPalette.secondaryText.opacity(0.84),
+                    unitColor: VeloPalette.secondaryText,
                     unitSpacing: 1.5
                 )
             }
@@ -514,7 +514,7 @@ struct RideHistoryListView: View {
                     unit: "km/h",
                     valueFontSize: 20,
                     unitFontSize: 13,
-                    unitColor: VeloPalette.secondaryText.opacity(0.84),
+                    unitColor: VeloPalette.secondaryText,
                     unitSpacing: 1.5
                 )
             }
@@ -524,7 +524,7 @@ struct RideHistoryListView: View {
                     segments: RideMetricsFormatter.stravaFeedDurationSegments(ride.movingTime),
                     valueFontSize: 20,
                     unitFontSize: 13,
-                    unitColor: VeloPalette.secondaryText.opacity(0.84),
+                    unitColor: VeloPalette.secondaryText,
                     unitSpacing: 1.5,
                     segmentSpacing: 3.5
                 )
@@ -540,7 +540,7 @@ struct RideHistoryListView: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(label)
                 .font(VeloTypography.metricLabel(size: 12.5, weight: .regular))
-                .foregroundStyle(VeloPalette.secondaryText.opacity(0.88))
+                .foregroundStyle(VeloPalette.secondaryText)
                 .lineLimit(1)
 
             value()
@@ -846,7 +846,7 @@ struct RideRhythmHeaderCard: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Text("近 14 天")
                         .font(VeloTypography.metricLabel(size: 12.5, weight: .medium))
-                        .foregroundStyle(VeloPalette.secondaryText.opacity(0.92))
+                        .foregroundStyle(VeloPalette.secondaryText)
                         .lineLimit(1)
 
                     VeloMetricValueText(
@@ -857,7 +857,7 @@ struct RideRhythmHeaderCard: View {
                         unitFontSize: 13.5,
                         unitWeight: .medium,
                         valueColor: VeloPalette.primaryText,
-                        unitColor: VeloPalette.secondaryText.opacity(0.84),
+                        unitColor: VeloPalette.secondaryText,
                         unitSpacing: 3.5
                     )
                     .padding(.top, 5)
@@ -887,7 +887,7 @@ struct RideRhythmHeaderCard: View {
                     .foregroundStyle(
                         summary.hasRideToday
                             ? VeloPalette.athleticGreen
-                            : VeloPalette.secondaryText.opacity(0.68)
+                            : VeloPalette.secondaryText
                     )
                     .lineLimit(1)
             }

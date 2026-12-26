@@ -580,12 +580,12 @@ struct RideFinishSheetView: View {
         let showsFourthRow = avgHeartRate != nil || avgCadence != nil
 
         return VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .firstTextBaseline, spacing: 20) {
+            HStack(alignment: .lastTextBaseline, spacing: 20) {
                 heroMetricBlock(
                     label: "距离",
                     value: RideMetricsFormatter.distanceKm(liveState.totalDistance),
                     unit: "km",
-                    valueSize: 38
+                    valueSize: 34
                 )
 
                 heroMetricBlock(
