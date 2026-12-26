@@ -8,6 +8,24 @@
 
 ## 中文
 
+### v3.9.0 (Build 45) — 2026-12-26
+- **数据同步、健康导出与指标精度**：
+  - 修复了保存骑行时 Apple 健康踏频样本可能丢失的问题；崩溃恢复后继续骑行也能正确衔接之前的健康记录窗口。
+  - 加强本地与云端同步、删除和切换备份码时的一致性，避免旧请求串号或已删除/忽略的记录复活；切换备份码改用页内表单与单层确认弹窗。
+  - 离线功率、心率区间、峰值极速、海拔爬升与分段计算口径进一步对齐，减少停顿空档和毛刺对均值与极值的影响；飞轮速比推断覆盖全部常用快捷配置。
+  - 裁剪路线改为两阶段原子写入，保存失败时自动回滚；持久化遇到损坏时按白名单隔离并展示恢复横幅，避免误删。
+- **裁剪、海报、图表与列表体验**：
+  - 路线裁剪换装单轨双滑块（绿色起点、红色终点），起终点大头针与被裁剪虚线显示更准确，加载期间不再闪现 `0.00`。
+  - 分享海报数据选择器按当前模板上限实时限制已选项，并优化无 GPS 数据时三套模板的排版重排与照片取景稳定性。
+  - 详情页图表搓擦浮标移至图表上方固定槽位，不再遮挡曲线峰值；新增可水平拖动查看的档位与齿比图，并为恢复心率图补齐 Y 轴刻度。
+  - 活动列表路线缩略图升级至 `crisp_v10` 缓存，按容器真实宽高比 Retina 渲染；详情页展开顶栏四枚按钮视觉高度统一、标题居中，收起态平滑过渡。
+- **日常可读性与交互细节**：
+  - 调整浅色模式下的琥珀文字、踏频浅色阶和次级文本对比度，并将关键小图标的触控热区扩大到 `44×44pt` 以上；全屏码表暂停态增加顶部亮黄边条。
+  - 补齐长按结束按钮的辅助功能操作、锁屏拖动收尾与骑行中蓝牙外设重连处理。
+- **服务端与 `/admin` 后台**：
+  - 轨迹 `.json.gz` 写入改为事务内原子替换，完善同步游标、时间戳合并与删除/忽略记录拦截；修复离线重算细节、GPX 解析防护与令牌吊销机制。
+  - `/admin` 后台改用内联提示替换原生弹窗，图表支持按距离横轴查看，补充键盘可达性与主题色统一。
+
 ### v3.8.0 (Build 44) — 2026-12-15
 - **骑行与界面交互优化**：
   - 结束并保存骑行（含崩溃热恢复直接保存）后，自动切至活动列表并直达新保存的骑行详情页。
@@ -94,6 +112,24 @@
 <a id="english"></a>
 
 ## English
+
+### v3.9.0 (Build 45) — 2026-12-26
+- **Sync, Apple Health Export & Metric Accuracy**:
+  - Fixed Apple Health cadence export so cycling cadence samples are preserved when saving a ride, and aligned HealthKit route windows when resuming from crash recovery.
+  - Hardened local/cloud sync, deletion, and backup-code account switching so in-flight requests don't cross accounts or resurrect deleted/ignored rides; replaced chained alerts with an in-page form and single confirmation dialog when switching backup codes.
+  - Aligned offline power, heart rate zone, peak speed, elevation, and split calculations to better filter pause gaps and spikes, and expanded cassette inference across all quick-select options.
+  - Route cropping now writes tracks atomically with automatic rollback if saving fails; SwiftData store quarantine only triggers on explicit corruption errors and shows a recovery banner without discarding valid files.
+- **Crop, Posters, Charts & Thumbnails**:
+  - Replaced route crop handles with a single-track dual-thumb slider (green start, red end) with accurate start/end map pins, clearer dashed discarded segments, and no `0.00` flicker while loading.
+  - Share Studio metric selection now enforces each template's maximum count immediately, improves layout spacing for zero-GPS rides across templates, and stabilizes photo framing and export cancellation.
+  - Moved chart scrub readouts into a dedicated slot above the chart so they no longer cover peaks, made the gear-ratio chart scrubbable horizontally, and added a Y-axis scale to post-workout heart rate recovery.
+  - Upgraded activity feed route thumbnails to the `crisp_v10` Retina cache matched to container aspect ratio; aligned the expanded detail header buttons and centered title with smoother collapse transitions.
+- **Contrast, Layout & Accessibility**:
+  - Improved daylight contrast for amber status text, low-cadence colors, and secondary labels, expanded key icon touch targets to at least `44×44pt`, and added a yellow top edge bar on the paused full-screen dashboard.
+  - Added accessibility actions to the long-press finish button, cleaned up map gesture states when locking the screen mid-drag, and handled mid-ride sensor reconnects cleanly.
+- **Server & `/admin` Console**:
+  - Made `.json.gz` track writes atomic within transactions, tightened sync cursors, timestamp conflict handling, and deleted/ignored record guards, and hardened GPX parsing and token revocation.
+  - Replaced browser popups in `/admin` with inline notices, added distance-axis chart support, and improved keyboard navigation and visual theme alignment.
 
 ### v3.8.0 (Build 44) — 2026-12-15
 - **Live Ride & Controls**:
