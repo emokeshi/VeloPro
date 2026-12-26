@@ -297,6 +297,44 @@ nonisolated enum OfflinePowerMetricsCalculator: Sendable {
         return despiked
     }
 
+    /// 共享离线暂停间隙判定（与后端 `_is_offline_pause_gap` 100% 同口径）：
+    /// - 超过 `maxGapSeconds` 或非正间隔直接视为暂停；
+    /// - `dt > 10s` 时仅当实际位移推导速度 `stepDistance / dt >= 0.7 m/s`（且在物理速度上限内，例如连续隧道骑行）才放行，否则按暂停剔除。
+    static func isOfflinePauseGap(
+        from prev: TrackPoint,
+        to curr: TrackPoint,
+        dt: TimeInterval,
+        maxGapSeconds: TimeInterval = PhysiologyBounds.offlinePowerIntegrationMaxGapSeconds
+    ) -> Bool {
+        guard dt.isFinite, dt > 0, dt <= maxGapSeconds else {
+            return true
+        }
+        if dt > RideMotionThresholds.offlinePauseGapSeconds {
+            let stepDistance: Double
+            if prev.distanceFromStart.isFinite,
+               curr.distanceFromStart.isFinite,
+               (curr.distanceFromStart > prev.distanceFromStart || (prev.distanceFromStart > 0 && curr.distanceFromStart >= prev.distanceFromStart)) {
+                stepDistance = max(0, curr.distanceFromStart - prev.distanceFromStart)
+            } else {
+                stepDistance = max(
+                    0,
+                    LocationTelemetryProcessor.horizontalDistanceMeters(
+                        fromLatitude: prev.latitude,
+                        longitude: prev.longitude,
+                        toLatitude: curr.latitude,
+                        longitude: curr.longitude
+                    )
+                )
+            }
+            let segmentSpeed = stepDistance / dt
+            if !PhysiologyBounds.isValidSpeedMetersPerSecond(segmentSpeed)
+                || segmentSpeed < RideMotionThresholds.offlineMovingSpeedMetersPerSecond {
+                return true
+            }
+        }
+        return false
+    }
+
     static func mechanicalWork(
         from points: [TrackPoint],
         powers: [Double],
@@ -311,7 +349,9 @@ nonisolated enum OfflinePowerMetricsCalculator: Sendable {
         var activeDuration: TimeInterval = 0
         for idx in 1..<points.count {
             let dt = ts[idx].timeIntervalSince(ts[idx - 1])
-            guard dt.isFinite, dt > 0, dt <= maxGap else { continue }
+            guard !isOfflinePauseGap(from: points[idx - 1], to: points[idx], dt: dt, maxGapSeconds: maxGap) else {
+                continue
+            }
             let p = powers[idx].isFinite ? max(0, powers[idx]) : 0
             joules += p * dt
             if p > 0 || (points[idx].speed.isFinite && points[idx].speed >= movingThreshold) {
@@ -369,7 +409,9 @@ nonisolated enum OfflinePowerMetricsCalculator: Sendable {
 
         for idx in 1..<points.count {
             let dt = ts[idx].timeIntervalSince(ts[idx - 1])
-            guard dt.isFinite, dt > 0, dt <= maxGap else { continue }
+            guard !isOfflinePauseGap(from: points[idx - 1], to: points[idx], dt: dt, maxGapSeconds: maxGap) else {
+                continue
+            }
             let p = despiked[idx].isFinite ? max(0, despiked[idx]) : 0
             joules += p * dt
             let isActive = p > 0 || (points[idx].speed.isFinite && points[idx].speed >= movingThreshold)

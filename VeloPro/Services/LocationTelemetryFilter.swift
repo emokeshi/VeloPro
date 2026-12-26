@@ -203,6 +203,7 @@ nonisolated struct SustainedWindowPeakTracker: Sendable, Equatable {
     let inclusiveUpperExpiration: Bool
     private(set) var peakValue: Double = 0
     private var samples: [Sample] = []
+    private var contiguousStartElapsedTime: TimeInterval?
 
     init(
         windowDuration: TimeInterval = 3.0,
@@ -217,15 +218,18 @@ nonisolated struct SustainedWindowPeakTracker: Sendable, Equatable {
     mutating func reset() {
         peakValue = 0
         samples.removeAll()
+        contiguousStartElapsedTime = nil
     }
 
     mutating func clearWindow() {
         samples.removeAll()
+        contiguousStartElapsedTime = nil
     }
 
     mutating func restore(peakValue: Double) {
         self.peakValue = peakValue.isFinite ? max(0, peakValue) : 0
         samples.removeAll()
+        contiguousStartElapsedTime = nil
     }
 
     @discardableResult
@@ -237,32 +241,61 @@ nonisolated struct SustainedWindowPeakTracker: Sendable, Equatable {
             }
             if overwriteSameTimestamp && abs(elapsedTime - last.elapsedTime) <= 1e-9 {
                 samples[samples.count - 1] = Sample(elapsedTime: elapsedTime, value: value)
+            } else if (elapsedTime - last.elapsedTime) > windowDuration + 1e-9 {
+                // 相邻采样间隔已超出整个窗口宽度：视为不连续断档，重新建立连续滑窗起点
+                samples = [Sample(elapsedTime: elapsedTime, value: value)]
+                contiguousStartElapsedTime = elapsedTime
             } else {
                 samples.append(Sample(elapsedTime: elapsedTime, value: value))
             }
         } else {
             samples.append(Sample(elapsedTime: elapsedTime, value: value))
+            contiguousStartElapsedTime = elapsedTime
         }
 
-        if inclusiveUpperExpiration {
-            while let first = samples.first,
-                  (elapsedTime - first.elapsedTime) >= windowDuration - 1e-9 {
-                samples.removeFirst()
-            }
-        } else {
-            while let first = samples.first,
-                  (elapsedTime - first.elapsedTime) > windowDuration {
-                samples.removeFirst()
-            }
+        // 保留紧邻 `t - windowDuration` 左侧的边界锚点（仅在 samples[1] <= windowStart 时淘汰最旧点），
+        // 彻底消除 1.5s / 1.6s 等非整秒采样频率下的窗口死区。
+        let windowStart = elapsedTime - windowDuration
+        while samples.count >= 2 && samples[1].elapsedTime <= windowStart + 1e-9 {
+            samples.removeFirst()
         }
 
         let minimumSpan = max(0, windowDuration - 1.0)
-        let spanThreshold = inclusiveUpperExpiration ? (minimumSpan - 1e-9) : minimumSpan
-        if let first = samples.first,
+        if let contiguousStart = contiguousStartElapsedTime,
            samples.count >= 2,
-           (elapsedTime - first.elapsedTime) >= spanThreshold {
-            let sum = samples.reduce(0.0) { $0 + $1.value }
-            peakValue = max(peakValue, sum / Double(samples.count))
+           (elapsedTime - contiguousStart) >= minimumSpan - 1e-9 {
+            let effectiveStart = max(samples[0].elapsedTime, windowStart)
+            let span = elapsedTime - effectiveStart
+            if span > 1e-9 {
+                var weightedArea = 0.0
+                for idx in 1..<samples.count {
+                    let s0 = samples[idx - 1]
+                    let s1 = samples[idx]
+                    guard s1.elapsedTime > effectiveStart else { continue }
+                    let segStart = max(effectiveStart, s0.elapsedTime)
+                    let segEnd = min(elapsedTime, s1.elapsedTime)
+                    let segDt = segEnd - segStart
+                    guard segDt > 0 else { continue }
+
+                    let totalSegDt = s1.elapsedTime - s0.elapsedTime
+                    let vStart: Double
+                    if segStart > s0.elapsedTime && totalSegDt > 1e-9 {
+                        let frac = (segStart - s0.elapsedTime) / totalSegDt
+                        vStart = s0.value + (s1.value - s0.value) * frac
+                    } else {
+                        vStart = s0.value
+                    }
+                    let vEnd: Double
+                    if segEnd < s1.elapsedTime && totalSegDt > 1e-9 {
+                        let frac = (segEnd - s0.elapsedTime) / totalSegDt
+                        vEnd = s0.value + (s1.value - s0.value) * frac
+                    } else {
+                        vEnd = s1.value
+                    }
+                    weightedArea += 0.5 * (vStart + vEnd) * segDt
+                }
+                peakValue = max(peakValue, weightedArea / span)
+            }
         }
 
         return peakValue
@@ -360,16 +393,14 @@ nonisolated struct SustainedWindowPeakTracker: Sendable, Equatable {
                 }
                 if dt > safeGap {
                     tracker.clearWindow()
-                } else if dt > 1.5 {
-                    let steps = max(1, Int(dt.rounded()))
-                    if steps > 1 {
-                        let prevElapsed = prevTime.timeIntervalSince(origin)
-                        for step in 1..<steps {
-                            let fraction = Double(step) / Double(steps)
-                            let interpElapsed = prevElapsed + dt * fraction
-                            let interpValue = prevValue + (value - prevValue) * fraction
-                            tracker.record(value: max(0, interpValue), at: interpElapsed)
-                        }
+                } else if dt >= 1.5 - 1e-9 {
+                    let steps = max(2, Int(dt.rounded()))
+                    let prevElapsed = prevTime.timeIntervalSince(origin)
+                    for step in 1..<steps {
+                        let fraction = Double(step) / Double(steps)
+                        let interpElapsed = prevElapsed + dt * fraction
+                        let interpValue = prevValue + (value - prevValue) * fraction
+                        tracker.record(value: max(0, interpValue), at: interpElapsed)
                     }
                 }
             }

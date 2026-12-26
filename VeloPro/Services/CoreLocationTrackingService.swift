@@ -277,6 +277,11 @@ actor CoreLocationTrackingService: LocationTrackingServiceProtocol {
         await driver.stopTracking()
     }
 
+    func setAuthorizationLossHandler(_ handler: (@Sendable (Bool) -> Void)?) async {
+        let driver = await ensureDriver()
+        await driver.setAuthorizationLossHandler(handler)
+    }
+
     private func ensureDriver() async -> CoreLocationDriver {
         if let driver {
             return driver
@@ -299,6 +304,12 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
     private var activeStreamContinuation: AsyncStream<LocationTelemetrySample>.Continuation?
     private var activeSessionID: UUID?
     private var trackingStartDate: Date?
+    private var isSuspendedByAuthorizationLoss = false
+    private var authorizationLossHandler: (@Sendable (Bool) -> Void)?
+
+    func setAuthorizationLossHandler(_ handler: (@Sendable (Bool) -> Void)?) {
+        authorizationLossHandler = handler
+    }
 
     override init() {
         self.manager = CLLocationManager()
@@ -364,6 +375,8 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
         }
 
         backgroundActivitySession = CLBackgroundActivitySession()
+        isSuspendedByAuthorizationLoss = false
+        authorizationLossHandler?(false)
         manager.startUpdatingLocation()
         return stream
     }
@@ -413,6 +426,7 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
         configureStandbyLowPowerSettings()
         activeSessionID = nil
         trackingStartDate = nil
+        isSuspendedByAuthorizationLoss = false
 
         let continuation = activeStreamContinuation
         activeStreamContinuation = nil
@@ -472,8 +486,23 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
             continuation.resume(returning: granted)
         }
 
-        if !granted, activeStreamContinuation != nil {
-            stopTrackingInternal()
+        if activeStreamContinuation != nil {
+            if !granted {
+                // 骑行途中权限被临时撤销或系统瞬态拒权：保持定位流存活并显式上报状态，待用户恢复权限后自动无感重启采集
+                if !isSuspendedByAuthorizationLoss {
+                    isSuspendedByAuthorizationLoss = true
+                    manager.stopUpdatingLocation()
+                    authorizationLossHandler?(true)
+                }
+            } else if isSuspendedByAuthorizationLoss {
+                isSuspendedByAuthorizationLoss = false
+                configureHighPrecisionCyclingSettings()
+                if backgroundActivitySession == nil {
+                    backgroundActivitySession = CLBackgroundActivitySession()
+                }
+                manager.startUpdatingLocation()
+                authorizationLossHandler?(false)
+            }
         }
     }
 
@@ -492,9 +521,13 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
     }
 
     private func handleLocationError(_ errorCode: CLError.Code?) {
-        // locationUnknown 为瞬时信号搜索状态，不终止定位流
-        if errorCode == .denied {
-            stopTrackingInternal()
+        // locationUnknown 为瞬时信号搜索状态；.denied 仅挂起定位更新并保持流存活，避免中途永久杀死定位消费循环
+        if errorCode == .denied, activeStreamContinuation != nil {
+            if !isSuspendedByAuthorizationLoss {
+                isSuspendedByAuthorizationLoss = true
+                manager.stopUpdatingLocation()
+                authorizationLossHandler?(true)
+            }
         }
     }
 }

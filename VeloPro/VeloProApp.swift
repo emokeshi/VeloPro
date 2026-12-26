@@ -28,12 +28,10 @@ nonisolated enum VeloProModelContainerFactory {
     static let recoveryTimestampDefaultsKey = "com.aaron.VeloPro.lastStoreRecoveryTimestamp"
     static let recoveryReasonDefaultsKey = "com.aaron.VeloPro.lastStoreRecoveryReason"
 
-    /// 判断容器打开错误是否属于瞬时环境故障（磁盘已满 `ENOSPC` / 数据保护锁屏不可读 / 权限或并发锁），
-    /// 此类故障严禁隔离或移走生产数据库，应原样保留磁盘文件并降级内存模式同时提示用户。
-    static func isTransientStoreAccessError(_ error: Error) -> Bool {
+    /// 明确瞬时环境/I/O 错误判定（磁盘满、权限/数据保护锁、SQLite IOERR/CANTOPEN/NOMEM/BUSY/LOCKED/READONLY/FULL 等）。
+    private static func hasExplicitTransientIndicator(_ error: Error) -> Bool {
         var queue: [NSError] = [error as NSError]
         var visited = Set<ObjectIdentifier>()
-        var sawTransientIndicator = false
 
         while !queue.isEmpty {
             let current = queue.removeFirst()
@@ -43,21 +41,15 @@ nonisolated enum VeloProModelContainerFactory {
             let domain = current.domain
             let code = current.code
 
-            // 1. 明确数据库损坏或 Schema 不兼容信号：必须走隔离重建流程
-            if domain == "NSSQLiteErrorDomain" && (code == 11 || code == 26) {
-                return false
-            }
-            if domain == NSCocoaErrorDomain && [134100, 134110, 134130, 134140, 134170, 134190].contains(code) {
-                return false
-            }
-
-            // 2. 明确瞬时环境故障：磁盘空间不足、文件权限/数据保护锁、SQLite 忙/只读/满盘
             if domain == NSPOSIXErrorDomain && [1, 13, 28, 30, 122].contains(code) {
-                sawTransientIndicator = true
-            } else if domain == NSCocoaErrorDomain && [255, 257, 513, 640, 642, 134092].contains(code) {
-                sawTransientIndicator = true
-            } else if domain == "NSSQLiteErrorDomain" && [3, 5, 6, 8, 13, 23].contains(code) {
-                sawTransientIndicator = true
+                return true
+            }
+            if domain == NSCocoaErrorDomain && [255, 257, 513, 640, 642, 134092].contains(code) {
+                return true
+            }
+            // SQLITE_PERM(3), BUSY(5), LOCKED(6), NOMEM(7), READONLY(8), IOERR(10), FULL(13), CANTOPEN(14), AUTH(23)
+            if domain == "NSSQLiteErrorDomain" && [3, 5, 6, 7, 8, 10, 13, 14, 23].contains(code) {
+                return true
             }
 
             if let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError {
@@ -71,19 +63,82 @@ nonisolated enum VeloProModelContainerFactory {
             }
         }
 
-        if sawTransientIndicator {
-            return true
-        }
-
         let lowerDescription = error.localizedDescription.lowercased()
-        if lowerDescription.contains("no space left")
+        return lowerDescription.contains("no space left")
             || lowerDescription.contains("enospc")
             || lowerDescription.contains("disk full")
             || lowerDescription.contains("operation not permitted")
-            || lowerDescription.contains("file is encrypted") {
+            || lowerDescription.contains("file is encrypted")
+    }
+
+    /// 严格正向白名单：仅在明确命中的 SQLite 损坏码或不可恢复 Schema 不兼容码时才允许执行破坏性隔离重建；
+    /// 未知错误、瞬时 I/O 错误（`SQLITE_IOERR=10`/`CANTOPEN=14`/`NOMEM=7`）及裸 `SwiftDataError.loadIssueModelContainer` 一律默认返回 `false`。
+    static func isExplicitCorruptionOrSchemaError(_ error: Error) -> Bool {
+        if hasExplicitTransientIndicator(error) {
+            return false
+        }
+
+        var queue: [NSError] = [error as NSError]
+        var visited = Set<ObjectIdentifier>()
+
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            let identifier = ObjectIdentifier(current)
+            guard visited.insert(identifier).inserted else { continue }
+
+            let domain = current.domain
+            let code = current.code
+
+            // SQLITE_CORRUPT(11), SQLITE_NOTADB(26)
+            if domain == "NSSQLiteErrorDomain" && (code == 11 || code == 26) {
+                return true
+            }
+            // NSFileReadCorruptFileError(259), NSPersistentStoreIncompatibleSchemaError(134020),
+            // NSPersistentStoreIncompatibleVersionHashError(134100), NSMigration* errors
+            if domain == NSCocoaErrorDomain && [259, 134020, 134100, 134110, 134130, 134140, 134170, 134190].contains(code) {
+                return true
+            }
+
+            if let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError {
+                queue.append(underlying)
+            }
+            if let detailed = current.userInfo["NSDetailedErrors"] as? [NSError] {
+                queue.append(contentsOf: detailed)
+            }
+            if let multiple = current.userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError] {
+                queue.append(contentsOf: multiple)
+            }
+        }
+
+        let lowerDescription = error.localizedDescription.lowercased()
+        if lowerDescription.contains("database disk image is malformed")
+            || lowerDescription.contains("file is not a database") {
             return true
         }
         return false
+    }
+
+    /// 判断容器打开错误是否应按瞬时/未知故障保守处理（原样保留磁盘文件并降级内存模式，严禁隔离或删除生产数据库）。
+    static func isTransientStoreAccessError(_ error: Error) -> Bool {
+        !isExplicitCorruptionOrSchemaError(error)
+    }
+
+    /// 当 SwiftData 吞掉底层 SQLite 错误码仅抛出裸 `SwiftDataError.loadIssueModelContainer` 时，
+    /// 通过只读校验磁盘主库文件前 16 字节 SQLite 魔数确认是否为已证实的非 SQLite 损坏文件。
+    /// 若文件不存在、不可读（如锁屏数据保护）或魔数完整，一律返回 `false` 保护原库。
+    private static func hasVerifiedCorruptSQLiteHeader(at storeURL: URL) -> Bool {
+        let path = storeURL.path(percentEncoded: false)
+        guard FileManager.default.fileExists(atPath: path),
+              let handle = try? FileHandle(forReadingFrom: storeURL) else {
+            return false
+        }
+        defer { try? handle.close() }
+        guard let headerData = try? handle.read(upToCount: 16),
+              !headerData.isEmpty else {
+            return false
+        }
+        let expectedMagic = Data("SQLite format 3\0".utf8)
+        return headerData != expectedMagic
     }
 
     private static func makeInMemoryFallbackContainer(schema: Schema) -> ModelContainer {
@@ -128,9 +183,13 @@ nonisolated enum VeloProModelContainerFactory {
         } catch let primaryError {
             logger.error("Primary persistent ModelContainer open failed: \(primaryError.localizedDescription, privacy: .public)")
 
-            // 1.5 瞬时环境故障（磁盘已满 / 锁屏数据保护 / 权限只读）绝不移走或清空生产库，直接原样保留磁盘文件并降级内存容器
-            if isTransientStoreAccessError(primaryError) {
-                logger.warning("Transient store access error detected; preserving on-disk store and falling back to in-memory mode.")
+            // 1.5 默认保守策略：仅在明确命中损坏/Schema 不兼容错误码（或非瞬时故障且主库魔数已证实损坏）时才允许隔离；
+            // 未知故障与所有瞬时 I/O 故障（IOERR/CANTOPEN/NOMEM/ENOSPC/锁屏）一律原样保留磁盘文件并降级内存容器。
+            let targetStoreURL = persistentConfiguration.url
+            let shouldQuarantine = isExplicitCorruptionOrSchemaError(primaryError)
+                || (!hasExplicitTransientIndicator(primaryError) && hasVerifiedCorruptSQLiteHeader(at: targetStoreURL))
+            if !shouldQuarantine {
+                logger.warning("Non-corruption or transient store access error detected; preserving on-disk store and falling back to in-memory mode.")
                 if recordDiagnostics {
                     UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: recoveryTimestampDefaultsKey)
                     UserDefaults.standard.set("transient: \(primaryError.localizedDescription)", forKey: recoveryReasonDefaultsKey)
@@ -144,8 +203,7 @@ nonisolated enum VeloProModelContainerFactory {
                 )
             }
 
-            // 2. 仅针对真实 SQLite 损坏或 Schema 不兼容：隔离备份受损数据库（含 -wal / -shm）后重建全新持久化容器
-            let targetStoreURL = persistentConfiguration.url
+            // 2. 仅针对已证实的 SQLite 损坏或 Schema 不兼容：隔离备份受损数据库（含 -wal / -shm）后重建全新持久化容器
             let quarantinedDir = quarantineCorruptedStoreFiles(
                 at: targetStoreURL,
                 quarantineBaseDirectory: quarantineBaseDirectory
@@ -153,6 +211,19 @@ nonisolated enum VeloProModelContainerFactory {
             if recordDiagnostics {
                 UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: recoveryTimestampDefaultsKey)
                 UserDefaults.standard.set(primaryError.localizedDescription, forKey: recoveryReasonDefaultsKey)
+            }
+
+            // 若隔离目录创建或主库移出失败导致原库文件仍在原位，绝不强行覆写重建，安全降级内存容器
+            if quarantinedDir == nil,
+               FileManager.default.fileExists(atPath: targetStoreURL.path(percentEncoded: false)) {
+                logger.fault("Failed to quarantine corrupted store cleanly; preserving remaining files and falling back to in-memory store.")
+                return VeloProModelContainerOutcome(
+                    container: makeInMemoryFallbackContainer(schema: schema),
+                    didRecoverFromCorruption: false,
+                    isInMemoryFallback: true,
+                    quarantinedDirectoryURL: nil,
+                    recoveryErrorDescription: primaryError.localizedDescription
+                )
             }
 
             do {
@@ -216,6 +287,7 @@ nonisolated enum VeloProModelContainerFactory {
             try fileManager.createDirectory(at: destinationDir, withIntermediateDirectories: true)
         } catch {
             logger.error("Failed to create quarantine directory: \(error.localizedDescription, privacy: .public)")
+            return nil
         }
 
         var movedAny = false
@@ -226,7 +298,6 @@ nonisolated enum VeloProModelContainerFactory {
                 movedAny = true
             } catch {
                 logger.error("Failed to move corrupted store file \(sourceURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                try? fileManager.removeItem(at: sourceURL)
             }
         }
         return movedAny ? destinationDir : nil
@@ -249,15 +320,18 @@ struct VeloProApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(isInMemoryFallback: modelContainerOutcome.isInMemoryFallback)
+            ContentView(
+                isInMemoryFallback: modelContainerOutcome.isInMemoryFallback,
+                didRecoverFromCorruption: modelContainerOutcome.didRecoverFromCorruption
+            )
                 .environment(sessionManager)
                 .environment(settingsStore)
                 .task(priority: .utility) {
                     sessionManager.onSettingsCalibrated = { updated in
                         settingsStore.settings = updated
                     }
-                    // 启动静默预热：提前异步清理系统侧遗留僵尸体能会话，避免卡在点击“开始”那一秒
-                    // 身体档案刷新统一由 MainTabView 冷启动/回前台带冷却节流单点调度，避免冷启动重复拉取
+                    // 冷启动待命态静默清扫可能残留的孤儿实时活动与系统侧僵尸体能会话
+                    await sessionManager.cleanupOrphanedLiveActivityIfIdle()
                     await HealthKitWorkoutService.shared.prewarmAndCleanupOrphanedSessions()
                 }
         }

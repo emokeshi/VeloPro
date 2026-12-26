@@ -23,6 +23,8 @@ struct RideScreenView: View {
     @Environment(RideSettingsStore.self) private var settingsStore
     @Environment(\.openURL) private var openURL
 
+    let pendingCheckpoint: RideCheckpoint?
+    let onTapRecoveryBanner: @MainActor () -> Void
     let onRideSaved: @MainActor (UUID) -> Void
 
     @State private var displayMode: RideDisplayMode = .map
@@ -43,7 +45,13 @@ struct RideScreenView: View {
     @State private var headingTracker = CompassHeadingTracker()
     @State private var standbyTracker = ForegroundStandbyLocationTracker()
 
-    init(onRideSaved: @escaping @MainActor (UUID) -> Void = { _ in }) {
+    init(
+        pendingCheckpoint: RideCheckpoint? = nil,
+        onTapRecoveryBanner: @escaping @MainActor () -> Void = {},
+        onRideSaved: @escaping @MainActor (UUID) -> Void = { _ in }
+    ) {
+        self.pendingCheckpoint = pendingCheckpoint
+        self.onTapRecoveryBanner = onTapRecoveryBanner
         self.onRideSaved = onRideSaved
     }
 
@@ -69,12 +77,18 @@ struct RideScreenView: View {
             }
         }
         .overlay(alignment: .top) {
-            if let errorMessage = sessionManager.lastErrorMessage {
-                floatingErrorBanner(message: errorMessage)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 56)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+            VStack(spacing: 8) {
+                if let errorMessage = sessionManager.lastErrorMessage {
+                    floatingErrorBanner(message: errorMessage)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                if liveState.state == .idle, let checkpoint = pendingCheckpoint {
+                    floatingPendingCheckpointBanner(checkpoint: checkpoint)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 56)
         }
         .background(VeloPalette.canvas)
         .onChange(of: liveState.state, initial: true) { oldState, newState in
@@ -271,6 +285,32 @@ struct RideScreenView: View {
             }
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(VeloPalette.secondaryText)
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .veloFloatingGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func floatingPendingCheckpointBanner(checkpoint: RideCheckpoint) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(VeloPalette.statusAmber)
+
+            Text("有未结束骑行（\(RideMetricsFormatter.distanceKm(checkpoint.totalDistance)) km）")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(VeloPalette.primaryText)
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            Button("继续处理") {
+                HapticFeedback.light()
+                onTapRecoveryBanner()
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(VeloPalette.athleticBlue)
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
@@ -538,6 +578,7 @@ struct RideScreenView: View {
                 labelColor: VeloPalette.destructiveRed
             ) {
                 isQuickPanelExpanded = false
+                sessionManager.freezeAutoPauseForFinishSheet()
                 isFinishSheetPresented = true
             }
         }
@@ -734,6 +775,11 @@ struct RideScreenView: View {
 
     private func startRideAction() {
         guard !isStartingRide else { return }
+        if pendingCheckpoint != nil || sessionManager.pendingUnrecoveredCheckpoint != nil {
+            HapticFeedback.light()
+            onTapRecoveryBanner()
+            return
+        }
         isStartingRide = true
         withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
             isQuickPanelExpanded = false

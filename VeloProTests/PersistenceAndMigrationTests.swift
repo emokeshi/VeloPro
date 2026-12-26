@@ -534,4 +534,65 @@ struct PersistenceAndMigrationTests {
             #expect(TrackDateCoding.parseISO8601Date(bad) == nil)
         }
     }
+
+    @Test("P0-1 & P1-14: 仅显式损坏/Schema码触发隔离、createDirectory失败保留原库，且原子轨迹替换失败无损回滚")
+    func safeQuarantineErrorClassificationAndAtomicTrackSwapRollback() async throws {
+        // 1. 瞬时 I/O 与未知错误（含 SQLITE_IOERR=10 / CANTOPEN=14 / NOMEM=7 与裸 SwiftDataError.loadIssueModelContainer）严禁隔离
+        let transientErrors: [Error] = [
+            NSError(domain: "NSSQLiteErrorDomain", code: 10),
+            NSError(domain: "NSSQLiteErrorDomain", code: 14),
+            NSError(domain: "NSSQLiteErrorDomain", code: 7),
+            SwiftDataError.loadIssueModelContainer,
+            NSError(domain: "UnknownCustomDomain", code: 999),
+        ]
+        for err in transientErrors {
+            #expect(VeloProModelContainerFactory.isTransientStoreAccessError(err))
+            #expect(!VeloProModelContainerFactory.isExplicitCorruptionOrSchemaError(err))
+        }
+
+        // 2. 明确 SQLite 损坏或 CoreData Schema 不兼容码才允许隔离
+        let explicitCorruptionErrors: [Error] = [
+            NSError(domain: "NSSQLiteErrorDomain", code: 11),
+            NSError(domain: "NSSQLiteErrorDomain", code: 26),
+            NSError(domain: NSCocoaErrorDomain, code: 134100),
+        ]
+        for err in explicitCorruptionErrors {
+            #expect(!VeloProModelContainerFactory.isTransientStoreAccessError(err))
+            #expect(VeloProModelContainerFactory.isExplicitCorruptionOrSchemaError(err))
+        }
+
+        // 3. quarantineBaseDirectory 不可创建目录时立即返回 nil，且绝不删除原始库文件
+        let tempDir = try TestSupport.makeTempDirectory(prefix: "QuarantineFailSafe")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let storeURL = tempDir.appending(path: "Production.store", directoryHint: .notDirectory)
+        let blockingFileURL = tempDir.appending(path: "NotADirectory", directoryHint: .notDirectory)
+        try Data("SQLite format 3\0LIVE_DATA".utf8).write(to: storeURL)
+        try Data("BLOCK".utf8).write(to: blockingFileURL)
+
+        let quarantined = VeloProModelContainerFactory.quarantineCorruptedStoreFiles(
+            at: storeURL,
+            quarantineBaseDirectory: blockingFileURL
+        )
+        #expect(quarantined == nil)
+        #expect(FileManager.default.fileExists(atPath: storeURL.path(percentEncoded: false)))
+
+        // 4. RideTrackFileStore 两阶段原子替换与回滚无损还原原轨迹
+        let trackStore = RideTrackFileStore(baseDirectoryURL: tempDir)
+        let rideID = UUID()
+        let originalPoints = [
+            TestSupport.makeTrackPoint(timestamp: baseDate, distanceFromStart: 0),
+            TestSupport.makeTrackPoint(timestamp: baseDate.addingTimeInterval(10), distanceFromStart: 80),
+            TestSupport.makeTrackPoint(timestamp: baseDate.addingTimeInterval(20), distanceFromStart: 160),
+        ]
+        let croppedPoints = Array(originalPoints.prefix(2))
+        let relPath = try await trackStore.saveTrackPoints(originalPoints, for: rideID)
+
+        let (swappedPath, backup) = try await trackStore.stageAndSwapTrackPoints(croppedPoints, for: rideID)
+        #expect(swappedPath == relPath)
+        #expect((try await trackStore.loadTrackPoints(relativePath: swappedPath)).count == 2)
+
+        await trackStore.rollbackTrackSwap(backup)
+        let restored = try await trackStore.loadTrackPoints(relativePath: relPath)
+        #expect(restored.count == 3 && restored.last?.distanceFromStart == 160)
+    }
 }

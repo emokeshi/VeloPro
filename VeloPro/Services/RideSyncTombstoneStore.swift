@@ -50,8 +50,8 @@ nonisolated final class RideSyncTombstoneStore: Sendable {
         self.state = Mutex([:])
     }
 
-    private func activeUserID() -> String {
-        let raw = identityStore.currentUserID().trimmingCharacters(in: .whitespacesAndNewlines)
+    private func activeUserID(_ explicitUserID: String? = nil) -> String {
+        let raw = (explicitUserID ?? identityStore.currentUserID()).trimmingCharacters(in: .whitespacesAndNewlines)
         return raw.isEmpty ? "default" : raw
     }
 
@@ -112,34 +112,42 @@ nonisolated final class RideSyncTombstoneStore: Sendable {
     // MARK: - Apple 健康忽略名单（按 X-User-Id 严格隔离，防僵尸复活）
 
     var ignoredHealthKitWorkoutUUIDs: Set<String> {
-        let userID = activeUserID()
+        ignoredHealthKitWorkoutUUIDs(for: nil)
+    }
+
+    func ignoredHealthKitWorkoutUUIDs(for explicitUserID: String?) -> Set<String> {
+        let userID = activeUserID(explicitUserID)
         return state.withLock { cache in
             loadUserStateLocked(for: userID, cache: &cache).ignoredHealthKitUUIDs
         }
     }
 
     var pendingIgnoredHealthKitWorkoutUUIDs: Set<String> {
-        let userID = activeUserID()
+        pendingIgnoredHealthKitWorkoutUUIDs(for: nil)
+    }
+
+    func pendingIgnoredHealthKitWorkoutUUIDs(for explicitUserID: String?) -> Set<String> {
+        let userID = activeUserID(explicitUserID)
         return state.withLock { cache in
             loadUserStateLocked(for: userID, cache: &cache).pendingIgnoredHealthKitUUIDs
         }
     }
 
-    func isHealthKitWorkoutIgnored(_ uuid: UUID) -> Bool {
+    func isHealthKitWorkoutIgnored(_ uuid: UUID, userID explicitUserID: String? = nil) -> Bool {
         let normalized = uuid.uuidString.uppercased()
-        let userID = activeUserID()
+        let userID = activeUserID(explicitUserID)
         return state.withLock { cache in
             loadUserStateLocked(for: userID, cache: &cache).ignoredHealthKitUUIDs.contains(normalized)
         }
     }
 
-    func addIgnoredHealthKitWorkoutUUID(_ uuid: UUID) {
-        addIgnoredHealthKitWorkoutUUID(uuid.uuidString)
+    func addIgnoredHealthKitWorkoutUUID(_ uuid: UUID, userID explicitUserID: String? = nil) {
+        addIgnoredHealthKitWorkoutUUID(uuid.uuidString, userID: explicitUserID)
     }
 
-    func addIgnoredHealthKitWorkoutUUID(_ uuidString: String) {
+    func addIgnoredHealthKitWorkoutUUID(_ uuidString: String, userID explicitUserID: String? = nil) {
         guard let normalized = Self.normalizeUUIDString(uuidString) else { return }
-        let userID = activeUserID()
+        let userID = activeUserID(explicitUserID)
         state.withLock { cache in
             var current = loadUserStateLocked(for: userID, cache: &cache)
             let insertedIgnored = current.ignoredHealthKitUUIDs.insert(normalized).inserted
@@ -155,10 +163,13 @@ nonisolated final class RideSyncTombstoneStore: Sendable {
         }
     }
 
-    func markIgnoredHealthKitWorkoutUUIDsSynced<S: Sequence>(_ uuidStrings: S) where S.Element == String {
+    func markIgnoredHealthKitWorkoutUUIDsSynced<S: Sequence>(
+        _ uuidStrings: S,
+        userID explicitUserID: String? = nil
+    ) where S.Element == String {
         let normalized = Set(uuidStrings.compactMap { Self.normalizeUUIDString($0) })
         guard !normalized.isEmpty else { return }
-        let userID = activeUserID()
+        let userID = activeUserID(explicitUserID)
         state.withLock { cache in
             var current = loadUserStateLocked(for: userID, cache: &cache)
             let beforeCount = current.pendingIgnoredHealthKitUUIDs.count
@@ -169,10 +180,13 @@ nonisolated final class RideSyncTombstoneStore: Sendable {
         }
     }
 
-    func mergeIgnoredHealthKitWorkoutUUIDs<S: Sequence>(_ uuidStrings: S) where S.Element == String {
+    func mergeIgnoredHealthKitWorkoutUUIDs<S: Sequence>(
+        _ uuidStrings: S,
+        userID explicitUserID: String? = nil
+    ) where S.Element == String {
         let normalized = uuidStrings.compactMap { Self.normalizeUUIDString($0) }
         guard !normalized.isEmpty else { return }
-        let userID = activeUserID()
+        let userID = activeUserID(explicitUserID)
         state.withLock { cache in
             var current = loadUserStateLocked(for: userID, cache: &cache)
             var changedIgnored = false
@@ -197,8 +211,42 @@ nonisolated final class RideSyncTombstoneStore: Sendable {
         }
     }
 
-    func clearIgnoredHealthKitWorkoutUUIDs() {
-        let userID = activeUserID()
+    /// 按服务端权威 `GET /api/ignored-healthkit` 快照对账本地忽略名单：
+    /// - 服务端已有的条目并入本地并移出 `pending`；
+    /// - 本地之前已同步过（不在 `pending` 中）但已从服务端清空的条目同步从本地移除，杜绝远端清空后被旧设备回推复活；
+    /// - 本地离线新删尚未上传的 `pending` 条目完整保留待推。
+    /// - Returns: 尚需推送至服务端的纯本地新增 `pending` UUID 列表（已去重并升序排列）。
+    @discardableResult
+    func reconcileRemoteIgnoredHealthKitWorkoutUUIDs<S: Sequence>(
+        _ remoteUUIDStrings: S,
+        userID explicitUserID: String? = nil
+    ) -> [String] where S.Element == String {
+        let remoteSet = Set(remoteUUIDStrings.compactMap { Self.normalizeUUIDString($0) })
+        let userID = activeUserID(explicitUserID)
+        return state.withLock { cache in
+            var current = loadUserStateLocked(for: userID, cache: &cache)
+            let remainingPending = current.pendingIgnoredHealthKitUUIDs.subtracting(remoteSet)
+            let reconciledIgnored = remoteSet.union(remainingPending)
+
+            let changedIgnored = reconciledIgnored != current.ignoredHealthKitUUIDs
+            let changedPending = remainingPending != current.pendingIgnoredHealthKitUUIDs
+            if changedIgnored || changedPending {
+                current.ignoredHealthKitUUIDs = reconciledIgnored
+                current.pendingIgnoredHealthKitUUIDs = remainingPending
+                cache[userID] = current
+                if changedIgnored {
+                    persistIgnoredUUIDsLocked(reconciledIgnored, for: userID)
+                }
+                if changedPending {
+                    persistPendingIgnoredUUIDsLocked(remainingPending, for: userID)
+                }
+            }
+            return remainingPending.sorted()
+        }
+    }
+
+    func clearIgnoredHealthKitWorkoutUUIDs(userID explicitUserID: String? = nil) {
+        let userID = activeUserID(explicitUserID)
         state.withLock { cache in
             var current = loadUserStateLocked(for: userID, cache: &cache)
             guard !current.ignoredHealthKitUUIDs.isEmpty || !current.pendingIgnoredHealthKitUUIDs.isEmpty else { return }
@@ -213,14 +261,18 @@ nonisolated final class RideSyncTombstoneStore: Sendable {
     // MARK: - 离线待删队列（按 X-User-Id 严格隔离，防云端回弹）
 
     var pendingDeleteRideIDs: Set<UUID> {
-        let userID = activeUserID()
+        pendingDeleteRideIDs(for: nil)
+    }
+
+    func pendingDeleteRideIDs(for explicitUserID: String?) -> Set<UUID> {
+        let userID = activeUserID(explicitUserID)
         return state.withLock { cache in
             loadUserStateLocked(for: userID, cache: &cache).pendingDeleteRideIDs
         }
     }
 
-    func addPendingDeleteRideID(_ rideID: UUID) {
-        let userID = activeUserID()
+    func addPendingDeleteRideID(_ rideID: UUID, userID explicitUserID: String? = nil) {
+        let userID = activeUserID(explicitUserID)
         state.withLock { cache in
             var current = loadUserStateLocked(for: userID, cache: &cache)
             guard current.pendingDeleteRideIDs.insert(rideID).inserted else { return }
@@ -229,8 +281,8 @@ nonisolated final class RideSyncTombstoneStore: Sendable {
         }
     }
 
-    func removePendingDeleteRideID(_ rideID: UUID) {
-        let userID = activeUserID()
+    func removePendingDeleteRideID(_ rideID: UUID, userID explicitUserID: String? = nil) {
+        let userID = activeUserID(explicitUserID)
         state.withLock { cache in
             var current = loadUserStateLocked(for: userID, cache: &cache)
             guard current.pendingDeleteRideIDs.remove(rideID) != nil else { return }
@@ -239,8 +291,8 @@ nonisolated final class RideSyncTombstoneStore: Sendable {
         }
     }
 
-    func clearPendingDeleteRideIDs() {
-        let userID = activeUserID()
+    func clearPendingDeleteRideIDs(userID explicitUserID: String? = nil) {
+        let userID = activeUserID(explicitUserID)
         state.withLock { cache in
             var current = loadUserStateLocked(for: userID, cache: &cache)
             guard !current.pendingDeleteRideIDs.isEmpty else { return }

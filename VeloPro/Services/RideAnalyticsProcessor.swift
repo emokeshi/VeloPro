@@ -476,6 +476,7 @@ nonisolated enum RideSplitCalculator: Sendable {
 
         var splitIndex = 1
         var nextBoundary = splitDistanceMeters
+        var accumulatedMovingDistance: Double = 0
 
         // 当前分段累计器
         var splitStartAltitude = points[0].altitude
@@ -619,15 +620,15 @@ nonisolated enum RideSplitCalculator: Sendable {
             let p0 = points[i - 1]
             let p1 = points[i]
 
-            var curDist = max(0, p0.distanceFromStart - baseDistance)
-            let targetDist = max(curDist, p1.distanceFromStart - baseDistance)
+            let rawStartDist = max(0, p0.distanceFromStart - baseDistance)
+            let rawEndDist = max(rawStartDist, p1.distanceFromStart - baseDistance)
             let rawDt = max(0, p1.timestamp.timeIntervalSince(p0.timestamp))
 
             var curAlt = p0.altitude
             let endAlt = p1.altitude
 
-            var curSpeed = p0.speed.isFinite ? max(0, p0.speed) : 0
-            let endSpeed = p1.speed.isFinite ? max(0, p1.speed) : 0
+            var curSpeed = PhysiologyBounds.isValidSpeedMetersPerSecond(p0.speed) ? p0.speed : 0
+            let endSpeed = PhysiologyBounds.isValidSpeedMetersPerSecond(p1.speed) ? p1.speed : 0
 
             var curHR = p0.heartRate.map(Double.init)
             let endHR = p1.heartRate.map(Double.init)
@@ -635,29 +636,36 @@ nonisolated enum RideSplitCalculator: Sendable {
             var curPower = p0.cadence == 0 ? 0 : (p0.estimatedPower.isFinite ? max(0, p0.estimatedPower) : 0)
             let endPower = p1.cadence == 0 ? 0 : (p1.estimatedPower.isFinite ? max(0, p1.estimatedPower) : 0)
 
-            let segDist = targetDist - curDist
-            let distanceSpeed = rawDt > 0 ? (segDist / rawDt) : 0
-            // 1. 常规连续移动区间（dt <= 10s，且推导速度与末端速度均处于合理骑行范围）
-            // 2. 长隧道 GPS 丢星跨隙恢复区间（dt > 10s，但实际累计距离以合理骑行速度推进 >= 50m）：
-            //    保留真实跨隙耗时 rawDt，杜绝出洞产生 00:00 / 00:01 或 5400 km/h 异常分段；
-            //    而常规停车暂停（dt > 10s 且位移极小，distanceSpeed < 0.7 m/s）仍严格剔除耗时。
-            let maxPlausibleSpeed = LocationFilterConfiguration.default.maxValidSpeed
-            let isContinuousMovingInterval = rawDt > 0
-                && rawDt <= effectiveGapThreshold
-                && distanceSpeed >= movingSpeedThresholdMetersPerSecond
-                && distanceSpeed <= maxPlausibleSpeed
-                && endSpeed >= movingSpeedThresholdMetersPerSecond
-            let isTunnelRecoveryMovingInterval = rawDt > effectiveGapThreshold
-                && segDist >= 50.0
-                && distanceSpeed >= movingSpeedThresholdMetersPerSecond
-                && distanceSpeed <= maxPlausibleSpeed
-                && endSpeed >= movingSpeedThresholdMetersPerSecond
-            var remainingDt: TimeInterval = (isContinuousMovingInterval || isTunnelRecoveryMovingInterval) ? rawDt : 0
-
-            if segDist <= distanceEpsilon {
-                // 静止或重复里程点不计入分段移动时长，避免红灯停顿拉低分段均速
+            let segDist = rawEndDist - rawStartDist
+            guard segDist > distanceEpsilon, rawDt > 0 else {
                 continue
             }
+
+            let distanceSpeed = segDist / rawDt
+            let maxPlausibleSpeed = LocationFilterConfiguration.default.maxValidSpeed
+            // 与 RideCropProcessor.movingSegmentDuration 对齐离线移动口径：
+            // 1. 常规连续段（dt <= effectiveGapThreshold）：distanceSpeed >= 0.7 || max(curSpeed, endSpeed) >= 0.7，且推导速度在物理上限内；
+            // 2. 长隧道丢星跨隙恢复（dt > effectiveGapThreshold 且实际推进 >= 50m 且 distanceSpeed >= 0.7 m/s）；
+            // 距离与时长严格原子同入同出，绝不出现 distance > 0 而 dt == 0 导致的极速虚高。
+            let isContinuousMovingInterval = rawDt <= effectiveGapThreshold
+                && distanceSpeed.isFinite
+                && distanceSpeed <= maxPlausibleSpeed
+                && (distanceSpeed >= movingSpeedThresholdMetersPerSecond
+                    || max(curSpeed, endSpeed) >= movingSpeedThresholdMetersPerSecond)
+            let isTunnelRecoveryMovingInterval = rawDt > effectiveGapThreshold
+                && segDist >= 50.0
+                && distanceSpeed.isFinite
+                && distanceSpeed >= movingSpeedThresholdMetersPerSecond
+                && distanceSpeed <= maxPlausibleSpeed
+
+            guard isContinuousMovingInterval || isTunnelRecoveryMovingInterval else {
+                continue
+            }
+
+            var curDist = accumulatedMovingDistance
+            let targetDist = accumulatedMovingDistance + segDist
+            accumulatedMovingDistance = targetDist
+            var remainingDt: TimeInterval = rawDt
 
             while targetDist + distanceEpsilon >= nextBoundary {
                 let remainingDist = targetDist - curDist
@@ -774,40 +782,195 @@ nonisolated enum HeartRateZoneAnalyzer: Sendable {
         }
     }
 
-    /// 当持久化 `heartRateZoneSeconds` 为空时，基于去毛刺后的轨迹点心率与当前 `RideSettings`（Tanaka + Karvonen HRR）现场重算 Z1~Z5 区间。
+    /// 判断两个轨迹点之间的心率跨度是否属于停顿/暂停断档（与后端 `_is_hr_pause_span` 100% 对齐）：
+    /// - 超过 45 秒心率断流上限，或存在 `dt > 10s` 且推导速度 `< 0.7 m/s` 的暂停间隙（含中间隐含步长）；
+    /// - 或两端瞬时速度与平均位移速度均 `< 0.7 m/s` 的原地静止停顿。
+    static func isHeartRatePauseSpan(
+        in orderedPoints: [TrackPoint],
+        from prevIndex: Int,
+        to currIndex: Int,
+        dt: TimeInterval
+    ) -> Bool {
+        guard orderedPoints.indices.contains(prevIndex),
+              orderedPoints.indices.contains(currIndex),
+              currIndex > prevIndex else {
+            return true
+        }
+        let maxHRGap = PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds
+        let prevPt = orderedPoints[prevIndex]
+        let currPt = orderedPoints[currIndex]
+
+        if OfflinePowerMetricsCalculator.isOfflinePauseGap(
+            from: prevPt,
+            to: currPt,
+            dt: dt,
+            maxGapSeconds: maxHRGap
+        ) {
+            return true
+        }
+
+        // 检查稀疏心率采样之间是否存在被跨越的暂停间隙
+        for k in (prevIndex + 1)...currIndex {
+            let stepDt = orderedPoints[k].timestamp.timeIntervalSince(orderedPoints[k - 1].timestamp)
+            if OfflinePowerMetricsCalculator.isOfflinePauseGap(
+                from: orderedPoints[k - 1],
+                to: orderedPoints[k],
+                dt: stepDt,
+                maxGapSeconds: maxHRGap
+            ) {
+                return true
+            }
+        }
+
+        // 剔除原地静止停顿（两端速度与平均位移速度均低于离线移动门槛 0.7 m/s）
+        let prevSpeed = prevPt.speed.isFinite ? max(0, prevPt.speed) : 0
+        let currSpeed = currPt.speed.isFinite ? max(0, currPt.speed) : 0
+        let movingThreshold = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
+        if prevSpeed < movingThreshold && currSpeed < movingThreshold {
+            let stepDistance: Double
+            if prevPt.distanceFromStart.isFinite,
+               currPt.distanceFromStart.isFinite,
+               (currPt.distanceFromStart > prevPt.distanceFromStart || (prevPt.distanceFromStart > 0 && currPt.distanceFromStart >= prevPt.distanceFromStart)) {
+                stepDistance = max(0, currPt.distanceFromStart - prevPt.distanceFromStart)
+            } else {
+                stepDistance = max(
+                    0,
+                    LocationTelemetryProcessor.horizontalDistanceMeters(
+                        fromLatitude: prevPt.latitude,
+                        longitude: prevPt.longitude,
+                        toLatitude: currPt.latitude,
+                        longitude: currPt.longitude
+                    )
+                )
+            }
+            let segSpeed = dt > 0 ? (stepDistance / dt) : 0
+            if !segSpeed.isFinite || segSpeed < movingThreshold {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 离线心率均/峰/Z1~Z5 分段重算单数据源（供 `HeartRateZoneAnalyzer` 与 `RideCropProcessor` 共用）：
+    /// 严格按 45s 封顶、去孤立光学毛刺并分段剔除暂停/静止间隙，与 Batch 1 服务端重算口径完全一致。
+    static func computeSegmentedOfflineMetrics(
+        from trackPoints: [TrackPoint],
+        endDate: Date? = nil,
+        settings: RideSettings
+    ) -> (
+        averageHeartRate: Int?,
+        maxHeartRate: Int?,
+        zoneSeconds: [String: TimeInterval],
+        effectiveDuration: TimeInterval
+    ) {
+        guard !trackPoints.isEmpty else {
+            return (nil, nil, HeartRateZone.zeroRawDistribution, 0)
+        }
+
+        let orderedPoints: [TrackPoint] = {
+            guard trackPoints.count >= 2 else { return trackPoints }
+            for idx in 1..<trackPoints.count where trackPoints[idx].timestamp < trackPoints[idx - 1].timestamp {
+                return trackPoints.sorted { $0.timestamp < $1.timestamp }
+            }
+            return trackPoints
+        }()
+
+        var hrPointIndices: [Int] = []
+        var rawHRSamples: [(timestamp: Date, bpm: Double)] = []
+        hrPointIndices.reserveCapacity(orderedPoints.count)
+        rawHRSamples.reserveCapacity(orderedPoints.count)
+
+        for idx in orderedPoints.indices {
+            if let hr = orderedPoints[idx].heartRate, PhysiologyBounds.isValidHeartRateSample(hr) {
+                hrPointIndices.append(idx)
+                rawHRSamples.append((orderedPoints[idx].timestamp, Double(hr)))
+            }
+        }
+
+        guard !rawHRSamples.isEmpty else {
+            return (nil, nil, HeartRateZone.zeroRawDistribution, 0)
+        }
+
+        let despiked = HeartRateMetricsProcessor.despikeSamples(rawHRSamples)
+        let hrCap = PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds
+        var processor = HeartRateMetricsProcessor(
+            settings: settings,
+            signalTimeoutSeconds: hrCap,
+            maxAccumulationIntervalSeconds: hrCap
+        )
+
+        for i in despiked.indices {
+            if i > 0 {
+                let prevPointIdx = hrPointIndices[i - 1]
+                let currPointIdx = hrPointIndices[i]
+                let dt = despiked[i].timestamp.timeIntervalSince(despiked[i - 1].timestamp)
+                if isHeartRatePauseSpan(
+                    in: orderedPoints,
+                    from: prevPointIdx,
+                    to: currPointIdx,
+                    dt: dt
+                ) {
+                    processor.pause(at: despiked[i - 1].timestamp)
+                    processor.resume(at: despiked[i].timestamp)
+                }
+            }
+            processor.process(heartRate: Int(despiked[i].bpm.rounded()), at: despiked[i].timestamp)
+        }
+
+        let lastHRPointIdx = hrPointIndices[hrPointIndices.count - 1]
+        let lastHRTime = despiked[despiked.count - 1].timestamp
+        let resolvedEndDate: Date
+        if let endDate, endDate > lastHRTime {
+            let tailDt = endDate.timeIntervalSince(lastHRTime)
+            if lastHRPointIdx < orderedPoints.count - 1 {
+                let isTailPause = isHeartRatePauseSpan(
+                    in: orderedPoints,
+                    from: lastHRPointIdx,
+                    to: orderedPoints.count - 1,
+                    dt: orderedPoints[orderedPoints.count - 1].timestamp.timeIntervalSince(lastHRTime)
+                )
+                resolvedEndDate = (isTailPause || tailDt > hrCap) ? lastHRTime : endDate
+            } else {
+                resolvedEndDate = tailDt <= RideMotionThresholds.offlinePauseGapSeconds ? endDate : lastHRTime
+            }
+        } else {
+            resolvedEndDate = lastHRTime
+        }
+
+        let snapshot = processor.finalize(at: resolvedEndDate)
+        return (
+            snapshot.averageHeartRate,
+            snapshot.maxHeartRate,
+            snapshot.rawZoneSeconds,
+            snapshot.effectiveDuration
+        )
+    }
+
+    /// 当持久化 `heartRateZoneSeconds` 为空时，基于去毛刺且剔除暂停/静止间隙后的轨迹点心率与当前 `RideSettings`（Tanaka + Karvonen HRR）现场重算 Z1~Z5 区间。
     static func calculateZoneSeconds(
         from trackPoints: [TrackPoint],
         settings: RideSettings
     ) -> [String: TimeInterval] {
+        let computed = computeSegmentedOfflineMetrics(
+            from: trackPoints,
+            endDate: trackPoints.map(\.timestamp).max(),
+            settings: settings
+        )
+        if computed.effectiveDuration > 0 {
+            return computed.zoneSeconds
+        }
+
+        // 极端兜底：仅有一个孤立心率点或全部位于停顿段（dt == 0）
         let rawHRPoints = trackPoints
             .compactMap { point -> (timestamp: Date, bpm: Double)? in
                 guard let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) else { return nil }
                 return (point.timestamp, Double(hr))
             }
             .sorted { $0.timestamp < $1.timestamp }
-
         guard !rawHRPoints.isEmpty else {
             return HeartRateZone.zeroRawDistribution
         }
-
         let despikedHRPoints = HeartRateMetricsProcessor.despikeSamples(rawHRPoints)
-
-        var processor = HeartRateMetricsProcessor(
-            settings: settings,
-            signalTimeoutSeconds: PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds,
-            maxAccumulationIntervalSeconds: PhysiologyBounds.offlineHeartRateMaxAccumulationGapSeconds
-        )
-        for item in despikedHRPoints {
-            processor.process(heartRate: Int(item.bpm.rounded()), at: item.timestamp)
-        }
-        let endDate = trackPoints.map(\.timestamp).max() ?? despikedHRPoints[despikedHRPoints.count - 1].timestamp
-        let snapshot = processor.finalize(at: endDate)
-
-        if snapshot.effectiveDuration > 0 {
-            return snapshot.rawZoneSeconds
-        }
-
-        // 极端兜底：仅有一个孤立心率点且位于结束时刻（dt == 0）
         var fallback = HeartRateZone.zeroRawDistribution
         for item in despikedHRPoints {
             let zone = settings.heartRateZone(for: Int(item.bpm.rounded()))
@@ -1683,7 +1846,8 @@ nonisolated enum HeartRateChartSmoother: Sendable {
         }
         guard hasStaircasePlateau && hasStepJump else { return }
 
-        // 为每个平台取时间锚点：首段取起点、中间段取平台中点（精确还原旧版最近邻分割前的原始样本时刻）、末段取终点
+        // 为每个平台取时间锚点：首段取起点、末段取终点；
+        // 中间局部峰值平台若为偶数长度，其中点时间戳落在两采样之间会削平波峰，故吸附到平台内的真实采样时间戳。
         var anchors: [(timestamp: Date, bpm: Double)] = []
         anchors.reserveCapacity(runs.count)
         for (idx, run) in runs.enumerated() {
@@ -1693,9 +1857,16 @@ nonisolated enum HeartRateChartSmoother: Sendable {
             } else if idx == runs.count - 1 {
                 anchorDate = source[run.end].timestamp
             } else {
-                let startT = source[run.start].timestamp.timeIntervalSince1970
-                let endT = source[run.end].timestamp.timeIntervalSince1970
-                anchorDate = Date(timeIntervalSince1970: (startT + endT) * 0.5)
+                let isInteriorPeakRun = run.heartRate > runs[idx - 1].heartRate
+                    && run.heartRate > runs[idx + 1].heartRate
+                if isInteriorPeakRun && run.length.isMultiple(of: 2) {
+                    let snappedIndex = run.start + (run.length / 2)
+                    anchorDate = source[snappedIndex].timestamp
+                } else {
+                    let startT = source[run.start].timestamp.timeIntervalSince1970
+                    let endT = source[run.end].timestamp.timeIntervalSince1970
+                    anchorDate = Date(timeIntervalSince1970: (startT + endT) * 0.5)
+                }
             }
             anchors.append((timestamp: anchorDate, bpm: Double(run.heartRate)))
         }
@@ -2089,7 +2260,7 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         }
         let resolvedAverageHeartRate: Int?
         let resolvedMaxHeartRate: Int?
-        if hasHeartRateData, let trackPeakHR = chartPeakHeartRate ?? robustMaxHeartRate {
+        if hasHeartRateData, let trackPeakHR = robustMaxHeartRate ?? chartPeakHeartRate {
             let candidateAvg = validPersistedAvgHR ?? robustAverageHeartRate
             if let avg = candidateAvg, avg > trackPeakHR {
                 let fallbackAvg = min(robustAverageHeartRate ?? trackPeakHR, trackPeakHR)

@@ -946,9 +946,79 @@ enum AmapMapStyleHelper {
     }
 }
 
-/// 高德地图共享 `MAMapViewDelegate` 基座：统一 `rendererFor overlay` 与默认矢量徽标标注分发，消除各视图重复样板。
+/// 高德地图共享 `MAMapViewDelegate` 基座：
+/// - 统一 `rendererFor overlay` 与默认矢量徽标标注分发，消除各视图重复样板；
+/// - 统一监听前后台生命周期通知，在 App 退入后台时自动置位 `mapView.renderringDisabled = true` 停止 OpenGL 后台绘制（防止后台 GPU 强杀），
+///   回前台时按外部遮挡/隐藏语义恢复渲染状态。
 @MainActor
 class VeloAmapBaseCoordinator: NSObject, MAMapViewDelegate {
+    private weak var lifecycleMapView: MAMapView?
+    private var isAppInBackground = false
+    private var isExternallyRenderingPaused = false
+    private nonisolated(unsafe) var lifecycleObserverTokens: [NSObjectProtocol] = []
+
+    deinit {
+        for token in lifecycleObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    func attachLifecycleMapView(_ mapView: MAMapView) {
+        lifecycleMapView = mapView
+        isAppInBackground = UIApplication.shared.applicationState == .background
+        installLifecycleObserversIfNeeded()
+        applyEffectiveRenderingPaused()
+    }
+
+    func setExternalRenderingPaused(_ paused: Bool) {
+        isExternallyRenderingPaused = paused
+        applyEffectiveRenderingPaused()
+    }
+
+    func detachLifecycleMapView() {
+        lifecycleMapView = nil
+        for token in lifecycleObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        lifecycleObserverTokens.removeAll()
+    }
+
+    private func installLifecycleObserversIfNeeded() {
+        guard lifecycleObserverTokens.isEmpty else { return }
+        let center = NotificationCenter.default
+        let bgToken = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAppInBackground = true
+                self.applyEffectiveRenderingPaused()
+            }
+        }
+        let fgToken = center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAppInBackground = false
+                self.applyEffectiveRenderingPaused()
+            }
+        }
+        lifecycleObserverTokens = [bgToken, fgToken]
+    }
+
+    private func applyEffectiveRenderingPaused() {
+        guard let mapView = lifecycleMapView else { return }
+        let shouldDisable = isAppInBackground || isExternallyRenderingPaused
+        if mapView.renderringDisabled != shouldDisable {
+            mapView.renderringDisabled = shouldDisable
+        }
+    }
+
     nonisolated func mapView(_ mapView: MAMapView!, rendererFor overlay: (any MAOverlay)!) -> MAOverlayRenderer! {
         guard let overlay else { return nil }
         return MainActor.assumeIsolated {

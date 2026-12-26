@@ -39,6 +39,7 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
         mapView.isRotateEnabled = false
         mapView.isRotateCameraEnabled = false
         mapView.delegate = context.coordinator
+        context.coordinator.attachLifecycleMapView(mapView)
         AmapMapStyleHelper.applyAppearance(
             to: mapView,
             colorScheme: colorScheme,
@@ -87,6 +88,7 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: MAMapView, coordinator: Coordinator) {
+        coordinator.detachLifecycleMapView()
         coordinator.leadingPolyline = nil
         coordinator.trailingPolyline = nil
         coordinator.keptPolyline = nil
@@ -725,14 +727,9 @@ struct RideCropView: View {
         let settings = settingsStore.settings
         let origCalories = ride.activeCalories
         let hadRemoteCopy = ride.syncStatus == .synced || (ride.serverId?.isEmpty == false)
+        let pinnedUserID = RideUserIdentityStore.shared.currentUserID()
 
-        var stagedTempURL: URL?
-        defer {
-            if let stagedTempURL {
-                try? FileManager.default.removeItem(at: stagedTempURL)
-            }
-        }
-
+        var swapBackup: TrackFileSwapBackup?
         do {
             let result = try await Task.detached(priority: .userInitiated) {
                 try RideCropProcessor.crop(
@@ -744,26 +741,13 @@ struct RideCropView: View {
                 )
             }.value
 
-            // 两阶段原子落盘：先将裁剪后的轨迹编码写入同目录临时文件，待 modelContext.save() 成功后原子替换原轨迹文件；
-            // 若 SwiftData 保存失败则立刻 rollback 并清理临时文件，彻底杜绝磁盘轨迹与数据库指标分叉。
-            let canonicalPath = trackStore.relativePath(for: ride.id)
-            let resolvedTargetURL = try? trackStore.resolveFileURL(relativePath: canonicalPath)
-            if let targetURL = resolvedTargetURL {
-                let encodedTrackData = try await Task.detached(priority: .userInitiated) {
-                    try TrackDateCoding.makeEncoder().encode(result.trackPoints)
-                }.value
-                let directoryURL = targetURL.deletingLastPathComponent()
-                try FileManager.default.createDirectory(
-                    at: directoryURL,
-                    withIntermediateDirectories: true
-                )
-                let tempURL = directoryURL.appending(
-                    path: "\(ride.id.uuidString).crop-\(UUID().uuidString).tmp",
-                    directoryHint: .notDirectory
-                )
-                try encodedTrackData.write(to: tempURL, options: [.atomic])
-                stagedTempURL = tempURL
-            }
+            // 经由 RideTrackFileStore 在 modelContext.save() 前执行两阶段原子替换（保留原轨备份），
+            // 若 SwiftData 提交失败则立刻 rollback 并无损还原原轨迹文件，彻底杜绝磁盘与数据库分叉。
+            let (savedPath, backup) = try await trackStore.stageAndSwapTrackPoints(
+                result.trackPoints,
+                for: ride.id
+            )
+            swapBackup = backup
 
             let didStartShiftSignificantly: Bool = {
                 guard let oldStart = points.first,
@@ -795,7 +779,7 @@ struct RideCropView: View {
             ride.activeCalories = result.activeCalories
             ride.averageCadence = result.averageCadence
             ride.maxCadence = result.maxCadence
-            ride.trackFileRelativePath = canonicalPath
+            ride.trackFileRelativePath = savedPath
             ride.trackPointCount = result.trackPoints.count
             if ride.healthKitWorkoutUUID != nil {
                 ride.importAlgorithmVersion = HealthKitImportAlgorithm.currentVersion
@@ -820,57 +804,67 @@ struct RideCropView: View {
                 try modelContext.save()
             } catch {
                 modelContext.rollback()
+                if let backup = swapBackup {
+                    await trackStore.rollbackTrackSwap(backup)
+                    swapBackup = nil
+                }
                 throw error
             }
 
-            if let tempURL = stagedTempURL, let targetURL = resolvedTargetURL {
-                let fileManager = FileManager.default
-                if fileManager.fileExists(atPath: targetURL.path(percentEncoded: false)) {
-                    _ = try fileManager.replaceItemAt(targetURL, withItemAt: tempURL)
-                } else {
-                    try fileManager.moveItem(at: tempURL, to: targetURL)
-                }
-                stagedTempURL = nil
-            } else {
-                let savedPath = try await trackStore.saveTrackPoints(result.trackPoints, for: ride.id)
-                if savedPath != ride.trackFileRelativePath {
-                    ride.trackFileRelativePath = savedPath
-                    try? modelContext.save()
-                }
+            if let backup = swapBackup {
+                await trackStore.commitTrackSwap(backup)
+                swapBackup = nil
             }
 
             let rideID = ride.id
             HealthKitImportStateStore.shared.markRideManuallyCropped(
                 rideID: rideID,
-                healthKitWorkoutUUID: ride.healthKitWorkoutUUID
+                healthKitWorkoutUUID: ride.healthKitWorkoutUUID,
+                userID: pinnedUserID
             )
             await RideRouteSnapshotStore.shared.removeSnapshots(for: rideID)
             await RideAnalysisService.shared.deleteCachedReport(for: rideID)
 
             if isTooShort, hadRemoteCopy, settings.hasConfiguredServer {
-                // 原云端同步记录被裁至同步阈值以下时，对称入队远端删除墓碑并尝试立即清除云端未裁剪幽灵副本
+                // 原云端同步记录被裁至同步阈值以下时，对称入队远端删除墓碑并注册至 syncService，切号前可安全排空
                 let tombstoneStore = RideSyncTombstoneStore.shared
-                tombstoneStore.addPendingDeleteRideID(rideID)
+                tombstoneStore.addPendingDeleteRideID(rideID, userID: pinnedUserID)
                 let service = syncService
-                Task {
-                    let deleted = await service.deleteRemoteRide(rideID: rideID, settings: settings)
+                let deleteTask = Task<Void, Never> {
+                    await service.cancelAndWaitInFlightUpload(for: rideID)
+                    let deleted = await service.deleteRemoteRide(
+                        rideID: rideID,
+                        settings: settings,
+                        userID: pinnedUserID
+                    )
                     if deleted {
-                        tombstoneStore.removePendingDeleteRideID(rideID)
+                        tombstoneStore.removePendingDeleteRideID(rideID, userID: pinnedUserID)
                     }
                 }
+                service.registerBackgroundMutationTask(deleteTask)
             } else if settings.enableAutoSync, settings.hasConfiguredServer, !isTooShort {
                 let targetRide = ride
                 let croppedPoints = result.trackPoints
                 let service = syncService
-                Task { @MainActor in
+                let uploadTask = Task<Void, Never> { @MainActor in
+                    guard !Task.isCancelled,
+                          RideUserIdentityStore.shared.currentUserID() == pinnedUserID,
+                          !targetRide.isDeleted,
+                          targetRide.modelContext != nil else {
+                        return
+                    }
                     _ = await service.upload(ride: targetRide, trackPoints: croppedPoints, settings: settings)
                 }
+                service.registerBackgroundMutationTask(uploadTask)
             }
 
             HapticFeedback.success()
             onCropSaved()
             dismiss()
         } catch {
+            if let backup = swapBackup {
+                await trackStore.rollbackTrackSwap(backup)
+            }
             saveErrorMessage = "无法保存裁剪后的路线，请重试。"
         }
     }

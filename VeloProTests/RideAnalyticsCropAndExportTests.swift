@@ -444,6 +444,64 @@ struct RideAnalyticsCropAndExportTests {
         #expect(backfill.didBackfill)
         #expect(backfill.trackPoints.allSatisfy { $0.powerSource == .meter })
     }
+
+    @Test("P1-9, P2-2 & P2-3: 离线心率区间剔暂停、权威去毛刺峰值心率与偶长峰锚吸附、分段距离时长原子同入同出")
+    func offlineHRPauseSegmentationAuthoritativePeakHRAndAtomicSplits() throws {
+        let settings = RideSettings(maxHeartRate: 190, restingHeartRate: 60)
+
+        // 1. P1-9: 30s 暂停间隙（dt=30s, segSpeed=0 < 0.7）必须被离线心率区间与裁剪心率统计剔除
+        let hrPauseTrack: [TrackPoint] = [
+            makePoint(second: 0, distanceMeters: 0, speed: 8.0, heartRate: 160),
+            makePoint(second: 10, distanceMeters: 80, speed: 8.0, heartRate: 160),
+            // 30s 暂停（移动 0m，静息心率 80 bpm）
+            makePoint(second: 40, distanceMeters: 80, speed: 8.0, heartRate: 80),
+            makePoint(second: 50, distanceMeters: 160, speed: 8.0, heartRate: 160),
+        ]
+        let zones = HeartRateZoneAnalyzer.calculateZoneSeconds(from: hrPauseTrack, settings: settings)
+        let totalZoneDur = HeartRateZoneAnalyzer.totalDuration(of: zones)
+        #expect(abs(totalZoneDur - 20.0) < 1e-6)
+
+        let cropped = try RideCropProcessor.crop(trackPoints: hrPauseTrack, startIndex: 0, endIndex: 3, settings: settings)
+        let croppedZoneTotal = HeartRateZoneAnalyzer.totalDuration(of: cropped.heartRateZoneSeconds)
+        #expect(abs(croppedZoneTotal - 20.0) < 1e-6)
+
+        // 2. P2-2: 偶长内部峰值平台在 deStaircase 后保留精确峰值，且 resolvedDisplayMetrics 采用权威 robustMaxHeartRate
+        var plateauTrack: [TrackPoint] = []
+        let hrs = [140, 140, 140, 178, 178, 140, 140, 140]
+        for (i, hr) in hrs.enumerated() {
+            plateauTrack.append(makePoint(second: Double(i), distanceMeters: Double(i * 10), speed: 10.0, heartRate: hr))
+        }
+        let deStaircased = HeartRateChartSmoother.deStaircase(plateauTrack)
+        #expect(deStaircased.compactMap(\.heartRate).max() == 178)
+
+        let snap = RideAnalyticsSnapshot.build(from: plateauTrack)
+        let display = snap.resolvedDisplayMetrics(
+            persistedAverageSpeed: 10.0,
+            persistedMaxSpeed: 10.0,
+            persistedAverageHeartRate: 150,
+            persistedMaxHeartRate: 178,
+            persistedAveragePower: nil,
+            persistedNormalizedPower: nil,
+            persistedMaxPower: nil
+        )
+        #expect(display.maxHeartRate == snap.robustMaxHeartRate && display.maxHeartRate == 178)
+
+        // 3. P2-3: RideSplitCalculator 距离与时长原子同入同出，且对齐 RideCropProcessor（刹车末端降速至 0.3 m/s 仍计入有效移动段）
+        let splitPts: [TrackPoint] = [
+            makePoint(second: 0, distanceMeters: 0, speed: 8.0),
+            makePoint(second: 50, distanceMeters: 400, speed: 8.0),
+            // 刹车段：curSpeed=8.0, endSpeed=0.3, segDist=25m, dt=10s -> distanceSpeed=2.5 >= 0.7 -> 必须同时计入距离与时间
+            makePoint(second: 60, distanceMeters: 425, speed: 0.3),
+            // 静止暂停段：dt=20s, segDist=4m -> distanceSpeed=0.2 < 0.7 -> 距离与时间必须原子双双剔除
+            makePoint(second: 80, distanceMeters: 429, speed: 0.1),
+            makePoint(second: 150, distanceMeters: 1004, speed: 8.2),
+        ]
+        let splits = RideSplitCalculator.calculateSplits(from: splitPts, splitDistanceMeters: 1_000.0)
+        #expect(splits.count == 1)
+        #expect(splits[0].duration > 0)
+        #expect(abs(splits[0].distanceMeters - 1_000.0) < 1e-3)
+        #expect(abs(splits[0].duration - 130.0) < 1e-3)
+    }
 }
 
 // MARK: - 轻量 GPX XML 校验器

@@ -889,4 +889,101 @@ struct CloudSyncAndIdentityTests {
         let headers = capturedUserHeaders.withLock { $0 }
         #expect(!headers.isEmpty && headers.allSatisfy { $0 == "u_useralpha01" })
     }
+
+    @Test("P1-6 & P1-7: ignored-healthkit 仅推未确认 pending 并同步远端清空；无本地时间戳时先合并部分远端档案再补推")
+    @MainActor
+    func ignoredHealthKitPendingOnlyPushAndPartialRemoteProfileMerge() async throws {
+        // 1. P1-7: 本地 profileUpdatedAt == nil（出厂默认 190/60/road）遇到缺字段的已持久化远端档案时，
+        //    必须先保留远端字段（184/49/gravel）再补推缺失字段，绝不直接 pushLocal 覆写云端
+        let tRemote = Date(timeIntervalSince1970: 1_766_500_000)
+        var localDefault = RideSettings.default
+        localDefault.profileUpdatedAt = nil
+        let partialRemote = RemoteUserProfile(
+            maxHr: 184,
+            restHr: 49,
+            bikeType: "gravel",
+            riderWeightKg: 71.0,
+            bikeWeightKg: nil,
+            hasCustomHr: true,
+            updatedAt: tRemote
+        )
+        let resolution = RideUserProfileMerger.resolve(
+            local: localDefault,
+            remote: partialRemote,
+            localNeedsSync: true
+        )
+        guard case .pullRemoteAndPushBackfill(let mergedSettings) = resolution else {
+            Issue.record("Expected pullRemoteAndPushBackfill, got \(resolution)")
+            return
+        }
+        #expect(mergedSettings.maxHeartRate == 184)
+        #expect(mergedSettings.restingHeartRate == 49)
+        #expect(mergedSettings.bikeType == .gravel)
+        #expect(mergedSettings.riderWeightKg == 71.0)
+
+        // 2. P1-6: GET /api/ignored-healthkit 返回空集（服务端已清空）时：
+        //    - 本地先前已同步的旧条目被清掉（绝不回推复活）；
+        //    - 本地离线新删的 pending 条目照常推送并确认；
+        //    - GET 失败（500）时绝不推送任何条目。
+        let (defaults, suite) = TestSupport.makeIsolatedUserDefaults(prefix: "IgnoredHKPending")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let identity = StubUserIdentityStore(userID: "u_ignoredhk01")
+        let tombstoneStore = RideSyncTombstoneStore(userDefaults: defaults, identityStore: identity)
+        let trackStore = StubTrackFileStore()
+        let mock = MockURLProtocol.makeSession()
+        defer { mock.invalidate() }
+        let service = RideSyncService(
+            session: mock.session,
+            trackStore: trackStore,
+            tombstoneStore: tombstoneStore,
+            identityStore: identity,
+            userDefaults: defaults
+        )
+        let context = try TestSupport.makeInMemoryModelContext()
+
+        let previouslySyncedUUID = UUID()
+        let offlinePendingUUID = UUID()
+        tombstoneStore.addIgnoredHealthKitWorkoutUUID(previouslySyncedUUID, userID: "u_ignoredhk01")
+        tombstoneStore.markIgnoredHealthKitWorkoutUUIDsSynced([previouslySyncedUUID.uuidString], userID: "u_ignoredhk01")
+        tombstoneStore.addIgnoredHealthKitWorkoutUUID(offlinePendingUUID, userID: "u_ignoredhk01")
+
+        let postedBodies = Mutex<[Data]>([])
+        let getFails = Mutex<Bool>(true)
+        mock.setHandler { req, body in
+            let p = req.url?.path ?? ""
+            if p == "/api/ignored-healthkit", req.httpMethod == "GET" {
+                if getFails.withLock({ $0 }) {
+                    return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 500, body: Data(#"{"detail":"err"}"#.utf8))
+                }
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"uuids":[]}"#.utf8))
+            }
+            if p == "/api/ignored-healthkit", req.httpMethod == "POST" {
+                if let body { postedBodies.withLock { $0.append(body) } }
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"uuids":["\#(offlinePendingUUID.uuidString.uppercased())"]}"#.utf8))
+            }
+            if p == "/api/rides" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data("[]".utf8))
+            }
+            if p == "/api/user/profile" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"maxHr":190,"restHr":60,"hasCustomHr":false}"#.utf8))
+            }
+            return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data("{}".utf8))
+        }
+
+        // GET 500 -> 绝不推送
+        _ = try await service.syncAll(modelContext: context, settings: baseSettings)
+        #expect(postedBodies.withLock { $0 }.isEmpty)
+
+        // GET 200 [] -> 仅推送 offlinePendingUUID，并移除远端已清空的 previouslySyncedUUID
+        getFails.withLock { $0 = false }
+        _ = try await service.syncAll(modelContext: context, settings: baseSettings)
+        let bodies = postedBodies.withLock { $0 }
+        #expect(bodies.count == 1)
+        let pushedJSON = try #require(try JSONSerialization.jsonObject(with: bodies[0]) as? [String: Any])
+        let pushedUUIDs = try #require(pushedJSON["uuids"] as? [String])
+        #expect(pushedUUIDs == [offlinePendingUUID.uuidString.uppercased()])
+        #expect(!tombstoneStore.isHealthKitWorkoutIgnored(previouslySyncedUUID, userID: "u_ignoredhk01"))
+        #expect(tombstoneStore.isHealthKitWorkoutIgnored(offlinePendingUUID, userID: "u_ignoredhk01"))
+        #expect(tombstoneStore.pendingIgnoredHealthKitWorkoutUUIDs(for: "u_ignoredhk01").isEmpty)
+    }
 }

@@ -548,6 +548,7 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
             initialFrame: initialFrame
         )
         context.coordinator.mapView = mapView
+        context.coordinator.attachLifecycleMapView(mapView)
         context.coordinator.attachPlaybackModel(playbackModel)
         context.coordinator.attachScrubState(scrubState)
         container.onBoundsSizeDidChange = { [weak coordinator = context.coordinator] newSize in
@@ -628,6 +629,7 @@ private struct AmapRideRouteMapRepresentable: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: VeloAmapLayoutObservingContainerView, coordinator: Coordinator) {
         uiView.onBoundsSizeDidChange = nil
+        coordinator.detachLifecycleMapView()
         coordinator.detachPlaybackModel()
         coordinator.detachScrubState()
         coordinator.mapView = nil

@@ -809,4 +809,96 @@ struct HeartRateAndHealthKitTests {
         )
         #expect(indoorCadPayload.averageCadence == 86 && indoorCadPayload.maxCadence == 90)
     }
+
+    @Test("P1-1, P1-13 & P2-4: 存在类型动态派发保留踏频、恢复心率单点桩不短路重试、毛刺候选防误判过期与桥接累计")
+    func existentialCadenceDispatchRecoveryStubRetryAndSpikeBridge() async throws {
+        // 1. P1-1: 通过存在类型 `any HeartRateWorkoutServiceProtocol` 调用时，必须动态派发至具体实现的 trackPoints 重载
+        actor CadenceDispatchProbe: HeartRateWorkoutServiceProtocol {
+            private(set) var finishTrackPointCounts: [Int] = []
+            private(set) var recoveredTrackPointCounts: [Int] = []
+            private(set) var routeOnlyFinishCount = 0
+
+            func requestAuthorization() async throws -> Bool { true }
+            func startOutdoorCyclingWorkout(startDate: Date) async throws -> AsyncStream<WorkoutMetricsSample> {
+                AsyncStream { $0.finish() }
+            }
+            func pauseWorkout() async throws {}
+            func resumeWorkout() async throws {}
+            func finishWorkout(endDate: Date, routeLocations: [CLLocation]) async throws -> UUID? {
+                routeOnlyFinishCount += 1
+                return nil
+            }
+            func finishAndSave(endDate: Date, trackPoints: [TrackPoint]) async throws -> UUID? {
+                finishTrackPointCounts.append(trackPoints.compactMap(\.cadence).count)
+                return UUID()
+            }
+            func saveRecoveredWorkout(
+                startDate: Date,
+                endDate: Date,
+                totalDistanceMeters: Double,
+                activeCaloriesKcal: Double,
+                trackPoints: [TrackPoint]
+            ) async throws -> UUID? {
+                recoveredTrackPointCounts.append(trackPoints.compactMap(\.cadence).count)
+                return UUID()
+            }
+            func discardWorkout() async {}
+        }
+
+        let probe = CadenceDispatchProbe()
+        let existential: any HeartRateWorkoutServiceProtocol = probe
+        let t0 = Date(timeIntervalSince1970: 1_767_000_000)
+        let cadencePoints = [
+            TestSupport.makeTrackPoint(timestamp: t0, cadence: 85),
+            TestSupport.makeTrackPoint(timestamp: t0.addingTimeInterval(2), distanceFromStart: 16, cadence: 90),
+        ]
+        _ = try await existential.finishAndSave(endDate: t0.addingTimeInterval(2), trackPoints: cadencePoints)
+        _ = try await existential.saveRecoveredWorkout(
+            startDate: t0,
+            endDate: t0.addingTimeInterval(2),
+            totalDistanceMeters: 16,
+            activeCaloriesKcal: 2,
+            trackPoints: cadencePoints
+        )
+        #expect(await probe.finishTrackPointCounts == [2])
+        #expect(await probe.recoveredTrackPointCounts == [2])
+        #expect(await probe.routeOnlyFinishCount == 0)
+
+        // 2. P1-13: 仅命中 [endDate - 5s, endDate] 单点边界桩（无 1 分钟回落且无晚于 endDate 样本）不得短路延迟复查
+        let stubRecovery = PostWorkoutHeartRateRecovery.build(
+            endDate: t0,
+            rawSamples: [(t0.addingTimeInterval(-2), 145.0)],
+            officialOneMinuteDropBpm: nil
+        )
+        #expect(stubRecovery != nil)
+        #expect(PostWorkoutHeartRateRecovery.isIncompleteStub(stubRecovery))
+        #expect(PostWorkoutHeartRateRecovery.isIncompleteStub(nil))
+
+        let postEndRecovery = PostWorkoutHeartRateRecovery.build(
+            endDate: t0,
+            rawSamples: [(t0.addingTimeInterval(-1), 145.0), (t0.addingTimeInterval(20), 132.0)],
+            officialOneMinuteDropBpm: nil
+        )
+        #expect(!PostWorkoutHeartRateRecovery.isIncompleteStub(postEndRecovery))
+
+        let officialDropRecovery = PostWorkoutHeartRateRecovery.build(
+            endDate: t0,
+            rawSamples: [(t0.addingTimeInterval(-1), 145.0)],
+            officialOneMinuteDropBpm: 24.0
+        )
+        #expect(!PostWorkoutHeartRateRecovery.isIncompleteStub(officialDropRecovery))
+
+        // 3. P2-4: 待确认毛刺候选时间戳参与断流判定，且丢弃孤立毛刺时（dtLeft=10s, dtRight=10s <= 15s）桥接累计 20s
+        var hrProc = HeartRateMetricsProcessor(
+            configuration: HeartRateMetricsConfiguration(maxHeartRate: 190, restingHeartRate: 60, signalTimeoutSeconds: 15.0)
+        )
+        _ = hrProc.process(heartRate: 140, at: t0)
+        _ = hrProc.process(heartRate: 195, at: t0.addingTimeInterval(10)) // pending spike candidate
+        let staleCheck = hrProc.evaluateStaleness(at: t0.addingTimeInterval(18)) // 18 - 10 = 8s <= 15s
+        #expect(!staleCheck.isSignalStale)
+
+        let afterDiscard = hrProc.process(heartRate: 142, at: t0.addingTimeInterval(20)) // dtLeft=10, dtRight=10
+        #expect(afterDiscard.maxHeartRate == 142)
+        #expect(abs(afterDiscard.effectiveDuration - 20.0) < 1e-6)
+    }
 }

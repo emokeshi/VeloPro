@@ -25,6 +25,7 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> MAMapView {
         let mapView = AmapMapStyleHelper.makeConfiguredMapView(interactive: false)
         mapView.delegate = context.coordinator
+        context.coordinator.attachLifecycleMapView(mapView)
         AmapMapStyleHelper.applyAppearance(
             to: mapView,
             colorScheme: colorScheme,
@@ -55,6 +56,7 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: MAMapView, coordinator: Coordinator) {
+        coordinator.detachLifecycleMapView()
         coordinator.casingPolyline = nil
         coordinator.polyline = nil
         coordinator.startAnnotation = nil
@@ -326,6 +328,9 @@ struct RideFinishSheetView: View {
                 .scrollDismissesKeyboard(.interactively)
 
                 stickySaveButtonBar
+            }
+            .onAppear {
+                sessionManager.freezeAutoPauseForFinishSheet()
             }
             .background(VeloPalette.canvas.ignoresSafeArea())
             .navigationTitle("保存骑行")

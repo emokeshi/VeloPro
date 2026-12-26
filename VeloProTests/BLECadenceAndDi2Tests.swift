@@ -717,4 +717,28 @@ struct BLECadenceAndDi2Tests {
         await drainMainActor(); await manager.flushPendingEffects()
         #expect(await voice.liveMetricsAnnouncements.count == 2)
     }
+
+    @Test("P2-5: RideGearAnalyticsProcessor.inferCassetteCogs 全快速预设零矛盾匹配，冲突时绝不臆造齿数")
+    func gearAnalyticsZeroContradictionCassetteInference() throws {
+        // 1. SRAM 12s 10-33T（[33,28,24,21,19,17,15,14,13,12,11,10]）：观测到 (1,33T) 与 (12,10T)，
+        //    即使 fallback 为 11-34T，也应零矛盾匹配 cassetteQuickOptions 中的 10-33T，并准确推算第 3 档为 24T
+        let sramPts: [TrackPoint] = [
+            TestSupport.makeTrackPoint(timestamp: baseDate, speed: 8.0, distanceFromStart: 0, rearGearIndex: 1, rearGearTeeth: 33),
+            TestSupport.makeTrackPoint(timestamp: baseDate.addingTimeInterval(1), speed: 8.0, distanceFromStart: 8, rearGearIndex: 12, rearGearTeeth: 10),
+            TestSupport.makeTrackPoint(timestamp: baseDate.addingTimeInterval(2), speed: 8.0, distanceFromStart: 16, rearGearIndex: 3, rearGearTeeth: nil),
+        ]
+        let sramSummary = try #require(RideGearAnalyticsProcessor.analyze(trackPoints: sramPts, fallbackDrivetrain: .default1x52))
+        let sramCog3 = try #require(sramSummary.groups.first?.cogs.first(where: { $0.rearGearIndex == 3 }))
+        #expect(sramCog3.rearTeeth == 24)
+
+        // 2. 自定义非标飞轮与所有预设均矛盾（(1, 42T) + (12, 11T)）：绝不套用冲突预设，未观测档位保持 nil
+        let customPts: [TrackPoint] = [
+            TestSupport.makeTrackPoint(timestamp: baseDate, speed: 8.0, distanceFromStart: 0, rearGearIndex: 1, rearGearTeeth: 42),
+            TestSupport.makeTrackPoint(timestamp: baseDate.addingTimeInterval(1), speed: 8.0, distanceFromStart: 8, rearGearIndex: 12, rearGearTeeth: 11),
+            TestSupport.makeTrackPoint(timestamp: baseDate.addingTimeInterval(2), speed: 8.0, distanceFromStart: 16, rearGearIndex: 5, rearGearTeeth: nil),
+        ]
+        let customSummary = try #require(RideGearAnalyticsProcessor.analyze(trackPoints: customPts, fallbackDrivetrain: .default1x52))
+        let customCog5 = try #require(customSummary.groups.first?.cogs.first(where: { $0.rearGearIndex == 5 }))
+        #expect(customCog5.rearTeeth == nil)
+    }
 }

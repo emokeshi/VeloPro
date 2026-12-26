@@ -77,6 +77,22 @@ nonisolated struct PostWorkoutHeartRateRecovery: Sendable, Equatable {
         oneMinuteDropBpm.map(HeartRateRecoveryStatus.classify(dropBpm:))
     }
 
+    /// 样本是否确实覆盖到训练结束时刻之后（区分真实的结束后续样本与仅落在 `[endDate - 5s, endDate]` 的单点桩样本）。
+    var hasPostEndSamples: Bool {
+        samples.contains { $0.timestamp > workoutEndDate }
+    }
+
+    /// 判定训练后恢复心率是否仍不完整，需要继续在 4 分钟窗口内延迟复查：
+    /// 仅当已拿到 1 分钟回落值或已有严格晚于 `endDate` 的后续样本时才视为具备有效恢复数据，
+    /// 绝不因刚结束时落入 `[endDate - 5s, endDate]` 的 1 点桩样本而提前短路重试。
+    static func isIncompleteStub(_ recovery: PostWorkoutHeartRateRecovery?) -> Bool {
+        guard let recovery else { return true }
+        if recovery.oneMinuteDropBpm != nil {
+            return false
+        }
+        return !recovery.hasPostEndSamples
+    }
+
     /// 纯逻辑构建器：基于 `[endDate - 5s, endDate + 180s]` 原始心率样本与可选官方 1 分钟回落值生成快照。
     /// 只要存在有效心率样本或有效的官方 `heartRateRecoveryOneMinute` 指标即可构建；两者皆无时返回 `nil`。
     static func build(

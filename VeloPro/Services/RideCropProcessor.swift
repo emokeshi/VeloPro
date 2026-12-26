@@ -289,35 +289,23 @@ nonisolated enum RideCropProcessor: Sendable {
         endDate: Date,
         settings: RideSettings
     ) -> (averageHeartRate: Int?, maxHeartRate: Int?, zoneSeconds: [String: TimeInterval]) {
-        let rawValidSamples: [(timestamp: Date, bpm: Double)] = points.compactMap { point in
-            guard let hr = point.heartRate, PhysiologyBounds.isValidHeartRateSample(hr) else { return nil }
-            return (point.timestamp, Double(hr))
-        }
-
-        guard !rawValidSamples.isEmpty else {
+        let computed = HeartRateZoneAnalyzer.computeSegmentedOfflineMetrics(
+            from: points,
+            endDate: endDate,
+            settings: settings
+        )
+        guard computed.averageHeartRate != nil || computed.maxHeartRate != nil || computed.effectiveDuration > 0 else {
             return (nil, nil, HeartRateZone.zeroRawDistribution)
         }
 
-        let despikedSamples = HeartRateMetricsProcessor.despikeSamples(rawValidSamples)
-
-        var processor = HeartRateMetricsProcessor(
-            settings: settings,
-            signalTimeoutSeconds: PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds,
-            maxAccumulationIntervalSeconds: PhysiologyBounds.offlineHeartRateMaxAccumulationGapSeconds
-        )
-        for sample in despikedSamples {
-            processor.process(heartRate: Int(sample.bpm.rounded()), at: sample.timestamp)
-        }
-        let snapshot = processor.finalize(at: endDate)
-
         let zoneSeconds: [String: TimeInterval]
-        if snapshot.effectiveDuration > 0 {
-            zoneSeconds = snapshot.rawZoneSeconds
+        if computed.effectiveDuration > 0 {
+            zoneSeconds = computed.zoneSeconds
         } else {
             zoneSeconds = HeartRateZoneAnalyzer.calculateZoneSeconds(from: points, settings: settings)
         }
 
-        return (snapshot.averageHeartRate, snapshot.maxHeartRate, zoneSeconds)
+        return (computed.averageHeartRate, computed.maxHeartRate, zoneSeconds)
     }
 
     private static func computePowerAndCalories(

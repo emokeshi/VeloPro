@@ -81,6 +81,7 @@ nonisolated struct AltitudeGradeProcessor: Sendable {
     private(set) var totalElevationLoss: Double = 0
     private(set) var currentGrade: Double = 0
 
+    private var provisionalBaseAltitude: Double?
     private var anchorRelativeAltitude: Double?
     private var latestRelativeAltitude: Double?
     private var lastAltimeterTimestamp: Date?
@@ -124,6 +125,7 @@ nonisolated struct AltitudeGradeProcessor: Sendable {
     mutating func reset() {
         currentAltitude = 0
         calibratedBaseAltitude = nil
+        provisionalBaseAltitude = nil
         totalElevationGain = 0
         totalElevationLoss = 0
         currentGrade = 0
@@ -145,7 +147,28 @@ nonisolated struct AltitudeGradeProcessor: Sendable {
         currentGrade = 0
     }
 
-    /// 从本地断点恢复累计爬升、下降与当前海拔。
+    /// 暂停或恢复骑行时保留累计爬升/下降与当前海拔，重新锚定滞回跟踪器、相对气压基准与坡度窗，
+    /// 彻底杜绝停车/自动暂停期间的气压漂移或 GPS 高程跳变在恢复瞬间计入虚假爬升或导致海拔归零。
+    mutating func resetAnchorForPauseOrResume() {
+        if supportsBarometer {
+            if calibratedBaseAltitude != nil {
+                calibratedBaseAltitude = currentAltitude
+            } else if provisionalBaseAltitude != nil || currentAltitude != 0 {
+                provisionalBaseAltitude = currentAltitude
+            }
+            anchorRelativeAltitude = nil
+            latestRelativeAltitude = nil
+            lastAltimeterTimestamp = nil
+            consecutiveHighConfidenceGPSSamples = 0
+        } else {
+            fallbackFilteredAltitude = nil
+            lastFallbackTimestamp = nil
+        }
+        hysteresisTracker.restore(totalGain: totalElevationGain, totalLoss: totalElevationLoss)
+        resetGradeWindow()
+    }
+
+    /// 从本地断点恢复累计爬升、下降与当前海拔（设置临时海拔基准，避免首个高置信度 GPS 到来前气压样本把海拔拉回 0.0 m）。
     mutating func restoreFromCheckpoint(
         totalElevationGain: Double,
         totalElevationLoss: Double,
@@ -158,6 +181,7 @@ nonisolated struct AltitudeGradeProcessor: Sendable {
         self.totalElevationGain = safeGain
         self.totalElevationLoss = safeLoss
         self.currentAltitude = safeAltitude
+        self.provisionalBaseAltitude = safeAltitude
         hysteresisTracker.restore(totalGain: safeGain, totalLoss: safeLoss)
     }
 
@@ -190,7 +214,7 @@ nonisolated struct AltitudeGradeProcessor: Sendable {
         lastAltimeterTimestamp = sample.timestamp
 
         let relativeOffset = sample.relativeAltitude - (anchorRelativeAltitude ?? sample.relativeAltitude)
-        currentAltitude = (calibratedBaseAltitude ?? 0) + relativeOffset
+        currentAltitude = (calibratedBaseAltitude ?? provisionalBaseAltitude ?? 0) + relativeOffset
 
         hysteresisTracker.update(elevation: sample.relativeAltitude)
         totalElevationGain = hysteresisTracker.totalGain
@@ -214,6 +238,7 @@ nonisolated struct AltitudeGradeProcessor: Sendable {
             if calibratedBaseAltitude == nil {
                 if isHighConfidenceGPSAltitude(sample) {
                     calibratedBaseAltitude = sample.gpsAltitude
+                    provisionalBaseAltitude = nil
                     if let latestRelativeAltitude {
                         // 将高置信度 GPS 海拔精准锚定到当前气压相对高度，避免海拔跳变影响爬升与坡度
                         anchorRelativeAltitude = latestRelativeAltitude

@@ -758,4 +758,58 @@ struct TelemetryPhysicsEngineTests {
         let afterSecondPostCrashHK = recovered.updateHealthKitCalories(42.0)
         #expect(afterSecondPostCrashHK.activeCalories == 362.0)
     }
+
+    @Test("P1-8, P1-10, P1-11 & P2-1: 离线功率剔暂停保留隧道、1.5s/1.6s峰值零死区、断点临时海拔基准与暂停重锚")
+    func offlinePowerPauseFilterPeakDeadZoneAndAltitudeAnchorSafety() {
+        // 1. P1-8: OfflinePowerMetricsCalculator 剔除 35s 静止暂停（stepDist/dt < 0.7 m/s），保留 20s 隧道骑行（>= 0.7 m/s）
+        let t0 = baseDate
+        let ptsWithPauseAndTunnel: [TrackPoint] = [
+            TestSupport.makeTrackPoint(timestamp: t0, speed: 8.0, estimatedPower: 200, distanceFromStart: 0),
+            TestSupport.makeTrackPoint(timestamp: t0.addingTimeInterval(10), speed: 8.0, estimatedPower: 200, distanceFromStart: 80),
+            // 35s 停顿（移动 0m -> 必须剔除）
+            TestSupport.makeTrackPoint(timestamp: t0.addingTimeInterval(45), speed: 8.0, estimatedPower: 200, distanceFromStart: 80),
+            // 20s 隧道连续骑行（移动 160m -> 8 m/s >= 0.7 -> 必须保留）
+            TestSupport.makeTrackPoint(timestamp: t0.addingTimeInterval(65), speed: 8.0, estimatedPower: 200, distanceFromStart: 240),
+        ]
+        let powers = ptsWithPauseAndTunnel.map(\.estimatedPower)
+        let work = OfflinePowerMetricsCalculator.mechanicalWork(from: ptsWithPauseAndTunnel, powers: powers)
+        #expect(abs(work.activeDuration - 30.0) < 1e-6)
+        #expect(abs(work.joules - 6000.0) < 1e-3)
+        let summary = OfflinePowerMetricsCalculator.summarize(points: ptsWithPauseAndTunnel)
+        #expect(abs(summary.activeDuration - 30.0) < 1e-6)
+        #expect(abs((summary.averagePower ?? 0) - 200.0) < 1e-3)
+
+        // 2. P1-10: SustainedWindowPeakTracker 在 1.6s 与 1.5s 采样间隔下零死区正常更新，且 computeSustainedPeak 覆盖 dt == 1.5s
+        var tracker16 = SustainedWindowPeakTracker(windowDuration: 3.0)
+        for step in 0..<5 {
+            _ = tracker16.record(value: 12.0, at: Double(step) * 1.6)
+        }
+        #expect(abs(tracker16.peakValue - 12.0) < 1e-6)
+
+        var tracker15 = SustainedWindowPeakTracker(windowDuration: 3.0, overwriteSameTimestamp: true, inclusiveUpperExpiration: true)
+        for step in 0..<5 {
+            _ = tracker15.record(value: 250.0, at: Double(step) * 1.5)
+        }
+        #expect(abs(tracker15.peakValue - 250.0) < 1e-6)
+
+        let times15 = (0..<6).map { t0.addingTimeInterval(Double($0) * 1.5) }
+        let vals15 = [150.0, 150.0, 300.0, 300.0, 300.0, 150.0]
+        let sustained15 = PeakPowerTracker.computeSustainedPeak(powers: vals15, timestamps: times15)
+        #expect(abs(sustained15 - 300.0) < 1e-3)
+
+        // 3. P1-11 & P2-1: 断点恢复临时海拔基准防归零，暂停/恢复重锚隔离气压漂移爬升
+        var alt = AltitudeGradeProcessor(supportsBarometer: true)
+        alt.restoreFromCheckpoint(totalElevationGain: 120, totalElevationLoss: 40, currentAltitude: 240)
+        let firstBaro = alt.processAltimeterSample(AltimeterSample(timestamp: t0, relativeAltitude: 10.0, pressureKPa: 100))
+        #expect(abs(firstBaro.currentAltitude - 240.0) < 1e-6)
+        let climbBaro = alt.processAltimeterSample(AltimeterSample(timestamp: t0.addingTimeInterval(5), relativeAltitude: 12.5, pressureKPa: 100))
+        #expect(abs(climbBaro.currentAltitude - 242.5) < 1e-6)
+        #expect(abs(climbBaro.totalElevationGain - 122.5) < 1e-6)
+
+        // 暂停期间气压相对高度漂移 +6m -> 恢复重锚后不得计入虚假爬升且当前海拔保持 242.5m
+        alt.resetAnchorForPauseOrResume()
+        let postPause = alt.processAltimeterSample(AltimeterSample(timestamp: t0.addingTimeInterval(600), relativeAltitude: 18.5, pressureKPa: 100))
+        #expect(abs(postPause.currentAltitude - 242.5) < 1e-6)
+        #expect(abs(postPause.totalElevationGain - 122.5) < 1e-6)
+    }
 }

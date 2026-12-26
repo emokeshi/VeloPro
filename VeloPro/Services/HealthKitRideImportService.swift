@@ -74,8 +74,8 @@ nonisolated final class HealthKitImportStateStore: Sendable {
         self.state = Mutex([:])
     }
 
-    private func activeUserID() -> String {
-        let raw = identityStore.currentUserID().trimmingCharacters(in: .whitespacesAndNewlines)
+    private func activeUserID(_ explicitUserID: String? = nil) -> String {
+        let raw = (explicitUserID ?? identityStore.currentUserID()).trimmingCharacters(in: .whitespacesAndNewlines)
         return raw.isEmpty ? "default" : raw
     }
 
@@ -98,8 +98,8 @@ nonisolated final class HealthKitImportStateStore: Sendable {
         return loaded
     }
 
-    func markRideManuallyCropped(rideID: UUID, healthKitWorkoutUUID: UUID?) {
-        let userID = activeUserID()
+    func markRideManuallyCropped(rideID: UUID, healthKitWorkoutUUID: UUID?, userID explicitUserID: String? = nil) {
+        let userID = activeUserID(explicitUserID)
         let rideKey = rideID.uuidString.uppercased()
         let workoutKey = healthKitWorkoutUUID?.uuidString.uppercased()
         state.withLock { cache in
@@ -124,8 +124,8 @@ nonisolated final class HealthKitImportStateStore: Sendable {
         }
     }
 
-    func isManuallyCropped(rideID: UUID, workoutUUID: UUID) -> Bool {
-        let userID = activeUserID()
+    func isManuallyCropped(rideID: UUID, workoutUUID: UUID, userID explicitUserID: String? = nil) -> Bool {
+        let userID = activeUserID(explicitUserID)
         let rideKey = rideID.uuidString.uppercased()
         let workoutKey = workoutUUID.uuidString.uppercased()
         return state.withLock { cache in
@@ -134,8 +134,8 @@ nonisolated final class HealthKitImportStateStore: Sendable {
         }
     }
 
-    func clearCroppedProtection(forWorkoutUUID workoutUUID: UUID) {
-        let userID = activeUserID()
+    func clearCroppedProtection(forWorkoutUUID workoutUUID: UUID, userID explicitUserID: String? = nil) {
+        let userID = activeUserID(explicitUserID)
         let workoutKey = workoutUUID.uuidString.uppercased()
         state.withLock { cache in
             var current = loadUserStateLocked(for: userID, cache: &cache)
@@ -145,16 +145,16 @@ nonisolated final class HealthKitImportStateStore: Sendable {
         }
     }
 
-    func repairAttemptFingerprint(for workoutUUID: UUID) -> String? {
-        let userID = activeUserID()
+    func repairAttemptFingerprint(for workoutUUID: UUID, userID explicitUserID: String? = nil) -> String? {
+        let userID = activeUserID(explicitUserID)
         let workoutKey = workoutUUID.uuidString.uppercased()
         return state.withLock { cache in
             loadUserStateLocked(for: userID, cache: &cache).repairAttemptFingerprints[workoutKey]
         }
     }
 
-    func recordRepairAttemptFingerprint(_ fingerprint: String, for workoutUUID: UUID) {
-        let userID = activeUserID()
+    func recordRepairAttemptFingerprint(_ fingerprint: String, for workoutUUID: UUID, userID explicitUserID: String? = nil) {
+        let userID = activeUserID(explicitUserID)
         let workoutKey = workoutUUID.uuidString.uppercased()
         state.withLock { cache in
             var current = loadUserStateLocked(for: userID, cache: &cache)
@@ -168,8 +168,8 @@ nonisolated final class HealthKitImportStateStore: Sendable {
         }
     }
 
-    func clearRepairAttemptFingerprints() {
-        let userID = activeUserID()
+    func clearRepairAttemptFingerprints(userID explicitUserID: String? = nil) {
+        let userID = activeUserID(explicitUserID)
         state.withLock { cache in
             var current = loadUserStateLocked(for: userID, cache: &cache)
             guard !current.repairAttemptFingerprints.isEmpty else { return }
@@ -194,11 +194,14 @@ final class HealthKitRideImportService {
     private let tombstoneStore: RideSyncTombstoneStore
     private let importStateStore: HealthKitImportStateStore
     private let analysisService: any RideAnalysisServiceProtocol
+    private let identityStore: any RideUserIdentityStoreProtocol
     private let cooldownInterval: TimeInterval
     private let nowProvider: @Sendable () -> Date
     private let healthDataAvailabilityCheck: @Sendable () -> Bool
     private let workoutFetcher: (@Sendable () async throws -> [HealthKitExternalWorkoutBundle])?
 
+    private var importGeneration: UInt64 = 0
+    private var activeImportTask: Task<Int, Never>?
     private var isImporting = false
     private var lastImportCheckDate: Date?
 
@@ -208,6 +211,7 @@ final class HealthKitRideImportService {
         tombstoneStore: RideSyncTombstoneStore = .shared,
         importStateStore: HealthKitImportStateStore = .shared,
         analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared,
+        identityStore: any RideUserIdentityStoreProtocol = RideUserIdentityStore.shared,
         cooldownInterval: TimeInterval = 60.0,
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         healthDataAvailabilityCheck: @escaping @Sendable () -> Bool = { HKHealthStore.isHealthDataAvailable() },
@@ -218,10 +222,39 @@ final class HealthKitRideImportService {
         self.tombstoneStore = tombstoneStore
         self.importStateStore = importStateStore
         self.analysisService = analysisService
+        self.identityStore = identityStore
         self.cooldownInterval = max(0, cooldownInterval)
         self.nowProvider = nowProvider
         self.healthDataAvailabilityCheck = healthDataAvailabilityCheck
         self.workoutFetcher = workoutFetcher
+    }
+
+    private func normalizedUserID() -> String {
+        let raw = identityStore.currentUserID().trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? "default" : raw
+    }
+
+    private func isImportStillValid(pinnedUserID: String, generation: UInt64) -> Bool {
+        !Task.isCancelled
+            && importGeneration == generation
+            && normalizedUserID() == pinnedUserID
+    }
+
+    /// 取消并排空当前在途的 HealthKit 自动/手动导入任务（账号切换第 0 步调用，彻底隔绝旧账号跨 `await` 回写）。
+    func cancelAndDrainActiveImport() async {
+        while true {
+            importGeneration &+= 1
+            guard let task = activeImportTask else {
+                isImporting = false
+                return
+            }
+            task.cancel()
+            _ = await task.value
+            if activeImportTask == nil {
+                isImporting = false
+                return
+            }
+        }
     }
 
     /// 静默检查并导入 Apple 健康中的外部骑行记录。
@@ -242,10 +275,22 @@ final class HealthKitRideImportService {
         triggerBackgroundSync: Bool = true,
         onSettingsCalibrated: ((RideSettings) -> Void)? = nil
     ) async -> Int {
-        guard !isImporting else { return 0 }
+        // 若已有静默导入在途：普通静默触发直接跳过；用户主动发起的 `forceFullRepairScan` 排队等待其结束再执行，避免误报「无新增记录」
+        if isImporting {
+            guard forceFullRepairScan else { return 0 }
+            let waiterUserID = normalizedUserID()
+            let waiterGeneration = importGeneration
+            while let inFlight = activeImportTask {
+                _ = await inFlight.value
+                if Task.isCancelled || importGeneration != waiterGeneration || normalizedUserID() != waiterUserID {
+                    return 0
+                }
+            }
+        }
 
         let now = nowProvider()
         if !ignoreCooldown,
+           !forceFullRepairScan,
            let lastCheck = lastImportCheckDate,
            now.timeIntervalSince(lastCheck) < cooldownInterval {
             return 0
@@ -255,9 +300,50 @@ final class HealthKitRideImportService {
             return 0
         }
 
+        importGeneration &+= 1
+        let assignedGeneration = importGeneration
+        let pinnedUserID = normalizedUserID()
         isImporting = true
         lastImportCheckDate = now
-        defer { isImporting = false }
+
+        let importTask = Task<Int, Never> { @MainActor in
+            await self.performImport(
+                modelContext: modelContext,
+                settings: settings,
+                now: now,
+                forceFullRepairScan: forceFullRepairScan,
+                triggerBackgroundSync: triggerBackgroundSync,
+                pinnedUserID: pinnedUserID,
+                generation: assignedGeneration,
+                onSettingsCalibrated: onSettingsCalibrated
+            )
+        }
+        activeImportTask = importTask
+        let importedCount = await withTaskCancellationHandler {
+            await importTask.value
+        } onCancel: {
+            importTask.cancel()
+        }
+        if importGeneration == assignedGeneration {
+            activeImportTask = nil
+            isImporting = false
+        }
+        return importedCount
+    }
+
+    private func performImport(
+        modelContext: ModelContext,
+        settings: RideSettings,
+        now: Date,
+        forceFullRepairScan: Bool,
+        triggerBackgroundSync: Bool,
+        pinnedUserID: String,
+        generation: UInt64,
+        onSettingsCalibrated: ((RideSettings) -> Void)?
+    ) async -> Int {
+        guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+            return 0
+        }
 
         let existingRecords = (try? modelContext.fetch(FetchDescriptor<RideRecord>())) ?? []
         var deduplicationIndex = HealthKitImportDeduplicationIndex(
@@ -265,7 +351,7 @@ final class HealthKitRideImportService {
         )
         var existingByWorkoutUUID: [UUID: RideRecord] = [:]
         existingByWorkoutUUID.reserveCapacity(existingRecords.count)
-        for record in existingRecords {
+        for record in existingRecords where !record.isDeleted && record.modelContext != nil {
             if let uuid = record.healthKitWorkoutUUID {
                 existingByWorkoutUUID[uuid] = record
             }
@@ -311,13 +397,25 @@ final class HealthKitRideImportService {
             return 0
         }
 
+        guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+            return 0
+        }
         guard !workoutBundles.isEmpty else {
             return 0
         }
 
         var importedPairs: [(RideRecord, [TrackPoint])] = []
+        var newlyCreatedTrackPaths: [String] = []
 
         for bundle in workoutBundles {
+            guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+                modelContext.rollback()
+                for path in newlyCreatedTrackPaths {
+                    try? await trackStore.deleteTrackFile(relativePath: path)
+                }
+                return 0
+            }
+
             let snapshot = bundle.snapshot
 
             // 绝不重复导入或覆盖本应用自己记录并写入 Apple 健康的原生骑行记录
@@ -329,10 +427,14 @@ final class HealthKitRideImportService {
             }
 
             if let existingRecord = existingByWorkoutUUID[snapshot.workoutUUID] {
+                guard !existingRecord.isDeleted, existingRecord.modelContext != nil else {
+                    continue
+                }
                 // 0. 用户手动裁剪过的外部健康记录绝对禁止被原始 HealthKit 数据覆盖回滚
                 if importStateStore.isManuallyCropped(
                     rideID: existingRecord.id,
-                    workoutUUID: snapshot.workoutUUID
+                    workoutUUID: snapshot.workoutUUID,
+                    userID: pinnedUserID
                 ) {
                     continue
                 }
@@ -358,6 +460,16 @@ final class HealthKitRideImportService {
                     existingTrackPoints = try? await trackStore.loadTrackPoints(
                         relativePath: existingRecord.trackFileRelativePath
                     )
+                    guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+                        modelContext.rollback()
+                        for path in newlyCreatedTrackPaths {
+                            try? await trackStore.deleteTrackFile(relativePath: path)
+                        }
+                        return 0
+                    }
+                    guard !existingRecord.isDeleted, existingRecord.modelContext != nil else {
+                        continue
+                    }
                     shouldRepair = Self.needsRepair(
                         totalDistance: existingRecord.totalDistance,
                         averageMovingSpeed: existingRecord.averageMovingSpeed,
@@ -384,6 +496,16 @@ final class HealthKitRideImportService {
                     : (existingRecord.trackPointCount <= 0)
                 if !shouldRepair && isMissingTrackPoints && isWithinAutoBackfillWindow {
                     let routeLocations = await bundle.loadLocations()
+                    guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+                        modelContext.rollback()
+                        for path in newlyCreatedTrackPaths {
+                            try? await trackStore.deleteTrackFile(relativePath: path)
+                        }
+                        return 0
+                    }
+                    guard !existingRecord.isDeleted, existingRecord.modelContext != nil else {
+                        continue
+                    }
                     prefetchedLocations = routeLocations
                     if !routeLocations.isEmpty {
                         shouldRepair = true
@@ -399,6 +521,16 @@ final class HealthKitRideImportService {
                     let missingHeartRate = !hasExistingAverageHR || existingZoneTotal <= 0
                     if missingHeartRate {
                         let hrSamples = await bundle.loadHeartRateSamples()
+                        guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+                            modelContext.rollback()
+                            for path in newlyCreatedTrackPaths {
+                                try? await trackStore.deleteTrackFile(relativePath: path)
+                            }
+                            return 0
+                        }
+                        guard !existingRecord.isDeleted, existingRecord.modelContext != nil else {
+                            continue
+                        }
                         prefetchedHeartRates = hrSamples
                         let hasValidHRSamples = hrSamples.contains {
                             PhysiologyBounds.isValidHeartRateSample($0.1)
@@ -414,6 +546,7 @@ final class HealthKitRideImportService {
                     continue
                 }
 
+                let existingRecordID = existingRecord.id
                 async let fetchedLocations: [CLLocation] = {
                     if let prefetchedLocations { return prefetchedLocations }
                     return await bundle.loadLocations()
@@ -428,6 +561,17 @@ final class HealthKitRideImportService {
                 let hrSamples = await fetchedHeartRates
                 let cadenceSamples = await fetchedCadences
 
+                guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+                    modelContext.rollback()
+                    for path in newlyCreatedTrackPaths {
+                        try? await trackStore.deleteTrackFile(relativePath: path)
+                    }
+                    return 0
+                }
+                guard !existingRecord.isDeleted, existingRecord.modelContext != nil else {
+                    continue
+                }
+
                 let attemptFingerprint = Self.makeRepairAttemptFingerprint(
                     snapshot: snapshot,
                     locationCount: locations.count,
@@ -435,26 +579,50 @@ final class HealthKitRideImportService {
                     cadenceSampleCount: cadenceSamples.count
                 )
                 if !forceFullRepairScan,
-                   importStateStore.repairAttemptFingerprint(for: snapshot.workoutUUID) == attemptFingerprint {
+                   importStateStore.repairAttemptFingerprint(for: snapshot.workoutUUID, userID: pinnedUserID) == attemptFingerprint {
                     continue
                 }
 
-                let payload = HealthKitWorkoutImportConverter.convert(
-                    snapshot: snapshot,
-                    locations: locations,
-                    heartRateSamples: hrSamples,
-                    cadenceSamples: cadenceSamples,
-                    settings: settings,
-                    recordID: existingRecord.id
-                )
+                let payload = await Task.detached(priority: .utility) {
+                    HealthKitWorkoutImportConverter.convert(
+                        snapshot: snapshot,
+                        locations: locations,
+                        heartRateSamples: hrSamples,
+                        cadenceSamples: cadenceSamples,
+                        settings: settings,
+                        recordID: existingRecordID
+                    )
+                }.value
+
+                guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+                    modelContext.rollback()
+                    for path in newlyCreatedTrackPaths {
+                        try? await trackStore.deleteTrackFile(relativePath: path)
+                    }
+                    return 0
+                }
+                guard !existingRecord.isDeleted, existingRecord.modelContext != nil else {
+                    continue
+                }
 
                 let relativePath: String
                 do {
                     relativePath = try await trackStore.saveTrackPoints(
                         payload.trackPoints,
-                        for: existingRecord.id
+                        for: existingRecordID
                     )
                 } catch {
+                    continue
+                }
+
+                guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+                    modelContext.rollback()
+                    for path in newlyCreatedTrackPaths {
+                        try? await trackStore.deleteTrackFile(relativePath: path)
+                    }
+                    return 0
+                }
+                guard !existingRecord.isDeleted, existingRecord.modelContext != nil else {
                     continue
                 }
 
@@ -485,9 +653,9 @@ final class HealthKitRideImportService {
                 existingRecord.syncStatus = isTooShort ? .localOnly : .pendingUpload
                 existingRecord.updatedAt = nowProvider()
 
-                importStateStore.recordRepairAttemptFingerprint(attemptFingerprint, for: snapshot.workoutUUID)
-                await RideRouteSnapshotStore.shared.removeSnapshots(for: existingRecord.id)
-                await analysisService.deleteCachedReport(for: existingRecord.id)
+                importStateStore.recordRepairAttemptFingerprint(attemptFingerprint, for: snapshot.workoutUUID, userID: pinnedUserID)
+                await RideRouteSnapshotStore.shared.removeSnapshots(for: existingRecordID)
+                await analysisService.deleteCachedReport(for: existingRecordID)
                 importedPairs.append((existingRecord, payload.trackPoints))
                 continue
             }
@@ -497,7 +665,7 @@ final class HealthKitRideImportService {
                 sourceBundleIdentifier: snapshot.sourceBundleIdentifier,
                 startDate: snapshot.startDate,
                 totalDistanceMeters: snapshot.totalDistanceMeters,
-                ignoredWorkoutUUIDs: tombstoneStore.ignoredHealthKitWorkoutUUIDs
+                ignoredWorkoutUUIDs: tombstoneStore.ignoredHealthKitWorkoutUUIDs(for: pinnedUserID)
             )
             if shouldSkip {
                 continue
@@ -511,19 +679,46 @@ final class HealthKitRideImportService {
             let hrSamples = await heartRates
             let cadenceSamples = await cadences
 
-            let payload = HealthKitWorkoutImportConverter.convert(
-                snapshot: snapshot,
-                locations: locations,
-                heartRateSamples: hrSamples,
-                cadenceSamples: cadenceSamples,
-                settings: settings
-            )
+            guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+                modelContext.rollback()
+                for path in newlyCreatedTrackPaths {
+                    try? await trackStore.deleteTrackFile(relativePath: path)
+                }
+                return 0
+            }
+
+            let payload = await Task.detached(priority: .utility) {
+                HealthKitWorkoutImportConverter.convert(
+                    snapshot: snapshot,
+                    locations: locations,
+                    heartRateSamples: hrSamples,
+                    cadenceSamples: cadenceSamples,
+                    settings: settings
+                )
+            }.value
+
+            guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+                modelContext.rollback()
+                for path in newlyCreatedTrackPaths {
+                    try? await trackStore.deleteTrackFile(relativePath: path)
+                }
+                return 0
+            }
 
             let relativePath: String
             do {
                 relativePath = try await trackStore.saveTrackPoints(payload.trackPoints, for: payload.recordID)
             } catch {
                 continue
+            }
+
+            guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+                try? await trackStore.deleteTrackFile(relativePath: relativePath)
+                modelContext.rollback()
+                for path in newlyCreatedTrackPaths {
+                    try? await trackStore.deleteTrackFile(relativePath: path)
+                }
+                return 0
             }
 
             let record = payload.makeRideRecord(trackFileRelativePath: relativePath)
@@ -533,9 +728,10 @@ final class HealthKitRideImportService {
                 heartRateSamples: hrSamples,
                 cadenceSampleCount: cadenceSamples.count
             )
-            importStateStore.clearCroppedProtection(forWorkoutUUID: snapshot.workoutUUID)
-            importStateStore.recordRepairAttemptFingerprint(initialFingerprint, for: snapshot.workoutUUID)
+            importStateStore.clearCroppedProtection(forWorkoutUUID: snapshot.workoutUUID, userID: pinnedUserID)
+            importStateStore.recordRepairAttemptFingerprint(initialFingerprint, for: snapshot.workoutUUID, userID: pinnedUserID)
             modelContext.insert(record)
+            newlyCreatedTrackPaths.append(relativePath)
             importedPairs.append((record, payload.trackPoints))
             deduplicationIndex.insert(ExistingRideFingerprint(record: record))
             existingByWorkoutUUID[snapshot.workoutUUID] = record
@@ -545,9 +741,21 @@ final class HealthKitRideImportService {
             return 0
         }
 
+        guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+            modelContext.rollback()
+            for path in newlyCreatedTrackPaths {
+                try? await trackStore.deleteTrackFile(relativePath: path)
+            }
+            return 0
+        }
+
         do {
             try modelContext.save()
         } catch {
+            modelContext.rollback()
+            for path in newlyCreatedTrackPaths {
+                try? await trackStore.deleteTrackFile(relativePath: path)
+            }
             return 0
         }
 
@@ -574,19 +782,24 @@ final class HealthKitRideImportService {
         }
 
         if triggerBackgroundSync, calibratedSettings.enableAutoSync, calibratedSettings.hasConfiguredServer {
-            let uploadablePairs = importedPairs.filter { $0.0.syncStatus != .localOnly }
+            let uploadablePairs = importedPairs.filter { !$0.0.isDeleted && $0.0.modelContext != nil && $0.0.syncStatus != .localOnly }
             if !uploadablePairs.isEmpty || didChangeBounds {
                 let service = syncService
                 let finalSettings = calibratedSettings
                 let shouldSyncProfile = didChangeBounds
-                Task { @MainActor in
+                let expectedUserID = pinnedUserID
+                let bgTask = Task<Void, Never> { @MainActor in
+                    guard !Task.isCancelled, self.normalizedUserID() == expectedUserID else { return }
                     if shouldSyncProfile {
                         _ = await service.syncUserProfile(settings: finalSettings)
                     }
                     for (record, trackPoints) in uploadablePairs {
+                        guard !Task.isCancelled, self.normalizedUserID() == expectedUserID else { return }
+                        guard !record.isDeleted, record.modelContext != nil else { continue }
                         _ = await service.upload(ride: record, trackPoints: trackPoints, settings: finalSettings)
                     }
                 }
+                service.registerBackgroundMutationTask(bgTask)
             }
         }
 

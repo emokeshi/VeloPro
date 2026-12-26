@@ -758,8 +758,11 @@ struct RideDetailView: View {
                     syncService: syncService
                 ) {
                     Task {
+                        postWorkoutRecovery = nil
+                        hasResolvedPostWorkoutRecovery = false
                         await loadTrackAnalytics()
                         await resolveLocationNameIfNeeded()
+                        await loadPostWorkoutHeartRateRecovery()
                     }
                 }
             }
@@ -814,10 +817,11 @@ struct RideDetailView: View {
                 )
             }
             .task(id: ride.id) {
-                async let recoveryTask: Void = loadPostWorkoutHeartRateRecovery()
                 await loadTrackAnalytics()
                 await resolveLocationNameIfNeeded()
-                await recoveryTask
+            }
+            .task(id: "\(ride.id.uuidString)|\(Int64(ride.endDate.timeIntervalSince1970.rounded()))") {
+                await loadPostWorkoutHeartRateRecovery()
             }
             .onChange(of: RideDetailAnalysisSettingsKey(settings: settingsStore.settings)) { _, _ in
                 let newSettings = settingsStore.settings
@@ -938,7 +942,8 @@ struct RideDetailView: View {
     }
 
     /// 异步读取骑行结束后 0~3 分钟的 HealthKit 心率恢复数据（无数据或未授权时静默为 `nil`）。
-    /// 若骑行刚结束不久（4 分钟内）且初次未查到样本，在安全时机自动延迟复查一次，无需反复退出重进。
+    /// 若骑行刚结束不久（4 分钟内）且初次未查到样本或仅命中 `[endDate - 5s, endDate]` 边界单点桩样本，
+    /// 不提前短路，在 4 分钟窗口内自动延迟复查直到拿到 1 分钟回落或真实结束后续样本。
     private func loadPostWorkoutHeartRateRecovery() async {
         hasResolvedPostWorkoutRecovery = false
         postWorkoutRecovery = nil
@@ -951,24 +956,41 @@ struct RideDetailView: View {
         postWorkoutRecovery = fetched
         hasResolvedPostWorkoutRecovery = true
 
-        guard fetched == nil else { return }
-        let elapsedSinceEnd = Date().timeIntervalSince(rideEndDate)
-        guard elapsedSinceEnd >= -30.0, elapsedSinceEnd < 240.0 else { return }
+        guard PostWorkoutHeartRateRecovery.isIncompleteStub(fetched) else { return }
 
-        let retryDelaySeconds = max(15.0, min(65.0, 70.0 - max(0.0, elapsedSinceEnd)))
-        try? await Task.sleep(for: .seconds(retryDelaySeconds))
-        guard !Task.isCancelled, postWorkoutRecovery == nil else { return }
+        var attempts = 0
+        while attempts < 3 {
+            let elapsedSinceEnd = Date().timeIntervalSince(rideEndDate)
+            guard elapsedSinceEnd >= -30.0, elapsedSinceEnd < 240.0 else { break }
 
-        let retried = await postWorkoutHeartRateFetcher.fetchPostWorkoutHeartRateRecovery(
-            endDate: rideEndDate
-        )
-        guard !Task.isCancelled, let retried else { return }
-        postWorkoutRecovery = retried
+            let retryDelaySeconds: TimeInterval
+            if attempts == 0 {
+                retryDelaySeconds = max(15.0, min(65.0, 70.0 - max(0.0, elapsedSinceEnd)))
+            } else {
+                retryDelaySeconds = min(60.0, max(20.0, 240.0 - elapsedSinceEnd))
+            }
+            try? await Task.sleep(for: .seconds(retryDelaySeconds))
+            guard !Task.isCancelled else { return }
+            guard PostWorkoutHeartRateRecovery.isIncompleteStub(postWorkoutRecovery) else { return }
+
+            let retried = await postWorkoutHeartRateFetcher.fetchPostWorkoutHeartRateRecovery(
+                endDate: rideEndDate
+            )
+            guard !Task.isCancelled else { return }
+            if let retried {
+                postWorkoutRecovery = retried
+                if !PostWorkoutHeartRateRecovery.isIncompleteStub(retried) {
+                    return
+                }
+            }
+            attempts += 1
+        }
     }
 
-    /// 供骑行分析“重试”或手动刷新在 `postWorkoutRecovery == nil` 时重新查询一次 HealthKit 训练后恢复心率。
+    /// 供骑行分析“重试”或手动刷新在 `postWorkoutRecovery == nil` 或仅命中不完整桩样本时重新查询一次 HealthKit 训练后恢复心率。
     private func refreshPostWorkoutHeartRateRecoveryIfMissing() async -> PostWorkoutHeartRateRecovery? {
-        if let existing = postWorkoutRecovery {
+        if let existing = postWorkoutRecovery,
+           !PostWorkoutHeartRateRecovery.isIncompleteStub(existing) {
             return existing
         }
         let fetched = await postWorkoutHeartRateFetcher.fetchPostWorkoutHeartRateRecovery(

@@ -637,6 +637,11 @@ nonisolated protocol LocationTrackingServiceProtocol: Sendable {
     func requestAuthorization() async -> Bool
     func startTracking() async throws -> AsyncStream<LocationTelemetrySample>
     func stopTracking() async
+    func setAuthorizationLossHandler(_ handler: (@Sendable (Bool) -> Void)?) async
+}
+
+nonisolated extension LocationTrackingServiceProtocol {
+    func setAuthorizationLossHandler(_ handler: (@Sendable (Bool) -> Void)?) async {}
 }
 
 /// 气压计相对海拔服务协议（CMAltimeter）。
@@ -653,6 +658,7 @@ nonisolated protocol HeartRateWorkoutServiceProtocol: Sendable {
     func pauseWorkout() async throws
     func resumeWorkout() async throws
     func finishWorkout(endDate: Date, routeLocations: [CLLocation]) async throws -> UUID?
+    func finishAndSave(endDate: Date, trackPoints: [TrackPoint]) async throws -> UUID?
     func discardWorkout() async
 
     /// 查询当前心率体能会话连接状态（默认返回 `.idle`，保持现有测试替身向后兼容）。
@@ -671,6 +677,15 @@ nonisolated protocol HeartRateWorkoutServiceProtocol: Sendable {
         totalDistanceMeters: Double,
         activeCaloriesKcal: Double,
         routeLocations: [CLLocation]
+    ) async throws -> UUID?
+
+    /// 清理可能残留的僵尸体能会话，并将断点恢复直存的骑行（含路线与有效踏频样本）写入 Apple 健康。
+    func saveRecoveredWorkout(
+        startDate: Date,
+        endDate: Date,
+        totalDistanceMeters: Double,
+        activeCaloriesKcal: Double,
+        trackPoints: [TrackPoint]
     ) async throws -> UUID?
 
     /// 静默预热并异步清理系统侧遗留僵尸 `HKWorkoutSession`。
@@ -1100,6 +1115,10 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
     @MainActor
     func upload(ride: RideRecord, trackPoints: [TrackPoint], settings: RideSettings) async -> Bool
 
+    /// 上传单条骑行并返回服务端确认的权威记录 UUID（若触发 HealthKit 去重重定向则返回重定向后的 canonical UUID；失败返回 `nil`）。
+    @MainActor
+    func uploadReturningCanonicalID(ride: RideRecord, trackPoints: [TrackPoint], settings: RideSettings) async -> UUID?
+
     @MainActor
     func syncAll(modelContext: ModelContext, settings: RideSettings) async throws -> RideSyncSummary
 
@@ -1136,6 +1155,7 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
         settings: RideSettings
     ) async -> Bool
     func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool
+    func deleteRemoteRide(rideID: UUID, settings: RideSettings, userID: String) async -> Bool
     func syncUserProfile(settings: RideSettings) async -> Bool
     func fetchUserProfile(settings: RideSettings) async -> RemoteUserProfile?
     func fetchUserProfileResult(settings: RideSettings) async -> RemoteUserProfileFetchResult
@@ -1146,6 +1166,7 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
     ) async -> RideSettings
     func needsUserProfileSync(settings: RideSettings) -> Bool
     func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings) async -> Bool
+    func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings, userID: String) async -> Bool
     func clearRemoteIgnoredHealthKitWorkoutUUIDs(settings: RideSettings) async -> Bool
     func clearRemoteUserData(settings: RideSettings) async throws
     @MainActor
@@ -1157,10 +1178,34 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
     func clearIncrementalSyncCursor()
     func cancelInFlightTrackFetch(for rideID: UUID)
     func cancelAllInFlightTrackFetches()
+    func cancelAndWaitInFlightUpload(for rideID: UUID) async
+    func registerBackgroundMutationTask(_ task: Task<Void, Never>)
     func cancelAndDrainActiveSync() async
+    func canonicalRideIDRedirect(for rideID: UUID) -> UUID?
 }
 
 extension RideSyncServiceProtocol {
+    @MainActor
+    func uploadReturningCanonicalID(ride: RideRecord, trackPoints: [TrackPoint], settings: RideSettings) async -> UUID? {
+        let ok = await upload(ride: ride, trackPoints: trackPoints, settings: settings)
+        return ok ? ride.id : nil
+    }
+
+    nonisolated func deleteRemoteRide(rideID: UUID, settings: RideSettings, userID: String) async -> Bool {
+        await deleteRemoteRide(rideID: rideID, settings: settings)
+    }
+
+    nonisolated func reportIgnoredHealthKitWorkoutUUID(
+        _ workoutUUID: UUID,
+        settings: RideSettings,
+        userID: String
+    ) async -> Bool {
+        await reportIgnoredHealthKitWorkoutUUID(workoutUUID, settings: settings)
+    }
+
+    nonisolated func cancelAndWaitInFlightUpload(for rideID: UUID) async {}
+    nonisolated func registerBackgroundMutationTask(_ task: Task<Void, Never>) {}
+    nonisolated func canonicalRideIDRedirect(for rideID: UUID) -> UUID? { nil }
     @MainActor
     func syncAll(
         modelContext: ModelContext,

@@ -711,4 +711,64 @@ struct CyclingSessionAndAudioLiveTests {
         let exceptionDomains = ats?["NSExceptionDomains"] as? [String: Any]
         #expect(allowsArbitrary || exceptionDomains?.isEmpty == false)
     }
+
+    @Test("P1-12: 结算页静默冻结 autoPaused 为 manualPaused，且收尾纯结算零自动暂停/零额外语音副作用")
+    @MainActor
+    func finishSheetFreezeAutoPauseAndPureFinalizationSettlement() async throws {
+        let clock = MutableTestClock(Date(timeIntervalSince1970: 1_767_200_000))
+        let loc = StubLocationService()
+        let voice = StubVoiceService()
+        let liveActivity = StubLiveActivityService()
+        let mgr = CyclingSessionManager(
+            locationService: loc,
+            altimeterService: StubAltimeterService(),
+            workoutService: StubWorkoutService(),
+            voiceService: voice,
+            liveActivityService: liveActivity,
+            trackStore: StubTrackFileStore(),
+            checkpointStore: StubCheckpointStore(),
+            syncService: StubSyncService(),
+            nowProvider: { clock.now },
+            autoStartTickLoop: false
+        )
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        settings.isAutoPauseEnabled = true
+
+        await mgr.startRide(settings: settings)
+        // 先推进一段高速移动破冰，再减速静止触发 .autoPaused
+        for sec in 1...4 {
+            let t = clock.advance(by: 1)
+            await loc.emit(TestSupport.makeNorthLocation(at: t, northMeters: Double(sec) * 8.0, dopplerSpeed: 8.0))
+            await Task.yield()
+            mgr.stepTick(at: t)
+        }
+        for _ in 1...5 {
+            let t = clock.advance(by: 1)
+            await loc.emit(TestSupport.makeNorthLocation(at: t, northMeters: 32.0, dopplerSpeed: 0.0))
+            await Task.yield()
+            mgr.stepTick(at: t)
+        }
+        #expect(mgr.liveState.state == .autoPaused)
+        await mgr.flushPendingEffects()
+        let cueCountBeforeFreeze = await voice.recordedCues.count
+
+        // 1. freezeAutoPauseForFinishSheet 静默转为 .manualPaused，不触发语音播报
+        mgr.freezeAutoPauseForFinishSheet()
+        await mgr.flushPendingEffects()
+        #expect(mgr.liveState.state == .manualPaused)
+        #expect(await voice.recordedCues.count == cueCountBeforeFreeze)
+
+        // 2. 恢复骑行后推进 10s（超过 3s 自动暂停门槛且速度为 0），直接 finishRide：
+        //    收尾纯结算绝不触发 .autoPaused 语音或状态切换，仅在最终落盘后播报 .rideFinished
+        mgr.manualResume()
+        await mgr.flushPendingEffects()
+        let cuesBeforeFinish = await voice.recordedCues.count
+        _ = clock.advance(by: 10)
+        let ctx = try TestSupport.makeInMemoryModelContext()
+        _ = try await mgr.finishRide(modelContext: ctx)
+        let cuesAfterFinish = await voice.recordedCues.map(\.cue)
+        let trailingCues = Array(cuesAfterFinish.dropFirst(cuesBeforeFinish))
+        #expect(trailingCues == [.rideFinished])
+    }
 }

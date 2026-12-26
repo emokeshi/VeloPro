@@ -51,8 +51,9 @@ enum RideStartupSyncCoordinator {
         return ((try? modelContext.fetchCount(descriptor)) ?? 0) > 0
     }
 
-    /// 重装/空库首启顺序护栏：若已配置服务器且本地 SwiftData 为空，必须先完成一次云端全量拉取
-    /// （恢复历史骑行、用户档案与 `ignored_healthkit_uuids` 墓碑），成功或确认离线后再触发 HealthKit 静默导入。
+    /// 重装/空库首启顺序护栏：若已配置服务器且本地 SwiftData 为空，必须先成功完成一次云端全量拉取
+    /// （恢复历史骑行、用户档案与 `ignored_healthkit_uuids` 墓碑）后才允许触发 HealthKit 静默导入；
+    /// 若离线或拉取失败，跳过本次自动健康导入，防止空库抢跑覆盖云端编辑/删除墓碑。
     @discardableResult
     static func runStartupCloudRestoreThenHealthKitImport(
         modelContext: ModelContext,
@@ -61,18 +62,22 @@ enum RideStartupSyncCoordinator {
         onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)? = nil,
         importHealthKit: @MainActor () async -> Void
     ) async -> Bool {
-        var didRunInitialCloudRestore = false
         if settings.hasConfiguredServer, isLocalRideStoreEmpty(modelContext: modelContext) {
-            didRunInitialCloudRestore = true
-            _ = try? await syncService.syncAll(
-                modelContext: modelContext,
-                settings: settings,
-                forceFullSync: true,
-                onRemoteProfileMerged: onRemoteProfileMerged
-            )
+            do {
+                _ = try await syncService.syncAll(
+                    modelContext: modelContext,
+                    settings: settings,
+                    forceFullSync: true,
+                    onRemoteProfileMerged: onRemoteProfileMerged
+                )
+            } catch {
+                return false
+            }
+            await importHealthKit()
+            return true
         }
         await importHealthKit()
-        return didRunInitialCloudRestore
+        return false
     }
 
     /// 启动/回前台离线自动重传：带冷却防抖，当存在待上传记录、待删墓碑、待推健康忽略名单或待同步档案时静默触发 `syncAll`。
@@ -158,6 +163,12 @@ struct MainTabView: View {
         TabView(selection: $selectedTab) {
             Tab("骑行", systemImage: "bicycle", value: AppTab.ride) {
                 RideScreenView(
+                    pendingCheckpoint: pendingCheckpoint,
+                    onTapRecoveryBanner: {
+                        if pendingCheckpoint != nil {
+                            isRecoveryAlertPresented = true
+                        }
+                    },
                     onRideSaved: { rideID in
                         selectedTab = .activities
                         activityNavigationPath = [rideID]
@@ -243,14 +254,19 @@ struct MainTabView: View {
             presenting: pendingCheckpoint
         ) { checkpoint in
             Button("继续骑行") {
+                guard !isResolvingCheckpoint, !sessionManager.isSaving else { return }
                 selectedTab = .ride
-                pendingCheckpoint = nil
+                isResolvingCheckpoint = true
                 let latestSettings = settingsStore.settings
                 Task { @MainActor in
+                    defer { isResolvingCheckpoint = false }
                     await sessionManager.resumeFromCheckpoint(
                         checkpoint,
                         latestSettings: latestSettings
                     )
+                    if sessionManager.liveState.state.isActiveSession {
+                        pendingCheckpoint = nil
+                    }
                 }
             }
             .disabled(isResolvingCheckpoint || sessionManager.isSaving)

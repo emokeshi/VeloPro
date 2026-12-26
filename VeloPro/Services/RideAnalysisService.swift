@@ -404,11 +404,12 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         //    若记录预期有轨迹（trackPointCount > 0）但本地文件缺失/为空且无法只读拉取恢复，严禁以空轨迹数组 [] 覆写云端。
         var didAttemptUpload = false
         var skippedDestructiveUpload = false
+        var targetRideID = ride.id
         if !isTooShort, ride.syncStatus == .pendingUpload || ride.syncStatus == .failed {
             didAttemptUpload = true
             switch await uploadRideBeforeAnalysis(ride: ride, settings: settings) {
-            case .uploaded:
-                break
+            case .uploaded(let canonicalID):
+                targetRideID = canonicalID
             case .failed:
                 throw RideAnalysisError.uploadRequiredFailed
             case .skippedMissingExpectedTrack:
@@ -419,7 +420,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         // 3. 拉取云端 v4 分析报告（服务端返回 404 且本地记录有效时兜底补传一次后重试）
         do {
             let report = try await requestRemoteAnalysis(
-                rideID: ride.id,
+                rideID: targetRideID,
                 userID: requestUserID,
                 forceRefresh: forceRefresh,
                 settings: settings,
@@ -436,9 +437,9 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
                 throw RideAnalysisError.rideNotFound
             }
             switch await uploadRideBeforeAnalysis(ride: ride, settings: settings) {
-            case .uploaded:
+            case .uploaded(let canonicalID):
                 let report = try await requestRemoteAnalysis(
-                    rideID: ride.id,
+                    rideID: canonicalID,
                     userID: requestUserID,
                     forceRefresh: forceRefresh,
                     settings: settings,
@@ -590,7 +591,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
     }
 
     private enum PreAnalysisUploadOutcome: Sendable, Equatable {
-        case uploaded
+        case uploaded(canonicalID: UUID)
         case failed
         case skippedMissingExpectedTrack
     }
@@ -613,8 +614,14 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
             return .skippedMissingExpectedTrack
         }
 
-        let succeeded = await syncService.upload(ride: ride, trackPoints: points, settings: settings)
-        return succeeded ? .uploaded : .failed
+        if let canonicalID = await syncService.uploadReturningCanonicalID(
+            ride: ride,
+            trackPoints: points,
+            settings: settings
+        ) {
+            return .uploaded(canonicalID: canonicalID)
+        }
+        return .failed
     }
 
     private func requestRemoteAnalysis(

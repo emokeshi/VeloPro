@@ -501,29 +501,26 @@ nonisolated enum RideGearAnalyticsProcessor: Sendable {
         }
         guard !observedPairs.isEmpty else { return fallback }
 
-        // 先检查 fallback 是否完全吻合，吻合则直接沿用
-        if let fallback {
-            let fallbackMatchesAll = observedPairs.allSatisfy { pair in
-                pair.index >= 1 && pair.index <= fallback.count && fallback[pair.index - 1] == pair.teeth
-            }
-            if fallbackMatchesAll {
-                return fallback
+        func matchesWithoutContradiction(_ cogs: [Int]) -> Bool {
+            observedPairs.allSatisfy { pair in
+                pair.index >= 1 && pair.index <= cogs.count && cogs[pair.index - 1] == pair.teeth
             }
         }
 
-        // 否则寻找吻合度最高的原厂飞轮预设（至少命中 1 个观测对才采用，否则保留 fallback）
-        let bestPreset = Di2CassettePreset.allCases.max { lhs, rhs in
-            let lhsScore = observedPairs.reduce(0) { $0 + (lhs.teeth(forRearIndex: $1.index) == $1.teeth ? 1 : 0) }
-            let rhsScore = observedPairs.reduce(0) { $0 + (rhs.teeth(forRearIndex: $1.index) == $1.teeth ? 1 : 0) }
-            return lhsScore < rhsScore
+        // 1. 优先校验 fallback 是否对全部观测对零矛盾，零矛盾则直接沿用
+        if let fallback, matchesWithoutContradiction(fallback) {
+            return fallback
         }
-        if let bestPreset {
-            let score = observedPairs.reduce(0) { $0 + (bestPreset.teeth(forRearIndex: $1.index) == $1.teeth ? 1 : 0) }
-            if score > 0 {
-                return bestPreset.cogTeeth
+
+        // 2. 在全部快速飞轮预设（含 11/12/13 速公路/砾石/山地）中执行零矛盾严格匹配；
+        //    若存在任何矛盾则绝不套用预设或冲突 fallback，返回 nil 仅如实展示观测齿数与档位索引。
+        for option in Di2DrivetrainConfig.cassetteQuickOptions {
+            let candidateCogs = option.effectiveCogs
+            if matchesWithoutContradiction(candidateCogs) {
+                return candidateCogs
             }
         }
-        return fallback
+        return nil
     }
 
     private static func resolveSampleGear(

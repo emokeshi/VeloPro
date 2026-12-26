@@ -752,14 +752,13 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             colorScheme: colorScheme,
             isSatelliteEnabled: isSatelliteEnabled
         )
-        mapView.renderringDisabled = isRenderingPaused
+        context.coordinator.attachLifecycleMapView(mapView)
+        context.coordinator.setExternalRenderingPaused(isRenderingPaused)
         return mapView
     }
 
     func updateUIView(_ mapView: MAMapView, context: Context) {
-        if mapView.renderringDisabled != isRenderingPaused {
-            mapView.renderringDisabled = isRenderingPaused
-        }
+        context.coordinator.setExternalRenderingPaused(isRenderingPaused)
         // 退后台/锁屏或切至全屏码表隐藏期间彻底暂停高德 GPU 绘制与折线/相机刷新，回可见态时一次性补齐
         guard !isRenderingPaused else {
             context.coordinator.resetInteractionState()
@@ -885,6 +884,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: MAMapView, coordinator: Coordinator) {
+        coordinator.detachLifecycleMapView()
         coordinator.detachHeadingTracker()
         coordinator.mapView = nil
         coordinator.userAnnotationView = nil

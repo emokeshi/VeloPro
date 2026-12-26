@@ -42,6 +42,7 @@ enum RideAccountSwitchCoordinator {
         analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared,
         checkpointStore: any RideCheckpointStoreProtocol = RideCheckpointStore.shared,
         snapshotStore: RideRouteSnapshotStore = .shared,
+        healthKitImportService: HealthKitRideImportService = .shared,
         isRideSessionActive: Bool = false
     ) async throws -> SwitchResult {
         guard !isRideSessionActive else {
@@ -53,7 +54,8 @@ enum RideAccountSwitchCoordinator {
             throw RideSyncError.invalidResponse
         }
 
-        // 0. 第一时间取消并排空在途云端同步、轨迹拉取与后台 AI 预热，避免旧账号异步回调回写污染新账号
+        // 0. 第一时间取消并排空在途 HealthKit 导入、云端同步、单条上传/删除任务、轨迹拉取与后台 AI 预热，避免旧账号异步回调回写污染新账号
+        await healthKitImportService.cancelAndDrainActiveImport()
         await syncService.cancelAndDrainActiveSync()
         syncService.cancelAllInFlightTrackFetches()
         analysisService.cancelAllPrefetches()
@@ -798,26 +800,28 @@ struct SettingsView: View {
         let service = syncService
 
         Task { @MainActor in
-            _ = await HealthKitRideImportService.shared.importNewRidesIfAuthorized(
-                modelContext: modelContext,
-                settings: currentSettings,
-                ignoreCooldown: true,
-                triggerBackgroundSync: false,
-                onSettingsCalibrated: { updated in
-                    settingsStore.settings = updated
-                }
-            )
-
-            let latestSettings = settingsStore.settings
             do {
                 let summary = try await service.syncAll(
                     modelContext: modelContext,
-                    settings: latestSettings,
+                    settings: currentSettings,
                     forceFullSync: true,
                     onRemoteProfileMerged: { merged in
                         settingsStore.applySynchronizedProfile(merged)
                     }
                 )
+
+                // 云端全量对账后再执行 Apple 健康导入，确保云端已删/忽略墓碑先生效
+                let postSyncSettings = settingsStore.settings
+                _ = await HealthKitRideImportService.shared.importNewRidesIfAuthorized(
+                    modelContext: modelContext,
+                    settings: postSyncSettings,
+                    ignoreCooldown: true,
+                    triggerBackgroundSync: true,
+                    onSettingsCalibrated: { updated in
+                        settingsStore.settings = updated
+                    }
+                )
+
                 if summary.failedCount > 0 {
                     syncTransientIsHighlighted = true
                     syncTransientStatus = "待同步 \(summary.failedCount) 条"

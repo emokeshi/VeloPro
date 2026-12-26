@@ -360,6 +360,15 @@ nonisolated enum TrackStorageError: Error, Sendable {
     case fileNotFound(String)
 }
 
+/// 轨迹文件原子替换的备份句柄（用于裁剪保存前先替换磁盘轨，若 SwiftData 保存失败可无损回滚）。
+nonisolated struct TrackFileSwapBackup: Sendable {
+    let rideID: UUID
+    let targetRelativePath: String
+    let backupFileURL: URL?
+    let hadOriginalFile: Bool
+    let previousTrackPoints: [TrackPoint]?
+}
+
 /// 轨迹点切片文件读写协议（与 SwiftData 主表解耦）。
 nonisolated protocol TrackFileStoreProtocol: Sendable {
     func relativePath(for rideID: UUID) -> String
@@ -367,6 +376,38 @@ nonisolated protocol TrackFileStoreProtocol: Sendable {
     func saveTrackPoints(_ points: [TrackPoint], for rideID: UUID) async throws -> String
     func loadTrackPoints(relativePath: String) async throws -> [TrackPoint]
     func deleteTrackFile(relativePath: String) async throws
+    func stageAndSwapTrackPoints(_ points: [TrackPoint], for rideID: UUID) async throws -> (relativePath: String, backup: TrackFileSwapBackup)
+    func commitTrackSwap(_ backup: TrackFileSwapBackup) async
+    func rollbackTrackSwap(_ backup: TrackFileSwapBackup) async
+}
+
+nonisolated extension TrackFileStoreProtocol {
+    func stageAndSwapTrackPoints(
+        _ points: [TrackPoint],
+        for rideID: UUID
+    ) async throws -> (relativePath: String, backup: TrackFileSwapBackup) {
+        let relPath = relativePath(for: rideID)
+        let previous = try? await loadTrackPoints(relativePath: relPath)
+        let savedPath = try await saveTrackPoints(points, for: rideID)
+        let backup = TrackFileSwapBackup(
+            rideID: rideID,
+            targetRelativePath: savedPath,
+            backupFileURL: nil,
+            hadOriginalFile: previous != nil,
+            previousTrackPoints: previous
+        )
+        return (savedPath, backup)
+    }
+
+    func commitTrackSwap(_ backup: TrackFileSwapBackup) async {}
+
+    func rollbackTrackSwap(_ backup: TrackFileSwapBackup) async {
+        if let previous = backup.previousTrackPoints {
+            _ = try? await saveTrackPoints(previous, for: backup.rideID)
+        } else if !backup.hadOriginalFile {
+            try? await deleteTrackFile(relativePath: backup.targetRelativePath)
+        }
+    }
 }
 
 /// 轨迹点切片 JSON 日期编解码策略（输出保留小数秒的 ISO-8601，解码采用零堆分配纯 Swift UTF-8 快速路径并向下兼容罕见变体）。
@@ -670,5 +711,81 @@ actor RideTrackFileStore: TrackFileStoreProtocol {
             return
         }
         try FileManager.default.removeItem(at: fileURL)
+    }
+
+    /// 两阶段原子轨迹替换：先编码写入同目录暂存文件并保留原轨迹备份，再原子替换目标文件；
+    /// 调用方在 `modelContext.save()` 成功后调用 `commitTrackSwap` 清理备份，失败则调用 `rollbackTrackSwap` 无损还原。
+    func stageAndSwapTrackPoints(
+        _ points: [TrackPoint],
+        for rideID: UUID
+    ) async throws -> (relativePath: String, backup: TrackFileSwapBackup) {
+        let relPath = relativePath(for: rideID)
+        let targetURL = try resolveFileURL(relativePath: relPath)
+        let directoryURL = targetURL.deletingLastPathComponent()
+        let fileManager = FileManager.default
+
+        try fileManager.createDirectory(
+            at: directoryURL,
+            withIntermediateDirectories: true
+        )
+
+        let token = UUID().uuidString
+        let stagedURL = directoryURL.appending(
+            path: "\(rideID.uuidString).staged-\(token).tmp",
+            directoryHint: .notDirectory
+        )
+        let backupURL = directoryURL.appending(
+            path: "\(rideID.uuidString).backup-\(token).tmp",
+            directoryHint: .notDirectory
+        )
+
+        let encoded = try TrackDateCoding.makeEncoder().encode(points)
+        try encoded.write(to: stagedURL, options: [.atomic])
+
+        let hadOriginal = fileManager.fileExists(atPath: targetURL.path(percentEncoded: false))
+        do {
+            if hadOriginal {
+                try fileManager.copyItem(at: targetURL, to: backupURL)
+                _ = try fileManager.replaceItemAt(targetURL, withItemAt: stagedURL)
+            } else {
+                try fileManager.moveItem(at: stagedURL, to: targetURL)
+            }
+        } catch {
+            try? fileManager.removeItem(at: stagedURL)
+            try? fileManager.removeItem(at: backupURL)
+            throw error
+        }
+
+        let backup = TrackFileSwapBackup(
+            rideID: rideID,
+            targetRelativePath: relPath,
+            backupFileURL: hadOriginal ? backupURL : nil,
+            hadOriginalFile: hadOriginal,
+            previousTrackPoints: nil
+        )
+        return (relPath, backup)
+    }
+
+    func commitTrackSwap(_ backup: TrackFileSwapBackup) async {
+        guard let backupURL = backup.backupFileURL else { return }
+        try? FileManager.default.removeItem(at: backupURL)
+    }
+
+    func rollbackTrackSwap(_ backup: TrackFileSwapBackup) async {
+        let fileManager = FileManager.default
+        guard let targetURL = try? resolveFileURL(relativePath: backup.targetRelativePath) else {
+            return
+        }
+        if backup.hadOriginalFile,
+           let backupURL = backup.backupFileURL,
+           fileManager.fileExists(atPath: backupURL.path(percentEncoded: false)) {
+            if fileManager.fileExists(atPath: targetURL.path(percentEncoded: false)) {
+                _ = try? fileManager.replaceItemAt(targetURL, withItemAt: backupURL)
+            } else {
+                try? fileManager.moveItem(at: backupURL, to: targetURL)
+            }
+        } else if !backup.hadOriginalFile {
+            try? fileManager.removeItem(at: targetURL)
+        }
     }
 }

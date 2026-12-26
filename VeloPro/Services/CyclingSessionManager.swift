@@ -65,7 +65,11 @@ final class CyclingSessionManager {
     private(set) var isSaving = false
     /// 若 `finishRide` 在停止传感器与结算指标后因本地落盘异常失败，标记存在待重试的已结算快照。
     private(set) var hasPendingFinalizedRide = false
+    /// 尚未恢复/保存/丢弃的崩溃断点（存在期间阻断 `startRide` 静默覆盖 `ActiveRideCheckpoint.json`）。
+    private(set) var pendingUnrecoveredCheckpoint: RideCheckpoint?
     private var isStarting = false
+    /// 当前活跃 `HKWorkoutSession` 的起始时刻（正常开骑等于 `startDate`，崩溃热恢复等于 `resumeNow`，用于对齐路线与距离避免翻倍均速）。
+    @ObservationIgnored private var currentWorkoutSegmentStartDate: Date?
     /// 单调递增会话世代号（每次 `startRide` / `resumeFromCheckpoint` / `finishRide` / `discardRide` 递增），
     /// 用于在异步启动管线的每个 `await` 后拦截过期启动，彻底杜绝启动重入与跨世代误清理。
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
@@ -114,6 +118,8 @@ final class CyclingSessionManager {
     private var hasAutoPauseRawCrankPacket: Bool = false
     /// `finishRide` 结算但尚未成功落盘的快照缓存，支持落盘异常后幂等重试而绝不报错 `.sessionNotActive`。
     @ObservationIgnored private var pendingFinalizedRide: PendingFinalizedRide?
+    /// `finishFromCheckpoint` 结算但尚未成功落盘的快照缓存（含已写入的 `healthKitWorkoutUUID`），防止失败重试向 Apple 健康重复写入多条锻炼。
+    @ObservationIgnored private var pendingFinalizedCheckpoint: PendingFinalizedRide?
 
     private struct PendingFinalizedRide {
         let rideID: UUID
@@ -220,6 +226,10 @@ final class CyclingSessionManager {
     /// 开始一次新骑行会话。
     func startRide(settings: RideSettings = .default) async {
         guard !liveState.state.isActiveSession, !isStarting, !isSaving else { return }
+        if pendingUnrecoveredCheckpoint != nil {
+            lastErrorMessage = "请先处理未结束的骑行记录"
+            return
+        }
         isStarting = true
         sessionGeneration &+= 1
         let expectedGeneration = sessionGeneration
@@ -239,6 +249,7 @@ final class CyclingSessionManager {
         }
 
         let startDate = nowProvider()
+        currentWorkoutSegmentStartDate = startDate
         resetSessionState(
             settings: settings,
             startDate: startDate,
@@ -257,8 +268,9 @@ final class CyclingSessionManager {
         )
     }
 
-    /// 手动暂停骑行（优先级最高，不会触发自动恢复）。
+    /// 手动暂停骑行（优先级最高，不会触发自动恢复；启动管线未完成前拦截，避免播放「骑行开始」覆盖「已暂停」）。
     func manualPause() {
+        guard !isStarting else { return }
         guard liveState.state == .riding || liveState.state == .autoPaused else { return }
         let pauseDate = nowProvider()
         latestFilteredSpeedForAutoPause = 0
@@ -267,8 +279,23 @@ final class CyclingSessionManager {
         applyPauseTransition(targetState: .manualPaused, voiceCue: .manualPaused, at: pauseDate)
     }
 
+    /// 打开结束结算弹窗时静默将 `.autoPaused` 冻结为 `.manualPaused`，防止弹窗后方定位波动意外触发自动恢复。
+    func freezeAutoPauseForFinishSheet() {
+        guard liveState.state == .autoPaused else { return }
+        liveState.state = .manualPaused
+        liveState.currentSpeed = 0
+        liveState.currentPower = 0
+        liveState.currentGrade = 0
+        latestFilteredSpeedForAutoPause = 0
+        wasGpsSignalStale = false
+        autoPauseController.reset()
+        resetAutoPauseCadenceMonitor()
+        enqueueLiveActivityUpdate(at: nowProvider(), force: true)
+    }
+
     /// 手动恢复骑行。
     func manualResume() {
+        guard !isStarting else { return }
         guard liveState.state == .manualPaused || liveState.state == .autoPaused else { return }
 
         let resumeDate = nowProvider()
@@ -285,10 +312,10 @@ final class CyclingSessionManager {
         wasGpsSignalStale = false
         resetAutoPauseCadenceMonitor()
 
-        // 重锚定定位坐标、滤波器与坡度窗口，并过滤早于恢复时刻的旧缓存定位，避免手动暂停期间位移跳变或大时间间隔污染里程与加速动能脉冲
+        // 重锚定定位坐标、滤波器与海拔/坡度锚点，并过滤早于恢复时刻的旧缓存定位，避免手动暂停期间位移跳变或气压漂移污染里程与爬升
         locationProcessor.reanchor(at: nil, initialSpeed: 0, minimumTimestamp: resumeDate)
         peakSpeedTracker.clearWindow()
-        altitudeProcessor.resetGradeWindow()
+        altitudeProcessor.resetAnchorForPauseOrResume()
         liveState.currentGrade = 0
         autoPauseController.reset()
         let hrSnapshot = heartRateProcessor.resume(at: resumeDate)
@@ -410,14 +437,15 @@ final class CyclingSessionManager {
 
         await pendingCheckpointTask?.value
         pendingCheckpointTask = nil
+        await locationService.setAuthorizationLossHandler(nil)
         await locationService.stopTracking()
         await altimeterService.stopUpdates()
 
-        // 结算末段未进入整秒心跳的时间差
+        // 纯计算结算末段未进入整秒心跳的时间与功率，严禁在收尾阶段触发自动暂停/看门狗/语音/灵动岛/断点写盘等副作用
         if let lastTick = lastTickDate {
             let remainingDt = max(0, endDate.timeIntervalSince(lastTick))
             if remainingDt > 0 {
-                advanceTimeAndPower(at: endDate, dt: remainingDt, recordTrackPoint: false)
+                settleTrailingTimeAndPowerForFinalization(at: endDate, dt: remainingDt)
             }
         }
 
@@ -451,6 +479,14 @@ final class CyclingSessionManager {
         liveState.averageMovingSpeed = audited.averageMovingSpeed
 
         // 极短误触记录（< 50m && < 15s）直接丢弃 HealthKit 锻炼，绝不向 Apple 健康写入 0 km / 0 kcal 垃圾锻炼
+        // 崩溃热恢复续骑场景仅将恢复后时段 `[currentWorkoutSegmentStartDate, endDate]` 的路线与踏频写入当次 HKWorkoutSession，
+        // 避免将崩溃前整段里程压缩到恢复后短时长内导致 Apple 健康速度翻倍。
+        let segmentStartDate = currentWorkoutSegmentStartDate ?? startDate
+        let healthKitTrackPoints: [TrackPoint] = if segmentStartDate > startDate {
+            audited.trackPoints.filter { $0.timestamp >= segmentStartDate }
+        } else {
+            audited.trackPoints
+        }
         let isTinyAccidentalRide = audited.totalDistance < 50.0 && audited.movingTime < 15.0
         let workoutUUID: UUID?
         if isTinyAccidentalRide {
@@ -460,9 +496,10 @@ final class CyclingSessionManager {
             // 先结束并提交 HealthKit 锻炼（刷出系统缓冲样本），随后在落盘前执行 0 心率终极补捞
             workoutUUID = try? await workoutService.finishAndSave(
                 endDate: endDate,
-                trackPoints: audited.trackPoints
+                trackPoints: healthKitTrackPoints
             )
         }
+        currentWorkoutSegmentStartDate = nil
         liveState.heartRateSessionStatus = .idle
 
         var finalTrackPoints = audited.trackPoints
@@ -675,9 +712,13 @@ final class CyclingSessionManager {
         await inFlightCheckpointTask?.value
         await liveActivityService.end(finalState: nil)
 
+        await locationService.setAuthorizationLossHandler(nil)
         await locationService.stopTracking()
         await altimeterService.stopUpdates()
         await workoutService.discardWorkout()
+        pendingUnrecoveredCheckpoint = nil
+        pendingFinalizedCheckpoint = nil
+        currentWorkoutSegmentStartDate = nil
         try? await checkpointStore.clearCheckpoint()
 
         resetToCleanIdleState()
@@ -685,15 +726,25 @@ final class CyclingSessionManager {
 
     // MARK: - 崩溃热恢复与断点持久化
 
+    /// 冷启动待命态静默清扫可能残留的孤儿灵动岛/锁屏实时活动。
+    func cleanupOrphanedLiveActivityIfIdle() async {
+        guard !liveState.state.isActiveSession, !isStarting, !isSaving else { return }
+        await liveActivityService.end(finalState: nil)
+    }
+
     /// 检查本地是否存在可恢复的未结束骑行断点（有效轨迹点数 > 0 或移动时长 > 5 秒）。
     func checkPendingCheckpoint() async -> RideCheckpoint? {
         guard let checkpoint = try? await checkpointStore.loadCheckpoint() else {
+            pendingUnrecoveredCheckpoint = nil
             return nil
         }
         guard checkpoint.isRecoverable else {
+            pendingUnrecoveredCheckpoint = nil
+            await liveActivityService.end(finalState: nil)
             try? await checkpointStore.clearCheckpoint()
             return nil
         }
+        pendingUnrecoveredCheckpoint = checkpoint
         return checkpoint
     }
 
@@ -733,6 +784,7 @@ final class CyclingSessionManager {
         }
 
         let resumeNow = nowProvider()
+        currentWorkoutSegmentStartDate = resumeNow
 
         liveState.reset()
         liveState.rideID = checkpoint.rideID
@@ -801,10 +853,13 @@ final class CyclingSessionManager {
         guard sessionGeneration == expectedGeneration, liveState.state.isActiveSession else {
             return
         }
+        pendingUnrecoveredCheckpoint = nil
+        pendingFinalizedCheckpoint = nil
         enqueueCheckpointSave(at: resumeNow)
     }
 
     /// 直接将断点中已记录的骑行数据整理保存为正式骑行记录，一米不丢。
+    /// 若首次 HealthKit 写入成功后本地落盘异常失败，缓存已结算快照（含 `healthKitWorkoutUUID`），重试时直接复用绝不重复写入多条 `HKWorkout`。
     @discardableResult
     func finishFromCheckpoint(
         _ checkpoint: RideCheckpoint,
@@ -818,111 +873,146 @@ final class CyclingSessionManager {
         isSaving = true
         defer { isSaving = false }
 
-        // 第一时间强制物理断开可能存在的踏频与 Di2 连接，保障传感器正常休眠
+        // 第一时间强制物理断开可能存在的踏频与 Di2 连接，并结束可能残留的崩溃前实时活动
         await stopCadenceMonitoringAndDisconnect()
         await stopDi2MonitoringAndDisconnect()
+        await liveActivityService.end(finalState: nil)
 
-        let audited = auditBeforeSave(
-            trackPoints: checkpoint.trackPoints,
-            totalDistance: checkpoint.totalDistance,
-            movingTime: checkpoint.movingTime,
-            elapsedTime: checkpoint.elapsedTime
-        )
-
-        let rawEndDate = audited.trackPoints.last?.timestamp ?? checkpoint.savedAt
-        let endDate = max(checkpoint.startDate, rawEndDate)
-
-        // 极短误触记录（< 50m && < 15s）直接丢弃 HealthKit 锻炼，绝不写入垃圾记录；
-        // 正常断点恢复则清扫僵尸会话并写入 HKWorkout + 500 点分批路线（失败降级不阻塞本地保存）。
-        let isTinyAccidentalRide = audited.totalDistance < 50.0 && audited.movingTime < 15.0
-        var savedHealthKitWorkoutUUID: UUID?
-        if isTinyAccidentalRide {
-            await workoutService.discardWorkout()
-            savedHealthKitWorkoutUUID = nil
+        let finalized: PendingFinalizedRide
+        if let existing = pendingFinalizedCheckpoint, existing.rideID == checkpoint.rideID {
+            finalized = existing
         } else {
-            do {
-                savedHealthKitWorkoutUUID = try await workoutService.saveRecoveredWorkout(
-                    startDate: checkpoint.startDate,
-                    endDate: endDate,
-                    totalDistanceMeters: audited.totalDistance,
-                    activeCaloriesKcal: max(0, checkpoint.powerStats.activeCalories),
-                    trackPoints: audited.trackPoints
-                )
-            } catch {
-                Self.logger.error("Failed to save recovered checkpoint workout to HealthKit: \(error.localizedDescription, privacy: .public)")
+            let audited = auditBeforeSave(
+                trackPoints: checkpoint.trackPoints,
+                totalDistance: checkpoint.totalDistance,
+                movingTime: checkpoint.movingTime,
+                elapsedTime: checkpoint.elapsedTime
+            )
+
+            let rawEndDate = audited.trackPoints.last?.timestamp ?? checkpoint.savedAt
+            let endDate = max(checkpoint.startDate, rawEndDate)
+
+            // 极短误触记录（< 50m && < 15s）直接丢弃 HealthKit 锻炼，绝不写入垃圾记录；
+            // 正常断点恢复则清扫僵尸会话并写入 HKWorkout + 500 点分批路线（失败降级不阻塞本地保存）。
+            let isTinyAccidentalRide = audited.totalDistance < 50.0 && audited.movingTime < 15.0
+            var savedHealthKitWorkoutUUID: UUID?
+            if isTinyAccidentalRide {
+                await workoutService.discardWorkout()
                 savedHealthKitWorkoutUUID = nil
+            } else {
+                do {
+                    savedHealthKitWorkoutUUID = try await workoutService.saveRecoveredWorkout(
+                        startDate: checkpoint.startDate,
+                        endDate: endDate,
+                        totalDistanceMeters: audited.totalDistance,
+                        activeCaloriesKcal: max(0, checkpoint.powerStats.activeCalories),
+                        trackPoints: audited.trackPoints
+                    )
+                } catch {
+                    Self.logger.error("Failed to save recovered checkpoint workout to HealthKit: \(error.localizedDescription, privacy: .public)")
+                    savedHealthKitWorkoutUUID = nil
+                }
             }
+
+            let rawCheckpointNP: Double? = checkpoint.powerStats.hasActivePowerData
+                ? (NormalizedPowerCalculator.calculate(from: audited.trackPoints) ?? checkpoint.powerStats.averagePower)
+                : nil
+            let checkpointPower = PeakPowerTracker.enforceInvariants(
+                averagePower: checkpoint.powerStats.averagePower,
+                normalizedPower: rawCheckpointNP,
+                maxPower: checkpoint.powerStats.hasActivePowerData ? checkpoint.powerStats.maxPower : nil
+            )
+            let checkpointAvgHR = checkpoint.heartRateStats.averageHeartRate
+            let checkpointMaxHR: Int? = if let maxHR = checkpoint.heartRateStats.maxHeartRate, let avgHR = checkpointAvgHR {
+                max(maxHR, avgHR)
+            } else {
+                checkpoint.heartRateStats.maxHeartRate ?? checkpointAvgHR
+            }
+
+            let isTooShortForCloud = RideRecord.shouldExcludeFromCloudSync(
+                totalDistance: audited.totalDistance,
+                movingTime: audited.movingTime,
+                trackPointCount: audited.trackPoints.count
+            )
+            let fallbackTrackCadence = CadenceMetricsProcessor.summarize(trackPoints: audited.trackPoints)
+            let checkpointAverageCadence = checkpoint.cadenceStats?.averageCadence ?? fallbackTrackCadence.averageCadence
+            let checkpointMaxCadence: Int? = if let maxCad = checkpoint.cadenceStats?.maxCadence ?? fallbackTrackCadence.maxCadence,
+                                                let avgCad = checkpointAverageCadence {
+                max(maxCad, avgCad)
+            } else {
+                checkpoint.cadenceStats?.maxCadence ?? fallbackTrackCadence.maxCadence ?? checkpointAverageCadence
+            }
+            let baseSettingsForCheckpoint = hasSyncedLatestPreferences
+                ? currentSettings
+                : checkpoint.settingsSnapshot.applying(to: currentSettings)
+            var checkpointZoneSeconds = checkpoint.heartRateStats.zoneSeconds
+            let checkpointCalibration = applyBaselineCalibrationIfNeeded(
+                baseSettings: baseSettingsForCheckpoint,
+                trackPoints: audited.trackPoints,
+                endDate: endDate,
+                zoneSeconds: &checkpointZoneSeconds
+            )
+
+            let created = PendingFinalizedRide(
+                rideID: checkpoint.rideID,
+                startDate: checkpoint.startDate,
+                endDate: endDate,
+                trackPoints: audited.trackPoints,
+                totalDistance: audited.totalDistance,
+                movingTime: audited.movingTime,
+                elapsedTime: audited.elapsedTime,
+                totalElevationGain: max(0, checkpoint.totalElevationGain),
+                totalElevationLoss: max(0, checkpoint.totalElevationLoss),
+                averageMovingSpeed: audited.averageMovingSpeed,
+                maxSpeed: max(max(0, checkpoint.maxSpeed), audited.averageMovingSpeed),
+                averageHeartRate: checkpointAvgHR,
+                maxHeartRate: checkpointMaxHR,
+                averagePower: checkpointPower.averagePower,
+                maxPower: checkpointPower.maxPower,
+                normalizedPowerWatts: checkpointPower.normalizedPower,
+                activeCalories: max(0, checkpoint.powerStats.activeCalories),
+                heartRateZoneSeconds: checkpointZoneSeconds,
+                healthKitWorkoutUUID: savedHealthKitWorkoutUUID,
+                averageCadence: checkpointAverageCadence,
+                maxCadence: checkpointMaxCadence,
+                isTooShortForCloud: isTooShortForCloud,
+                settings: checkpointCalibration.settings,
+                shouldSyncProfile: checkpointCalibration.didChangeHeartRateBounds
+            )
+            pendingFinalizedCheckpoint = created
+            finalized = created
         }
 
-        let relativePath = try await trackStore.saveTrackPoints(audited.trackPoints, for: checkpoint.rideID)
-        let resolvedTitle = Self.resolveRideTitle(customTitle: customTitle, startDate: checkpoint.startDate)
-
-        let rawCheckpointNP: Double? = checkpoint.powerStats.hasActivePowerData
-            ? (NormalizedPowerCalculator.calculate(from: audited.trackPoints) ?? checkpoint.powerStats.averagePower)
-            : nil
-        let checkpointPower = PeakPowerTracker.enforceInvariants(
-            averagePower: checkpoint.powerStats.averagePower,
-            normalizedPower: rawCheckpointNP,
-            maxPower: checkpoint.powerStats.hasActivePowerData ? checkpoint.powerStats.maxPower : nil
-        )
-        let checkpointAvgHR = checkpoint.heartRateStats.averageHeartRate
-        let checkpointMaxHR: Int? = if let maxHR = checkpoint.heartRateStats.maxHeartRate, let avgHR = checkpointAvgHR {
-            max(maxHR, avgHR)
-        } else {
-            checkpoint.heartRateStats.maxHeartRate ?? checkpointAvgHR
-        }
-
-        let isTooShortForCloud = RideRecord.shouldExcludeFromCloudSync(
-            totalDistance: audited.totalDistance,
-            movingTime: audited.movingTime,
-            trackPointCount: audited.trackPoints.count
-        )
-        let initialSyncStatus: RideSyncStatus = isTooShortForCloud ? .localOnly : .pendingUpload
-        let fallbackTrackCadence = CadenceMetricsProcessor.summarize(trackPoints: audited.trackPoints)
-        let checkpointAverageCadence = checkpoint.cadenceStats?.averageCadence ?? fallbackTrackCadence.averageCadence
-        let checkpointMaxCadence: Int? = if let maxCad = checkpoint.cadenceStats?.maxCadence ?? fallbackTrackCadence.maxCadence,
-                                            let avgCad = checkpointAverageCadence {
-            max(maxCad, avgCad)
-        } else {
-            checkpoint.cadenceStats?.maxCadence ?? fallbackTrackCadence.maxCadence ?? checkpointAverageCadence
-        }
-        let baseSettingsForCheckpoint = hasSyncedLatestPreferences
-            ? currentSettings
-            : checkpoint.settingsSnapshot.applying(to: currentSettings)
-        var checkpointZoneSeconds = checkpoint.heartRateStats.zoneSeconds
-        let checkpointCalibration = applyBaselineCalibrationIfNeeded(
-            baseSettings: baseSettingsForCheckpoint,
-            trackPoints: audited.trackPoints,
-            endDate: endDate,
-            zoneSeconds: &checkpointZoneSeconds
-        )
+        let relativePath = try await trackStore.saveTrackPoints(finalized.trackPoints, for: finalized.rideID)
+        let resolvedTitle = Self.resolveRideTitle(customTitle: customTitle, startDate: finalized.startDate)
+        let initialSyncStatus: RideSyncStatus = finalized.isTooShortForCloud ? .localOnly : .pendingUpload
 
         let record = RideRecord(
-            id: checkpoint.rideID,
+            id: finalized.rideID,
             title: resolvedTitle,
-            startDate: checkpoint.startDate,
-            endDate: endDate,
-            totalDistance: audited.totalDistance,
-            movingTime: audited.movingTime,
-            elapsedTime: audited.elapsedTime,
-            totalElevationGain: max(0, checkpoint.totalElevationGain),
-            totalElevationLoss: max(0, checkpoint.totalElevationLoss),
-            averageMovingSpeed: audited.averageMovingSpeed,
-            maxSpeed: max(max(0, checkpoint.maxSpeed), audited.averageMovingSpeed),
-            averageHeartRate: checkpointAvgHR,
-            maxHeartRate: checkpointMaxHR,
-            averagePower: checkpointPower.averagePower,
-            maxPower: checkpointPower.maxPower,
-            normalizedPowerWatts: checkpointPower.normalizedPower,
-            activeCalories: max(0, checkpoint.powerStats.activeCalories),
-            heartRateZoneSeconds: checkpointZoneSeconds,
+            startDate: finalized.startDate,
+            endDate: finalized.endDate,
+            totalDistance: finalized.totalDistance,
+            movingTime: finalized.movingTime,
+            elapsedTime: finalized.elapsedTime,
+            totalElevationGain: finalized.totalElevationGain,
+            totalElevationLoss: finalized.totalElevationLoss,
+            averageMovingSpeed: finalized.averageMovingSpeed,
+            maxSpeed: finalized.maxSpeed,
+            averageHeartRate: finalized.averageHeartRate,
+            maxHeartRate: finalized.maxHeartRate,
+            averagePower: finalized.averagePower,
+            maxPower: finalized.maxPower,
+            normalizedPowerWatts: finalized.normalizedPowerWatts,
+            activeCalories: finalized.activeCalories,
+            heartRateZoneSeconds: finalized.heartRateZoneSeconds,
             trackFileRelativePath: relativePath,
-            trackPointCount: audited.trackPoints.count,
-            healthKitWorkoutUUID: savedHealthKitWorkoutUUID,
+            trackPointCount: finalized.trackPoints.count,
+            healthKitWorkoutUUID: finalized.healthKitWorkoutUUID,
             syncStatus: initialSyncStatus,
             updatedAt: nowProvider(),
-            averageCadence: checkpointAverageCadence,
-            maxCadence: checkpointMaxCadence
+            averageCadence: finalized.averageCadence,
+            maxCadence: finalized.maxCadence
         )
 
         modelContext.insert(record)
@@ -932,16 +1022,18 @@ final class CyclingSessionManager {
             modelContext.delete(record)
             throw error
         }
+        pendingFinalizedCheckpoint = nil
+        pendingUnrecoveredCheckpoint = nil
         checkpointedTrackPointCount = 0
         needsCheckpointTrackLogReset = true
         try? await checkpointStore.clearCheckpoint()
 
         schedulePostSaveSyncIfNeeded(
             record: record,
-            trackPoints: audited.trackPoints,
-            isTooShortForCloud: isTooShortForCloud,
-            settings: checkpointCalibration.settings,
-            shouldSyncProfile: checkpointCalibration.didChangeHeartRateBounds
+            trackPoints: finalized.trackPoints,
+            isTooShortForCloud: finalized.isTooShortForCloud,
+            settings: finalized.settings,
+            shouldSyncProfile: finalized.shouldSyncProfile
         )
 
         return record
@@ -949,6 +1041,8 @@ final class CyclingSessionManager {
 
     /// 主动舍弃未结束的断点文件，并对称清理残留实时活动与系统侧僵尸 HealthKit 体能会话。
     func discardPendingCheckpoint() async {
+        pendingUnrecoveredCheckpoint = nil
+        pendingFinalizedCheckpoint = nil
         pendingLiveActivityCommand = nil
         lastLiveActivityDispatchedAt = nil
         lastLiveActivityDispatchedStatus = nil
@@ -1361,10 +1455,8 @@ final class CyclingSessionManager {
         liveState.currentLiveCoordinate = GeoCoordinate(result.sample)
         latestFilteredSpeedForAutoPause = result.smoothedSpeed
 
-        let effectiveTotalDistance: Double
         if liveState.state == .riding {
             liveState.totalDistance += result.distanceDelta
-            effectiveTotalDistance = liveState.totalDistance
             liveState.currentSpeed = result.smoothedSpeed
             if result.isMoving {
                 liveState.maxSpeed = peakSpeedTracker.record(
@@ -1375,17 +1467,16 @@ final class CyclingSessionManager {
             if liveState.movingTime > 0 {
                 liveState.averageMovingSpeed = liveState.totalDistance / liveState.movingTime
             }
+            let altSnapshot = altitudeProcessor.processLocationSample(
+                result.sample,
+                totalDistance: liveState.totalDistance,
+                smoothedSpeed: result.smoothedSpeed
+            )
+            applyAltitudeSnapshot(altSnapshot)
         } else {
-            effectiveTotalDistance = liveState.totalDistance
+            // 非 .riding（含 .autoPaused）严禁累计海拔爬升/下降或推进坡度窗口
             liveState.currentSpeed = 0
         }
-
-        let altSnapshot = altitudeProcessor.processLocationSample(
-            result.sample,
-            totalDistance: effectiveTotalDistance,
-            smoothedSpeed: result.smoothedSpeed
-        )
-        applyAltitudeSnapshot(altSnapshot)
     }
 
     /// 暂停态（`.manualPaused` / `.autoPaused`）轻量更新地图实时蓝点坐标（不写入轨迹线与里程统计）。
@@ -1577,6 +1668,47 @@ final class CyclingSessionManager {
         }
     }
 
+    /// 结束收尾阶段的纯时间与功率结算（零自动暂停切换、零看门狗唤醒、零语音播报、零灵动岛更新、零断点落盘）。
+    private func settleTrailingTimeAndPowerForFinalization(
+        at endDate: Date,
+        dt: TimeInterval
+    ) {
+        guard dt.isFinite, dt > 0 else { return }
+        liveState.elapsedTime += dt
+        guard liveState.state == .riding else {
+            liveState.currentPower = 0
+            return
+        }
+
+        liveState.movingTime += dt
+        liveState.averageMovingSpeed = liveState.movingTime > 0
+            ? (liveState.totalDistance / liveState.movingTime)
+            : 0
+
+        let gpsAge: TimeInterval? = latestAcceptedLocationSample.map {
+            endDate.timeIntervalSince($0.timestamp)
+        }
+        let isGpsSignalStale = gpsAge.map { $0 > Self.gpsSignalStalenessThresholdSeconds } ?? false
+        if isGpsSignalStale {
+            liveState.currentSpeed = 0
+            liveState.currentGrade = 0
+            liveState.currentPower = 0
+            return
+        }
+
+        let activeCadenceForPower: Int? = (isCadenceMonitoringActive && liveState.cadenceConnectionState == .connected)
+            ? liveState.currentCadence
+            : nil
+        let powerSnapshot = powerEstimator.updateRiding(
+            speedMetersPerSecond: liveState.currentSpeed,
+            gradePercent: liveState.currentGrade,
+            altitudeMeters: liveState.currentAltitude,
+            cadence: activeCadenceForPower,
+            dt: dt
+        )
+        applyPowerSnapshot(powerSnapshot)
+    }
+
     private func applyPauseTransition(
         targetState: RideState,
         voiceCue: VoiceCue,
@@ -1587,7 +1719,7 @@ final class CyclingSessionManager {
         liveState.currentPower = 0
         liveState.currentGrade = 0
 
-        altitudeProcessor.resetGradeWindow()
+        altitudeProcessor.resetAnchorForPauseOrResume()
         peakSpeedTracker.clearWindow()
         let hrSnapshot = heartRateProcessor.pause(at: date)
         applyHeartRateSnapshot(hrSnapshot)
@@ -1622,7 +1754,7 @@ final class CyclingSessionManager {
             at: isGpsFresh ? latestAcceptedLocationSample : nil,
             initialSpeed: resumedSpeed
         )
-        altitudeProcessor.resetGradeWindow()
+        altitudeProcessor.resetAnchorForPauseOrResume()
         peakSpeedTracker.clearWindow()
         let hrSnapshot = heartRateProcessor.resume(at: date)
         applyHeartRateSnapshot(hrSnapshot)
@@ -1681,8 +1813,19 @@ final class CyclingSessionManager {
 
         let locationStream: AsyncStream<LocationTelemetrySample>
         do {
+            await locationService.setAuthorizationLossHandler { [weak self] isLost in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if isLost {
+                        self.lastErrorMessage = "未获得定位权限"
+                    } else if self.lastErrorMessage == "未获得定位权限" {
+                        self.lastErrorMessage = nil
+                    }
+                }
+            }
             locationStream = try await locationService.startTracking()
         } catch {
+            await locationService.setAuthorizationLossHandler(nil)
             lastErrorMessage = "定位启动失败"
             return nil
         }
@@ -1714,6 +1857,7 @@ final class CyclingSessionManager {
 
     private func cleanupAbortedStartupStreams(hasAltimeterStream: Bool) async {
         stopStreamAndTickerTasks()
+        await locationService.setAuthorizationLossHandler(nil)
         await locationService.stopTracking()
         if hasAltimeterStream {
             await altimeterService.stopUpdates()

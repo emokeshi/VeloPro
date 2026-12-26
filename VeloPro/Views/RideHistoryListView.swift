@@ -122,45 +122,56 @@ enum RideDeletionCoordinator {
         trackStore: any TrackFileStoreProtocol,
         syncService: any RideSyncServiceProtocol,
         analysisService: any RideAnalysisServiceProtocol,
-        tombstoneStore: RideSyncTombstoneStore = .shared
+        tombstoneStore: RideSyncTombstoneStore = .shared,
+        identityStore: any RideUserIdentityStoreProtocol = RideUserIdentityStore.shared
     ) {
         let rideID = ride.id
         let relativePath = ride.trackFileRelativePath
         let healthKitWorkoutUUID = ride.healthKitWorkoutUUID
         let shouldDeleteRemotely = ride.syncStatus != .localOnly
+        let pinnedUserID = identityStore.currentUserID()
 
         // 立即取消该骑行可能在途的云端轨迹下载任务，避免删除后后台下载完成反向回写孤儿轨迹文件
         syncService.cancelInFlightTrackFetch(for: rideID)
 
         if let healthKitWorkoutUUID {
-            tombstoneStore.addIgnoredHealthKitWorkoutUUID(healthKitWorkoutUUID)
+            tombstoneStore.addIgnoredHealthKitWorkoutUUID(healthKitWorkoutUUID, userID: pinnedUserID)
         }
         if shouldDeleteRemotely, settings.hasConfiguredServer {
-            tombstoneStore.addPendingDeleteRideID(rideID)
+            tombstoneStore.addPendingDeleteRideID(rideID, userID: pinnedUserID)
         }
 
         modelContext.delete(ride)
         try? modelContext.save()
 
-        Task {
+        let mutationTask = Task<Void, Never> {
+            // 先取消并排空同一 rideID 在途上传，杜绝并发 POST 在 DELETE 之后落盘复活已删记录
+            await syncService.cancelAndWaitInFlightUpload(for: rideID)
+
             try? await trackStore.deleteTrackFile(relativePath: relativePath)
             await RideRouteSnapshotStore.shared.removeSnapshots(for: rideID)
             await analysisService.deleteCachedReport(for: rideID)
 
             if shouldDeleteRemotely, settings.hasConfiguredServer {
-                let deleted = await syncService.deleteRemoteRide(rideID: rideID, settings: settings)
+                let deleted = await syncService.deleteRemoteRide(
+                    rideID: rideID,
+                    settings: settings,
+                    userID: pinnedUserID
+                )
                 if deleted {
-                    tombstoneStore.removePendingDeleteRideID(rideID)
+                    tombstoneStore.removePendingDeleteRideID(rideID, userID: pinnedUserID)
                 }
             }
 
             if let healthKitWorkoutUUID, settings.hasConfiguredServer {
                 _ = await syncService.reportIgnoredHealthKitWorkoutUUID(
                     healthKitWorkoutUUID,
-                    settings: settings
+                    settings: settings,
+                    userID: pinnedUserID
                 )
             }
         }
+        syncService.registerBackgroundMutationTask(mutationTask)
     }
 }
 
@@ -278,6 +289,25 @@ struct RideHistoryListView: View {
                     ? "将从本地与云端删除该条骑行记录，无法恢复。"
                     : "将删除该条本地骑行记录，无法恢复。"
             )
+        }
+        .onChange(of: rides.map(\.id)) { _, currentIDs in
+            guard !navigationPath.isEmpty else { return }
+            let existingIDSet = Set(currentIDs)
+            var remapped: [UUID] = []
+            remapped.reserveCapacity(navigationPath.count)
+            for id in navigationPath {
+                if existingIDSet.contains(id) {
+                    remapped.append(id)
+                } else if let canonical = syncService.canonicalRideIDRedirect(for: id),
+                          existingIDSet.contains(canonical) {
+                    if !remapped.contains(canonical) {
+                        remapped.append(canonical)
+                    }
+                }
+            }
+            if remapped != navigationPath {
+                navigationPath = remapped
+            }
         }
         .onChange(of: navigationPath.isEmpty) { wasEmpty, isEmpty in
             if !wasEmpty && isEmpty {
@@ -692,27 +722,28 @@ struct RideHistoryListView: View {
     private func performPullToRefreshSync() async {
         derivedCache.locationRetryCooldownUntil.removeAll()
         let initialSettings = settingsStore.settings
-        _ = await HealthKitRideImportService.shared.importNewRidesIfAuthorized(
-            modelContext: modelContext,
-            settings: initialSettings,
-            ignoreCooldown: true,
-            triggerBackgroundSync: !initialSettings.hasConfiguredServer,
-            onSettingsCalibrated: { updated in
-                settingsStore.settings = updated
-            }
-        )
 
-        let latestSettings = settingsStore.settings
-        guard latestSettings.hasConfiguredServer else {
+        guard initialSettings.hasConfiguredServer else {
             syncBannerMessage = nil
+            _ = await HealthKitRideImportService.shared.importNewRidesIfAuthorized(
+                modelContext: modelContext,
+                settings: initialSettings,
+                ignoreCooldown: true,
+                triggerBackgroundSync: false,
+                onSettingsCalibrated: { updated in
+                    settingsStore.settings = updated
+                }
+            )
             return
         }
 
+        // 云端优先：先拉取云端最新记录、用户档案与删除/忽略墓碑，再执行 Apple 健康导入，
+        // 避免云端已删或已编辑记录在下拉刷新瞬间被本地 HealthKit 抢跑重建。
         syncBannerMessage = nil
         do {
             let summary = try await syncService.syncAll(
                 modelContext: modelContext,
-                settings: latestSettings,
+                settings: initialSettings,
                 forceFullSync: false,
                 onRemoteProfileMerged: { merged in
                     settingsStore.applySynchronizedProfile(merged)
@@ -721,6 +752,18 @@ struct RideHistoryListView: View {
             if summary.failedCount > 0 {
                 syncBannerMessage = "部分活动同步失败"
             }
+
+            let postSyncSettings = settingsStore.settings
+            _ = await HealthKitRideImportService.shared.importNewRidesIfAuthorized(
+                modelContext: modelContext,
+                settings: postSyncSettings,
+                ignoreCooldown: true,
+                triggerBackgroundSync: true,
+                onSettingsCalibrated: { updated in
+                    settingsStore.settings = updated
+                }
+            )
+
             snapshotRetryToken += 1
             let recentRides = Array(rides.prefix(12))
             let service = analysisService

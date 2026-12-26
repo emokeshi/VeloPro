@@ -364,7 +364,16 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
                         dtLeft: dtLeft,
                         dtRight: dtRight
                     ) {
-                        // 确认为单点光学毛刺：静默丢弃 pending，直接提交当前正常样本
+                        // 确认为单点光学毛刺：静默丢弃 pending；若左右单侧均未超时，桥接累计 openHR 覆盖 dtLeft + dtRight 避免丢失整段有效时长
+                        if let openHR = openIntervalHeartRate,
+                           dtLeft > 0, dtLeft <= configuration.signalTimeoutSeconds,
+                           dtRight > 0, dtRight <= configuration.signalTimeoutSeconds {
+                            let leftEff = configuration.maxAccumulationIntervalSeconds.map { min(dtLeft, $0) } ?? dtLeft
+                            let rightEff = configuration.maxAccumulationIntervalSeconds.map { min(dtRight, $0) } ?? dtRight
+                            accumulate(heartRate: openHR, duration: leftEff + rightEff)
+                            openIntervalHeartRate = nil
+                            openIntervalStartTimestamp = nil
+                        }
                         commitActiveSample(heartRate: heartRate, at: timestamp)
                         return snapshot()
                     }
@@ -424,15 +433,27 @@ nonisolated struct HeartRateMetricsProcessor: Sendable {
         signalStatus = .active
     }
 
-    /// 根据当前时间评估心率信号是否已超时断流（默认超过 15 秒未收到新心率样本）。
+    /// 根据当前时间评估心率信号是否已超时断流（默认超过 15 秒未收到新心率样本；计入在途待确认毛刺候选时间戳避免误判过期）。
     @discardableResult
     mutating func evaluateStaleness(at now: Date) -> HeartRateMetricsSnapshot {
-        guard let lastTimestamp = lastHeartRateTimestamp else {
+        let latestTimestamp: Date?
+        switch (lastHeartRateTimestamp, pendingSpikeCandidate?.timestamp) {
+        case let (last?, pending?):
+            latestTimestamp = max(last, pending)
+        case let (last?, nil):
+            latestTimestamp = last
+        case let (nil, pending?):
+            latestTimestamp = pending
+        case (nil, nil):
+            latestTimestamp = nil
+        }
+
+        guard let latestTimestamp else {
             signalStatus = .noSignal
             return snapshot()
         }
 
-        let elapsedSinceLastSample = now.timeIntervalSince(lastTimestamp)
+        let elapsedSinceLastSample = now.timeIntervalSince(latestTimestamp)
         if elapsedSinceLastSample > configuration.signalTimeoutSeconds {
             signalStatus = .stale
             // 信号断流后关闭开放区间与未确认毛刺候选，防止后续恢复采样时将断流空窗期计入耗时与均值
