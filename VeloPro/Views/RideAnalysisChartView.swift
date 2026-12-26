@@ -227,8 +227,11 @@ struct RideAnalysisChartView: View {
 
     private var heartRateSection: some View {
         let hasZoneSection = totalHeartRateZoneDuration > 0
+        let hasHeartRateChart = !isLoading
+            && analytics.hasHeartRateData
+            && analytics.preparedChart(for: .heartRate) != nil
         let hasCurveOrSummarySection = isLoading
-            || (analytics.hasHeartRateData && analytics.preparedChart(for: .heartRate) != nil)
+            || hasHeartRateChart
             || effectiveAverageHeartRate != nil
             || effectiveMaxHeartRate != nil
 
@@ -247,7 +250,7 @@ struct RideAnalysisChartView: View {
                     }
                 }
 
-                if let maxHR = effectiveMaxHeartRate, !isLoading {
+                if let maxHR = effectiveMaxHeartRate, hasHeartRateChart {
                     HStack {
                         Spacer()
                         Text("\(maxHR)")
@@ -281,7 +284,7 @@ struct RideAnalysisChartView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .padding(.top, analytics.hasHeartRateData && !isLoading ? 12 : 4)
+                    .padding(.top, hasHeartRateChart ? 12 : 4)
                 }
             }
         }
@@ -559,7 +562,9 @@ private struct StravaSolidAreaChart: View {
             AxisMarks(values: model.allXTicks) { value in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                     .foregroundStyle(VeloPalette.chartGridLine)
-                AxisValueLabel {
+                AxisValueLabel(
+                    anchor: ((value.as(Double.self) ?? 0) / max(maxKm, 1e-6)) > 0.86 ? .topTrailing : .top
+                ) {
                     if let km = value.as(Double.self),
                        km > 1e-4,
                        abs(km - maxKm) > 1e-4 {
@@ -613,13 +618,16 @@ private struct StravaSolidAreaChart: View {
 
 /// 独立 120Hz 搓擦覆盖层：将竖直准星、高亮点圆环与边缘钳位悬浮读数气泡完全隔离在 `.chartOverlay` 中绘制。
 private struct ChartScrubOverlayView: View {
+    private static let calloutUIFont = VeloTypography.uiFont(size: 12, weight: .semibold)
+
     let proxy: ChartProxy
     let localScrub: ChartScrubLocalState
     let metric: RideChartMetric
     let preparedModel: PreparedSolidAreaChartModel
     let fillColor: Color
 
-    @State private var calloutWidth: CGFloat = 136
+    @State private var measuredCalloutLabel: String = ""
+    @State private var measuredCalloutWidth: CGFloat = 0
 
     var body: some View {
         let activePoint: TrackPoint? = {
@@ -638,9 +646,14 @@ private struct ChartScrubOverlayView: View {
 
                 if let xInPlot = proxy.position(forX: clampedActiveKm) {
                     let anchorX = plotFrame.minX + xInPlot
+                    let labelText = calloutLabelText(for: point)
+                    let estimatedWidth = ((labelText as NSString).size(withAttributes: [.font: Self.calloutUIFont]).width).rounded(.up) + 22.0
+                    let effectiveWidth = labelText == measuredCalloutLabel
+                        ? max(estimatedWidth, measuredCalloutWidth)
+                        : estimatedWidth
                     let clampedCenterX = ChartScrubCalloutLayout.clampedCenterX(
                         anchorX: anchorX,
-                        calloutWidth: calloutWidth,
+                        calloutWidth: effectiveWidth,
                         containerWidth: geometry.size.width,
                         edgeInset: 2
                     )
@@ -667,13 +680,14 @@ private struct ChartScrubOverlayView: View {
                                 .position(x: anchorX, y: dotY)
                         }
 
-                        scrubCalloutPill(for: point)
+                        scrubCalloutPill(labelText: labelText)
                             .fixedSize(horizontal: true, vertical: true)
                             .onGeometryChange(for: CGFloat.self) { pillProxy in
                                 pillProxy.size.width
                             } action: { newWidth in
-                                if newWidth > 0, abs(newWidth - calloutWidth) > 0.5 {
-                                    calloutWidth = newWidth
+                                if newWidth > 0, (measuredCalloutLabel != labelText || abs(newWidth - measuredCalloutWidth) > 0.5) {
+                                    measuredCalloutLabel = labelText
+                                    measuredCalloutWidth = newWidth
                                 }
                             }
                             .position(x: clampedCenterX, y: pillCenterY)
@@ -684,16 +698,18 @@ private struct ChartScrubOverlayView: View {
         }
     }
 
-    private func scrubCalloutPill(for point: TrackPoint) -> some View {
+    private func calloutLabelText(for point: TrackPoint) -> String {
         let distText = "\(RideMetricsFormatter.distanceKm(point.distanceFromStart)) km"
         let valueText = formatScrubValue(for: point)
-        let labelText = ChartScrubCalloutLayout.calloutText(
+        return ChartScrubCalloutLayout.calloutText(
             distanceText: distText,
             valueText: valueText,
             point: point
         )
+    }
 
-        return Text(labelText)
+    private func scrubCalloutPill(labelText: String) -> some View {
+        Text(labelText)
             .font(VeloTypography.caption(size: 12, weight: .semibold))
             .foregroundStyle(VeloPalette.accentForeground)
             .lineLimit(1)

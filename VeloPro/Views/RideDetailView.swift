@@ -678,9 +678,11 @@ struct RideDetailView: View {
                                 selectedColorMode = mode
                             },
                             onRequestCrop: {
+                                playbackModel.stop()
                                 isPresentingCropSheet = true
                             },
                             onRequestSharePoster: {
+                                guard !isExportingGPX else { return }
                                 playbackModel.stop()
                                 isPresentingPosterStudio = true
                             },
@@ -748,6 +750,8 @@ struct RideDetailView: View {
                 }
                 .ignoresSafeArea()
             }
+            .background(NavigationInteractivePopRestorer())
+            .ignoresSafeArea(.keyboard)
             .toolbarVisibility(.hidden, for: .tabBar)
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $isPresentingCropSheet) {
@@ -1238,6 +1242,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                         sheetMachine.detent != .expanded
                             || sheetMachine.isScrollPullHandoffActive
                     )
+                    .scrollDismissesKeyboard(.interactively)
                     .onChange(of: scrollToTopToken) { _, _ in
                         scrollMetrics.contentOffsetY = 0
                         scrollProxy.scrollTo(RideDetailSheetStageMetrics.scrollTopAnchorID, anchor: .top)
@@ -1335,7 +1340,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 
     private var expandedNavigationHeader: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: 2) {
                 Button {
                     handleBackButtonTap()
                 } label: {
@@ -1348,6 +1353,8 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                             .foregroundStyle(VeloPalette.primaryText)
                             .offset(x: -1)
                     }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("返回")
@@ -1365,6 +1372,8 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                     .padding(.horizontal, 10)
                     .frame(height: 32)
                     .background(VeloPalette.cardSurface, in: Capsule())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("收起详情查看地图")
@@ -1376,12 +1385,12 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .center)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 0) {
                     sharePosterButton(diameter: 36, useFloatingChrome: false)
                     moreMenuButton(diameter: 36, useFloatingChrome: false)
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 10)
             .frame(height: 52)
             .padding(.top, safeTop)
 
@@ -1494,6 +1503,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
 
     private func sharePosterButton(diameter: CGFloat, useFloatingChrome: Bool) -> some View {
         Button {
+            guard !isExportingGPX else { return }
             HapticFeedback.light()
             dismissKeyboardAndTitleEdit()
             onRequestSharePoster()
@@ -1505,6 +1515,8 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                         .foregroundStyle(VeloPalette.primaryText)
                         .offset(y: -1)
                 }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             } else {
                 ZStack {
                     Circle()
@@ -1515,9 +1527,13 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                         .foregroundStyle(VeloPalette.primaryText)
                         .offset(y: -1)
                 }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
         }
         .buttonStyle(.plain)
+        .disabled(isExportingGPX)
+        .opacity(isExportingGPX ? 0.45 : 1.0)
         .accessibilityLabel("分享海报")
     }
 
@@ -1530,6 +1546,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                             ProgressView()
                                 .controlSize(.small)
                         }
+                        .frame(minWidth: 44, minHeight: 44)
                     } else {
                         ZStack {
                             Circle()
@@ -1538,6 +1555,7 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                             ProgressView()
                                 .controlSize(.small)
                         }
+                        .frame(minWidth: 44, minHeight: 44)
                     }
                 }
             } else {
@@ -1601,6 +1619,8 @@ private struct RideDetailSheetStage<SheetContent: View>: View {
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(VeloPalette.primaryText)
                         }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                 }
                 .accessibilityLabel("更多操作")
@@ -1766,24 +1786,18 @@ private struct RideDetailPlaybackTelemetryPillView: View {
 
     var body: some View {
         if playbackModel.isPlaying, let metrics = playbackModel.metrics {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Circle()
                     .fill(VeloPalette.mapRouteBlue)
                     .frame(width: 7, height: 7)
 
-                Text("\(RideMetricsFormatter.distanceKm(metrics.distanceMeters)) km")
+                Text("\(RideMetricsFormatter.distanceKm(metrics.distanceMeters)) km · \(RideMetricsFormatter.speedKmh(metrics.speedMps)) km/h")
                     .font(VeloTypography.liveTimerMetric(size: 13, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
-
-                Text("·")
-                    .font(VeloTypography.caption(size: 13, weight: .medium))
-                    .foregroundStyle(VeloPalette.secondaryText)
-
-                Text("\(RideMetricsFormatter.speedKmh(metrics.speedMps)) km/h")
-                    .font(VeloTypography.liveTimerMetric(size: 13, weight: .semibold))
-                    .foregroundStyle(VeloPalette.primaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
-            .padding(.horizontal, 13)
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .veloFloatingGlassCapsule()
             .allowsHitTesting(false)
@@ -2125,13 +2139,15 @@ private struct RideDetailTitleRowView: View {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.system(size: 16))
                                     .foregroundStyle(VeloPalette.secondaryText)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("清空标题")
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .frame(height: 42)
+                    .padding(.leading, 10)
+                    .frame(minHeight: 44)
                     .background(VeloPalette.cardSurface)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
@@ -2171,7 +2187,7 @@ private struct RideDetailTitleRowView: View {
                         Image(systemName: "pencil")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(VeloPalette.secondaryText.opacity(0.72))
-                            .frame(width: 34, height: 34)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -2230,4 +2246,81 @@ private struct RideDetailTitleRowView: View {
 private struct ExportedGPXShareItem: Identifiable {
     let id = UUID()
     let url: URL
+}
+
+/// 隐藏原生导航栏（`.toolbar(.hidden, for: .navigationBar)`）时安全恢复系统左边缘侧滑返回手势，
+/// 与 `RideDetailSheetStateMachine` 的 24pt 左边缘退让保护区协同工作。
+private struct NavigationInteractivePopRestorer: UIViewControllerRepresentable {
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIViewController(context: Context) -> HostViewController {
+        let controller = HostViewController()
+        controller.coordinator = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: HostViewController, context: Context) {
+        uiViewController.attachInteractivePopIfPossible()
+    }
+
+    static func dismantleUIViewController(_ uiViewController: HostViewController, coordinator: Coordinator) {
+        coordinator.restoreOriginalDelegate()
+    }
+
+    @MainActor
+    final class HostViewController: UIViewController {
+        weak var coordinator: Coordinator?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            attachInteractivePopIfPossible()
+        }
+
+        func attachInteractivePopIfPossible() {
+            guard let nav = navigationController,
+                  let gesture = nav.interactivePopGestureRecognizer else {
+                return
+            }
+            coordinator?.install(on: nav, gesture: gesture)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private weak var navigationController: UINavigationController?
+        private weak var popGesture: UIGestureRecognizer?
+        private weak var originalDelegate: (any UIGestureRecognizerDelegate)?
+        private var didInstall = false
+
+        func install(on nav: UINavigationController, gesture: UIGestureRecognizer) {
+            if didInstall, navigationController === nav, popGesture === gesture {
+                gesture.isEnabled = nav.viewControllers.count > 1
+                return
+            }
+            restoreOriginalDelegate()
+            navigationController = nav
+            popGesture = gesture
+            originalDelegate = gesture.delegate
+            gesture.delegate = self
+            gesture.isEnabled = nav.viewControllers.count > 1
+            didInstall = true
+        }
+
+        func restoreOriginalDelegate() {
+            guard didInstall else { return }
+            if let popGesture, popGesture.delegate === self {
+                popGesture.delegate = originalDelegate
+            }
+            didInstall = false
+            navigationController = nil
+            popGesture = nil
+            originalDelegate = nil
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            (navigationController?.viewControllers.count ?? 0) > 1
+        }
+    }
 }

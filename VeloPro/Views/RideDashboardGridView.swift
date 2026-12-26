@@ -112,23 +112,26 @@ struct RideDashboardGridView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let isCompactHeight = proxy.size.height < 560
             let showCadence = shouldShowCadenceRow
+            let isUltraCompactCadence = showCadence && proxy.size.height < 540
+            let isCompactHeight = showCadence ? (proxy.size.height < 620) : (proxy.size.height < 560)
             let heroFontSize: CGFloat = if showCadence {
-                isCompactHeight ? 80 : 96
+                if isUltraCompactCadence { 68 } else { isCompactHeight ? 80 : 96 }
             } else {
                 isCompactHeight ? 94 : 112
             }
             let metricFontSize: CGFloat = if showCadence {
-                isCompactHeight ? 38 : 46
+                if isUltraCompactCadence { 34 } else { isCompactHeight ? 38 : 46 }
             } else {
                 isCompactHeight ? 44 : 54
             }
             let cellVerticalPadding: CGFloat = if showCadence {
-                isCompactHeight ? 14 : 20
+                if isUltraCompactCadence { 10 } else { isCompactHeight ? 14 : 20 }
             } else {
                 isCompactHeight ? 18 : 26
             }
+            let topSpacerMin: CGFloat = if isUltraCompactCadence { 6 } else if isCompactHeight { 8 } else { showCadence ? 12 : 24 }
+            let midSpacerMin: CGFloat = if isUltraCompactCadence { 6 } else if isCompactHeight { 10 } else { showCadence ? 14 : 24 }
 
             VStack(spacing: 0) {
                 topBar
@@ -137,11 +140,11 @@ struct RideDashboardGridView: View {
 
                 HairlineDivider(axis: .horizontal)
 
-                Spacer(minLength: isCompactHeight ? 8 : (showCadence ? 12 : 24))
+                Spacer(minLength: topSpacerMin)
 
                 heroSpeedBlock(fontSize: heroFontSize)
 
-                Spacer(minLength: isCompactHeight ? 10 : (showCadence ? 14 : 24))
+                Spacer(minLength: midSpacerMin)
 
                 HairlineDivider(axis: .horizontal)
 
@@ -213,8 +216,8 @@ struct RideDashboardGridView: View {
     // MARK: - 顶部栏：左上角平时留白（暂停态亮黄高对比徽标）｜ 居中 28pt 00:00:00 ｜ 右上角设置、锁屏与收起
 
     private var topBar: some View {
-        ZStack {
-            HStack(spacing: 0) {
+        HStack(spacing: 6) {
+            Group {
                 if let pausedStatusText {
                     Text(pausedStatusText)
                         .font(.system(size: 12, weight: .semibold))
@@ -224,65 +227,67 @@ struct RideDashboardGridView: View {
                         .background(VeloPalette.pausedYellow, in: Capsule())
                         .lineLimit(1)
                 }
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 4) {
-                    if liveState.state.isActiveSession {
-                        if !isScreenLocked {
-                            Button {
-                                HapticFeedback.light()
-                                onOpenSettings()
-                            } label: {
-                                Image(systemName: "gearshape")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(VeloPalette.primaryText)
-                                    .frame(width: 34, height: 34)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.veloTactilePress)
-                            .accessibilityLabel("打开设置")
-                        }
-
-                        Button {
-                            if isScreenLocked {
-                                onLockedTap()
-                            } else {
-                                onLockScreen()
-                            }
-                        } label: {
-                            Image(systemName: isScreenLocked ? "lock.fill" : "lock.open")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(isScreenLocked ? VeloPalette.statusAmber : VeloPalette.primaryText)
-                                .frame(width: 34, height: 34)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.veloTactilePress)
-                        .accessibilityLabel(isScreenLocked ? "屏幕已锁定，长按底部解锁" : "锁定防误触")
-                    }
-
-                    Button {
-                        guard !isScreenLocked else { return }
-                        HapticFeedback.light()
-                        onCollapseToMap()
-                    } label: {
-                        DiagonalResizeGlyph(mode: .collapse, size: 17)
-                            .foregroundStyle(isScreenLocked ? VeloPalette.secondaryText.opacity(0.4) : VeloPalette.primaryText)
-                            .frame(width: 34, height: 34)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.veloTactilePress)
-                    .disabled(isScreenLocked)
-                    .accessibilityLabel("收起回地图视图")
-                }
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             Text(RideMetricsFormatter.duration(liveState.movingTime))
                 .font(VeloTypography.liveTimerMetric(size: 28, weight: .semibold))
                 .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
+                .minimumScaleFactor(0.62)
+                .layoutPriority(1)
+
+            HStack(spacing: 0) {
+                if liveState.state.isActiveSession {
+                    if !isScreenLocked {
+                        Button {
+                            HapticFeedback.light()
+                            onOpenSettings()
+                        } label: {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(VeloPalette.primaryText)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.veloTactilePress)
+                        .accessibilityLabel("打开设置")
+                    }
+
+                    Button {
+                        if isScreenLocked {
+                            onLockedTap()
+                        } else {
+                            onLockScreen()
+                        }
+                    } label: {
+                        Image(systemName: isScreenLocked ? "lock.fill" : "lock.open")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(isScreenLocked ? VeloPalette.statusAmber : VeloPalette.primaryText)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.veloTactilePress)
+                    .accessibilityLabel(isScreenLocked ? "屏幕已锁定，长按底部解锁" : "锁定防误触")
+                }
+
+                Button {
+                    guard !isScreenLocked else { return }
+                    HapticFeedback.light()
+                    onCollapseToMap()
+                } label: {
+                    DiagonalResizeGlyph(mode: .collapse, size: 17)
+                        .foregroundStyle(isScreenLocked ? VeloPalette.secondaryText.opacity(0.4) : VeloPalette.primaryText)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.veloTactilePress)
+                .disabled(isScreenLocked)
+                .accessibilityLabel("收起回地图视图")
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 12)
         .frame(minHeight: 44)
     }
 

@@ -22,20 +22,26 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
         Coordinator()
     }
 
-    func makeUIView(context: Context) -> MAMapView {
+    func makeUIView(context: Context) -> VeloAmapLayoutObservingContainerView {
         let mapView = AmapMapStyleHelper.makeConfiguredMapView(interactive: false)
         mapView.delegate = context.coordinator
+        let container = VeloAmapLayoutObservingContainerView(mapView: mapView)
+        context.coordinator.mapView = mapView
         context.coordinator.attachLifecycleMapView(mapView)
+        container.onBoundsSizeDidChange = { [weak coordinator = context.coordinator] _ in
+            coordinator?.handleBoundsReady()
+        }
         AmapMapStyleHelper.applyAppearance(
             to: mapView,
             colorScheme: colorScheme,
             isSatelliteEnabled: false,
             is3DEnabled: false
         )
-        return mapView
+        return container
     }
 
-    func updateUIView(_ mapView: MAMapView, context: Context) {
+    func updateUIView(_ container: VeloAmapLayoutObservingContainerView, context: Context) {
+        let mapView = container.mapView
         let coordinator = context.coordinator
 
         AmapMapStyleHelper.applyAppearance(
@@ -48,26 +54,33 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
         let key = "\(coordinates.count)-\(coordinates.first?.latitude ?? 0)-\(coordinates.last?.longitude ?? 0)-\(colorScheme == .dark)"
         if coordinator.lastRouteKey != key {
             coordinator.lastRouteKey = key
+            coordinator.latestCoordinates = coordinates
+            coordinator.needsFit = !coordinates.isEmpty
             coordinator.rebuildContent(on: mapView, coordinates: coordinates, colorScheme: colorScheme)
             coordinator.fitRoute(on: mapView, coordinates: coordinates)
-        } else if coordinator.pendingFit, !coordinates.isEmpty, mapView.bounds.width > 20, mapView.bounds.height > 20 {
+        } else if coordinator.needsFit, !coordinates.isEmpty, mapView.bounds.width > 20, mapView.bounds.height > 20 {
             coordinator.fitRoute(on: mapView, coordinates: coordinates)
         }
     }
 
-    static func dismantleUIView(_ uiView: MAMapView, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: VeloAmapLayoutObservingContainerView, coordinator: Coordinator) {
+        uiView.onBoundsSizeDidChange = nil
+        coordinator.mapView = nil
         coordinator.detachLifecycleMapView()
         coordinator.casingPolyline = nil
         coordinator.polyline = nil
         coordinator.startAnnotation = nil
         coordinator.endAnnotation = nil
-        AmapMapStyleHelper.teardown(mapView: uiView)
+        AmapMapStyleHelper.teardown(mapView: uiView.mapView)
     }
 
     @MainActor
     final class Coordinator: VeloAmapBaseCoordinator {
+        weak var mapView: MAMapView?
         var lastRouteKey: String = ""
-        var pendingFit: Bool = false
+        var latestCoordinates: [CLLocationCoordinate2D] = []
+        var needsFit: Bool = false
+        var hasCompletedMapInit: Bool = false
         var casingPolyline: VeloStyledPolyline?
         var polyline: VeloStyledPolyline?
         var startAnnotation: VeloAmapPointAnnotation?
@@ -114,6 +127,11 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
             )
         }
 
+        func handleBoundsReady() {
+            guard needsFit, !latestCoordinates.isEmpty, let mapView else { return }
+            fitRoute(on: mapView, coordinates: latestCoordinates)
+        }
+
         func fitRoute(on mapView: MAMapView, coordinates: [CLLocationCoordinate2D]) {
             AmapMapStyleHelper.fitMapRectWhenReady(
                 on: mapView,
@@ -130,7 +148,17 @@ private struct AmapRideFinishMapRepresentable: UIViewRepresentable {
                 },
                 animated: false
             ) { [weak self] didFit in
-                self?.pendingFit = !didFit
+                guard let self else { return }
+                self.needsFit = !didFit || !self.hasCompletedMapInit
+            }
+        }
+
+        nonisolated func mapInitComplete(_ mapView: MAMapView!) {
+            guard let mapView else { return }
+            MainActor.assumeIsolated {
+                self.hasCompletedMapInit = true
+                guard !self.latestCoordinates.isEmpty else { return }
+                self.fitRoute(on: mapView, coordinates: self.latestCoordinates)
             }
         }
     }
@@ -250,7 +278,12 @@ struct RideFinishSheetView: View {
 
     @State private var rideTitle: String = ""
     @State private var isSaving = false
+    @State private var isDiscarding = false
     @State private var isDiscardConfirmPresented = false
+
+    private var isBusy: Bool {
+        isSaving || isDiscarding || sessionManager.isSaving
+    }
     @State private var saveErrorMessage: String?
     @State private var cachedRouteCoordinates: [CLLocationCoordinate2D] = []
     @State private var hasPreparedRouteCoordinates = false
@@ -343,7 +376,7 @@ struct RideFinishSheetView: View {
                         dismiss()
                     }
                     .foregroundStyle(VeloPalette.secondaryText)
-                    .disabled(isSaving || sessionManager.isSaving || sessionManager.hasPendingFinalizedRide)
+                    .disabled(isBusy || sessionManager.hasPendingFinalizedRide)
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -352,7 +385,7 @@ struct RideFinishSheetView: View {
                         isDiscardConfirmPresented = true
                     }
                     .foregroundStyle(VeloPalette.destructiveRed)
-                    .disabled(isSaving || sessionManager.isSaving)
+                    .disabled(isBusy)
                 }
 
                 ToolbarItemGroup(placement: .keyboard) {
@@ -364,7 +397,7 @@ struct RideFinishSheetView: View {
                     .tint(VeloPalette.athleticBlue)
                 }
             }
-            .interactiveDismissDisabled(isSaving || sessionManager.hasPendingFinalizedRide)
+            .interactiveDismissDisabled(isBusy || sessionManager.hasPendingFinalizedRide)
             .onAppear {
                 if rideTitle.isEmpty {
                     rideTitle = defaultRideTitle
@@ -516,7 +549,7 @@ struct RideFinishSheetView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .focused($isTitleFocused)
-                    .disabled(isSaving)
+                    .disabled(isBusy)
                     .submitLabel(.done)
 
                 if !rideTitle.isEmpty && isTitleFocused {
@@ -526,6 +559,8 @@ struct RideFinishSheetView: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 16))
                             .foregroundStyle(VeloPalette.secondaryText)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("清空标题")
@@ -732,7 +767,7 @@ struct RideFinishSheetView: View {
                 .background(VeloPalette.athleticBlue, in: Capsule())
             }
             .buttonStyle(.veloTactilePress)
-            .disabled(isSaving || sessionManager.isSaving)
+            .disabled(isBusy)
             .padding(.horizontal, 20)
             .padding(.top, 12)
             .padding(.bottom, 12)
@@ -743,7 +778,7 @@ struct RideFinishSheetView: View {
     // MARK: - 业务操作
 
     private func saveRide() {
-        guard !isSaving else { return }
+        guard !isBusy else { return }
         isTitleFocused = false
         isSaving = true
         saveErrorMessage = nil
@@ -772,13 +807,13 @@ struct RideFinishSheetView: View {
     }
 
     private func discardRide() {
-        guard !isSaving else { return }
+        guard !isBusy else { return }
         isTitleFocused = false
-        isSaving = true
+        isDiscarding = true
 
         Task { @MainActor in
             await sessionManager.discardRide()
-            isSaving = false
+            isDiscarding = false
             dismiss()
         }
     }

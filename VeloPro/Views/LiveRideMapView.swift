@@ -642,6 +642,21 @@ nonisolated struct LiveMapAutoSnapBackStateMachine: Sendable, Equatable {
         return currentMode
     }
 
+    /// 屏幕锁定时排空被打断的在途手势计数；若仍停留在临时 `.free` 且存在待恢复目标，立即启动 5s 自动吸回。
+    mutating func drainInterruptedGestures(
+        currentMode: MapTrackingMode,
+        at now: Date
+    ) -> Schedule? {
+        guard activeGestureCount > 0 else { return nil }
+        activeGestureCount = 0
+        guard currentMode == .free, resumeTargetMode != nil else {
+            return nil
+        }
+        timerGeneration &+= 1
+        scheduledDeadline = now.addingTimeInterval(delaySeconds)
+        return Schedule(generation: timerGeneration, delaySeconds: delaySeconds)
+    }
+
     /// 进入隐藏态或退后台时取消在途定时与残余手势计数，保留待恢复目标模式。
     mutating func cancelPendingTimer() {
         activeGestureCount = 0
@@ -681,6 +696,7 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
     let isScreenLocked: Bool
     let isRenderingPaused: Bool
     let viewportHeight: CGFloat
+    let topInset: CGFloat
     let bottomInset: CGFloat
     let cameraCommand: LiveMapCameraCommand?
     let onUserInteractionBegan: () -> Void
@@ -714,8 +730,10 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
         context.coordinator.updateScreenAnchor(
             on: mapView,
             viewportHeight: viewportHeight,
+            topInset: topInset,
             bottomInset: bottomInset
         )
+        context.coordinator.updateLogoPosition(on: mapView, bottomInset: bottomInset)
 
         if let coord = userDisplayCoordinate {
             context.coordinator.syncUserAnnotation(
@@ -790,11 +808,15 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             mapView.isZoomEnabled = interactive
             mapView.isRotateEnabled = interactive
             mapView.isRotateCameraEnabled = interactive
+            if !interactive {
+                coordinator.resetInteractionState()
+            }
         }
 
         coordinator.updateScreenAnchor(
             on: mapView,
             viewportHeight: viewportHeight,
+            topInset: topInset,
             bottomInset: bottomInset
         )
         coordinator.updateLogoPosition(on: mapView, bottomInset: bottomInset)
@@ -993,12 +1015,17 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             }
         }
 
-        func updateScreenAnchor(on mapView: MAMapView, viewportHeight: CGFloat, bottomInset: CGFloat) {
+        func updateScreenAnchor(
+            on mapView: MAMapView,
+            viewportHeight: CGFloat,
+            topInset: CGFloat,
+            bottomInset: CGFloat
+        ) {
             let effectiveHeight = viewportHeight > 120 ? viewportHeight : mapView.bounds.height
             guard effectiveHeight > 120 else { return }
             let targetY = AmapMapConfiguration.screenAnchorY(
                 viewportHeight: effectiveHeight,
-                topInset: 64,
+                topInset: topInset,
                 bottomInset: bottomInset
             )
             if abs(targetY - lastAppliedAnchorY) > 0.005 {
@@ -1290,11 +1317,14 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             MainActor.assumeIsolated {
                 let wasActive = self.activeMoveGesture
                 self.activeMoveGesture = false
-                guard (wasUserAction || wasActive), !self.isScreenLocked else { return }
-                if !wasActive {
-                    self.trackingMode = .free
-                    self.onUserInteractionBegan()
+                if wasActive {
+                    // 锁屏恰好在手势途中开启时仍必须收尾，避免 activeGestureCount 永久泄漏在 .free
+                    self.onUserInteractionEnded()
+                    return
                 }
+                guard wasUserAction, !self.isScreenLocked else { return }
+                self.trackingMode = .free
+                self.onUserInteractionBegan()
                 self.onUserInteractionEnded()
             }
         }
@@ -1315,11 +1345,13 @@ private struct AmapLiveRideMapRepresentable: UIViewRepresentable {
             MainActor.assumeIsolated {
                 let wasActive = self.activeZoomGesture
                 self.activeZoomGesture = false
-                guard (wasUserAction || wasActive), !self.isScreenLocked else { return }
-                if !wasActive {
-                    self.trackingMode = .free
-                    self.onUserInteractionBegan()
+                if wasActive {
+                    self.onUserInteractionEnded()
+                    return
                 }
+                guard wasUserAction, !self.isScreenLocked else { return }
+                self.trackingMode = .free
+                self.onUserInteractionBegan()
                 self.onUserInteractionEnded()
             }
         }
@@ -1483,17 +1515,37 @@ struct LiveRideMapView: View {
                 onOpenSettings: onOpenSettings
             )
 
-            // 右侧边缘竖排 3 枚精致圆形按钮（标准/卫星图层、3D、定位三态），悬浮于底部面板上方
-            VStack {
-                Spacer()
+            // 右侧边缘竖排 3 枚精致圆形按钮（标准/卫星图层、3D、定位三态），悬浮于底部面板上方并防止小屏顶进状态栏
+            GeometryReader { proxy in
+                let controlsHeight: CGFloat = 152 // 3 × 44 + 2 × 10
+                let maxBottomPadding = max(16, proxy.size.height - controlsHeight - 12)
+                let clampedBottomPadding = min(max(0, bottomInset) + 16, maxBottomPadding)
 
-                HStack {
-                    Spacer()
+                VStack {
+                    Spacer(minLength: 0)
 
-                    floatingMapControls
+                    HStack {
+                        Spacer(minLength: 0)
+
+                        floatingMapControls
+                    }
+                    .padding(.trailing, 16)
+                    .padding(.bottom, clampedBottomPadding)
                 }
-                .padding(.trailing, 16)
-                .padding(.bottom, bottomInset + 16)
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .bottomTrailing)
+            }
+        }
+        .onChange(of: isScreenLocked) { _, locked in
+            guard locked else { return }
+            #if !canImport(MAMapKit)
+            isSimulatorDragging = false
+            cameraController.userDragEnded()
+            #endif
+            if let schedule = snapBackStateMachine.drainInterruptedGestures(
+                currentMode: trackingMode,
+                at: Date()
+            ) {
+                scheduleSnapBack(schedule)
             }
         }
         .onAppear {
@@ -1649,6 +1701,10 @@ struct LiveRideMapView: View {
     private var mapEngineLayer: some View {
         #if canImport(MAMapKit)
         GeometryReader { proxy in
+            let totalViewportHeight = proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom
+            let effectiveTopInset = max(64, proxy.safeAreaInsets.top + 16)
+            let effectiveBottomInset = max(0, bottomInset) + proxy.safeAreaInsets.bottom
+
             AmapLiveRideMapRepresentable(
                 routeCoordinates: routeCoordinates,
                 routeVersion: routeRenderVersion,
@@ -1662,8 +1718,9 @@ struct LiveRideMapView: View {
                 allowsContinuousFollow: allowsContinuousFollow,
                 isScreenLocked: isScreenLocked,
                 isRenderingPaused: scenePhase != .active || !isVisible,
-                viewportHeight: proxy.size.height,
-                bottomInset: bottomInset,
+                viewportHeight: totalViewportHeight,
+                topInset: effectiveTopInset,
+                bottomInset: effectiveBottomInset,
                 cameraCommand: cameraCommand,
                 onUserInteractionBegan: {
                     handleUserInteractionBegan()
@@ -2092,7 +2149,7 @@ private struct TopLeftLiveMapOverlayView: View {
 
     var body: some View {
         VStack {
-            HStack(spacing: 10) {
+            HStack(spacing: 6) {
                 if liveState.state.isActiveSession {
                     topLeftLockButton
                     if !isScreenLocked {
@@ -2107,8 +2164,8 @@ private struct TopLeftLiveMapOverlayView: View {
             }
             .animation(.easeInOut(duration: 0.22), value: isGpsReady)
             .animation(.easeInOut(duration: 0.2), value: isScreenLocked)
-            .padding(.leading, 16)
-            .padding(.top, 8)
+            .padding(.leading, 14)
+            .padding(.top, 6)
 
             Spacer()
         }
@@ -2123,6 +2180,8 @@ private struct TopLeftLiveMapOverlayView: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(VeloPalette.primaryText)
                 .veloFloatingGlassCircle(diameter: 40)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.veloTactilePress)
         .accessibilityLabel("打开设置")
@@ -2140,6 +2199,8 @@ private struct TopLeftLiveMapOverlayView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(isScreenLocked ? VeloPalette.statusAmber : VeloPalette.primaryText)
                 .veloFloatingGlassCircle(diameter: 40)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.veloTactilePress)
         .accessibilityLabel(isScreenLocked ? "屏幕已锁定，长按底部解锁" : "锁定防误触")

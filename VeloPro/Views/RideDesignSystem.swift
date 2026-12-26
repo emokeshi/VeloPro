@@ -378,6 +378,20 @@ enum RideMetricsFormatter {
         return String(max(0, rpm))
     }
 
+    /// 区间时长格式化：先四舍五入到整秒再判断满 1 小时阈值，防止 `3599.6s` 被格式化为 `"60:00"`。
+    nonisolated static func zoneDuration(_ seconds: TimeInterval) -> String {
+        let roundedSeconds = max(0, Int((seconds.isFinite ? seconds : 0).rounded()))
+        if roundedSeconds >= 3600 {
+            let hours = roundedSeconds / 3600
+            let minutes = (roundedSeconds % 3600) / 60
+            let secs = roundedSeconds % 60
+            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+        }
+        let minutes = roundedSeconds / 60
+        let secs = roundedSeconds % 60
+        return String(format: "%02d:%02d", minutes, secs)
+    }
+
     /// 区间时长格式化为 `mm:ss`。
     static func minutesSeconds(_ seconds: TimeInterval) -> String {
         let clamped = max(0, Int(seconds.isFinite ? seconds.rounded() : 0))
@@ -648,6 +662,8 @@ struct VeloLabeledMetricBlock: View {
                             : VeloTypography.metricUnit(size: unitSize, weight: .medium)
                     )
                     .foregroundStyle(VeloPalette.secondaryText)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -951,7 +967,14 @@ struct CircularLongPressHoldButton: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
+        .accessibilityHint("轻点两下以执行\(label)")
         .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            cancelHold()
+            didTrigger = false
+            HapticFeedback.success()
+            action()
+        }
     }
 
     private func beginHold() {

@@ -76,6 +76,11 @@ struct RideGearUsageCardView: View {
                 }
             }
         }
+        .onChange(of: summary.groups.flatMap(\.cogs).map(\.id)) { _, _ in
+            if selectedCogID != nil && selectedCog == nil {
+                selectedCogID = nil
+            }
+        }
     }
 
     // MARK: - 3 列无框核心速览（总换挡 ｜ 主力齿比 ｜ 平均齿比）
@@ -201,8 +206,9 @@ struct RideGearUsageCardView: View {
 
     private func cogBarColumn(_ cog: RideGearCogStat) -> some View {
         let isMostUsed = cog.id == summary.mostUsedCog.id && cog.durationSeconds > 0
-        let isSelected = selectedCogID == cog.id
-        let hasSelection = selectedCogID != nil
+        let activeSelection = selectedCog
+        let isSelected = activeSelection?.id == cog.id
+        let hasSelection = activeSelection != nil
         let hasUsage = cog.durationSeconds > 0
 
         let maxBarHeight: CGFloat = 104

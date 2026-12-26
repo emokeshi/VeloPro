@@ -213,6 +213,101 @@ private struct AmapRideCropMapRepresentable: UIViewRepresentable {
 }
 #endif
 
+/// 裁剪地图显示顶点与原始轨迹点索引的精确映射表（消除长静止停顿下线性 `displayIndexScale` 错位）。
+nonisolated struct RideCropDisplayRouteMap: Sendable {
+    let coordinates: [CLLocationCoordinate2D]
+    let rawTrackIndices: [Int]
+
+    static let empty = RideCropDisplayRouteMap(coordinates: [], rawTrackIndices: [])
+
+    static func build(
+        from points: [TrackPoint],
+        maxSampledPoints: Int = 900
+    ) -> RideCropDisplayRouteMap {
+        guard !points.isEmpty else { return .empty }
+
+        let targetCount = max(2, min(maxSampledPoints, points.count))
+        var sampledRawIndices: [Int] = []
+        sampledRawIndices.reserveCapacity(targetCount)
+        var sampledCoords: [CLLocationCoordinate2D] = []
+        sampledCoords.reserveCapacity(targetCount)
+
+        let lastIndex = points.count - 1
+        if points.count <= targetCount {
+            for idx in 0..<points.count {
+                let gcj = ChinaCoordinateConverter.wgs84ToGcj02(points[idx].coordinate)
+                guard gcj.latitude.isFinite, gcj.longitude.isFinite,
+                      abs(gcj.latitude) <= 90.0, abs(gcj.longitude) <= 180.0 else {
+                    continue
+                }
+                sampledRawIndices.append(idx)
+                sampledCoords.append(gcj)
+            }
+        } else {
+            var lastRawIndex = -1
+            for i in 0..<targetCount {
+                let rawIndex: Int
+                if i == 0 {
+                    rawIndex = 0
+                } else if i == targetCount - 1 {
+                    rawIndex = lastIndex
+                } else {
+                    rawIndex = Int((Double(i) * Double(lastIndex) / Double(targetCount - 1)).rounded())
+                }
+                let clamped = min(max(rawIndex, 0), lastIndex)
+                guard clamped != lastRawIndex else { continue }
+                lastRawIndex = clamped
+                let gcj = ChinaCoordinateConverter.wgs84ToGcj02(points[clamped].coordinate)
+                guard gcj.latitude.isFinite, gcj.longitude.isFinite,
+                      abs(gcj.latitude) <= 90.0, abs(gcj.longitude) <= 180.0 else {
+                    continue
+                }
+                sampledRawIndices.append(clamped)
+                sampledCoords.append(gcj)
+            }
+        }
+
+        guard !sampledCoords.isEmpty else { return .empty }
+        let smoothed = RouteSmoothing.smooth(sampledCoords)
+
+        var dedupedCoords: [CLLocationCoordinate2D] = []
+        var dedupedRawIndices: [Int] = []
+        dedupedCoords.reserveCapacity(smoothed.count)
+        dedupedRawIndices.reserveCapacity(smoothed.count)
+
+        for (offset, coord) in smoothed.enumerated() {
+            if let last = dedupedCoords.last,
+               abs(last.latitude - coord.latitude) < 1e-8,
+               abs(last.longitude - coord.longitude) < 1e-8 {
+                continue
+            }
+            dedupedCoords.append(coord)
+            dedupedRawIndices.append(sampledRawIndices[offset])
+        }
+
+        return RideCropDisplayRouteMap(
+            coordinates: dedupedCoords,
+            rawTrackIndices: dedupedRawIndices
+        )
+    }
+
+    /// 二分查找 `rawTrackIndices[k] <= rawIndex` 的最大 `k`，保证长静止段与非均匀抽稀下精确落到真实顶点。
+    func displayIndex(forRawIndex rawIndex: Int) -> Int {
+        guard !rawTrackIndices.isEmpty else { return 0 }
+        var low = 0
+        var high = rawTrackIndices.count
+        while low < high {
+            let mid = (low + high) / 2
+            if rawTrackIndices[mid] <= rawIndex {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return min(max(0, low - 1), rawTrackIndices.count - 1)
+    }
+}
+
 struct RideCropView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -228,9 +323,9 @@ struct RideCropView: View {
     @State private var startIndex: Int = 0
     @State private var endIndex: Int = 1
     @State private var refitTrigger: Int = 0
-    @State private var displayCoordinates: [CLLocationCoordinate2D] = []
-    @State private var displayIndexScale: Double = 1.0
+    @State private var displayRouteMap: RideCropDisplayRouteMap = .empty
     @State private var previewPrefix: RideCropPreviewPrefix = .empty
+    @State private var isPreviewReady = false
     @State private var didInitializeState = false
 
     #if !canImport(MAMapKit)
@@ -269,28 +364,41 @@ struct RideCropView: View {
         previewPrefix.metrics(startIndex: startIndex, endIndex: endIndex)
     }
 
+    private var displayCoordinates: [CLLocationCoordinate2D] {
+        displayRouteMap.coordinates
+    }
+
     private var previewDistance: Double {
-        previewMetrics.distance
+        if !isPreviewReady && !hasCropChanges {
+            return ride.totalDistance
+        }
+        return previewMetrics.distance
     }
 
     private var previewMovingTime: TimeInterval {
-        previewMetrics.movingTime
+        if !isPreviewReady && !hasCropChanges {
+            return ride.movingTime
+        }
+        return previewMetrics.movingTime
     }
 
     private var previewAverageSpeed: Double {
-        previewMetrics.averageMovingSpeed
+        if !isPreviewReady && !hasCropChanges {
+            return ride.averageMovingSpeed
+        }
+        return previewMetrics.averageMovingSpeed
     }
 
     private var displayStartIndex: Int {
         guard !displayCoordinates.isEmpty else { return 0 }
-        let raw = Int((Double(startIndex) * displayIndexScale).rounded())
-        return min(max(0, raw), max(0, displayCoordinates.count - 2))
+        let mapped = displayRouteMap.displayIndex(forRawIndex: startIndex)
+        return min(max(0, mapped), max(0, displayCoordinates.count - 2))
     }
 
     private var displayEndIndex: Int {
         guard !displayCoordinates.isEmpty else { return 0 }
-        let raw = Int((Double(endIndex) * displayIndexScale).rounded())
-        return min(max(displayStartIndex + 1, raw), displayCoordinates.count - 1)
+        let mapped = displayRouteMap.displayIndex(forRawIndex: endIndex)
+        return min(max(displayStartIndex + 1, mapped), displayCoordinates.count - 1)
     }
 
     #if !canImport(MAMapKit)
@@ -318,23 +426,17 @@ struct RideCropView: View {
     #endif
 
     private var keptStartCoordinate: CLLocationCoordinate2D? {
-        if displayCoordinates.indices.contains(displayStartIndex) {
-            return displayCoordinates[displayStartIndex]
-        }
         guard trackPoints.indices.contains(startIndex) else { return nil }
         return ChinaCoordinateConverter.wgs84ToGcj02(trackPoints[startIndex].coordinate)
     }
 
     private var keptEndCoordinate: CLLocationCoordinate2D? {
-        if displayCoordinates.indices.contains(displayEndIndex) {
-            return displayCoordinates[displayEndIndex]
-        }
         guard trackPoints.indices.contains(endIndex) else { return nil }
         return ChinaCoordinateConverter.wgs84ToGcj02(trackPoints[endIndex].coordinate)
     }
 
     private var sliceRevisionKey: String {
-        "\(displayCoordinates.count)-\(displayStartIndex)-\(displayEndIndex)"
+        "\(displayCoordinates.count)-\(displayStartIndex)-\(displayEndIndex)-\(startIndex)-\(endIndex)"
     }
 
     private var hapticStartBucket: Int {
@@ -347,29 +449,39 @@ struct RideCropView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                cropMapSection
+            GeometryReader { proxy in
+                let mapHeight = min(300, max(170, proxy.size.height * 0.42))
 
-                VStack(spacing: 18) {
-                    previewMetricsBar
+                VStack(spacing: 0) {
+                    cropMapSection(height: mapHeight)
 
-                    Divider()
-                        .overlay(VeloPalette.hairline)
+                    VStack(spacing: 0) {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(spacing: 18) {
+                                previewMetricsBar
 
-                    slidersSection
+                                Divider()
+                                    .overlay(VeloPalette.hairline)
 
-                    Spacer(minLength: 0)
+                                slidersSection
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.top, 18)
+                            .padding(.bottom, 16)
+                        }
 
-                    saveButton
+                        saveButton
+                            .padding(.horizontal, 18)
+                            .padding(.top, 8)
+                            .padding(.bottom, 16)
+                    }
+                    .background(VeloPalette.cardSurface)
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 18)
-                .padding(.bottom, 16)
-                .background(VeloPalette.cardSurface)
             }
             .background(VeloPalette.canvasBackground)
             .navigationTitle("裁剪路线")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isSaving)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") {
@@ -428,7 +540,7 @@ struct RideCropView: View {
 
     // MARK: - 顶部实时交互地图
 
-    private var cropMapSection: some View {
+    private func cropMapSection(height: CGFloat) -> some View {
         ZStack(alignment: .bottomTrailing) {
             #if canImport(MAMapKit)
             AmapRideCropMapRepresentable(
@@ -492,12 +604,14 @@ struct RideCropView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
                     .veloFloatingGlassCircle(diameter: 36)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.veloTactilePress)
-            .padding(12)
+            .padding(8)
             .accessibilityLabel("重置地图视野")
         }
-        .frame(height: 300)
+        .frame(height: height)
         .background(VeloPalette.secondarySurface)
     }
 
@@ -570,7 +684,9 @@ struct RideCropView: View {
                 title: "起点",
                 accentColor: VeloPalette.statusGreen,
                 timestamp: trackPoints.indices.contains(startIndex) ? trackPoints[startIndex].timestamp : ride.startDate,
-                distanceMeters: trackPoints.indices.contains(startIndex) ? previewPrefix.distance(at: startIndex) : 0,
+                distanceMeters: isPreviewReady
+                    ? (trackPoints.indices.contains(startIndex) ? previewPrefix.distance(at: startIndex) : 0)
+                    : 0,
                 value: Binding(
                     get: { Double(startIndex) },
                     set: { newValue in
@@ -587,7 +703,9 @@ struct RideCropView: View {
                 title: "终点",
                 accentColor: VeloPalette.destructiveRed,
                 timestamp: trackPoints.indices.contains(endIndex) ? trackPoints[endIndex].timestamp : ride.endDate,
-                distanceMeters: trackPoints.indices.contains(endIndex) ? previewPrefix.distance(at: endIndex) : ride.totalDistance,
+                distanceMeters: isPreviewReady
+                    ? (trackPoints.indices.contains(endIndex) ? previewPrefix.distance(at: endIndex) : ride.totalDistance)
+                    : ride.totalDistance,
                 value: Binding(
                     get: { Double(endIndex) },
                     set: { newValue in
@@ -681,26 +799,15 @@ struct RideCropView: View {
         let points = trackPoints
         let prepared = await Task.detached(priority: .userInitiated) {
             let prefix = RideCropProcessor.buildPreviewPrefix(from: points)
-            let (coords, scale) = Self.buildPreDeduplicatedDisplayCoordinates(from: points)
-            return (prefix, coords, scale)
+            let routeMap = RideCropDisplayRouteMap.build(from: points)
+            return (prefix, routeMap)
         }.value
 
         guard !Task.isCancelled else { return }
         previewPrefix = prepared.0
-        displayCoordinates = prepared.1
-        displayIndexScale = prepared.2
+        displayRouteMap = prepared.1
+        isPreviewReady = true
         resetCamera()
-    }
-
-    nonisolated private static func buildPreDeduplicatedDisplayCoordinates(
-        from points: [TrackPoint]
-    ) -> ([CLLocationCoordinate2D], Double) {
-        let sampled = RouteUniformSampler.sample(points, maxCount: 900)
-        let gcjCoords = sampled.map { ChinaCoordinateConverter.wgs84ToGcj02($0.coordinate) }
-        let smoothed = RouteSmoothing.smooth(gcjCoords)
-        let deduped = AmapMapConfiguration.deduplicateConsecutiveCoordinates(smoothed)
-        let scale = Double(max(0, deduped.count - 1)) / Double(max(1, points.count - 1))
-        return (deduped, scale)
     }
 
     private func resetCamera() {

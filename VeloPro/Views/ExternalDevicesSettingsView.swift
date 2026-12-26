@@ -855,6 +855,10 @@ struct ExternalDevicesSettingsView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background, !isRidingSessionActive {
                 activeScanner = nil
+            } else if newPhase == .active {
+                Task { @MainActor in
+                    isHeartRateAuthorized = await healthKitService.isWorkoutAuthorized()
+                }
             }
         }
         .navigationDestination(item: $detailNavigationKindAfterPairing) { kind in
@@ -1730,6 +1734,7 @@ private struct ExternalSensorDetailView: View {
                         )
                     )
                     .labelsHidden()
+                    .accessibilityLabel("\(selectedDi2Channel.displayName) \(pressType.displayName) 实时播报")
                 }
                 .listRowBackground(
                     isHighlighted ? VeloPalette.accent.opacity(0.08) : VeloPalette.cardSurface
@@ -1869,9 +1874,10 @@ private struct ExternalSensorDetailView: View {
             settingsStore.settings.pairedDi2Device?.isEnabled = enabled
         }
         sessionManager.syncPreferences(settingsStore.settings)
+        guard !isRidingSessionActive else { return }
         if !enabled {
-            controller.disconnectManually(for: kind, isRidingSessionActive: isRidingSessionActive)
-        } else if !isRidingSessionActive {
+            controller.disconnectManually(for: kind, isRidingSessionActive: false)
+        } else {
             controller.startVerificationIfEligible(
                 for: kind,
                 settingsStore: settingsStore,
@@ -2084,6 +2090,8 @@ private struct ExternalSensorScannerAdapterSheet: View {
 }
 
 private struct BLEDeviceScannerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
     let kind: ExternalSensorKind
     let title: String
     let boundPeripheralUUID: String?
@@ -2197,6 +2205,13 @@ private struct BLEDeviceScannerSheet: View {
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") {
+                        cleanupAllTasks()
+                        dismiss()
+                    }
+                    .foregroundStyle(VeloPalette.secondaryText)
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     if verifyingItemUUID != nil {
                         HStack(spacing: 6) {

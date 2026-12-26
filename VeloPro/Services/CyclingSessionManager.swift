@@ -663,11 +663,34 @@ final class CyclingSessionManager {
             cadenceTask?.cancel()
             cadenceTask = nil
             isCadenceMonitoringActive = false
+            hasReceivedRawCrankPacket = false
+            resetAutoPauseCadenceMonitor()
             liveState.cadenceConnectionState = .disconnected
             liveState.currentCadence = nil
             enqueueCadenceEffect { [cadenceService] in
                 await cadenceService.setBatteryLevelHandler(nil)
                 await cadenceService.disconnect()
+            }
+        } else if let targetCadence = settings.activeCadenceSensor,
+                  !isCadenceMonitoringActive || previousActiveCadenceUUID != targetCadence.peripheralUUID {
+            // 骑行中途重新启用或更换踏频传感器时重连（受 sessionGeneration 与 UUID 围栏保护）
+            let expectedGeneration = sessionGeneration
+            let targetUUID = targetCadence.peripheralUUID
+            cadenceTask?.cancel()
+            cadenceTask = nil
+            isCadenceMonitoringActive = true
+            hasReceivedRawCrankPacket = false
+            cadenceProcessor.resetAnchorForResumeOrReconnect()
+            resetAutoPauseCadenceMonitor()
+            liveState.cadenceBatteryLevel = targetCadence.lastBatteryLevel
+            liveState.cadenceConnectionState = .connecting
+            liveState.currentCadence = nil
+            enqueueCadenceEffect { [weak self] in
+                await self?.reconnectCadenceMidRide(
+                    sensor: targetCadence,
+                    expectedUUID: targetUUID,
+                    expectedGeneration: expectedGeneration
+                )
             }
         }
 
@@ -682,6 +705,25 @@ final class CyclingSessionManager {
             enqueueDi2Effect { [di2Service] in
                 await di2Service.setBatteryLevelHandler(nil)
                 await di2Service.disconnect()
+            }
+        } else if let targetDi2 = settings.activeDi2Device,
+                  !isDi2MonitoringActive || previousActiveDi2UUID != targetDi2.peripheralUUID {
+            // 骑行中途重新启用或更换 Di2 电变时重连（受 sessionGeneration 与 UUID 围栏保护）
+            let expectedGeneration = sessionGeneration
+            let targetUUID = targetDi2.peripheralUUID
+            di2Task?.cancel()
+            di2Task = nil
+            isDi2MonitoringActive = true
+            liveState.di2BatteryLevel = targetDi2.lastBatteryLevel
+            liveState.di2SecondaryBatteryLevels = []
+            liveState.di2ConnectionState = .connecting
+            liveState.currentDi2Gear = nil
+            enqueueDi2Effect { [weak self] in
+                await self?.reconnectDi2MidRide(
+                    device: targetDi2,
+                    expectedUUID: targetUUID,
+                    expectedGeneration: expectedGeneration
+                )
             }
         }
     }
@@ -1145,6 +1187,47 @@ final class CyclingSessionManager {
         }
     }
 
+    private func reconnectCadenceMidRide(
+        sensor: CadenceSensorBinding,
+        expectedUUID: String,
+        expectedGeneration: UInt64
+    ) async {
+        guard sessionGeneration == expectedGeneration,
+              liveState.state.isActiveSession,
+              isCadenceMonitoringActive,
+              currentSettings.activeCadenceSensor?.peripheralUUID == expectedUUID else {
+            return
+        }
+
+        await cadenceService.setBatteryLevelHandler { [weak self] level, updatedAt in
+            Task { @MainActor [weak self] in
+                self?.handleCadenceBatteryUpdate(level: level, updatedAt: updatedAt)
+            }
+        }
+
+        do {
+            let cadenceStream = try await cadenceService.startSessionMonitoring(for: sensor)
+            guard sessionGeneration == expectedGeneration,
+                  liveState.state.isActiveSession,
+                  isCadenceMonitoringActive,
+                  currentSettings.activeCadenceSensor?.peripheralUUID == expectedUUID else {
+                await cadenceService.setBatteryLevelHandler(nil)
+                await cadenceService.disconnect()
+                return
+            }
+            startCadenceTask(cadenceStream)
+        } catch {
+            guard sessionGeneration == expectedGeneration,
+                  currentSettings.activeCadenceSensor?.peripheralUUID == expectedUUID else {
+                return
+            }
+            Self.logger.warning("Failed to reconnect BLE cadence mid-ride: \(error.localizedDescription, privacy: .public)")
+            liveState.cadenceConnectionState = .disconnected
+            isCadenceMonitoringActive = false
+            await cadenceService.setBatteryLevelHandler(nil)
+        }
+    }
+
     private func startCadenceTask(_ stream: AsyncStream<CadenceTelemetrySample>) {
         cadenceTask?.cancel()
         cadenceTask = Task { @MainActor [weak self] in
@@ -1275,6 +1358,48 @@ final class CyclingSessionManager {
             startDi2Task(di2Stream)
         } catch {
             Self.logger.warning("Failed to start BLE Di2 monitoring: \(error.localizedDescription, privacy: .public)")
+            liveState.di2ConnectionState = .disconnected
+            liveState.currentDi2Gear = nil
+            isDi2MonitoringActive = false
+            await di2Service.setBatteryLevelHandler(nil)
+        }
+    }
+
+    private func reconnectDi2MidRide(
+        device: Di2DeviceBinding,
+        expectedUUID: String,
+        expectedGeneration: UInt64
+    ) async {
+        guard sessionGeneration == expectedGeneration,
+              liveState.state.isActiveSession,
+              isDi2MonitoringActive,
+              currentSettings.activeDi2Device?.peripheralUUID == expectedUUID else {
+            return
+        }
+
+        await di2Service.setBatteryLevelHandler { [weak self] level, updatedAt in
+            Task { @MainActor [weak self] in
+                self?.handleDi2BatteryUpdate(level: level, updatedAt: updatedAt)
+            }
+        }
+
+        do {
+            let di2Stream = try await di2Service.startSessionMonitoring(for: device)
+            guard sessionGeneration == expectedGeneration,
+                  liveState.state.isActiveSession,
+                  isDi2MonitoringActive,
+                  currentSettings.activeDi2Device?.peripheralUUID == expectedUUID else {
+                await di2Service.setBatteryLevelHandler(nil)
+                await di2Service.disconnect()
+                return
+            }
+            startDi2Task(di2Stream)
+        } catch {
+            guard sessionGeneration == expectedGeneration,
+                  currentSettings.activeDi2Device?.peripheralUUID == expectedUUID else {
+                return
+            }
+            Self.logger.warning("Failed to reconnect BLE Di2 mid-ride: \(error.localizedDescription, privacy: .public)")
             liveState.di2ConnectionState = .disconnected
             liveState.currentDi2Gear = nil
             isDi2MonitoringActive = false

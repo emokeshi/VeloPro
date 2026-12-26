@@ -767,4 +767,57 @@ struct RideSharePosterTests {
         let profile = RideShareGeometryBuilder.buildElevationProfile(from: spikeTrack, maxPoints: 20)
         #expect(profile.isDrawable && profile.maxAltitudeMeters < 100.0)
     }
+
+    @Test("海报指标选择器按模板上限截断有效项，取消 1 项后立即可替换且恢复默认对齐模板配额")
+    func posterMetricCapEffectiveSelectionAndSingleUncheckReplacement() {
+        let calendar = Self.makeFixedCalendar()
+        let startDate = calendar.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 7, minute: 30))!
+        let payload = RideSharePosterPayload.build(
+            from: RideShareRideSnapshot(
+                title: "晨骑",
+                startDate: startDate,
+                totalDistance: 25_000,
+                movingTime: 3_000,
+                totalElevationGain: 180,
+                averageMovingSpeed: 25_000.0 / 3_000.0,
+                averagePower: 190,
+                activeCalories: 580,
+                averageCadence: 86,
+                averageHeartRate: 150
+            ),
+            trackPoints: Self.makeLoopTrack(count: 30),
+            calendar: calendar
+        )
+        #expect(payload.defaultSelectedMetrics.count == 6)
+
+        // 3 项模板从 6 项默认集合进入时，有效集合严格截断为 3 项
+        let threeCap = RideSharePosterTemplate.satelliteEditorial.maxDisplayedMetrics
+        #expect(threeCap == 3)
+        let threeDefaults = RideSharePosterConfiguration.defaultSelectedMetrics(for: payload, template: .satelliteEditorial)
+        #expect(threeDefaults.count == 3)
+
+        var config = RideSharePosterConfiguration(
+            template: .satelliteEditorial,
+            selectedMetrics: payload.defaultSelectedMetrics
+        )
+        // 已满 3 项时阻止直接新增第 4 项
+        let blockedAtCap = config.toggleMetric(.calories, availableMetrics: payload.availableMetrics, maxCount: threeCap)
+        #expect(!blockedAtCap)
+        // 取消 1 项后立即降为 2 项并允许新增替换 1 项
+        let removed = threeDefaults[2]
+        let didRemove = config.toggleMetric(removed, availableMetrics: payload.availableMetrics, maxCount: threeCap)
+        #expect(didRemove)
+        #expect(config.selectedMetrics.count == 2)
+        let didReplace = config.toggleMetric(.calories, availableMetrics: payload.availableMetrics, maxCount: threeCap)
+        #expect(didReplace)
+        #expect(config.selectedMetrics.count == 3)
+        #expect(config.selectedMetrics.contains(.calories))
+        // 已满 3 项时再次尝试新增被阻止
+        let blockedAgain = config.toggleMetric(.elevationGain, availableMetrics: payload.availableMetrics, maxCount: threeCap)
+        #expect(!blockedAgain)
+
+        // 4 项模板与 6 项小票模板默认配额分别对齐 4 与 6
+        #expect(RideSharePosterConfiguration.defaultSelectedMetrics(for: payload, template: .midnightMinimalMap).count == 4)
+        #expect(RideSharePosterConfiguration.defaultSelectedMetrics(for: payload, template: .editorialReceipt).count == 6)
+    }
 }

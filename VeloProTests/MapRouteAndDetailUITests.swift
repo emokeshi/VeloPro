@@ -591,6 +591,24 @@ struct MapRouteAndDetailUITests {
         #expect(editGuard.canBeginTitleEdit(at: endTime.addingTimeInterval(0.26)))
     }
 
+    @Test("B-6: 锁屏打断在途拖动/缩放手势时排空计数并启动 5s 自动吸回")
+    func autoSnapBackDrainsInterruptedGesturesOnScreenLock() {
+        var sm = LiveMapAutoSnapBackStateMachine()
+        var mode: MapTrackingMode = .followLocation
+        mode = sm.userInteractionBegan(currentMode: mode)
+        #expect(mode == .free && sm.isInteracting)
+
+        let schedule = sm.drainInterruptedGestures(currentMode: mode, at: baseDate)
+        #expect(schedule != nil)
+        #expect(!sm.isInteracting)
+        #expect(sm.hasPendingSnapBack)
+
+        let restored = sm.fireTimer(generation: schedule!.generation, currentMode: mode)
+        #expect(restored == .followLocation)
+        #expect(!sm.hasPendingSnapBack)
+        #expect(sm.drainInterruptedGestures(currentMode: .followLocation, at: baseDate) == nil)
+    }
+
     // MARK: - 6. 高频 UI 隔离、屏幕常亮、预览抽稀与快照 LRU/内存告警/补拉
 
     @Test("屏幕常亮策略、指南针/回放 60Hz Observation 隔离、惰性定位释放与结束页预览抽稀")

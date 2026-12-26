@@ -669,6 +669,7 @@ struct RideScreenView: View {
 
             Toggle("", isOn: isOn)
                 .labelsHidden()
+                .accessibilityLabel(title)
         }
         .padding(.horizontal, 16)
         .frame(height: 54)
@@ -861,7 +862,7 @@ private struct FloatingRideMetricsContentView: View {
                     } label: {
                         DiagonalResizeGlyph(mode: .expand, size: 15)
                             .foregroundStyle(isScreenLocked ? Color.secondary.opacity(0.45) : Color.primary)
-                            .frame(width: 32, height: 32)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.veloTactilePress)
@@ -869,8 +870,9 @@ private struct FloatingRideMetricsContentView: View {
                     .accessibilityLabel("展开全屏大字码表")
                 }
             }
-            .frame(height: 22)
-            .padding(.horizontal, 14)
+            .frame(minHeight: 28)
+            .padding(.trailing, 8)
+            .padding(.leading, 14)
             .padding(.top, topPadding)
 
             VStack(spacing: 3) {

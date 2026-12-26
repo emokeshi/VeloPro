@@ -420,6 +420,74 @@ nonisolated struct RideSharePosterConfiguration: Sendable, Equatable, Hashable {
         selectedMetrics = sanitized
     }
 
+    /// 返回按可用性过滤、去重并裁剪至当前模板上限的有效指标清单。
+    static func effectiveSelectedMetrics(
+        from selectedMetrics: [RideShareMetricKind],
+        availableMetrics: [RideShareMetricKind],
+        maxCount: Int
+    ) -> [RideShareMetricKind] {
+        let cap = max(1, maxCount)
+        let availableSet = Set(availableMetrics)
+        var effective: [RideShareMetricKind] = []
+        var seen: Set<RideShareMetricKind> = []
+
+        for kind in selectedMetrics where availableSet.contains(kind) && !seen.contains(kind) {
+            seen.insert(kind)
+            effective.append(kind)
+            if effective.count >= cap {
+                break
+            }
+        }
+        return effective
+    }
+
+    /// 返回当前模板配额下的默认指标清单（`3`/`4`/`6` 项模板均立即可编辑）。
+    static func defaultSelectedMetrics(
+        for payload: RideSharePosterPayload,
+        template: RideSharePosterTemplate
+    ) -> [RideShareMetricKind] {
+        effectiveSelectedMetrics(
+            from: payload.defaultSelectedMetrics,
+            availableMetrics: payload.availableMetrics,
+            maxCount: template.maxDisplayedMetrics
+        )
+    }
+
+    /// 勾选或取消勾选某项骑行指标（按当前模板上限截断有效集合，保证至少保留 1 项且取消 1 项后立即可替换）。
+    /// - Returns: 是否实际发生了勾选状态变更。
+    @discardableResult
+    mutating func toggleMetric(
+        _ kind: RideShareMetricKind,
+        availableMetrics: [RideShareMetricKind],
+        maxCount: Int
+    ) -> Bool {
+        let cap = max(1, maxCount)
+        var working = Self.effectiveSelectedMetrics(
+            from: selectedMetrics,
+            availableMetrics: availableMetrics,
+            maxCount: cap
+        )
+        guard availableMetrics.contains(kind) else {
+            return false
+        }
+
+        if let existingIndex = working.firstIndex(of: kind) {
+            guard working.count > 1 else {
+                return false
+            }
+            working.remove(at: existingIndex)
+            selectedMetrics = working
+            return true
+        }
+
+        guard working.count < cap else {
+            return false
+        }
+        working.append(kind)
+        selectedMetrics = working
+        return true
+    }
+
     /// 勾选或取消勾选某项骑行指标（自动过滤不可用指标，并严格保证至少保留 1 项以防空卡片）。
     /// - Returns: 是否实际发生了勾选状态变更。
     @discardableResult

@@ -29,6 +29,7 @@ struct RideAIReportSectionView: View {
     @State private var hasAppearedVisuals = false
     @State private var hasExpandedVisuals = false
     @State private var isSkeletonPulsing = false
+    @State private var manualLoadTask: Task<Void, Never>?
 
     @MainActor
     init(
@@ -87,6 +88,10 @@ struct RideAIReportSectionView: View {
         .task(id: taskReloadKey) {
             await loadReport(forceRefresh: false)
         }
+        .onDisappear {
+            manualLoadTask?.cancel()
+            manualLoadTask = nil
+        }
     }
 
     // MARK: - 卡片外顶行：20pt Bold“骑行分析” + 右侧单色刷新按钮
@@ -98,19 +103,20 @@ struct RideAIReportSectionView: View {
             if isRefreshing {
                 ProgressView()
                     .controlSize(.mini)
-                    .frame(width: 28, height: 28)
+                    .frame(minWidth: 44, minHeight: 44)
                     .accessibilityLabel("正在刷新骑行分析")
             } else if report != nil {
                 Button {
                     HapticFeedback.light()
-                    Task {
+                    manualLoadTask?.cancel()
+                    manualLoadTask = Task {
                         await loadReport(forceRefresh: true, shouldRefreshRecoveryIfNil: true)
                     }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -195,12 +201,15 @@ struct RideAIReportSectionView: View {
 
                     Button("重试") {
                         HapticFeedback.light()
-                        Task {
+                        manualLoadTask?.cancel()
+                        manualLoadTask = Task {
                             await loadReport(forceRefresh: true, shouldRefreshRecoveryIfNil: true)
                         }
                     }
                     .font(VeloTypography.caption(size: 12, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                     .buttonStyle(.plain)
                 }
                 .padding(.top, 10)
@@ -326,6 +335,23 @@ struct RideAIReportSectionView: View {
 
     // MARK: - 默认微可视化 A：较近 30 天双向零轴对比微条
 
+    private func baselineDeltaColor(
+        for delta: RideAnalysisBaselineDelta,
+        direction: RideAnalysisDeltaDirection
+    ) -> Color {
+        if delta.tone != .neutral {
+            return toneColor(delta.tone)
+        }
+        switch direction {
+        case .positive:
+            return VeloPalette.athleticGreen
+        case .negative:
+            return VeloPalette.athleticBlue.opacity(0.82)
+        case .neutral:
+            return VeloPalette.secondaryText
+        }
+    }
+
     private func baselineDeltasSection(_ deltas: [RideAnalysisBaselineDelta]) -> some View {
         let scaleReference = RideAnalysisVisualGeometry.baselineScaleReference(for: deltas)
         let progress: CGFloat = hasAppearedVisuals ? 1.0 : 0.0
@@ -342,8 +368,7 @@ struct RideAIReportSectionView: View {
                         deltaPct: delta.deltaPct,
                         scaleReferencePct: scaleReference
                     )
-                    let positiveColor = VeloPalette.athleticGreen
-                    let comparisonBlue = VeloPalette.athleticBlue
+                    let accentColor = baselineDeltaColor(for: delta, direction: direction)
 
                     HStack(alignment: .center, spacing: 10) {
                         Text(delta.label)
@@ -365,17 +390,17 @@ struct RideAIReportSectionView: View {
                                 switch direction {
                                 case .positive:
                                     RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                        .fill(positiveColor)
+                                        .fill(accentColor)
                                         .frame(width: max(0, fillWidth), height: 5)
                                         .offset(x: halfWidth)
                                 case .negative:
                                     RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                        .fill(comparisonBlue.opacity(0.82))
+                                        .fill(accentColor)
                                         .frame(width: max(0, fillWidth), height: 5)
                                         .offset(x: halfWidth - fillWidth)
                                 case .neutral:
                                     Circle()
-                                        .fill(comparisonBlue.opacity(0.70))
+                                        .fill(accentColor)
                                         .frame(width: 5, height: 5)
                                         .offset(x: halfWidth - 2.5)
                                 }
@@ -391,11 +416,7 @@ struct RideAIReportSectionView: View {
 
                         Text(delta.valueText)
                             .font(VeloTypography.custom(size: 13, weight: .medium))
-                            .foregroundStyle(
-                                direction == .positive
-                                    ? positiveColor
-                                    : (direction == .negative ? comparisonBlue : VeloPalette.secondaryText)
-                            )
+                            .foregroundStyle(accentColor)
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                             .contentTransition(.numericText())
@@ -990,12 +1011,15 @@ struct RideAIReportSectionView: View {
 
             Button("重试") {
                 HapticFeedback.light()
-                Task {
+                manualLoadTask?.cancel()
+                manualLoadTask = Task {
                     await loadReport(forceRefresh: false, shouldRefreshRecoveryIfNil: true)
                 }
             }
             .font(VeloTypography.body(size: 14, weight: .semibold))
             .foregroundStyle(VeloPalette.primaryText)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
             .buttonStyle(.plain)
         }
     }
@@ -1067,6 +1091,7 @@ struct RideAIReportSectionView: View {
                 showAsRefresh = true
                 isRefreshing = true
             } else {
+                guard !isLoadingInitial else { return }
                 showAsRefresh = false
                 isLoadingInitial = true
             }

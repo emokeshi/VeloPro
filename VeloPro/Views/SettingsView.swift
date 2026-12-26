@@ -144,10 +144,10 @@ struct SettingsView: View {
     @State private var cloudSyncSheetStatusTone: CloudSyncSheetStatusTone?
     @State private var currentSyncUserID = ""
     @State private var hasCopiedSyncUserID = false
-    @State private var isSwitchUserIDAlertPresented = false
     @State private var isSwitchUserIDConfirmAlertPresented = false
     @State private var switchUserIDInput = ""
     @State private var pendingSwitchUserID = ""
+    @FocusState private var isBackupCodeFocused: Bool
     @State private var isClearRemoteDataAlertPresented = false
     @State private var voicePreviewTask: Task<Void, Never>?
     @State private var voicePrewarmTask: Task<Void, Never>?
@@ -651,27 +651,6 @@ struct SettingsView: View {
                     .foregroundStyle(VeloPalette.athleticBlue)
                 }
             }
-            .alert("切换备份码", isPresented: $isSwitchUserIDAlertPresented) {
-                TextField("u_xxxxxxxxxxxx", text: $switchUserIDInput)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("取消", role: .cancel) {}
-                Button("继续") {
-                    prepareImportedSyncUserIDSwitch()
-                }
-            } message: {
-                Text("输入 u_ 开头的换机备份码")
-            }
-            .alert("确认切换备份码", isPresented: $isSwitchUserIDConfirmAlertPresented) {
-                Button("取消", role: .cancel) {
-                    pendingSwitchUserID = ""
-                }
-                Button("清除并切换", role: .destructive) {
-                    applyImportedSyncUserID()
-                }
-            } message: {
-                Text("切换至 \(pendingSwitchUserID) 并覆盖本地记录")
-            }
             .alert("清空云端数据", isPresented: $isClearRemoteDataAlertPresented) {
                 Button("取消", role: .cancel) {}
                 Button("确认清空", role: .destructive) {
@@ -688,7 +667,11 @@ struct SettingsView: View {
         isBusy: Bool,
         isRideActive: Bool
     ) -> some View {
-        List {
+        let canSubmitSwitch = !isBusy
+            && !isRideActive
+            && !switchUserIDInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return List {
             Section {
                 HStack(spacing: 10) {
                     Text(displayUserID)
@@ -723,28 +706,69 @@ struct SettingsView: View {
             }
 
             Section {
+                HStack(spacing: 8) {
+                    TextField("输入 u_ 开头的换机备份码", text: $switchUserIDInput)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(VeloPalette.primaryText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($isBackupCodeFocused)
+                        .disabled(isBusy || isRideActive)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            if canSubmitSwitch {
+                                prepareImportedSyncUserIDSwitch()
+                            }
+                        }
+
+                    if !switchUserIDInput.isEmpty && !isBusy {
+                        Button {
+                            switchUserIDInput = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(VeloPalette.secondaryText)
+                                .frame(minWidth: 32, minHeight: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空备份码输入")
+                    }
+                }
+                .listRowBackground(VeloPalette.cardSurface)
+
                 Button {
                     triggerLightHaptic()
-                    switchUserIDInput = ""
-                    isSwitchUserIDAlertPresented = true
+                    isBackupCodeFocused = false
+                    prepareImportedSyncUserIDSwitch()
                 } label: {
-                    HStack {
-                        Text("切换备份码")
+                    HStack(spacing: 12) {
+                        Text(isSyncingNow ? "切换中" : "切换备份码")
                             .font(.body.weight(.medium))
                             .foregroundStyle(
-                                (isBusy || isRideActive)
-                                    ? VeloPalette.secondaryText.opacity(0.45)
-                                    : VeloPalette.athleticBlue
+                                canSubmitSwitch
+                                    ? VeloPalette.athleticBlue
+                                    : VeloPalette.secondaryText.opacity(0.45)
                             )
                         Spacer()
+                        if isSyncingNow {
+                            ProgressView()
+                                .tint(VeloPalette.athleticBlue)
+                        }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(isBusy || isRideActive)
+                .disabled(!canSubmitSwitch)
                 .listRowBackground(VeloPalette.cardSurface)
+            } header: {
+                Text("切换备份码")
             } footer: {
-                if isRideActive {
+                if let statusMessage = cloudSyncSheetStatusMessage {
+                    Text(statusMessage)
+                        .font(.footnote)
+                        .foregroundStyle(activeCloudSyncSheetStatusColor)
+                } else if isRideActive {
                     Text("骑行中无法切换备份码。")
                         .font(.footnote)
                         .foregroundStyle(VeloPalette.secondaryText)
@@ -753,9 +777,25 @@ struct SettingsView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(VeloPalette.canvasBackground.ignoresSafeArea())
         .navigationTitle("换机备份码")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            switchUserIDInput = ""
+            cloudSyncSheetStatusMessage = nil
+            cloudSyncSheetStatusTone = nil
+        }
+        .alert("确认切换备份码", isPresented: $isSwitchUserIDConfirmAlertPresented) {
+            Button("取消", role: .cancel) {
+                pendingSwitchUserID = ""
+            }
+            Button("清除并切换", role: .destructive) {
+                applyImportedSyncUserID()
+            }
+        } message: {
+            Text("切换至 \(pendingSwitchUserID) 并覆盖本地记录")
+        }
     }
 
     nonisolated static func formattedAppVersion(bundle: Bundle = .main) -> String {
@@ -966,6 +1006,7 @@ struct SettingsView: View {
                     isRideSessionActive: isRideActive
                 )
                 currentSyncUserID = result.newUserID
+                switchUserIDInput = ""
                 syncTransientIsHighlighted = true
                 syncTransientStatus = result.didSyncRemotely ? "已切换并同步" : "已切换备份码"
                 cloudSyncSheetStatusTone = .highlighted
@@ -1196,7 +1237,7 @@ private struct BodyAndBikeSettingsView: View {
         }
         .sheet(item: $activeWheelEditor) { editor in
             wheelEditorSheet(for: editor)
-                .presentationDetents([.height(328)])
+                .presentationDetents([.height(376)])
                 .presentationDragIndicator(.visible)
                 .presentationBackground(VeloPalette.canvasBackground)
         }
@@ -1727,6 +1768,8 @@ private struct DrivetrainCassetteEditorSheet: View {
     @Environment(RideSettingsStore.self) private var settingsStore
 
     @State private var customCogsInput = ""
+    @State private var showValidationErrorOnDone = false
+    @FocusState private var isCustomCogsFocused: Bool
 
     private var currentConfig: Di2DrivetrainConfig {
         settingsStore.settings.di2DrivetrainConfig
@@ -1749,6 +1792,8 @@ private struct DrivetrainCassetteEditorSheet: View {
                         let isSelected = currentConfig.effectiveCassetteCogs == option.effectiveCogs
                         Button {
                             HapticFeedback.selection()
+                            isCustomCogsFocused = false
+                            showValidationErrorOnDone = false
                             applyQuickOption(option)
                         } label: {
                             HStack(spacing: 12) {
@@ -1784,6 +1829,16 @@ private struct DrivetrainCassetteEditorSheet: View {
                     .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
+                    .focused($isCustomCogsFocused)
+                    .onChange(of: customCogsInput) { _, newValue in
+                        showValidationErrorOnDone = false
+                        if newValue.contains("\n") || newValue.contains("\r") {
+                            customCogsInput = newValue
+                                .replacingOccurrences(of: "\r", with: "")
+                                .replacingOccurrences(of: "\n", with: "")
+                            isCustomCogsFocused = false
+                        }
+                    }
                     .listRowBackground(VeloPalette.cardSurface)
 
                     HStack(spacing: 12) {
@@ -1796,7 +1851,11 @@ private struct DrivetrainCassetteEditorSheet: View {
                         } else {
                             Text("需 8–13 个不重复齿数，范围 9–60T")
                                 .font(.footnote)
-                                .foregroundStyle(VeloPalette.statusAmber)
+                                .foregroundStyle(
+                                    showValidationErrorOnDone
+                                        ? VeloPalette.destructiveRed
+                                        : VeloPalette.statusAmber
+                                )
                         }
 
                         Spacer(minLength: 8)
@@ -1805,6 +1864,8 @@ private struct DrivetrainCassetteEditorSheet: View {
                         Button {
                             guard let parsed = parsedCustomCogs else { return }
                             HapticFeedback.medium()
+                            isCustomCogsFocused = false
+                            showValidationErrorOnDone = false
                             applyCustomCogs(parsed)
                         } label: {
                             Text("应用齿比")
@@ -1825,23 +1886,62 @@ private struct DrivetrainCassetteEditorSheet: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(VeloPalette.canvasBackground.ignoresSafeArea())
             .navigationTitle("飞轮规格")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        isCustomCogsFocused = false
+                        dismiss()
+                    }
+                    .foregroundStyle(VeloPalette.secondaryText)
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") {
-                        HapticFeedback.light()
-                        dismiss()
+                        handleDoneTap()
                     }
                     .fontWeight(.semibold)
                     .foregroundStyle(VeloPalette.athleticBlue)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") {
+                        isCustomCogsFocused = false
+                    }
+                    .fontWeight(.semibold)
+                    .tint(VeloPalette.athleticBlue)
                 }
             }
             .onAppear {
                 syncInputFromConfig()
             }
         }
+    }
+
+    private func handleDoneTap() {
+        isCustomCogsFocused = false
+        let normalizedCurrent = currentConfig.effectiveCassetteCogs.map(String.init).joined(separator: ", ")
+        let trimmedInput = customCogsInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let parsed = parsedCustomCogs {
+            if parsed != currentConfig.effectiveCassetteCogs {
+                applyCustomCogs(parsed)
+            }
+            HapticFeedback.light()
+            dismiss()
+            return
+        }
+
+        if trimmedInput == normalizedCurrent {
+            HapticFeedback.light()
+            dismiss()
+            return
+        }
+
+        showValidationErrorOnDone = true
+        HapticFeedback.light()
     }
 
     private func syncInputFromConfig() {
@@ -1915,12 +2015,15 @@ private struct VeloStepperSettingRow<Value: Strideable>: View {
 
             Stepper("", value: value, in: range, step: step)
                 .labelsHidden()
+                .accessibilityLabel(title)
         }
         .padding(.vertical, 2)
     }
 }
 
 private struct VeloSegmentedPickerRow<Option: Hashable & Identifiable>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     let title: String
     let options: [Option]
     let pickerMaxWidth: CGFloat
@@ -1928,10 +2031,25 @@ private struct VeloSegmentedPickerRow<Option: Hashable & Identifiable>: View {
     let optionTitle: (Option) -> String
 
     var body: some View {
+        Group {
+            if dynamicTypeSize >= .xxLarge {
+                stackedLayout
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    inlineLayout
+                    stackedLayout
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var inlineLayout: some View {
         HStack(spacing: 12) {
             Text(title)
                 .font(.body)
                 .foregroundStyle(VeloPalette.primaryText)
+                .lineLimit(1)
                 .layoutPriority(1)
 
             Spacer(minLength: 8)
@@ -1944,7 +2062,21 @@ private struct VeloSegmentedPickerRow<Option: Hashable & Identifiable>: View {
             .pickerStyle(.segmented)
             .frame(maxWidth: pickerMaxWidth)
         }
-        .padding(.vertical, 2)
+    }
+
+    private var stackedLayout: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.body)
+                .foregroundStyle(VeloPalette.primaryText)
+
+            Picker(title, selection: selection) {
+                ForEach(options) { item in
+                    Text(optionTitle(item)).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
     }
 }
 

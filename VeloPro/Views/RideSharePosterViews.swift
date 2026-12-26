@@ -793,6 +793,8 @@ private struct EditorialReceiptPosterView: View {
                             .font(VeloTypography.custom(size: 10, weight: .bold))
                             .tracking(2.2)
                             .foregroundStyle(primary.opacity(0.75))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
@@ -1152,11 +1154,14 @@ private struct PosterBrandWordmark: View {
                 .font(VeloTypography.custom(size: 11.5, weight: .bold))
                 .tracking(2.8)
                 .foregroundStyle(color)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
-/// 海报单列指标排版：自然紧凑中文标签 + 凝缩等宽大数字与克制单位。
+/// 海报单列指标排版：自然紧凑中文标签 + 凝缩等宽大数字与克制单位（统一缩放，避免窄画幅截断单位）。
 private struct PosterMetricColumn: View {
     let item: RideShareMetricItem
     var useCompactLabel: Bool = false
@@ -1174,19 +1179,23 @@ private struct PosterMetricColumn: View {
                 .foregroundStyle(labelColor)
                 .lineLimit(1)
 
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
+            if let unit = item.unit, !unit.isEmpty {
+                let valueText = Text(item.value)
+                    .font(VeloTypography.custom(size: valueSize, weight: .semibold))
+                    .foregroundStyle(valueColor)
+                let unitText = Text("\u{2009}\(unit)")
+                    .font(VeloTypography.metricUnit(size: unitSize, weight: .medium))
+                    .foregroundStyle(unitColor)
+                Text("\(valueText)\(unitText)")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.58)
+            } else {
                 Text(item.value)
                     .font(VeloTypography.custom(size: valueSize, weight: .semibold))
                     .foregroundStyle(valueColor)
-
-                if let unit = item.unit, !unit.isEmpty {
-                    Text(unit)
-                        .font(VeloTypography.metricUnit(size: unitSize, weight: .medium))
-                        .foregroundStyle(unitColor)
-                }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.58)
             }
-            .lineLimit(1)
-            .minimumScaleFactor(0.68)
         }
     }
 }

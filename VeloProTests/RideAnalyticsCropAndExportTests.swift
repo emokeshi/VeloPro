@@ -502,6 +502,45 @@ struct RideAnalyticsCropAndExportTests {
         #expect(abs(splits[0].distanceMeters - 1_000.0) < 1e-3)
         #expect(abs(splits[0].duration - 130.0) < 1e-3)
     }
+
+    @Test("B-3/B-4/B-25: 裁剪非均匀索引映射、区间时长四舍五入与短距/长距刻度去重")
+    func cropNonUniformIndexMapZoneDurationRoundingAndAxisTicks() {
+        // 1. 构造含长静止停顿的轨迹：前 10 点移动，中 60 点静止重合，后 10 点移动
+        var pts: [TrackPoint] = []
+        for i in 0..<10 {
+            pts.append(makePoint(second: Double(i), distanceMeters: Double(i * 10), speed: 10))
+        }
+        let stopDist = 90.0
+        for i in 10..<70 {
+            pts.append(makePoint(second: Double(i), distanceMeters: stopDist, speed: 0))
+        }
+        for i in 70..<80 {
+            pts.append(makePoint(second: Double(i), distanceMeters: stopDist + Double((i - 69) * 10), speed: 10))
+        }
+        let routeMap = RideCropDisplayRouteMap.build(from: pts, maxSampledPoints: 900)
+        #expect(!routeMap.coordinates.isEmpty)
+        #expect(routeMap.coordinates.count == routeMap.rawTrackIndices.count)
+        // 静止段中任意点都应映射回同一停顿顶点，而不是线性偏移到后续路段
+        let stopStartDisplay = routeMap.displayIndex(forRawIndex: 10)
+        let stopMidDisplay = routeMap.displayIndex(forRawIndex: 40)
+        let stopEndDisplay = routeMap.displayIndex(forRawIndex: 69)
+        #expect(stopMidDisplay >= stopStartDisplay && stopMidDisplay <= stopEndDisplay)
+        #expect(stopEndDisplay < routeMap.displayIndex(forRawIndex: 79))
+
+        // 2. zoneDuration 先四舍五入整秒再判定满 1 小时，杜绝 "60:00"
+        #expect(RideMetricsFormatter.zoneDuration(0) == "00:00")
+        #expect(RideMetricsFormatter.zoneDuration(3599.4) == "59:59")
+        #expect(RideMetricsFormatter.zoneDuration(3599.6) == "1:00:00")
+        #expect(RideMetricsFormatter.zoneDuration(3600.0) == "1:00:00")
+
+        // 3. 短距离 (< 0.4 km) 刻度标签无重复，长距离 (105 km) 尾部不贴边溢出
+        let shortTicks = ChartAxisTicks.distanceTicks(maxDistanceKm: 0.35)
+        let shortLabels = shortTicks.labeledTicks.map { ChartAxisTicks.formatDistanceTick($0, step: shortTicks.step) }
+        #expect(Set(shortLabels).count == shortLabels.count)
+
+        let longTicks = ChartAxisTicks.distanceTicks(maxDistanceKm: 105.0)
+        #expect(longTicks.labeledTicks.allSatisfy { $0 < 105.0 * 0.92 })
+    }
 }
 
 // MARK: - 轻量 GPX XML 校验器

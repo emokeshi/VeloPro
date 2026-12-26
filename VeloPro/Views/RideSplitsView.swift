@@ -100,7 +100,7 @@ struct RideSplitsView: View {
             // 极简灰字表头：左对齐等宽列
             HStack(alignment: .center, spacing: 8) {
                 Color.clear
-                    .frame(width: 26, height: 1)
+                    .frame(width: 32, height: 1)
 
                 Text("时间")
                     .frame(width: 68, alignment: .leading)
@@ -124,10 +124,14 @@ struct RideSplitsView: View {
     }
 
     private func previewSplitRow(_ split: RideSplit, maxSpeed: Double, showHeartRate: Bool) -> some View {
-        let indexText: String = if split.isPartial {
-            String(format: "%.1f", split.distanceMeters / 1000.0)
+        let indexText: String
+        if split.isPartial {
+            let km = split.distanceMeters / 1000.0
+            indexText = km < 0.1
+                ? String(format: "%.2f", max(0.01, km))
+                : String(format: "%.1f", km)
         } else {
-            "\(split.index)"
+            indexText = "\(split.index)"
         }
         let durationText = RideMetricsFormatter.compactDuration(split.duration)
         let speedText = "\(RideMetricsFormatter.speedKmh(split.averageSpeed)) km/h"
@@ -149,7 +153,7 @@ struct RideSplitsView: View {
                     .foregroundStyle(VeloPalette.secondaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
-                    .frame(width: 26, alignment: .leading)
+                    .frame(width: 32, alignment: .leading)
 
                 Text(durationText)
                     .font(VeloTypography.custom(size: 16, weight: .semibold))
@@ -199,7 +203,7 @@ struct RideSplitsView: View {
                     }
                 }
                 .frame(height: 4)
-                .padding(.leading, 34)
+                .padding(.leading, 40)
             }
         }
     }
@@ -218,15 +222,9 @@ struct AllRideSplitsSheetView: View {
     var body: some View {
         NavigationStack {
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 14) {
-                    RideDetailCard {
-                        VStack(spacing: 0) {
-                            sheetHeaderRow
-                                .padding(.bottom, 10)
-
-                            HairlineDivider(axis: .horizontal)
-                                .opacity(0.45)
-
+                RideDetailCard(innerPadding: 14) {
+                    LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                        Section {
                             ForEach(Array(splits.enumerated()), id: \.element.id) { idx, split in
                                 if idx > 0 {
                                     HairlineDivider(axis: .horizontal)
@@ -234,6 +232,15 @@ struct AllRideSplitsSheetView: View {
                                 }
                                 sheetSplitRow(split)
                             }
+                        } header: {
+                            VStack(spacing: 0) {
+                                sheetHeaderRow
+                                    .padding(.top, 2)
+                                    .padding(.bottom, 10)
+                                HairlineDivider(axis: .horizontal)
+                                    .opacity(0.45)
+                            }
+                            .background(VeloPalette.cardSurface)
                         }
                     }
                 }
@@ -261,9 +268,9 @@ struct AllRideSplitsSheetView: View {
     }
 
     private var sheetHeaderRow: some View {
-        HStack(alignment: .bottom, spacing: 6) {
+        HStack(alignment: .bottom, spacing: 4) {
             Text("公里")
-                .frame(width: 34, alignment: .leading)
+                .frame(width: 48, alignment: .leading)
 
             Text("时间")
                 .frame(width: 48, alignment: .leading)
@@ -283,7 +290,7 @@ struct AllRideSplitsSheetView: View {
                         .font(VeloTypography.caption(size: 10, weight: .regular))
                         .foregroundStyle(.secondary.opacity(0.8))
                 }
-                .frame(width: 46, alignment: .trailing)
+                .frame(width: 42, alignment: .trailing)
             }
 
             VStack(alignment: .trailing, spacing: 1) {
@@ -292,7 +299,7 @@ struct AllRideSplitsSheetView: View {
                     .font(VeloTypography.caption(size: 10, weight: .regular))
                     .foregroundStyle(.secondary.opacity(0.8))
             }
-            .frame(width: 46, alignment: .trailing)
+            .frame(width: 42, alignment: .trailing)
 
             VStack(alignment: .trailing, spacing: 1) {
                 Text("海拔")
@@ -300,7 +307,7 @@ struct AllRideSplitsSheetView: View {
                     .font(VeloTypography.caption(size: 10, weight: .regular))
                     .foregroundStyle(.secondary.opacity(0.8))
             }
-            .frame(width: 46, alignment: .trailing)
+            .frame(width: 42, alignment: .trailing)
         }
         .font(VeloTypography.metricLabel(size: 12, weight: .medium))
         .foregroundStyle(.secondary)
@@ -322,7 +329,7 @@ struct AllRideSplitsSheetView: View {
         }
         let elevationText = RideMetricsFormatter.signedElevationDelta(split.elevationDelta)
 
-        return HStack(alignment: .center, spacing: 6) {
+        return HStack(alignment: .center, spacing: 4) {
             HStack(spacing: 2) {
                 Text(kmText)
                     .font(VeloTypography.custom(size: 14, weight: .semibold))
@@ -334,9 +341,10 @@ struct AllRideSplitsSheetView: View {
                     Text("余")
                         .font(VeloTypography.caption(size: 9.5, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
-            .frame(width: 34, alignment: .leading)
+            .frame(width: 48, alignment: .leading)
 
             Text(durationText)
                 .font(VeloTypography.custom(size: 14, weight: .semibold))
@@ -357,20 +365,20 @@ struct AllRideSplitsSheetView: View {
                     .font(VeloTypography.custom(size: 14, weight: .semibold))
                     .foregroundStyle(split.averageHeartRate == nil ? VeloPalette.secondaryText : VeloPalette.semanticHeartRate)
                     .lineLimit(1)
-                    .frame(width: 46, alignment: .trailing)
+                    .frame(width: 42, alignment: .trailing)
             }
 
             Text(powerText)
                 .font(VeloTypography.custom(size: 14, weight: .medium))
                 .foregroundStyle(powerText == "--" ? Color.secondary : Color.primary)
                 .lineLimit(1)
-                .frame(width: 46, alignment: .trailing)
+                .frame(width: 42, alignment: .trailing)
 
             Text(elevationText)
                 .font(VeloTypography.custom(size: 14, weight: .medium))
                 .foregroundStyle(Int(split.elevationDelta.rounded()) == 0 ? Color.secondary : Color.primary)
                 .lineLimit(1)
-                .frame(width: 46, alignment: .trailing)
+                .frame(width: 42, alignment: .trailing)
         }
         .frame(height: 42)
     }

@@ -32,28 +32,27 @@ struct HeartRateZoneChartView: View {
         entries.map(\.duration).max() ?? 0.0
     }
 
+    private var sharedReservedDurationWidth: CGFloat {
+        let maxRoundedSeconds = max(0, Int((maxZoneDuration.isFinite ? maxZoneDuration : 0).rounded()))
+        if maxRoundedSeconds >= 36_000 { return 74 }
+        return maxRoundedSeconds >= 3600 ? 64 : 52
+    }
+
     var body: some View {
         if totalDuration > 0 {
+            let reservedWidth = sharedReservedDurationWidth
             VStack(alignment: .leading, spacing: 11) {
                 ForEach(entries) { entry in
-                    zoneRow(entry)
+                    zoneRow(entry, reservedDurationWidth: reservedWidth)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func formattedZoneDuration(_ seconds: TimeInterval) -> String {
-        let clamped = max(0, seconds.isFinite ? seconds : 0)
-        if clamped >= 3600 {
-            return RideMetricsFormatter.detailDuration(clamped)
-        }
-        return RideMetricsFormatter.minutesSeconds(clamped)
-    }
-
-    private func zoneRow(_ entry: HeartRateZoneEntry) -> some View {
+    private func zoneRow(_ entry: HeartRateZoneEntry, reservedDurationWidth: CGFloat) -> some View {
         let zoneColor = VeloPalette.heartRateZoneColor(entry.zone)
-        let durationText = formattedZoneDuration(entry.duration)
+        let durationText = RideMetricsFormatter.zoneDuration(entry.duration)
         let rangeText = entry.zone.bpmRangeText(for: settings)
         let relativeRatio: Double = maxZoneDuration > 0
             ? min(max(entry.duration / maxZoneDuration, 0.0), 1.0)
@@ -68,7 +67,6 @@ struct HeartRateZoneChartView: View {
 
             // 中段：胶囊进度条（0 时长时显示 8pt 对应色实心圆点）+ 紧贴其后的时长
             GeometryReader { proxy in
-                let reservedDurationWidth: CGFloat = durationText.count > 5 ? 64 : 52
                 let barSpacing: CGFloat = 8
                 let maxBarWidth = max(8, proxy.size.width - reservedDurationWidth - barSpacing)
                 let dotDiameter: CGFloat = 8

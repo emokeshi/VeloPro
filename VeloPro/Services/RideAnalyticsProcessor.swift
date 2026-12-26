@@ -345,18 +345,26 @@ nonisolated enum ChartAxisTicks: Sendable {
         let step = niceStep(for: rawStep)
 
         var ticks: [Double] = []
-        let rightMargin = maxDistanceKm * 0.96
+        var seenLabels: Set<String> = []
+        let rightMargin = maxDistanceKm * 0.92
         var current = step
         while current < rightMargin {
-            ticks.append((current * 1000.0).rounded() / 1000.0)
+            let rounded = (current * 1000.0).rounded() / 1000.0
+            let formatted = formatDistanceTick(rounded, step: step)
+            if seenLabels.insert(formatted).inserted {
+                ticks.append(rounded)
+            }
             current += step
             if ticks.count >= 8 { break }
         }
         return (step, ticks)
     }
 
-    /// 格式化 X 轴公里标签（例如 `0.5 km`、`1.0 km`、`5 km`）。
+    /// 格式化 X 轴公里标签（例如 `0.05 km`、`0.5 km`、`5 km`）。
     static func formatDistanceTick(_ km: Double, step: Double) -> String {
+        if step < 0.1 {
+            return String(format: "%.2f km", km)
+        }
         if step < 1.0 {
             return String(format: "%.1f km", km)
         }

@@ -42,11 +42,14 @@ struct RideShareStudioView: View {
     // 当前画幅的地图快照缓存与加载态（切画幅与退出时及时释放旧画幅高分图，避免双份内存驻留）
     @State private var mapSnapshots: [RideSharePosterTemplate: UIImage] = [:]
     @State private var loadingMapTemplates: Set<RideSharePosterTemplate> = []
+    @State private var mapLoadGeneration: UInt64 = 0
 
     // 照片选择状态（拖拽/缩放瞬态手势完全隔离在 RideShareInteractivePosterStageView 内部）
     @State private var selectedPhotoPickerItem: PhotosPickerItem?
     @State private var selectedPhoto: UIImage?
     @State private var isLoadingPhoto = false
+    @State private var photoLoadTask: Task<Void, Never>?
+    @State private var photoLoadGeneration: UInt64 = 0
     @State private var photoGestureResetToken = 0
 
     // 轻定制弹窗与导出反馈状态
@@ -90,6 +93,10 @@ struct RideShareStudioView: View {
 
     private var isExporting: Bool {
         activeExportAction != nil
+    }
+
+    private var isExportBlocked: Bool {
+        isExporting || isLoadingTrack || isLoadingPhoto
     }
 
     private var isPhotoFramingEnabled: Bool {
@@ -162,14 +169,18 @@ struct RideShareStudioView: View {
             await preloadMapSnapshots(for: configuration.aspectRatio)
         }
         .onChange(of: selectedPhotoPickerItem) { _, newItem in
+            photoLoadTask?.cancel()
+            photoLoadTask = nil
             guard let newItem else { return }
-            Task {
+            photoLoadTask = Task {
                 await loadPickedPhoto(from: newItem)
             }
         }
         .onDisappear {
             savedBannerResetTask?.cancel()
             savedBannerResetTask = nil
+            photoLoadTask?.cancel()
+            photoLoadTask = nil
             mapSnapshots.removeAll(keepingCapacity: false)
             loadingMapTemplates.removeAll(keepingCapacity: false)
             cleanupPendingShareFile()
@@ -229,7 +240,7 @@ struct RideShareStudioView: View {
                 .foregroundStyle(VeloPalette.primaryText)
                 .lineLimit(1)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 Button {
                     HapticFeedback.light()
                     dismiss()
@@ -238,13 +249,15 @@ struct RideShareStudioView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(VeloPalette.primaryText)
                         .veloFloatingGlassCircle(diameter: 34, material: .regularMaterial)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.veloTactilePress)
                 .accessibilityLabel("关闭海报工坊")
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 0) {
                     Button {
                         toggleAspectRatio()
                     } label: {
@@ -252,6 +265,8 @@ struct RideShareStudioView: View {
                             .font(VeloTypography.caption(size: 12.5, weight: .semibold))
                             .foregroundStyle(VeloPalette.primaryText)
                             .rideShareCapsuleChrome(horizontalPadding: 10, minWidth: 44, height: 32)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.veloTactilePress)
                     .disabled(isExporting)
@@ -273,6 +288,8 @@ struct RideShareStudioView: View {
                                 )
                         }
                         .rideShareCapsuleChrome(horizontalPadding: 10, height: 32)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.veloTactilePress)
                     .disabled(isExporting)
@@ -280,7 +297,7 @@ struct RideShareStudioView: View {
                 }
             }
         }
-        .frame(height: 40)
+        .frame(minHeight: 44)
     }
 
     // MARK: - 2. 主预览舞台
@@ -422,6 +439,8 @@ struct RideShareStudioView: View {
         Button(action: action) {
             label()
                 .rideShareCapsuleChrome(horizontalPadding: horizontalPadding, height: 36)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.veloTactilePress)
         .accessibilityLabel(accessibilityLabel)
@@ -467,7 +486,8 @@ struct RideShareStudioView: View {
                 }
             }
             .buttonStyle(.veloTactilePress)
-            .disabled(isExporting)
+            .disabled(isExportBlocked)
+            .opacity(isExportBlocked && !isExporting ? 0.55 : 1.0)
 
             Button {
                 Task {
@@ -493,7 +513,8 @@ struct RideShareStudioView: View {
                 .background(VeloPalette.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             .buttonStyle(.veloTactilePress)
-            .disabled(isExporting)
+            .disabled(isExportBlocked)
+            .opacity(isExportBlocked && !isExporting ? 0.55 : 1.0)
         }
     }
 
@@ -537,6 +558,10 @@ struct RideShareStudioView: View {
 
     private func clearSelectedPhoto() {
         HapticFeedback.light()
+        photoLoadTask?.cancel()
+        photoLoadTask = nil
+        photoLoadGeneration &+= 1
+        isLoadingPhoto = false
         selectedPhotoPickerItem = nil
         photoGestureResetToken &+= 1
         withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
@@ -604,6 +629,8 @@ struct RideShareStudioView: View {
     }
 
     private func preloadMapSnapshots(for aspectRatio: RideShareAspectRatio) async {
+        mapLoadGeneration &+= 1
+        let generation = mapLoadGeneration
         let mapTemplates = RideSharePosterTemplate.allCases.filter { $0.requiredMapSnapshotStyle != nil }
 
         // 切画幅时清空旧画幅的 View 层引用，仅保留当前画幅的同步缓存命中结果，避免双份高分图常驻内存
@@ -629,14 +656,18 @@ struct RideShareStudioView: View {
         mapSnapshots = currentRatioSnapshots
 
         guard !missingTemplates.isEmpty, trackPoints.count >= 2 else {
-            loadingMapTemplates.removeAll(keepingCapacity: false)
+            if !Task.isCancelled, mapLoadGeneration == generation {
+                loadingMapTemplates.removeAll(keepingCapacity: false)
+            }
             return
         }
 
         loadingMapTemplates = Set(missingTemplates)
         defer {
-            for template in missingTemplates {
-                loadingMapTemplates.remove(template)
+            if !Task.isCancelled, mapLoadGeneration == generation {
+                for template in missingTemplates {
+                    loadingMapTemplates.remove(template)
+                }
             }
         }
 
@@ -668,12 +699,13 @@ struct RideShareStudioView: View {
             }
 
             for await (template, image) in group {
-                loadingMapTemplates.remove(template)
                 guard !Task.isCancelled,
-                      configuration.aspectRatio == aspectRatio,
-                      let image else {
+                      mapLoadGeneration == generation,
+                      configuration.aspectRatio == aspectRatio else {
                     continue
                 }
+                loadingMapTemplates.remove(template)
+                guard let image else { continue }
                 withAnimation(.easeInOut(duration: 0.24)) {
                     mapSnapshots[template] = image
                 }
@@ -684,11 +716,19 @@ struct RideShareStudioView: View {
     // MARK: - 照片后台安全降采样加载
 
     private func loadPickedPhoto(from item: PhotosPickerItem) async {
+        photoLoadGeneration &+= 1
+        let generation = photoLoadGeneration
         isLoadingPhoto = true
-        defer { isLoadingPhoto = false }
+        defer {
+            if photoLoadGeneration == generation {
+                isLoadingPhoto = false
+            }
+        }
 
         do {
             guard let data = try await item.loadTransferable(type: Data.self), !data.isEmpty else {
+                guard !Task.isCancelled, photoLoadGeneration == generation else { return }
+                selectedPhotoPickerItem = nil
                 alertErrorMessage = "无法读取照片，请重试。"
                 return
             }
@@ -700,8 +740,9 @@ struct RideShareStudioView: View {
                 )
             }.value
 
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, photoLoadGeneration == generation else { return }
             guard let decoded else {
+                selectedPhotoPickerItem = nil
                 alertErrorMessage = "照片格式不支持。"
                 return
             }
@@ -717,7 +758,8 @@ struct RideShareStudioView: View {
                 }
             }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, photoLoadGeneration == generation else { return }
+            selectedPhotoPickerItem = nil
             alertErrorMessage = "读取照片失败，请重试。"
         }
     }
@@ -752,7 +794,7 @@ struct RideShareStudioView: View {
     }
 
     private func handleSaveToPhotoLibrary() async {
-        guard !isExporting else { return }
+        guard !isExportBlocked else { return }
         let snapshotConfig = configuration
         let snapshotPayload = payload
         let snapshotPhoto = selectedPhoto
@@ -796,7 +838,7 @@ struct RideShareStudioView: View {
     }
 
     private func handleSharePoster() async {
-        guard !isExporting else { return }
+        guard !isExportBlocked else { return }
         let snapshotConfig = configuration
         let snapshotPayload = payload
         let snapshotPhoto = selectedPhoto
@@ -857,21 +899,36 @@ private struct RideShareInteractivePosterStageView: View {
 
     @State private var posterPreviewSize: CGSize = RideShareAspectRatio.portrait4x5.canvasSize
     @State private var gestureBaseTransform: RideSharePhotoTransform?
-    @State private var activeDragTranslation: CGSize = .zero
-    @State private var activeMagnification: CGFloat = 1.0
-    @State private var isDraggingPhoto = false
-    @State private var isMagnifyingPhoto = false
-    @State private var livePhotoTransform: RideSharePhotoTransform?
+    @GestureState private var dragTranslation: CGSize = .zero
+    @GestureState private var pinchMagnification: CGFloat = 1.0
+    @GestureState private var isDragActive = false
+    @GestureState private var isPinchActive = false
 
     private var isPhotoFramingEnabled: Bool {
         configuration.template == .photoStory && userPhoto != nil
     }
 
+    private var isGestureActive: Bool {
+        isDragActive || isPinchActive
+    }
+
     private var renderedConfiguration: RideSharePosterConfiguration {
-        guard let livePhotoTransform else { return configuration }
+        guard isGestureActive else { return configuration }
+        let base = gestureBaseTransform ?? RideSharePhotoTransform(
+            scale: configuration.photoScale,
+            offset: configuration.photoOffset
+        )
+        let liveTransform = RideSharePhotoFraming.applyingInteraction(
+            base: base,
+            previewTranslation: dragTranslation,
+            magnification: pinchMagnification,
+            previewSize: posterPreviewSize,
+            photoSize: userPhoto?.size,
+            canvasSize: configuration.aspectRatio.canvasSize
+        )
         var copy = configuration
-        copy.photoScale = livePhotoTransform.scale
-        copy.photoOffset = livePhotoTransform.offset
+        copy.photoScale = liveTransform.scale
+        copy.photoOffset = liveTransform.offset
         return copy
     }
 
@@ -950,7 +1007,12 @@ private struct RideShareInteractivePosterStageView: View {
                 }
             }
             .onChange(of: resetGestureToken) { _, _ in
-                resetTransientState()
+                gestureBaseTransform = nil
+            }
+            .onChange(of: isGestureActive) { _, active in
+                if !active {
+                    gestureBaseTransform = nil
+                }
             }
             .accessibilityLabel("海报预览，\(configuration.template.displayName)，\(configuration.aspectRatio.displayName)")
         }
@@ -958,87 +1020,92 @@ private struct RideShareInteractivePosterStageView: View {
 
     private var photoDragGesture: some Gesture {
         DragGesture(minimumDistance: 2)
-            .onChanged { value in
+            .updating($isDragActive) { _, state, _ in
                 guard isPhotoFramingEnabled else { return }
-                if !isDraggingPhoto {
-                    isDraggingPhoto = true
-                    if gestureBaseTransform == nil {
-                        let current = livePhotoTransform ?? RideSharePhotoTransform(
-                            scale: configuration.photoScale,
-                            offset: configuration.photoOffset
-                        )
-                        gestureBaseTransform = current
-                    }
-                }
-                activeDragTranslation = value.translation
-                updateLiveTransform()
+                state = true
             }
-            .onEnded { _ in
-                guard isDraggingPhoto else { return }
-                isDraggingPhoto = false
-                activeDragTranslation = .zero
-                commitOrRebaseGesture()
+            .updating($dragTranslation) { value, state, _ in
+                guard isPhotoFramingEnabled else { return }
+                state = value.translation
+            }
+            .onChanged { _ in
+                guard isPhotoFramingEnabled else { return }
+                if gestureBaseTransform == nil {
+                    gestureBaseTransform = RideSharePhotoTransform(
+                        scale: configuration.photoScale,
+                        offset: configuration.photoOffset
+                    )
+                }
+            }
+            .onEnded { value in
+                guard isPhotoFramingEnabled else { return }
+                let base = gestureBaseTransform ?? RideSharePhotoTransform(
+                    scale: configuration.photoScale,
+                    offset: configuration.photoOffset
+                )
+                let finalTransform = RideSharePhotoFraming.applyingInteraction(
+                    base: base,
+                    previewTranslation: value.translation,
+                    magnification: isPinchActive ? pinchMagnification : 1.0,
+                    previewSize: posterPreviewSize,
+                    photoSize: userPhoto?.size,
+                    canvasSize: configuration.aspectRatio.canvasSize
+                )
+                if isPinchActive {
+                    gestureBaseTransform = finalTransform
+                } else {
+                    configuration.photoScale = finalTransform.scale
+                    configuration.photoOffset = finalTransform.offset
+                    gestureBaseTransform = nil
+                }
             }
     }
 
     private var photoMagnifyGesture: some Gesture {
         MagnifyGesture()
-            .onChanged { value in
+            .updating($isPinchActive) { _, state, _ in
                 guard isPhotoFramingEnabled else { return }
-                if !isMagnifyingPhoto {
-                    isMagnifyingPhoto = true
-                    if gestureBaseTransform == nil {
-                        let current = livePhotoTransform ?? RideSharePhotoTransform(
-                            scale: configuration.photoScale,
-                            offset: configuration.photoOffset
-                        )
-                        gestureBaseTransform = current
-                    }
+                state = true
+            }
+            .updating($pinchMagnification) { value, state, _ in
+                guard isPhotoFramingEnabled else { return }
+                state = value.magnification
+            }
+            .onChanged { _ in
+                guard isPhotoFramingEnabled else { return }
+                if gestureBaseTransform == nil {
+                    gestureBaseTransform = RideSharePhotoTransform(
+                        scale: configuration.photoScale,
+                        offset: configuration.photoOffset
+                    )
                 }
-                activeMagnification = value.magnification
-                updateLiveTransform()
             }
-            .onEnded { _ in
-                guard isMagnifyingPhoto else { return }
-                isMagnifyingPhoto = false
-                activeMagnification = 1.0
-                commitOrRebaseGesture()
+            .onEnded { value in
+                guard isPhotoFramingEnabled else { return }
+                let base = gestureBaseTransform ?? RideSharePhotoTransform(
+                    scale: configuration.photoScale,
+                    offset: configuration.photoOffset
+                )
+                let finalTransform = RideSharePhotoFraming.applyingInteraction(
+                    base: base,
+                    previewTranslation: isDragActive ? dragTranslation : .zero,
+                    magnification: value.magnification,
+                    previewSize: posterPreviewSize,
+                    photoSize: userPhoto?.size,
+                    canvasSize: configuration.aspectRatio.canvasSize
+                )
+                if isDragActive {
+                    gestureBaseTransform = finalTransform
+                } else {
+                    configuration.photoScale = finalTransform.scale
+                    configuration.photoOffset = finalTransform.offset
+                    gestureBaseTransform = nil
+                }
             }
-    }
-
-    private func updateLiveTransform() {
-        guard let base = gestureBaseTransform else { return }
-        livePhotoTransform = RideSharePhotoFraming.applyingInteraction(
-            base: base,
-            previewTranslation: activeDragTranslation,
-            magnification: activeMagnification,
-            previewSize: posterPreviewSize,
-            photoSize: userPhoto?.size,
-            canvasSize: configuration.aspectRatio.canvasSize
-        )
-    }
-
-    private func commitOrRebaseGesture() {
-        if isDraggingPhoto || isMagnifyingPhoto {
-            if let livePhotoTransform {
-                gestureBaseTransform = livePhotoTransform
-            }
-        } else {
-            if let finalTransform = livePhotoTransform {
-                configuration.photoScale = finalTransform.scale
-                configuration.photoOffset = finalTransform.offset
-            }
-            resetTransientState()
-        }
     }
 
     private func resetTransientState() {
         gestureBaseTransform = nil
-        activeDragTranslation = .zero
-        activeMagnification = 1.0
-        isDraggingPhoto = false
-        isMagnifyingPhoto = false
-        livePhotoTransform = nil
     }
 }
 
@@ -1153,11 +1220,29 @@ private struct RideShareMetricsPickerSheet: View {
     let template: RideSharePosterTemplate
     @Binding var selectedMetrics: [RideShareMetricKind]
 
+    private var effectiveMetrics: [RideShareMetricKind] {
+        RideSharePosterConfiguration.effectiveSelectedMetrics(
+            from: selectedMetrics,
+            availableMetrics: payload.availableMetrics,
+            maxCount: template.maxDisplayedMetrics
+        )
+    }
+
+    private var templateDefaultMetrics: [RideShareMetricKind] {
+        RideSharePosterConfiguration.defaultSelectedMetrics(
+            for: payload,
+            template: template
+        )
+    }
+
     private var isAtMetricCap: Bool {
-        selectedMetrics.count >= template.maxDisplayedMetrics
+        effectiveMetrics.count >= template.maxDisplayedMetrics
     }
 
     var body: some View {
+        let currentEffective = effectiveMetrics
+        let defaults = templateDefaultMetrics
+
         VStack(spacing: 0) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -1167,8 +1252,8 @@ private struct RideShareMetricsPickerSheet: View {
 
                     Text(
                         isAtMetricCap
-                            ? "已选 \(selectedMetrics.count) / \(template.maxDisplayedMetrics) · 取消一项后可替换"
-                            : "已选 \(selectedMetrics.count) / \(template.maxDisplayedMetrics)"
+                            ? "已选 \(currentEffective.count) / \(template.maxDisplayedMetrics) · 取消一项后可替换"
+                            : "已选 \(currentEffective.count) / \(template.maxDisplayedMetrics)"
                     )
                     .font(VeloTypography.caption(size: 12, weight: .regular))
                     .foregroundStyle(VeloPalette.secondaryText)
@@ -1176,10 +1261,10 @@ private struct RideShareMetricsPickerSheet: View {
 
                 Spacer(minLength: 12)
 
-                if selectedMetrics != payload.defaultSelectedMetrics {
+                if currentEffective != defaults {
                     Button("恢复默认") {
                         HapticFeedback.light()
-                        selectedMetrics = payload.defaultSelectedMetrics
+                        selectedMetrics = defaults
                     }
                     .font(VeloTypography.body(size: 13.5, weight: .medium))
                     .foregroundStyle(VeloPalette.secondaryText)
@@ -1208,7 +1293,7 @@ private struct RideShareMetricsPickerSheet: View {
                                 .padding(.leading, 16)
                         }
 
-                        metricRow(for: kind)
+                        metricRow(for: kind, effectiveMetrics: currentEffective)
                     }
                 }
                 .veloCardChrome(cornerRadius: 16)
@@ -1219,20 +1304,25 @@ private struct RideShareMetricsPickerSheet: View {
         .background(VeloPalette.canvasBackground.ignoresSafeArea())
     }
 
-    private func metricRow(for kind: RideShareMetricKind) -> some View {
-        let selectedIndex = selectedMetrics.firstIndex(of: kind)
-        let isSelected = selectedIndex != nil
-        let isDisplayedOnCurrentTemplate = (selectedIndex ?? Int.max) < template.maxDisplayedMetrics
-        let isLastRemaining = isSelected && selectedMetrics.count <= 1
-        let isBlockedByCap = !isSelected && isAtMetricCap
+    private func metricRow(
+        for kind: RideShareMetricKind,
+        effectiveMetrics: [RideShareMetricKind]
+    ) -> some View {
+        let isSelected = effectiveMetrics.contains(kind)
+        let isLastRemaining = isSelected && effectiveMetrics.count <= 1
+        let isBlockedByCap = !isSelected && effectiveMetrics.count >= template.maxDisplayedMetrics
 
         return Button {
             guard !isBlockedByCap else { return }
             var draft = RideSharePosterConfiguration(
                 template: template,
-                selectedMetrics: selectedMetrics
+                selectedMetrics: effectiveMetrics
             )
-            let changed = draft.toggleMetric(kind, availableMetrics: payload.availableMetrics)
+            let changed = draft.toggleMetric(
+                kind,
+                availableMetrics: payload.availableMetrics,
+                maxCount: template.maxDisplayedMetrics
+            )
             if changed {
                 HapticFeedback.selection()
                 selectedMetrics = draft.selectedMetrics
@@ -1245,12 +1335,6 @@ private struct RideShareMetricsPickerSheet: View {
                     .font(VeloTypography.body(size: 15, weight: .medium))
                     .foregroundStyle(isBlockedByCap ? VeloPalette.secondaryText.opacity(0.55) : VeloPalette.primaryText)
 
-                if isSelected, !isDisplayedOnCurrentTemplate {
-                    Text("超出上限")
-                        .font(VeloTypography.caption(size: 11, weight: .medium))
-                        .foregroundStyle(VeloPalette.secondaryText)
-                }
-
                 Spacer(minLength: 8)
 
                 Text(formattedPickerValue(for: kind))
@@ -1261,7 +1345,7 @@ private struct RideShareMetricsPickerSheet: View {
                     .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(
                         isSelected
-                            ? (isDisplayedOnCurrentTemplate ? VeloPalette.athleticBlue : VeloPalette.secondaryText)
+                            ? VeloPalette.athleticBlue
                             : VeloPalette.secondaryText.opacity(isBlockedByCap ? 0.20 : 0.35)
                     )
                     .opacity(isLastRemaining ? 0.55 : 1.0)
@@ -1365,5 +1449,7 @@ private struct RideSharePhotoPickerLabelView: View {
         }
         .foregroundStyle(VeloPalette.primaryText)
         .rideShareCapsuleChrome(horizontalPadding: 13, height: 36)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
     }
 }

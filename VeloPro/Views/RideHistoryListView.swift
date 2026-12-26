@@ -367,7 +367,7 @@ struct RideHistoryListView: View {
                     let isLastOverall = sectionIndex == sections.count - 1 && isLastInSection
 
                     Button {
-                        guard navigationPath.last != ride.id else { return }
+                        guard navigationPath.isEmpty else { return }
                         navigationPath.append(ride.id)
                     } label: {
                         rideFeedCard(ride)
@@ -841,42 +841,46 @@ struct RideRhythmHeaderCard: View {
     }
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 14) {
-            VStack(alignment: .leading, spacing: 0) {
-                Text("近 14 天")
-                    .font(VeloTypography.metricLabel(size: 12.5, weight: .medium))
-                    .foregroundStyle(VeloPalette.secondaryText.opacity(0.92))
-                    .lineLimit(1)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .bottom, spacing: 14) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("近 14 天")
+                        .font(VeloTypography.metricLabel(size: 12.5, weight: .medium))
+                        .foregroundStyle(VeloPalette.secondaryText.opacity(0.92))
+                        .lineLimit(1)
 
-                VeloMetricValueText(
-                    value: recentDistanceText,
-                    unit: "km",
-                    valueFontSize: 32,
-                    valueWeight: .semibold,
-                    unitFontSize: 13.5,
-                    unitWeight: .medium,
-                    valueColor: VeloPalette.primaryText,
-                    unitColor: VeloPalette.secondaryText.opacity(0.84),
-                    unitSpacing: 3.5
-                )
-                .padding(.top, 5)
+                    VeloMetricValueText(
+                        value: recentDistanceText,
+                        unit: "km",
+                        valueFontSize: 32,
+                        valueWeight: .semibold,
+                        unitFontSize: 13.5,
+                        unitWeight: .medium,
+                        valueColor: VeloPalette.primaryText,
+                        unitColor: VeloPalette.secondaryText.opacity(0.84),
+                        unitSpacing: 3.5
+                    )
+                    .padding(.top, 5)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Text(allTimeCaption)
-                    .font(VeloTypography.metricLabel(size: 12.5, weight: .regular))
-                    .foregroundStyle(VeloPalette.secondaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-                    .padding(.top, 6)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            VStack(alignment: .trailing, spacing: 4) {
                 HStack(alignment: .bottom, spacing: barSpacing) {
                     ForEach(summary.days) { bucket in
                         rhythmColumn(for: bucket)
                     }
                 }
                 .frame(height: maxBarHeight, alignment: .bottom)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(allTimeCaption)
+                    .font(VeloTypography.metricLabel(size: 12.5, weight: .regular))
+                    .foregroundStyle(VeloPalette.secondaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+
+                Spacer(minLength: 8)
 
                 Text("今")
                     .font(VeloTypography.caption(size: 10.5, weight: summary.hasRideToday ? .semibold : .medium))
@@ -887,7 +891,6 @@ struct RideRhythmHeaderCard: View {
                     )
                     .lineLimit(1)
             }
-            .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 17)

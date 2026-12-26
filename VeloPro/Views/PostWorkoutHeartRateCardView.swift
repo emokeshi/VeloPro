@@ -180,7 +180,7 @@ struct PostWorkoutHeartRateCardView: View {
 
                 Spacer(minLength: 8)
 
-                Text("-\(drop) bpm")
+                Text(drop > 0 ? "-\(drop) bpm" : "\(drop) bpm")
                     .font(VeloTypography.custom(size: 16, weight: .semibold))
                     .foregroundStyle(VeloPalette.semanticHeartRate)
 
