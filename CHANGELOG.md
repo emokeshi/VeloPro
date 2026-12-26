@@ -8,6 +8,10 @@
 
 ## 中文
 
+### v3.9.1 (Build 46) — 2026-12-26
+- 修复 iOS 详情页与 Web `/admin` 后台心率曲线因整数采样平台产生的阶梯锯齿：展示层改为 `Double` 精度去阶梯、距离分桶均值与轻微平滑，曲线过渡更自然。
+- 最高心率、平均心率与心率区间统计口径保持不变。
+
 ### v3.9.0 (Build 45) — 2026-12-26
 - **数据同步、健康导出与指标精度**：
   - 修复了保存骑行时 Apple 健康踏频样本可能丢失的问题；崩溃恢复后继续骑行也能正确衔接之前的健康记录窗口。
@@ -112,6 +116,10 @@
 <a id="english"></a>
 
 ## English
+
+### v3.9.1 (Build 46) — 2026-12-26
+- Smoothed heart-rate chart curves on both the iOS ride detail view and Web `/admin` console by moving display processing to `Double` precision with plateau handling and distance-bucket averaging, removing visible staircase steps.
+- Peak heart rate, average heart rate, and heart-rate zone calculations remain unchanged.
 
 ### v3.9.0 (Build 45) — 2026-12-26
 - **Sync, Apple Health Export & Metric Accuracy**:
