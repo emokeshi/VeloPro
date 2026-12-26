@@ -18,7 +18,7 @@
 
   --text-primary: light-dark(#1C1C1E, #FFFFFF);
   --text-secondary: light-dark(#6E6E73, #98989F);
-  --text-tertiary: light-dark(#8E8E93, #636366);
+  --text-tertiary: light-dark(#6E6E73, #8E8E93);
 
   --border-card: light-dark(rgba(17, 17, 17, 0.08), rgba(255, 255, 255, 0.10));
   --border-strong: light-dark(rgba(17, 17, 17, 0.16), rgba(255, 255, 255, 0.18));
@@ -413,7 +413,7 @@ body {
 .login-title {
   margin: 0;
   font-size: 24px;
-  font-weight: 750;
+  font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.15;
 }
@@ -492,7 +492,7 @@ body {
 
 .brand-name {
   font-size: 18px;
-  font-weight: 750;
+  font-weight: 700;
   letter-spacing: -0.025em;
 }
 
@@ -596,6 +596,8 @@ body {
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.25;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .card-title {
@@ -629,6 +631,8 @@ body {
   font-family: var(--font-mono);
   font-size: 12px;
   color: var(--text-tertiary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* 顶部用户切换条 */
@@ -698,6 +702,7 @@ body {
   height: 9px;
   border-radius: 50%;
   flex-shrink: 0;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
 }
 
 .user-dot-lg {
@@ -746,8 +751,12 @@ body {
 
 .ledger-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 18px 24px;
+}
+
+.ledger-grid > .ledger-item:nth-child(7):last-child {
+  grid-column: span 2;
 }
 
 .ledger-item {
@@ -1035,6 +1044,15 @@ body {
   background: var(--bg-hover);
 }
 
+.data-table tbody tr.is-clickable:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
+}
+
+.data-table tbody tr.is-clickable:focus-visible td {
+  background: var(--bg-hover);
+}
+
 .data-table tbody tr.is-checked td {
   background: var(--brand-tint);
 }
@@ -1082,7 +1100,7 @@ body {
 }
 
 .ride-cell-title {
-  font-weight: 650;
+  font-weight: 600;
   color: var(--text-primary);
 }
 
@@ -1187,6 +1205,8 @@ body {
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.25;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .subtle-tag {
@@ -1214,11 +1234,15 @@ body {
   font-weight: 500;
 }
 
-/* 详情核心指标网格（自适应防挤压） */
+/* 详情核心指标网格（4x2 无留白；含踏频 9 项切 3x3 无留白） */
 .metrics-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 14px;
+}
+
+.metrics-grid:has(> :nth-child(9)) {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .metric-tile {
@@ -1423,11 +1447,15 @@ body {
   gap: 12px;
 }
 
-/* 多维遥测图表网格 */
+/* 多维遥测图表网格（5 图时末张海拔图全宽横跨，消除右下角空洞） */
 .charts-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 18px;
+}
+
+.charts-grid:has(> #chart-card-cadence:not([hidden])) > .chart-card:last-child {
+  grid-column: 1 / -1;
 }
 
 .chart-card {
@@ -1525,14 +1553,14 @@ body {
 
 .gear-summary-val {
   font-size: 24px;
-  font-weight: 750;
+  font-weight: 700;
   letter-spacing: -0.02em;
   line-height: 1.2;
   color: var(--text-primary);
 }
 
 .gear-summary-val.is-brand {
-  color: var(--brand);
+  color: var(--accent-blue);
 }
 
 .gear-summary-sub {
@@ -1732,7 +1760,7 @@ body {
   color: var(--text-primary);
 }
 
-.ai-tone-orange { color: var(--text-primary); }
+.ai-tone-orange { color: var(--zone-tempo); }
 .ai-tone-green { color: var(--status-green); }
 .ai-tone-blue { color: var(--accent-blue); }
 .ai-tone-red { color: var(--status-red); }
@@ -1942,9 +1970,9 @@ body {
 }
 
 .ops-batch-select {
-  width: auto;
-  min-width: 220px;
-  max-width: 320px;
+  width: min(100%, 320px);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .ops-batch-progress-track {
@@ -2234,6 +2262,8 @@ dialog::backdrop {
   margin: 4px 0 0;
   font-size: 12.5px;
   color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .modal-body {
@@ -2305,6 +2335,7 @@ dialog::backdrop {
   height: 22px;
   border-radius: 50%;
   border: 2px solid transparent;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
   cursor: pointer;
   padding: 0;
 }
@@ -2328,7 +2359,7 @@ dialog::backdrop {
 .danger-item-title {
   margin: 0;
   font-size: 14px;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .danger-item-desc {
@@ -2364,18 +2395,35 @@ dialog::backdrop {
   margin: 0;
   font-size: 14px;
   line-height: 1.65;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
-/* 轻提示 */
+/* 轻提示（原生 Popover top-layer，始终高于模态框 backdrop） */
 .toast-stack {
   position: fixed;
-  right: 22px;
-  bottom: 22px;
+  inset: auto 22px 22px auto;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  overflow: visible;
   z-index: 60;
   display: flex;
   flex-direction: column;
   gap: 10px;
   max-width: min(380px, calc(100vw - 44px));
+  pointer-events: none;
+}
+
+.toast-stack[popover]:not(:popover-open) {
+  display: none;
+}
+
+@supports not selector(:popover-open) {
+  .toast-stack[popover] {
+    display: flex;
+  }
 }
 
 .toast {
@@ -2387,6 +2435,7 @@ dialog::backdrop {
   font-size: 13.5px;
   box-shadow: var(--shadow-dialog);
   animation: toast-in 0.16s ease;
+  pointer-events: auto;
 }
 
 .toast.toast-error {
@@ -2394,7 +2443,7 @@ dialog::backdrop {
 }
 
 .toast.toast-success {
-  border-left: 3px solid var(--brand);
+  border-left: 3px solid var(--status-green);
 }
 
 @keyframes toast-in {
@@ -2407,28 +2456,63 @@ dialog::backdrop {
   .topbar-summary {
     display: none;
   }
+  .ledger-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ledger-grid > .ledger-item:nth-child(7):last-child {
+    grid-column: 1 / -1;
+  }
+  .metrics-grid,
+  .metrics-grid:has(> :nth-child(9)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .metrics-grid:has(> :nth-child(9)) > .metric-tile:last-child {
+    grid-column: 1 / -1;
+  }
   .user-kpi-row {
     grid-template-columns: 1fr;
   }
   .charts-grid {
     grid-template-columns: 1fr;
   }
+  .charts-grid:has(> #chart-card-cadence:not([hidden])) > .chart-card:last-child {
+    grid-column: auto;
+  }
 }
 
 @media (max-width: 720px) {
   .topbar-inner {
-    padding: 10px 16px;
-    gap: 12px;
+    padding: 8px 14px;
+    gap: 8px;
+    flex-wrap: wrap;
   }
   .brand-divider,
   .brand-env {
     display: none;
   }
   .topbar-left {
-    gap: 14px;
+    gap: 10px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .topbar-right {
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .nav-tab {
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+  .topbar-actions .btn-sm {
+    padding: 6px 10px;
+    font-size: 12.5px;
+  }
+  .topbar-actions .theme-label-light,
+  .topbar-actions .theme-label-dark {
+    display: none !important;
   }
   .page-main {
-    padding: 18px 16px 48px;
+    padding: 18px 14px 48px;
   }
   .profile-card,
   .rides-card,
@@ -2475,6 +2559,9 @@ dialog::backdrop {
   .filter-dates-wrap {
     flex: 1 1 100%;
   }
+  .filter-dates-wrap .input-control {
+    min-width: 0;
+  }
   .filter-sort-wrap {
     flex: 1 1 100%;
   }
@@ -2485,5 +2572,32 @@ dialog::backdrop {
   .danger-row {
     flex-direction: column;
     align-items: flex-start;
+  }
+  .danger-confirm-controls {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 440px) {
+  .brand-name {
+    font-size: 16px;
+  }
+  .brand-lockup {
+    gap: 7px;
+  }
+  .brand-lockup .brand-mark {
+    width: 6px;
+    height: 17px;
+  }
+  .primary-nav {
+    gap: 3px;
+  }
+  .nav-tab {
+    padding: 5px 8px;
+    font-size: 12.5px;
+  }
+  .topbar-actions .btn-sm {
+    padding: 5px 8px;
+    font-size: 12px;
   }
 }

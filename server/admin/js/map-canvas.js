@@ -21,6 +21,7 @@ export class RouteMapCanvas {
     this.rawPoints = [];
     this.gcjPoints = [];
     this.mercator0Points = [];
+    this._hasValidGps = false;
     this._trackVersion = 0;
     this._tileVersion = 0;
     this.centerLat = 31.2304;
@@ -154,6 +155,7 @@ export class RouteMapCanvas {
     this.rawPoints = Array.isArray(points) ? points : [];
     this.gcjPoints = new Array(this.rawPoints.length);
     this.mercator0Points = new Array(this.rawPoints.length);
+    let hasValid = false;
     for (let i = 0; i < this.rawPoints.length; i++) {
       const pt = this.rawPoints[i];
       const lat = Number(pt.latitude);
@@ -165,12 +167,16 @@ export class RouteMapCanvas {
         const gcj = wgs84ToGcj02(lat, lon);
         this.gcjPoints[i] = gcj;
         this.mercator0Points[i] = latLonToWorldPx(gcj.lat, gcj.lon, 0);
+        hasValid = true;
       }
     }
+    this._hasValidGps = hasValid;
     this._trackVersion += 1;
+    this._baseCacheKey = "";
     this._sceneCacheKey = "";
     this.hoverIndex = null;
     this.cropRange = null;
+    this._emitTileStatus();
     this.fitToTrack();
   }
 
@@ -263,7 +269,7 @@ export class RouteMapCanvas {
 
     const spanX0 = Math.max(1e-9, maxX0 - minX0);
     const spanY0 = Math.max(1e-9, maxY0 - minY0);
-    let bestZoom = 15;
+    let bestZoom = MIN_ZOOM;
     for (let z = MAX_ZOOM; z >= MIN_ZOOM; z -= 0.25) {
       const scale = Math.pow(2, z);
       if (spanX0 * scale <= w && spanY0 * scale <= h) {
@@ -276,6 +282,10 @@ export class RouteMapCanvas {
   }
 
   _emitTileStatus() {
+    if (!this._hasValidGps) {
+      this.onTileStatus("无 GPS 轨迹");
+      return;
+    }
     if (!this.showRoadTiles) {
       this.onTileStatus("纯轨迹素净模式");
       return;
@@ -354,8 +364,9 @@ export class RouteMapCanvas {
     const halfW = w / 2;
     const halfH = h / 2;
 
-    // 1. 离屏底图层（底色 + 坐标网格 + 带 CSS filter 的高德瓦片），仅视口/主题/瓦片变化时重绘
-    const baseKey = `${pxW}|${pxH}|${dpr}|${dark ? 1 : 0}|${this.showRoadTiles ? 1 : 0}|${this.centerLat.toFixed(6)}|${this.centerLon.toFixed(6)}|${this.zoom.toFixed(4)}|${this._tileVersion}`;
+    // 1. 离屏底图层（底色 + 坐标网格 + 仅在存在有效 GPS 轨迹时绘制路网瓦片，空轨迹彻底清空旧底图）
+    const shouldDrawTiles = this.showRoadTiles && this._hasValidGps;
+    const baseKey = `${pxW}|${pxH}|${dpr}|${dark ? 1 : 0}|${shouldDrawTiles ? 1 : 0}|${this._hasValidGps ? 1 : 0}|${this.centerLat.toFixed(6)}|${this.centerLon.toFixed(6)}|${this.zoom.toFixed(4)}|${this._tileVersion}`;
     if (this._baseCacheKey !== baseKey) {
       if (this.baseCanvas.width !== pxW || this.baseCanvas.height !== pxH) {
         this.baseCanvas.width = pxW;
@@ -366,7 +377,7 @@ export class RouteMapCanvas {
       bCtx.fillStyle = dark ? "#000000" : "#F2F2F7";
       bCtx.fillRect(0, 0, w, h);
       this._drawCoordinateGrid(bCtx, w, h, dark);
-      if (this.showRoadTiles) {
+      if (shouldDrawTiles) {
         this._drawRoadTiles(bCtx, w, h, dark);
       }
       this._baseCacheKey = baseKey;
@@ -386,10 +397,11 @@ export class RouteMapCanvas {
       sCtx.drawImage(this.baseCanvas, 0, 0);
       sCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      if (this.mercator0Points.length === 0) {
+      if (!this._hasValidGps) {
         sCtx.fillStyle = dark ? "#98989F" : "#6E6E73";
-        sCtx.font = "500 13px -apple-system, BlinkMacSystemFont, PingFang SC, sans-serif";
+        sCtx.font = '500 13px "Figtree", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
         sCtx.textAlign = "center";
+        sCtx.textBaseline = "middle";
         sCtx.fillText("暂无可绘制的 GPS 轨迹点", halfW, halfH);
       } else {
         const screenPts = new Array(this.mercator0Points.length);
@@ -418,11 +430,11 @@ export class RouteMapCanvas {
 
           const startPt = screenPts[startIdx];
           const endPt = screenPts[endIdx];
-          if (startPt) this._drawStartMarker(sCtx, startPt.x, startPt.y);
+          if (startPt) this._drawStartMarker(sCtx, startPt.x, startPt.y, dark);
           if (endPt) this._drawFinishMarker(sCtx, endPt.x, endPt.y);
         } else {
           this._strokeGradientRoute(sCtx, screenPts, dark, firstPt, lastPt);
-          if (firstPt) this._drawStartMarker(sCtx, firstPt.x, firstPt.y);
+          if (firstPt) this._drawStartMarker(sCtx, firstPt.x, firstPt.y, dark);
           if (lastPt) this._drawFinishMarker(sCtx, lastPt.x, lastPt.y);
         }
       }
@@ -577,11 +589,11 @@ export class RouteMapCanvas {
     ctx.restore();
   }
 
-  _drawStartMarker(ctx, x, y) {
+  _drawStartMarker(ctx, x, y, dark = false) {
     ctx.save();
     ctx.beginPath();
     ctx.arc(x, y, 6.5, 0, Math.PI * 2);
-    ctx.fillStyle = "#249E4D";
+    ctx.fillStyle = dark ? "#30D158" : "#18A957";
     ctx.fill();
     ctx.lineWidth = 2.2;
     ctx.strokeStyle = "#FFFFFF";

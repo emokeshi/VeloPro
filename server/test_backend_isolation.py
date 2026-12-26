@@ -134,7 +134,7 @@ def _make_v4_llm_report(
         {
             "category": "心肺恢复",
             "headline": "有氧心率平稳体能留有余量",
-            "metric": "148 次/分",
+            "metric": "148 bpm",
             "metricLabel": "平均心率",
             "detail": "心率主要落在有氧区间，后半程心率漂移幅度很小，说明当前巡航强度对心肺压力完全可控。",
             "tone": "blue",
@@ -1128,7 +1128,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             b1 = r1.json()
             self.assertFalse(b1["cached"])
             self.assertEqual(b1["schemaVersion"], server_main.REPORT_SCHEMA_VERSION)
-            self.assertEqual(b1["contextFingerprint"], "mhr=190|rhr=60|rec=none|bike=road")
+            self.assertEqual(b1["contextFingerprint"], "mhr=190|rhr=60|rec=none|bike=road|rw=70.0|bw=9.0")
             self.assertEqual(len(llm_calls), 1)
 
             # 2. Repeat identical request -> cache HIT
@@ -1159,7 +1159,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             b3 = r3.json()
             self.assertFalse(b3["cached"])
             self.assertEqual(b3["tag"], "恢复版190")
-            self.assertEqual(b3["contextFingerprint"], "mhr=190|rhr=60|rec=d24-s140-e108|bike=road")
+            self.assertEqual(b3["contextFingerprint"], "mhr=190|rhr=60|rec=d24-s140-e108|bike=road|rw=70.0|bw=9.0")
             self.assertEqual(len(llm_calls), 2)
 
             # 4. Subsequent request without recovery params keeps recovery-enriched cache (no downgrade)
@@ -1191,7 +1191,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             b5 = r5.json()
             self.assertFalse(b5["cached"])
             self.assertEqual(b5["tag"], "恢复版196")
-            self.assertEqual(b5["contextFingerprint"], "mhr=196|rhr=52|rec=d24-s140-e108|bike=road")
+            self.assertEqual(b5["contextFingerprint"], "mhr=196|rhr=52|rec=d24-s140-e108|bike=road|rw=70.0|bw=9.0")
             self.assertEqual(len(llm_calls), 3)
         finally:
             server_main.generate_ride_analysis_with_llm = original_llm_fn
@@ -1787,16 +1787,18 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(crop_res.json()["originalPointCount"], 20)
         self.assertEqual(crop_res.json()["croppedPointCount"], 15)
 
-        # 3. Concurrent delete between read and DB UPDATE returns 404 (never 500) and leaves no orphan .json.gz
-        original_write = server_main.write_tracks_gzip_atomic
+        # 3. Concurrent delete between read and DB UPDATE returns 404 (never 500) and leaves no orphan .json.gz or .tmp
+        original_stage = server_main.stage_tracks_gzip_temp
 
-        def _delete_during_write(p: server_main.UserStoragePaths, rid: str, pts_models: Any) -> None:
-            original_write(p, rid, pts_models)
+        def _delete_during_stage(p: server_main.UserStoragePaths, rid: str, pts_models: Any) -> Path:
+            tmp_path = original_stage(p, rid, pts_models)
             with server_main.get_user_db(p) as conn:
                 conn.execute("DELETE FROM rides WHERE id = ?;", (rid,))
                 conn.commit()
+            server_main.track_file_path(p, rid).unlink(missing_ok=True)
+            return tmp_path
 
-        server_main.write_tracks_gzip_atomic = _delete_during_write
+        server_main.stage_tracks_gzip_temp = _delete_during_stage
         try:
             race_res = self.client.post(
                 f"/api/admin/users/{self.USER_A}/rides/{ride_id}/crop",
@@ -1804,8 +1806,9 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             )
             self.assertEqual(race_res.status_code, 404, race_res.text)
             self.assertFalse(server_main.track_file_path(paths, ride_id).exists())
+            self.assertEqual(list(paths.tracks_dir.glob("*.tmp")), [])
         finally:
-            server_main.write_tracks_gzip_atomic = original_write
+            server_main.stage_tracks_gzip_temp = original_stage
 
     def test_admin_merge_trackless_and_tracked_rides_preserves_realistic_speed(self) -> None:
         base_t = datetime(2026, 11, 28, 6, 0, 0, tzinfo=timezone.utc)
@@ -2031,8 +2034,8 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         fp_cad_82 = server_main._build_analysis_context_fingerprint(profile, average_cadence=82, max_cadence=104)
         fp_cad_88 = server_main._build_analysis_context_fingerprint(profile, average_cadence=88, max_cadence=104)
 
-        self.assertEqual(fp_no_cad, "mhr=190|rhr=58|rec=none|bike=road")
-        self.assertEqual(fp_cad_82, "mhr=190|rhr=58|rec=none|bike=road|cad=a82-m104")
+        self.assertEqual(fp_no_cad, "mhr=190|rhr=58|rec=none|bike=road|rw=70.0|bw=9.0")
+        self.assertEqual(fp_cad_82, "mhr=190|rhr=58|rec=none|bike=road|rw=70.0|bw=9.0|cad=a82-m104")
         self.assertTrue(server_main._analysis_context_fingerprint_matches("", fp_no_cad))
         self.assertTrue(server_main._analysis_context_fingerprint_matches("mhr=190|rhr=58|rec=none", fp_no_cad))
         self.assertFalse(server_main._analysis_context_fingerprint_matches("", fp_cad_82))
@@ -3863,7 +3866,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             post_workout_recovery=None,
             gear_token=server_main._drivetrain_fingerprint_token(server_main._compute_drivetrain_usage(legacy_pts)),
         )
-        self.assertEqual(legacy_fp, "mhr=190|rhr=55|rec=none|bike=road")
+        self.assertEqual(legacy_fp, "mhr=190|rhr=55|rec=none|bike=road|rw=70.0|bw=9.0")
 
         gear_token = server_main._drivetrain_fingerprint_token(server_main._compute_drivetrain_usage(gear_pts))
         self.assertEqual(gear_token, "s1-g52x17")
@@ -3872,7 +3875,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             post_workout_recovery=None,
             gear_token=gear_token,
         )
-        self.assertEqual(gear_fp, "mhr=190|rhr=55|rec=none|bike=road|gear=s1-g52x17")
+        self.assertEqual(gear_fp, "mhr=190|rhr=55|rec=none|bike=road|rw=70.0|bw=9.0|gear=s1-g52x17")
         # Legacy cached fingerprint without bike=road still matches legacy_fp
         self.assertTrue(server_main._analysis_context_fingerprint_matches("mhr=190|rhr=55|rec=none", legacy_fp))
         # Cached legacy report without gear MUST miss when gear_fp is expected
@@ -5245,16 +5248,17 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         base_dt = datetime(2026, 12, 9, 6, 0, 0, tzinfo=timezone.utc)
         pts = _make_track_points(start_dt=base_dt, count=8, step_seconds=5, speed_mps=7.0)
 
-        # 1. Verify synced_at is assigned INSIDE BEGIN IMMEDIATE AFTER gzip write completes
-        orig_write_gz = server_main.write_tracks_gzip_atomic
+        # 1. Verify synced_at is assigned INSIDE BEGIN IMMEDIATE AFTER gzip temp staging completes
+        orig_stage_gz = server_main.stage_tracks_gzip_temp
         post_gzip_iso_holder: list[str] = []
 
-        def _slow_write_gz(paths, ride_id, points):
-            orig_write_gz(paths, ride_id, points)
+        def _slow_stage_gz(paths, ride_id, points):
+            tmp_path = orig_stage_gz(paths, ride_id, points)
             time.sleep(1.1)
             post_gzip_iso_holder.append(server_main.utc_now_iso())
+            return tmp_path
 
-        with mock.patch.object(server_main, "write_tracks_gzip_atomic", side_effect=_slow_write_gz):
+        with mock.patch.object(server_main, "stage_tracks_gzip_temp", side_effect=_slow_stage_gz):
             r_up = self.client.post(
                 "/api/rides",
                 json=_make_ride_payload(title="事务游标验证", start_dt=base_dt, track_points=pts),
@@ -5610,6 +5614,618 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         work_j, dur_s = server_main._compute_mechanical_work(tunnel_pts, [200.0, 200.0])
         self.assertAlmostEqual(work_j, 5000.0, delta=1.0)
         self.assertAlmostEqual(dur_s, 25.0, delta=0.1)
+
+    def test_70_atomic_track_file_coordination_and_zero_point_hk_protection(self) -> None:
+        base_dt = datetime(2026, 12, 13, 7, 0, 0, tzinfo=timezone.utc)
+        hk_uuid = str(uuid.uuid4()).upper()
+        pts = _make_track_points(start_dt=base_dt, count=18, step_seconds=5, speed_mps=8.0, hr_base=142)
+        payload1 = _make_ride_payload(
+            title="原版完整轨迹",
+            start_dt=base_dt,
+            track_points=pts,
+            hk_uuid=hk_uuid,
+        )
+        payload1["updatedAt"] = _iso(base_dt + timedelta(minutes=10))
+        canonical_id = self._upload_ride(self.USER_A, payload1)
+        paths = server_main.get_user_storage_paths(self.USER_A)
+
+        # Incoming 0-point HealthKit dedup collision with different ride ID and newer updatedAt
+        # MUST NOT overwrite canonical non-empty .json.gz or leave temp files behind.
+        payload_empty_collision = _make_ride_payload(
+            title="健康重复空壳上传",
+            start_dt=base_dt,
+            track_points=[],
+            hk_uuid=hk_uuid,
+        )
+        payload_empty_collision["updatedAt"] = _iso(base_dt + timedelta(minutes=20))
+        r_dup = self.client.post(
+            "/api/rides",
+            json=payload_empty_collision,
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(r_dup.status_code, 200, r_dup.text)
+        self.assertEqual(r_dup.json()["serverId"], canonical_id)
+
+        r_tracks = self.client.get(
+            f"/api/rides/{canonical_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(r_tracks.status_code, 200, r_tracks.text)
+        self.assertEqual(len(r_tracks.json()), 18)
+        self.assertEqual(list(paths.tracks_dir.glob("*.tmp")), [])
+
+        # Delete removes both DB row and track file atomically
+        r_del = self.client.delete(
+            f"/api/rides/{canonical_id}",
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(r_del.status_code, 200, r_del.text)
+        self.assertFalse(server_main.track_file_path(paths, canonical_id).exists())
+
+    def test_71_strict_lww_tombstone_and_ignored_healthkit_guards(self) -> None:
+        base_dt = datetime(2026, 12, 13, 8, 0, 0, tzinfo=timezone.utc)
+        pts_new = _make_track_points(start_dt=base_dt, count=12, step_seconds=5, speed_mps=8.5)
+        pts_old = _make_track_points(start_dt=base_dt, count=4, step_seconds=5, speed_mps=5.0)
+        ride_id = str(uuid.uuid4()).upper()
+
+        p_new = _make_ride_payload(ride_id=ride_id, title="新版骑行", start_dt=base_dt, track_points=pts_new)
+        p_new["updatedAt"] = "2026-12-13T10:00:00Z"
+        r1 = self.client.post("/api/rides", json=p_new, headers=self._sync_headers(self.USER_A))
+        self.assertEqual(r1.status_code, 200, r1.text)
+
+        # 1. Stale upsert (older updatedAt) MUST NOT overwrite DB or .json.gz
+        p_stale = _make_ride_payload(ride_id=ride_id, title="陈旧覆盖", start_dt=base_dt, track_points=pts_old)
+        p_stale["updatedAt"] = "2026-12-13T09:00:00Z"
+        r_stale = self.client.post("/api/rides", json=p_stale, headers=self._sync_headers(self.USER_A))
+        self.assertEqual(r_stale.status_code, 200, r_stale.text)
+        self.assertEqual(r_stale.json()["serverId"], ride_id)
+
+        rides_after = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()
+        self.assertEqual(rides_after[0]["title"], "新版骑行")
+        self.assertEqual(rides_after[0]["trackPointCount"], 12)
+        self.assertEqual(rides_after[0]["updatedAt"], "2026-12-13T10:00:00Z")
+
+        # 2. Stale PATCH MUST NOT overwrite title or decrease updatedAt
+        r_stale_patch = self.client.patch(
+            f"/api/rides/{ride_id}",
+            json={"title": "陈旧标题", "updatedAt": "2026-12-13T09:30:00Z"},
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(r_stale_patch.status_code, 200, r_stale_patch.text)
+        self.assertEqual(r_stale_patch.json()["title"], "新版骑行")
+        self.assertEqual(r_stale_patch.json()["updatedAt"], "2026-12-13T10:00:00Z")
+
+        # Newer PATCH succeeds
+        r_new_patch = self.client.patch(
+            f"/api/rides/{ride_id}",
+            json={"title": "更新后标题", "updatedAt": "2026-12-13T10:05:00Z"},
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(r_new_patch.status_code, 200, r_new_patch.text)
+        self.assertEqual(r_new_patch.json()["title"], "更新后标题")
+
+        # 3. Delete records tombstone; stale re-upload (updatedAt <= deleted_at) MUST NOT resurrect or remove tombstone
+        r_del = self.client.delete(f"/api/rides/{ride_id}", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(r_del.status_code, 200)
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        with server_main.get_user_db(paths) as conn:
+            tomb_row = conn.execute("SELECT deleted_at FROM deleted_rides WHERE ride_id = ?;", (ride_id,)).fetchone()
+            self.assertIsNotNone(tomb_row)
+            tomb_ts = str(tomb_row["deleted_at"])
+
+        p_resurrect = _make_ride_payload(ride_id=ride_id, title="试图复活", start_dt=base_dt, track_points=pts_new)
+        p_resurrect["updatedAt"] = tomb_ts
+        r_res = self.client.post("/api/rides", json=p_resurrect, headers=self._sync_headers(self.USER_A))
+        self.assertEqual(r_res.status_code, 200, r_res.text)
+        self.assertEqual(self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json(), [])
+        self.assertFalse(server_main.track_file_path(paths, ride_id).exists())
+        with server_main.get_user_db(paths) as conn:
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM deleted_rides WHERE ride_id = ?;", (ride_id,)).fetchone())
+
+        # 4. Ignored HealthKit UUID blocks resurrection of a new upload until explicitly cleared
+        hk_uuid = str(uuid.uuid4()).upper()
+        r_ign = self.client.post(
+            "/api/ignored-healthkit",
+            json={"uuids": [hk_uuid]},
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(r_ign.status_code, 200)
+        hk_ride_id = str(uuid.uuid4()).upper()
+        p_hk = _make_ride_payload(ride_id=hk_ride_id, title="已忽略健康骑行", start_dt=base_dt, track_points=pts_new, hk_uuid=hk_uuid)
+        p_hk["updatedAt"] = "2099-01-01T00:00:00Z"
+        r_hk_blocked = self.client.post("/api/rides", json=p_hk, headers=self._sync_headers(self.USER_A))
+        self.assertEqual(r_hk_blocked.status_code, 200, r_hk_blocked.text)
+        self.assertEqual(self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json(), [])
+        self.assertFalse(server_main.track_file_path(paths, hk_ride_id).exists())
+
+        # After clearing ignored-healthkit, explicit re-import upload succeeds
+        self.assertEqual(self.client.delete("/api/ignored-healthkit", headers=self._sync_headers(self.USER_A)).status_code, 200)
+        r_hk_ok = self.client.post("/api/rides", json=p_hk, headers=self._sync_headers(self.USER_A))
+        self.assertEqual(r_hk_ok.status_code, 200, r_hk_ok.text)
+        self.assertEqual(len(self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()), 1)
+
+    def test_72_committed_snapshot_server_cursor_never_outruns_uncommitted_writer(self) -> None:
+        base_dt = datetime(2026, 12, 13, 9, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=6, step_seconds=5, speed_mps=7.5)
+
+        # Empty user returns epoch cursor (never future wall-clock)
+        r_empty = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(r_empty.status_code, 200)
+        self.assertEqual(r_empty.headers["X-Server-Cursor"], "1970-01-01T00:00:00Z")
+
+        # Seed ride 1 with deterministic committed synced_at T1
+        ride1_id = self._upload_ride(self.USER_A, _make_ride_payload(title="已提交1", start_dt=base_dt, track_points=pts))
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        t1 = "2026-12-13T09:05:00Z"
+        t2 = "2026-12-13T09:06:00Z"
+        with server_main._write_transaction(paths) as conn:
+            conn.execute("UPDATE rides SET synced_at = ? WHERE id = ?;", (t1, ride1_id))
+
+        # Open an uncommitted BEGIN IMMEDIATE writer inserting ride 2 with synced_at = T2
+        ride2_id = str(uuid.uuid4()).upper()
+        writer_conn = sqlite3.connect(paths.db_path, check_same_thread=False, isolation_level=None)
+        server_main.configure_sqlite_connection(writer_conn)
+        writer_conn.execute("BEGIN IMMEDIATE;")
+        try:
+            server_main._insert_ride_row(
+                writer_conn,
+                {
+                    "id": ride2_id,
+                    "title": "未提交2",
+                    "start_date": _iso(base_dt + timedelta(hours=1)),
+                    "end_date": _iso(base_dt + timedelta(hours=1, minutes=10)),
+                    "total_distance": 3000.0,
+                    "moving_time": 400.0,
+                    "elapsed_time": 420.0,
+                    "total_elevation_gain": 20.0,
+                    "total_elevation_loss": 15.0,
+                    "average_moving_speed": 7.5,
+                    "max_speed": 10.0,
+                    "average_heart_rate": None,
+                    "max_heart_rate": None,
+                    "average_power": 180.0,
+                    "max_power": 240.0,
+                    "normalized_power_watts": 185.0,
+                    "active_calories": 80.0,
+                    "heart_rate_zone_seconds": "{}",
+                    "average_cadence": None,
+                    "max_cadence": None,
+                    "track_point_count": 0,
+                    "healthkit_workout_uuid": None,
+                    "location_name": None,
+                    "import_algorithm_version": None,
+                    "updated_at": t2,
+                    "synced_at": t2,
+                },
+            )
+            # Reader under WAL sees only T1, so X-Server-Cursor MUST be T1 (NOT wall-clock > T2!)
+            r_mid = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A))
+            self.assertEqual(r_mid.status_code, 200, r_mid.text)
+            cursor_mid = r_mid.headers["X-Server-Cursor"]
+            self.assertEqual(cursor_mid, t1)
+            self.assertEqual([item["id"] for item in r_mid.json()], [ride1_id])
+            writer_conn.execute("COMMIT;")
+        finally:
+            if writer_conn.in_transaction:
+                writer_conn.execute("ROLLBACK;")
+            writer_conn.close()
+
+        # Next incremental pull using cursor_mid MUST receive ride2 (committed at T2 >= T1)
+        r_inc = self.client.get(f"/api/rides?since={cursor_mid}", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(r_inc.status_code, 200, r_inc.text)
+        returned_ids = {item["id"] for item in r_inc.json()}
+        self.assertIn(ride2_id, returned_ids)
+        self.assertEqual(r_inc.headers["X-Server-Cursor"], t2)
+
+        # Incremental pull with newer since never regresses cursor
+        future_since = "2026-12-14T00:00:00Z"
+        r_future = self.client.get(f"/api/rides?since={future_since}", headers=self._sync_headers(self.USER_A))
+        self.assertEqual(r_future.status_code, 200)
+        self.assertEqual(r_future.headers["X-Server-Cursor"], future_since)
+
+    def test_73_serialized_profile_and_user_meta_rmw_transactions(self) -> None:
+        import concurrent.futures
+
+        # Ensure user exists
+        self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={"maxHr": 188, "restHr": 55, "bikeType": "road", "updatedAt": "2026-12-13T10:00:00Z"},
+        )
+        self._login_admin()
+
+        # Concurrent meta updates (alias vs tagColor) MUST preserve both fields without TOCTOU clobber
+        def _set_alias() -> dict[str, str]:
+            return server_main.upsert_user_meta(self.USER_A, alias="并发骑手")
+
+        def _set_color() -> dict[str, str]:
+            return server_main.upsert_user_meta(self.USER_A, tag_color="#007AFF")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_set_alias)
+            f2 = pool.submit(_set_color)
+            f1.result()
+            f2.result()
+
+        meta = server_main.get_user_meta(self.USER_A)
+        self.assertEqual(meta["alias"], "并发骑手")
+        self.assertEqual(meta["tagColor"], "#007AFF")
+
+        # Concurrent profile writes (stale iOS PUT vs newer admin PATCH) never rewind updated_at
+        r_admin = self.client.patch(
+            f"/api/admin/users/{self.USER_A}",
+            json={"maxHr": 195, "bikeType": "gravel"},
+        )
+        self.assertEqual(r_admin.status_code, 200, r_admin.text)
+        admin_updated_at = r_admin.json()["userProfile"]["updatedAt"]
+
+        r_stale_put = self.client.put(
+            "/api/user/profile",
+            headers=self._sync_headers(self.USER_A),
+            json={"maxHr": 180, "bikeType": "road", "updatedAt": "2026-12-13T09:00:00Z"},
+        )
+        self.assertEqual(r_stale_put.status_code, 200, r_stale_put.text)
+        self.assertEqual(r_stale_put.json()["maxHr"], 195)
+        self.assertEqual(r_stale_put.json()["bikeType"], "gravel")
+        self.assertEqual(r_stale_put.json()["updatedAt"], admin_updated_at)
+
+    def test_74_offline_recompute_hr_despike_pause_exclusion_45s_cap_and_power_writeback(self) -> None:
+        base_dt = datetime(2026, 12, 13, 10, 0, 0, tzinfo=timezone.utc)
+        # Build points with:
+        # - moving segment 1 (0..25s @ 5s steps, HR=145, with isolated optical spike 215 at t=10s)
+        # - stationary pause gap (30s with 0m movement, HR=110)
+        # - moving segment 2 (55..75s @ 5s steps, HR=148)
+        # - >45s moving gap (60s gap -> exceeds 45s offline HR cap)
+        # - moving segment 3 (135..150s @ 5s steps, HR=150)
+        raw_pts: list[dict[str, Any]] = []
+        dist = 0.0
+
+        def _add_pt(offset_s: int, speed_mps: float, hr: int, delta_d: float) -> None:
+            nonlocal dist
+            dist += delta_d
+            raw_pts.append(
+                {
+                    "timestamp": _iso(base_dt + timedelta(seconds=offset_s)),
+                    "latitude": 31.23 + dist * 1e-5,
+                    "longitude": 121.47,
+                    "altitude": 10.0,
+                    "horizontalAccuracy": 5.0,
+                    "speed": speed_mps,
+                    "heartRate": hr,
+                    "estimatedPower": 0.0,
+                    "grade": 0.0,
+                    "distanceFromStart": dist,
+                }
+            )
+
+        _add_pt(0, 8.0, 145, 0.0)
+        _add_pt(5, 8.0, 145, 40.0)
+        _add_pt(10, 8.0, 215, 40.0)  # isolated optical spike (+70 bpm)
+        _add_pt(15, 8.0, 145, 40.0)
+        _add_pt(20, 8.0, 145, 40.0)
+        _add_pt(25, 0.0, 110, 0.0)  # enter pause
+        _add_pt(55, 0.0, 110, 0.0)  # 30s stationary pause gap -> must be excluded from HR zones
+        _add_pt(60, 8.0, 148, 40.0)
+        _add_pt(65, 8.0, 148, 40.0)
+        _add_pt(70, 8.0, 148, 40.0)
+        _add_pt(130, 8.0, 150, 480.0)  # 60s gap > 45s cap -> must NOT accumulate 60s
+        _add_pt(135, 8.0, 150, 40.0)
+        _add_pt(140, 8.0, 150, 40.0)
+
+        norm = server_main._normalize_raw_track_for_recompute(raw_pts)
+        metrics = server_main._recompute_ride_metrics(norm, max_hr=190, rest_hr=60)
+
+        # Despiked max HR must be ~150 (never 215!)
+        self.assertLessEqual(metrics["max_heart_rate"], 155)
+        self.assertEqual(metrics["heart_rate_zone_seconds"]["Z5"], 0.0)
+        # Total accumulated HR zone duration excludes both the 30s pause and the 60s (>45s) gap:
+        # Seg 1: 0->25 (25s), pause 25->55 skipped, 55->60 (5s, moving into seg2), seg2 60->70 (10s), 70->130 skipped, seg3 130->140 (10s) => <= 50s
+        total_hr_sec = sum(metrics["heart_rate_zone_seconds"].values())
+        self.assertLessEqual(total_hr_sec, 50.0)
+        self.assertGreaterEqual(total_hr_sec, 40.0)
+
+        # Crop & Merge persist Martin 1998 estimated power back onto saved track_models
+        payload_no_pwr = _make_ride_payload(title="无功率估算回写测试", start_dt=base_dt, track_points=raw_pts)
+        payload_no_pwr["averagePower"] = None
+        payload_no_pwr["maxPower"] = None
+        payload_no_pwr["normalizedPowerWatts"] = None
+        ride_id = self._upload_ride(self.USER_A, payload_no_pwr)
+        self._login_admin()
+
+        r_crop = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/{ride_id}/crop",
+            json={"startIndex": 0, "endIndex": len(raw_pts) - 2},
+        )
+        self.assertEqual(r_crop.status_code, 200, r_crop.text)
+        self.assertGreater(r_crop.json()["ride"]["averagePower"] or 0.0, 0.0)
+        cropped_tracks = self.client.get(
+            f"/api/rides/{ride_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        ).json()
+        self.assertTrue(any(float(pt.get("estimatedPower") or 0.0) > 0.0 for pt in cropped_tracks))
+
+        # Also verify merge writes back estimated power on power-less tracks
+        pts_m1 = _make_track_points(start_dt=base_dt + timedelta(hours=2), count=10, step_seconds=5, speed_mps=8.0, power_watts=0.0)
+        pts_m2 = _make_track_points(start_dt=base_dt + timedelta(hours=2, minutes=5), count=10, step_seconds=5, speed_mps=8.0, power_watts=0.0)
+        for pt in pts_m1 + pts_m2:
+            pt["estimatedPower"] = 0.0
+        id_m1 = self._upload_ride(self.USER_A, _make_ride_payload(title="合并无功1", start_dt=base_dt + timedelta(hours=2), track_points=pts_m1))
+        id_m2 = self._upload_ride(self.USER_A, _make_ride_payload(title="合并无功2", start_dt=base_dt + timedelta(hours=2, minutes=5), track_points=pts_m2))
+        r_merge = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/merge",
+            json={"rideIds": [id_m1, id_m2], "deleteOriginals": False},
+        )
+        self.assertEqual(r_merge.status_code, 200, r_merge.text)
+        merged_id = r_merge.json()["ride"]["id"]
+        self.assertGreater(r_merge.json()["ride"]["averagePower"] or 0.0, 0.0)
+        merged_tracks = self.client.get(
+            f"/api/rides/{merged_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        ).json()
+        self.assertTrue(any(float(pt.get("estimatedPower") or 0.0) > 0.0 for pt in merged_tracks))
+
+    def test_75_ai_profile_has_custom_hr_and_canonical_fingerprint_parity(self) -> None:
+        base_dt = datetime(2026, 12, 13, 11, 0, 0, tzinfo=timezone.utc)
+        pts = _make_track_points(start_dt=base_dt, count=30, step_seconds=5, speed_mps=8.0, hr_base=160)
+        payload = _make_ride_payload(title="指纹与自定义心率校验", start_dt=base_dt, track_points=pts)
+        # Persist deliberately stale Z2-only zones to verify query max_hr/rest_hr override triggers recomputation
+        payload["heartRateZoneSeconds"] = {"Z1": 0.0, "Z2": 145.0, "Z3": 0.0, "Z4": 0.0, "Z5": 0.0}
+        ride_id = self._upload_ride(self.USER_A, payload)
+
+        # 1. _resolve_effective_analysis_profile sets has_custom_hr=True when query HR override is passed
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        with server_main.get_user_db(paths) as conn:
+            eff_default = server_main._resolve_effective_analysis_profile(conn)
+            self.assertFalse(eff_default["has_custom_hr"])
+            eff_override = server_main._resolve_effective_analysis_profile(conn, max_hr=175, rest_hr=50)
+            self.assertTrue(eff_override["has_custom_hr"])
+
+        # 2. Background/admin analysis (no weights, no dt) caches canonical rw=70.0|bw=9.0;
+        #    subsequent iOS 3.8 request with rw=70.0, bw=9.0, di2_drivetrain on gearless ride MUST HIT cache!
+        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+        llm_calls: list[dict[str, Any]] = []
+        orig_llm = server_main.generate_ride_analysis_with_llm
+
+        async def _fake_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            llm_calls.append(features)
+            return (_make_v4_llm_report(tag="指纹命中测试"), "glm-4.7-flash")
+
+        server_main.generate_ride_analysis_with_llm = _fake_llm
+        try:
+            r_bg_like = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_bg_like.status_code, 200, r_bg_like.text)
+            self.assertFalse(r_bg_like.json()["cached"])
+            self.assertEqual(len(llm_calls), 1)
+
+            dt_json = json.dumps({"chainring": {"kind": "single1x", "teeth": 52}, "cassettePreset": "shimano12s11to34"})
+            r_ios38 = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={
+                    "max_hr": 190,
+                    "rest_hr": 60,
+                    "bike_type": "road",
+                    "rider_weight_kg": 70.0,
+                    "bike_weight_kg": 9.0,
+                    "di2_drivetrain": dt_json,
+                },
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_ios38.status_code, 200, r_ios38.text)
+            self.assertTrue(r_ios38.json()["cached"])
+            self.assertEqual(len(llm_calls), 1)
+            self.assertIn("dt=1x52@34,30,27,24,21,19,17,15,14,13,12,11", r_ios38.json()["contextFingerprint"])
+
+            # Query HR override (max_hr=175) recomputes zones from track (160 bpm is Z4/Z5 for max_hr=175!)
+            r_custom_hr = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={"max_hr": 175, "rest_hr": 50},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_custom_hr.status_code, 200, r_custom_hr.text)
+            self.assertFalse(r_custom_hr.json()["cached"])
+            ib = r_custom_hr.json()["visual"]["intensity_breakdown"]
+            self.assertGreater((ib["tempo"] + ib["anaerobic"]), 50)
+        finally:
+            server_main.generate_ride_analysis_with_llm = orig_llm
+
+    def test_76_admin_patch_value_diff_ai_preservation_and_utc8_date_filters(self) -> None:
+        # Ride at 2026-05-01 00:30:00+08:00 == 2026-04-30 16:30:00Z
+        ride_may1_cn = datetime(2026, 4, 30, 16, 30, 0, tzinfo=timezone.utc)
+        # Ride at 2026-05-02 00:30:00+08:00 == 2026-05-01 16:30:00Z
+        ride_may2_cn = datetime(2026, 5, 1, 16, 30, 0, tzinfo=timezone.utc)
+        pts1 = _make_track_points(start_dt=ride_may1_cn, count=12, step_seconds=5, speed_mps=8.0)
+        pts2 = _make_track_points(start_dt=ride_may2_cn, count=12, step_seconds=5, speed_mps=8.0)
+        id1 = self._upload_ride(self.USER_A, _make_ride_payload(title="五月一日凌晨骑行", start_dt=ride_may1_cn, track_points=pts1))
+        id2 = self._upload_ride(self.USER_A, _make_ride_payload(title="五月二日凌晨骑行", start_dt=ride_may2_cn, track_points=pts2))
+
+        self._login_admin()
+
+        # 1. Bare YYYY-MM-DD filter uses UTC+8 calendar day bounds
+        r_day1 = self.client.get(
+            f"/api/admin/users/{self.USER_A}/rides",
+            params={"start_date": "2026-05-01", "end_date": "2026-05-01"},
+        )
+        self.assertEqual(r_day1.status_code, 200, r_day1.text)
+        self.assertEqual([r["id"] for r in r_day1.json()["rides"]], [id1])
+
+        # Explicit UTC timestamp filter is still respected verbatim
+        r_utc_explicit = self.client.get(
+            f"/api/admin/users/{self.USER_A}/rides",
+            params={"start_date": "2026-05-01T00:00:00Z", "end_date": "2026-05-01T23:59:59Z"},
+        )
+        self.assertEqual(r_utc_explicit.status_code, 200)
+        self.assertEqual([r["id"] for r in r_utc_explicit.json()["rides"]], [id2])
+
+        # 2. Seed cached AI report on id1, then PATCH with unchanged startDate (:00) + new title -> AI report preserved!
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        with server_main._write_transaction(paths) as conn:
+            row1 = conn.execute("SELECT updated_at, start_date, end_date FROM rides WHERE id = ?;", (id1,)).fetchone()
+            conn.execute(
+                """
+                INSERT INTO ride_ai_reports (ride_id, ride_updated_at, model, report_json, generated_at, schema_version, context_fingerprint)
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    id1,
+                    row1["updated_at"],
+                    "glm-4.7-flash",
+                    json.dumps(_make_v4_llm_report(), ensure_ascii=False),
+                    server_main.utc_now_iso(),
+                    server_main.REPORT_SCHEMA_VERSION,
+                    "mhr=190|rhr=60|rec=none|bike=road|rw=70.0|bw=9.0",
+                ),
+            )
+            orig_start = str(row1["start_date"])
+            orig_end = str(row1["end_date"])
+
+        r_noop_ts = self.client.patch(
+            f"/api/admin/users/{self.USER_A}/rides/{id1}",
+            json={"title": "重命名不破坏AI", "startDate": orig_start.replace("Z", ".000+00:00"), "endDate": orig_end},
+        )
+        self.assertEqual(r_noop_ts.status_code, 200, r_noop_ts.text)
+        with server_main.get_user_db(paths) as conn:
+            rep_after = conn.execute("SELECT ride_updated_at FROM ride_ai_reports WHERE ride_id = ?;", (id1,)).fetchone()
+            self.assertIsNotNone(rep_after)
+            self.assertEqual(rep_after["ride_updated_at"], r_noop_ts.json()["updatedAt"])
+
+        # Actual metric edit invalidates AI report
+        r_metric_edit = self.client.patch(
+            f"/api/admin/users/{self.USER_A}/rides/{id1}",
+            json={"totalDistance": 9999.0},
+        )
+        self.assertEqual(r_metric_edit.status_code, 200, r_metric_edit.text)
+        with server_main.get_user_db(paths) as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM ride_ai_reports WHERE ride_id = ?;", (id1,)).fetchone())
+
+    def test_77_batch_lock_persistent_revocation_tts_limit_and_gpx_xxe_full_scan(self) -> None:
+        # 1. Persistent admin token revocation survives in-memory dict clear (container restart)
+        self._login_admin()
+        r_login = self.client.post("/api/admin/login", json={"password": self.ADMIN_PW})
+        self.assertEqual(r_login.status_code, 200)
+        token = r_login.cookies.get(server_main.ADMIN_SESSION_COOKIE_NAME)
+        self.assertTrue(token)
+        self.assertEqual(self.client.post("/api/admin/logout").status_code, 200)
+
+        # Simulate container restart by wiping in-memory revocation map
+        server_main._admin_revoked_tokens.clear()
+        r_replay = self.client.get(
+            "/api/admin/users",
+            headers={"Cookie": f"{server_main.ADMIN_SESSION_COOKIE_NAME}={token}"},
+        )
+        self.assertEqual(r_replay.status_code, 401)
+
+        # 2. TTS request text bounded by max_length=512 at Pydantic layer (422)
+        r_big_tts = self.client.post(
+            "/api/tts",
+            headers=self._sync_headers(self.USER_A),
+            json={"text": "骑" * 513, "voice": "female"},
+        )
+        self.assertEqual(r_big_tts.status_code, 422)
+
+        # 3. GPX DOCTYPE/ENTITY hidden after >4KB comment MUST still be rejected with 400
+        long_comment = "<!-- " + ("x" * 5000) + " -->\n"
+        evil_gpx = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            + long_comment
+            + '<!DOCTYPE gpx [<!ENTITY xxe "boom">]>\n'
+            + '<gpx version="1.1"><trk><trkseg></trkseg></trk></gpx>'
+        ).encode("utf-8")
+        with self.assertRaises(server_main.HTTPException) as ctx:
+            server_main._parse_gpx_xml_to_points(evil_gpx)
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        # 4. AdminBatchAnalysisManager.start() serializes concurrent calls with asyncio.Lock (one 200, one 409)
+        async def _verify_concurrent_batch_lock() -> tuple[int, int]:
+            mgr = server_main.AdminBatchAnalysisManager()
+            os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+            orig_collect = mgr._collect_targets_sync
+            orig_run = mgr._run_batch
+            gate = asyncio.Event()
+
+            def _slow_collect(uid, only_outdated):
+                time.sleep(0.08)
+                return uid, [(self.USER_A, str(uuid.uuid4()).upper())]
+
+            async def _fake_run(targets):
+                await gate.wait()
+
+            mgr._collect_targets_sync = _slow_collect  # type: ignore[method-assign]
+            mgr._run_batch = _fake_run  # type: ignore[method-assign]
+            try:
+                results = await asyncio.gather(
+                    mgr.start(user_id=None, only_outdated=True),
+                    mgr.start(user_id=None, only_outdated=True),
+                    return_exceptions=True,
+                )
+                ok_count = sum(1 for r in results if isinstance(r, server_main.AdminBatchRegenerateStatusResponse))
+                conflict_count = sum(
+                    1
+                    for r in results
+                    if isinstance(r, server_main.HTTPException) and r.status_code == 409
+                )
+                return ok_count, conflict_count
+            finally:
+                gate.set()
+                await mgr.stop()
+                mgr._collect_targets_sync = orig_collect  # type: ignore[method-assign]
+                mgr._run_batch = orig_run  # type: ignore[method-assign]
+
+        ok_cnt, conflict_cnt = asyncio.run(_verify_concurrent_batch_lock())
+        self.assertEqual(ok_cnt, 1)
+        self.assertEqual(conflict_cnt, 1)
+
+    def test_78_overlapping_merge_no_double_count_and_bpm_unit_consistency(self) -> None:
+        base_dt = datetime(2026, 12, 13, 14, 0, 0, tzinfo=timezone.utc)
+        # Ride A: 14:00:00 -> 14:04:55 (60 pts @ 5s, 8 m/s => ~2360m)
+        pts_a = _make_track_points(start_dt=base_dt, count=60, step_seconds=5, speed_mps=8.0, hr_base=145)
+        # Ride B: 14:01:00 -> 14:03:55 (completely overlapped inside Ride A's timestamp window!)
+        pts_b = _make_track_points(
+            start_dt=base_dt + timedelta(minutes=1),
+            count=36,
+            step_seconds=5,
+            speed_mps=8.0,
+            hr_base=148,
+        )
+        id_a = self._upload_ride(self.USER_A, _make_ride_payload(title="主骑行A", start_dt=base_dt, track_points=pts_a))
+        id_b = self._upload_ride(self.USER_A, _make_ride_payload(title="重叠骑行B", start_dt=base_dt + timedelta(minutes=1), track_points=pts_b))
+
+        self._login_admin()
+        r_merge = self.client.post(
+            f"/api/admin/users/{self.USER_A}/rides/merge",
+            json={"rideIds": [id_a, id_b], "deleteOriginals": False},
+        )
+        self.assertEqual(r_merge.status_code, 200, r_merge.text)
+        merged = r_merge.json()["ride"]
+        # Must NOT double-count Ride B's distance (~1400m) on top of Ride A (~2360m)
+        self.assertLess(merged["totalDistance"], 2600.0)
+        self.assertGreater(merged["totalDistance"], 2100.0)
+
+        # Verify zero "次/分" in backend prompt & visual HR delta formatting
+        self.assertNotIn("次/分", server_main.CYCLING_COACH_SYSTEM_PROMPT)
+        visual, _, _ = server_main._compute_visual_payload(
+            distance_km=25.0,
+            moving_time_s=3200.0,
+            avg_moving_speed_kmh=28.0,
+            elev_gain_m=120.0,
+            pause_ratio_pct=0.0,
+            avg_hr_bpm=148,
+            intensity_breakdown={"recovery": 10, "aerobic": 70, "tempo": 20, "anaerobic": 0},
+            half_splits=None,
+            history_baseline={
+                "has_sufficient_baseline": True,
+                "vs_30d_hr_pct": 5.5,
+                "avg_hr_30d_bpm": 140.0,
+            },
+            max_hr=190,
+            rest_hr=60,
+        )
+        hr_deltas = [d for d in visual["baseline_deltas"] if d["label"] == "心率"]
+        self.assertEqual(len(hr_deltas), 1)
+        self.assertIn("bpm", hr_deltas[0]["value_text"])
+        self.assertNotIn("次/分", hr_deltas[0]["value_text"])
 
 
 if __name__ == "__main__":

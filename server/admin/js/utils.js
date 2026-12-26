@@ -44,6 +44,13 @@ export function el(tag, attrs = {}, ...children) {
 export function showToast(message, type = "info") {
   const stack = document.getElementById("toast-stack");
   if (!stack) return;
+  if (typeof stack.showPopover === "function") {
+    try {
+      if (!stack.matches(":popover-open")) {
+        stack.showPopover();
+      }
+    } catch (_) {}
+  }
   const item = el("div", {
     className: `toast ${type === "error" ? "toast-error" : type === "success" ? "toast-success" : ""}`,
     text: message,
@@ -52,7 +59,16 @@ export function showToast(message, type = "info") {
   setTimeout(() => {
     item.style.opacity = "0";
     item.style.transition = "opacity 0.18s ease";
-    setTimeout(() => item.remove(), 200);
+    setTimeout(() => {
+      item.remove();
+      if (stack.childElementCount === 0 && typeof stack.hidePopover === "function") {
+        try {
+          if (stack.matches(":popover-open")) {
+            stack.hidePopover();
+          }
+        } catch (_) {}
+      }
+    }, 200);
   }, type === "error" ? 4200 : 2800);
 }
 

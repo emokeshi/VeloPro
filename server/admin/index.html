@@ -678,6 +678,8 @@
           <button id="btn-confirm-delete-user" type="button" class="btn btn-danger btn-sm" disabled>确认删除</button>
         </div>
       </div>
+
+      <p id="user-ops-error" class="inline-error" role="alert" hidden></p>
     </div>
   </dialog>
 
@@ -690,7 +692,7 @@
       </div>
       <button type="button" class="btn btn-ghost btn-sm" data-close-dialog aria-label="关闭弹窗">关闭</button>
     </div>
-    <form id="form-copy-ride" class="modal-body">
+    <form id="form-copy-ride" class="modal-body" novalidate>
       <div class="field-group">
         <label class="field-label" for="copy-target-user">目标用户</label>
         <select id="copy-target-user" class="input-control" required autofocus></select>
@@ -704,6 +706,7 @@
         <span>清除原心率并按机械功重算活跃千卡</span>
       </label>
       <p class="field-hint">源用户记录保持不变；副本不会关联 Apple 健康记录。</p>
+      <p id="copy-ride-error" class="inline-error" role="alert" hidden></p>
       <div class="modal-footer-inline">
         <button type="button" class="btn btn-secondary btn-sm" data-close-dialog>取消</button>
         <button id="btn-submit-copy" type="submit" class="btn btn-primary btn-sm">立即复制</button>
@@ -720,7 +723,7 @@
       </div>
       <button type="button" class="btn btn-ghost btn-sm" data-close-dialog aria-label="关闭弹窗">关闭</button>
     </div>
-    <form id="form-edit-ride" class="modal-body">
+    <form id="form-edit-ride" class="modal-body" novalidate>
       <div class="form-grid-2">
         <div class="field-group">
           <label class="field-label" for="edit-title">骑行标题</label>
@@ -764,7 +767,7 @@
           <input id="edit-avg-speed" type="number" step="0.1" min="0" class="input-control tabular">
         </div>
         <div class="field-group">
-          <label class="field-label" for="edit-max-speed">极速 (km/h)</label>
+          <label class="field-label" for="edit-max-speed">最高速度 (km/h)</label>
           <input id="edit-max-speed" type="number" step="0.1" min="0" class="input-control tabular">
         </div>
         <div class="field-group">
@@ -773,7 +776,7 @@
         </div>
       </div>
 
-      <div class="form-grid-3">
+      <div class="form-grid-2">
         <div class="field-group">
           <label class="field-label" for="edit-elev-gain">累计爬升 (m)</label>
           <input id="edit-elev-gain" type="number" step="0.1" min="0" class="input-control tabular">
@@ -782,17 +785,20 @@
           <label class="field-label" for="edit-elev-loss">累计下降 (m)</label>
           <input id="edit-elev-loss" type="number" step="0.1" min="0" class="input-control tabular">
         </div>
+      </div>
+
+      <div class="form-grid-2">
         <div class="field-group">
           <label class="field-label" for="edit-avg-hr">平均心率 (bpm)</label>
           <input id="edit-avg-hr" type="number" min="30" max="240" class="input-control tabular" placeholder="无">
         </div>
-      </div>
-
-      <div class="form-grid-3">
         <div class="field-group">
           <label class="field-label" for="edit-max-hr">最大心率 (bpm)</label>
           <input id="edit-max-hr" type="number" min="30" max="240" class="input-control tabular" placeholder="无">
         </div>
+      </div>
+
+      <div class="form-grid-3">
         <div class="field-group">
           <label class="field-label" for="edit-avg-power">平均功率 (W)</label>
           <input id="edit-avg-power" type="number" step="1" min="0" class="input-control tabular" placeholder="无">
@@ -800,6 +806,10 @@
         <div class="field-group">
           <label class="field-label" for="edit-np-power">标准化功率 NP (W)</label>
           <input id="edit-np-power" type="number" step="1" min="0" class="input-control tabular" placeholder="无">
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="edit-max-power">峰值功率 (W)</label>
+          <input id="edit-max-power" type="number" step="1" min="0" class="input-control tabular" placeholder="无">
         </div>
       </div>
 
@@ -815,6 +825,7 @@
       </div>
 
       <p class="field-hint">仅修改标题或地点将保留现有 AI 报告；修改运动指标后需重新生成。</p>
+      <p id="edit-ride-error" class="inline-error" role="alert" hidden></p>
       <div class="modal-footer-inline">
         <button type="button" class="btn btn-secondary btn-sm" data-close-dialog>取消</button>
         <button id="btn-submit-edit" type="submit" class="btn btn-primary btn-sm">保存修改</button>
@@ -834,6 +845,7 @@
         <input id="delete-record-tombstone" type="checkbox" checked>
         <span>若关联 Apple 健康，不再自动重新导入</span>
       </label>
+      <p id="delete-ride-error" class="inline-error" role="alert" hidden></p>
       <div class="modal-footer-inline">
         <button type="button" class="btn btn-secondary btn-sm" data-close-dialog autofocus>取消</button>
         <button id="btn-confirm-delete-ride" type="button" class="btn btn-danger btn-sm">确认删除</button>
@@ -841,8 +853,8 @@
     </div>
   </dialog>
 
-  <!-- 轻提示容器 -->
-  <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+  <!-- 轻提示容器（原生 Popover top-layer，兼容旧浏览器回退 fixed） -->
+  <div id="toast-stack" class="toast-stack" popover="manual" aria-live="polite" aria-atomic="true"></div>
 
   <script type="module" src="/admin/app.js"></script>
 </body>

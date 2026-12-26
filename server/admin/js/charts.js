@@ -101,13 +101,18 @@ const CHART_CONFIGS = [
 
 const PAD_LEFT = 46;
 const PAD_RIGHT = 14;
-const PAD_TOP = 16;
+const PAD_TOP = 30;
 const PAD_BOTTOM = 24;
+const CANVAS_FONT_STACK = '"Figtree", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
 
 export class TelemetryChartsPanel {
   constructor(options = {}) {
     this.onHoverIndex = options.onHoverIndex || (() => {});
     this.points = [];
+    this.xFractions = [];
+    this.useDistanceAxis = false;
+    this.axisStartDistKm = 0;
+    this.axisSpanDistKm = 0;
     this.hoverIndex = null;
     this._dataVersion = 0;
     this._pendingHover = null;
@@ -172,7 +177,7 @@ export class TelemetryChartsPanel {
       ch.layoutH = rect.height;
       const plotW = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
       const rel = Math.max(0, Math.min(1, (pending.clientX - rect.left - PAD_LEFT) / plotW));
-      const idx = Math.round(rel * (this.points.length - 1));
+      const idx = this._nearestIndexForFraction(rel);
       this.setHoverIndex(idx, true);
     };
 
@@ -197,10 +202,97 @@ export class TelemetryChartsPanel {
     }
   }
 
+  _computeXAxisMapping() {
+    const n = this.points.length;
+    this.xFractions = new Array(n);
+    this.useDistanceAxis = false;
+    this.axisStartDistKm = 0;
+    this.axisSpanDistKm = 0;
+    if (n === 0) return;
+    if (n === 1) {
+      this.xFractions[0] = 0;
+      return;
+    }
+
+    // 1. Prefer honest distanceFromStart axis when all points have finite, monotonic distance spanning > 1m
+    let distValid = true;
+    let prevDist = -Infinity;
+    const dists = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const raw = this.points[i]?.distanceFromStart;
+      const d = raw === null || raw === undefined ? NaN : Number(raw);
+      if (!Number.isFinite(d) || d < prevDist - 1e-3) {
+        distValid = false;
+        break;
+      }
+      dists[i] = d;
+      prevDist = d;
+    }
+    const distSpan = distValid ? dists[n - 1] - dists[0] : 0;
+    if (distValid && distSpan > 1.0) {
+      this.useDistanceAxis = true;
+      this.axisStartDistKm = dists[0] / 1000;
+      this.axisSpanDistKm = distSpan / 1000;
+      for (let i = 0; i < n; i++) {
+        this.xFractions[i] = Math.max(0, Math.min(1, (dists[i] - dists[0]) / distSpan));
+      }
+      return;
+    }
+
+    // 2. Fallback to monotonic elapsed timestamps when distance is unavailable
+    let timeValid = true;
+    let prevMs = -Infinity;
+    const times = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const ms = Date.parse(this.points[i]?.timestamp || "");
+      if (!Number.isFinite(ms) || ms < prevMs) {
+        timeValid = false;
+        break;
+      }
+      times[i] = ms;
+      prevMs = ms;
+    }
+    const timeSpan = timeValid ? times[n - 1] - times[0] : 0;
+    if (timeValid && timeSpan > 0) {
+      for (let i = 0; i < n; i++) {
+        this.xFractions[i] = Math.max(0, Math.min(1, (times[i] - times[0]) / timeSpan));
+      }
+      return;
+    }
+
+    // 3. Last-resort uniform index mapping
+    const denom = Math.max(1, n - 1);
+    for (let i = 0; i < n; i++) {
+      this.xFractions[i] = i / denom;
+    }
+  }
+
+  _nearestIndexForFraction(rel) {
+    const n = this.xFractions.length;
+    if (n <= 1) return 0;
+    if (rel <= this.xFractions[0]) return 0;
+    if (rel >= this.xFractions[n - 1]) return n - 1;
+    let lo = 0;
+    let hi = n - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.xFractions[mid] < rel) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    if (lo === 0) return 0;
+    const dPrev = Math.abs(rel - this.xFractions[lo - 1]);
+    const dCurr = Math.abs(this.xFractions[lo] - rel);
+    return dPrev <= dCurr ? lo - 1 : lo;
+  }
+
   setTrackPoints(points) {
     this.points = Array.isArray(points) ? points : [];
     this.hoverIndex = null;
     this._dataVersion += 1;
+    this._computeXAxisMapping();
 
     for (const ch of this.charts) {
       const vals = this.points.map((pt) => ch.cfg.extract(pt));
@@ -328,8 +420,8 @@ export class TelemetryChartsPanel {
     const baseY = PAD_TOP + plotH;
 
     if (!ch.hasData) {
-      ctx.fillStyle = dark ? "#636366" : "#8E8E93";
-      ctx.font = "500 12.5px -apple-system, BlinkMacSystemFont, PingFang SC, sans-serif";
+      ctx.fillStyle = dark ? "#8E8E93" : "#6E6E73";
+      ctx.font = `500 12.5px ${CANVAS_FONT_STACK}`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText("本次骑行未记录该项数据", w / 2, h / 2);
@@ -341,7 +433,7 @@ export class TelemetryChartsPanel {
     const strokeColor = dark ? ch.cfg.strokeDark : ch.cfg.strokeLight;
 
     // 极淡水平参考线与 3 档 Y 轴刻度
-    ctx.font = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.font = `500 11px ${CANVAS_FONT_STACK}`;
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     for (let i = 0; i <= 2; i++) {
@@ -361,9 +453,8 @@ export class TelemetryChartsPanel {
     }
 
     const n = ch.values.length;
-    const denom = Math.max(1, n - 1);
     const range = Math.max(1e-6, ch.maxVal - ch.minVal);
-    const xOf = (idx) => PAD_LEFT + (idx / denom) * plotW;
+    const xOf = (idx) => PAD_LEFT + (this.xFractions[idx] ?? 0) * plotW;
     const yOf = (val) => PAD_TOP + plotH * (1 - Math.max(0, Math.min(1, (val - ch.minVal) / range)));
 
     // 柔和低饱和填充 + 锐利主曲线
@@ -415,20 +506,29 @@ export class TelemetryChartsPanel {
     }
     if (runStart !== null) drawRun(runStart, n - 1);
 
-    // 底部距离刻度（简洁不重叠）
-    const totalDistKm = (Number(this.points[n - 1]?.distanceFromStart) || 0) / 1000;
+    // 底部距离刻度（仅在有效距离轴上标注真实距离刻度，确保与数据点 X 位置严格一致）
     ctx.fillStyle = labelColor;
-    ctx.font = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.font = `500 11px ${CANVAS_FONT_STACK}`;
     ctx.textBaseline = "top";
-    ctx.textAlign = "left";
-    ctx.fillText("0 km", PAD_LEFT, baseY + 7);
-    if (totalDistKm > 0.2) {
-      if (plotW > 220) {
-        ctx.textAlign = "center";
-        ctx.fillText(`${(totalDistKm / 2).toFixed(1)} km`, PAD_LEFT + plotW / 2, baseY + 7);
+    if (this.useDistanceAxis && this.axisSpanDistKm > 0.01) {
+      const startKm = this.axisStartDistKm;
+      const midKm = startKm + this.axisSpanDistKm / 2;
+      const endKm = startKm + this.axisSpanDistKm;
+      ctx.textAlign = "left";
+      ctx.fillText(`${startKm < 0.05 ? "0" : startKm.toFixed(1)} km`, PAD_LEFT, baseY + 7);
+      if (this.axisSpanDistKm > 0.2) {
+        if (plotW > 220) {
+          ctx.textAlign = "center";
+          ctx.fillText(`${midKm.toFixed(1)} km`, PAD_LEFT + plotW / 2, baseY + 7);
+        }
+        ctx.textAlign = "right";
+        ctx.fillText(`${endKm.toFixed(1)} km`, PAD_LEFT + plotW, baseY + 7);
       }
+    } else {
+      ctx.textAlign = "left";
+      ctx.fillText("起点", PAD_LEFT, baseY + 7);
       ctx.textAlign = "right";
-      ctx.fillText(`${totalDistKm.toFixed(1)} km`, PAD_LEFT + plotW, baseY + 7);
+      ctx.fillText("终点", PAD_LEFT + plotW, baseY + 7);
     }
   }
 
@@ -463,13 +563,12 @@ export class TelemetryChartsPanel {
     const plotW = Math.max(10, w - PAD_LEFT - PAD_RIGHT);
     const plotH = Math.max(10, h - PAD_TOP - PAD_BOTTOM);
     const baseY = PAD_TOP + plotH;
-    const denom = Math.max(1, n - 1);
     const range = Math.max(1e-6, ch.maxVal - ch.minVal);
-    const hx = PAD_LEFT + (this.hoverIndex / denom) * plotW;
+    const hx = PAD_LEFT + (this.xFractions[this.hoverIndex] ?? 0) * plotW;
     const yOf = (val) => PAD_TOP + plotH * (1 - Math.max(0, Math.min(1, (val - ch.minVal) / range)));
     const strokeColor = dark ? ch.cfg.strokeDark : ch.cfg.strokeLight;
 
-    // 悬停同步标尺线、圆点与干净读数气泡
+    // 悬停同步标尺线、圆点与锚定在顶栏净空区的读数气泡（绝不遮挡曲线峰值）
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(Math.round(hx) + 0.5, PAD_TOP);
@@ -489,19 +588,20 @@ export class TelemetryChartsPanel {
       ctx.strokeStyle = strokeColor;
       ctx.stroke();
 
-      // 干净纸面悬浮读数气泡
       const distKm = ((Number(this.points[this.hoverIndex]?.distanceFromStart) || 0) / 1000).toFixed(2);
-      const bubbleText = `${hv.toFixed(ch.cfg.digits)} ${ch.cfg.unit} · ${distKm} km`;
-      ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+      const bubbleText = this.useDistanceAxis
+        ? `${hv.toFixed(ch.cfg.digits)} ${ch.cfg.unit} · ${distKm} km`
+        : `${hv.toFixed(ch.cfg.digits)} ${ch.cfg.unit}`;
+      ctx.font = `600 11px ${CANVAS_FONT_STACK}`;
       const textW = ctx.measureText(bubbleText).width;
       const boxW = textW + 16;
-      const boxH = 24;
+      const boxH = 22;
       let bx = hx - boxW / 2;
       const minX = PAD_LEFT + 2;
       const maxX = PAD_LEFT + plotW - boxW - 2;
       if (bx < minX) bx = minX;
       if (bx > maxX) bx = maxX;
-      const by = Math.max(2, PAD_TOP - 6);
+      const by = 2;
 
       this._drawRoundedRect(ctx, bx, by, boxW, boxH, 7);
       ctx.fillStyle = dark ? "rgba(28, 28, 30, 0.96)" : "rgba(255, 255, 255, 0.96)";

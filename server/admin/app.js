@@ -60,7 +60,17 @@ let batchRegenPollTimer = null;
 let batchRegenControls = null;
 let ridesAbortController = null;
 let ridesRequestSeq = 0;
+let rideDetailRequestSeq = 0;
+let opsRequestSeq = 0;
 let rideRowById = new Map();
+
+function setDialogError(elementId, message = "") {
+  const errEl = document.getElementById(elementId);
+  if (!errEl) return;
+  const text = String(message || "").trim();
+  errEl.textContent = text;
+  errEl.hidden = !text;
+}
 
 const RIDE_DETAIL_CACHE_MAX = 15;
 const rideDetailCache = {
@@ -190,6 +200,12 @@ function setupDialogLightDismissFallback() {
 // MARK: - View Routing
 
 function setActiveView(viewName) {
+  if (viewName !== "detail") {
+    rideDetailRequestSeq += 1;
+  }
+  if (viewName !== "system") {
+    opsRequestSeq += 1;
+  }
   state.activeView = viewName;
   document.getElementById("view-rides").hidden = viewName !== "rides";
   document.getElementById("view-detail").hidden = viewName !== "detail";
@@ -229,6 +245,8 @@ function showLoginView(message = "") {
     ridesAbortController = null;
   }
   ridesRequestSeq += 1;
+  rideDetailRequestSeq += 1;
+  opsRequestSeq += 1;
   if (searchDebounceTimer !== null) {
     clearTimeout(searchDebounceTimer);
     searchDebounceTimer = null;
@@ -1034,6 +1052,7 @@ function openUserOpsDialog() {
   confirmInput.value = "";
   confirmInput.placeholder = user.userId;
   confirmBtn.disabled = true;
+  setDialogError("user-ops-error", "");
 
   document.getElementById("dialog-user-ops").showModal();
 }
@@ -1041,6 +1060,7 @@ function openUserOpsDialog() {
 async function handleClearUserTombstones() {
   const userId = state.editingUserId;
   if (!userId) return;
+  setDialogError("user-ops-error", "");
   const btn = document.getElementById("btn-clear-hk");
   await withBusyButton(btn, async () => {
     try {
@@ -1052,7 +1072,7 @@ async function handleClearUserTombstones() {
       const idx = state.users.findIndex((u) => u.userId === userId);
       if (idx >= 0) state.users[idx] = refreshed;
     } catch (err) {
-      showToast(err.message, "error");
+      setDialogError("user-ops-error", err.message);
     }
   });
 }
@@ -1063,6 +1083,7 @@ async function handleConfirmDeleteUser() {
   const inputVal = document.getElementById("delete-user-confirm-input").value.trim();
   if (inputVal !== userId) return;
 
+  setDialogError("user-ops-error", "");
   const btn = document.getElementById("btn-confirm-delete-user");
   await withBusyButton(
     btn,
@@ -1079,7 +1100,7 @@ async function handleConfirmDeleteUser() {
         }
         await loadUsers(true);
       } catch (err) {
-        showToast(err.message, "error");
+        setDialogError("user-ops-error", err.message);
         btn.disabled = false;
       }
     },
@@ -1221,6 +1242,28 @@ function renderRidesTable() {
     if (!rideId) return;
     toggleMergeSelection(rideId, target.checked);
   });
+  tbody.addEventListener("keydown", (e) => {
+    if (state.mergeMode) return;
+    const row = e.target instanceof Element ? e.target.closest("tr[data-ride-id]") : null;
+    if (!row || e.target !== row) return;
+    const rideId = row.dataset.rideId;
+    if (!rideId) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      selectRide(rideId);
+    } else if (e.key === " ") {
+      e.preventDefault();
+    }
+  });
+  tbody.addEventListener("keyup", (e) => {
+    if (state.mergeMode || e.key !== " ") return;
+    const row = e.target instanceof Element ? e.target.closest("tr[data-ride-id]") : null;
+    if (!row || e.target !== row) return;
+    const rideId = row.dataset.rideId;
+    if (!rideId) return;
+    e.preventDefault();
+    selectRide(rideId);
+  });
 
   const frag = document.createDocumentFragment();
   for (const ride of state.rides) {
@@ -1229,6 +1272,7 @@ function renderRidesTable() {
 
     const row = el("tr", {
       className: `is-clickable${state.mergeMode && isChecked ? " is-checked" : ""}`,
+      tabindex: state.mergeMode ? undefined : "0",
       dataset: { rideId: ride.id },
     });
 
@@ -1401,7 +1445,9 @@ function updateMergeBar() {
 }
 
 async function handleConfirmMerge() {
-  if (!state.selectedUserId || state.mergeSelectedIds.size < 2) return;
+  const targetUserId = state.selectedUserId;
+  const selectedIds = [...state.mergeSelectedIds];
+  if (!targetUserId || selectedIds.length < 2) return;
   const btn = document.getElementById("btn-confirm-merge");
   const newTitle = document.getElementById("merge-title-input").value.trim() || null;
   const deleteOriginals = document.getElementById("merge-delete-originals").checked;
@@ -1410,16 +1456,21 @@ async function handleConfirmMerge() {
     btn,
     async () => {
       try {
-        const res = await api.mergeRides(state.selectedUserId, {
-          rideIds: [...state.mergeSelectedIds],
+        const res = await api.mergeRides(targetUserId, {
+          rideIds: selectedIds,
           newTitle,
           deleteOriginals,
         });
-        rideDetailCache.invalidateUser(state.selectedUserId);
-        exitMergeMode(false);
+        rideDetailCache.invalidateUser(targetUserId);
         showToast(`合并完成：${res.ride.title}`, "success");
-        await Promise.all([loadUsers(false), loadUserRides()]);
-        await selectRide(res.ride.id, { forceRefresh: true });
+        await loadUsers(false);
+        if (state.selectedUserId === targetUserId) {
+          exitMergeMode(false);
+          await loadUserRides();
+          if (state.selectedUserId === targetUserId) {
+            await selectRide(res.ride.id, { forceRefresh: true });
+          }
+        }
       } catch (err) {
         showToast(err.message, "error");
         btn.disabled = false;
@@ -1431,7 +1482,8 @@ async function handleConfirmMerge() {
 
 // GPX Upload & Drag-and-Drop
 async function handleGpxFiles(files) {
-  if (!state.selectedUserId) {
+  const targetUserId = state.selectedUserId;
+  if (!targetUserId) {
     showToast("请先选择目标用户", "error");
     return;
   }
@@ -1448,7 +1500,7 @@ async function handleGpxFiles(files) {
   for (const file of gpxFiles) {
     try {
       showToast(`正在导入 ${file.name}...`);
-      const res = await api.importGpx(state.selectedUserId, file);
+      const res = await api.importGpx(targetUserId, file);
       lastImportedId = res.ride.id;
       successCount += 1;
       showToast(`导入成功：${res.ride.title}（${res.importedPointCount} 点）`, "success");
@@ -1458,9 +1510,13 @@ async function handleGpxFiles(files) {
   }
 
   if (successCount > 0) {
-    await Promise.all([loadUsers(false), loadUserRides()]);
-    if (lastImportedId) {
-      await selectRide(lastImportedId);
+    rideDetailCache.invalidateUser(targetUserId);
+    await loadUsers(false);
+    if (state.selectedUserId === targetUserId) {
+      await loadUserRides();
+      if (lastImportedId && state.selectedUserId === targetUserId) {
+        await selectRide(lastImportedId);
+      }
     }
   }
 }
@@ -1470,32 +1526,46 @@ function setupGpxDropZone() {
   const overlay = document.getElementById("gpx-drop-overlay");
   let dragDepth = 0;
 
+  const isFileDrag = (e) => {
+    const types = e.dataTransfer?.types;
+    return Boolean(types && Array.from(types).includes("Files"));
+  };
+  const resetOverlay = () => {
+    dragDepth = 0;
+    overlay.hidden = true;
+  };
+
   panel.addEventListener("dragenter", (e) => {
-    if (!state.selectedUserId) return;
+    if (!state.selectedUserId || !isFileDrag(e)) return;
     e.preventDefault();
     dragDepth += 1;
     overlay.hidden = false;
   });
 
   panel.addEventListener("dragover", (e) => {
-    if (!state.selectedUserId) return;
+    if (!state.selectedUserId || !isFileDrag(e)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
   });
 
   panel.addEventListener("dragleave", () => {
+    if (dragDepth === 0) return;
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) overlay.hidden = true;
   });
 
   panel.addEventListener("drop", (e) => {
+    const hasFiles = isFileDrag(e);
+    resetOverlay();
+    if (!hasFiles) return;
     e.preventDefault();
-    dragDepth = 0;
-    overlay.hidden = true;
     if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       handleGpxFiles(e.dataTransfer.files);
     }
   });
+
+  window.addEventListener("dragend", resetOverlay);
+  window.addEventListener("blur", resetOverlay);
 }
 
 // MARK: - Ride Detail View
@@ -1503,6 +1573,7 @@ function setupGpxDropZone() {
 async function selectRide(rideId, { forceRefresh = false } = {}) {
   const userId = state.selectedUserId;
   if (!userId) return;
+  const reqSeq = ++rideDetailRequestSeq;
   state.selectedRideId = rideId;
   exitCropMode();
 
@@ -1518,12 +1589,22 @@ async function selectRide(rideId, { forceRefresh = false } = {}) {
 
   try {
     const detail = await api.getRideDetail(userId, rideId, 1200);
-    if (state.selectedUserId !== userId || state.selectedRideId !== rideId) return;
+    if (
+      reqSeq !== rideDetailRequestSeq ||
+      state.selectedUserId !== userId ||
+      state.selectedRideId !== rideId ||
+      state.activeView === "system"
+    ) {
+      return;
+    }
     rideDetailCache.set(userId, rideId, detail);
     state.rideDetail = detail;
     renderRideDetail(detail);
     setActiveView("detail");
   } catch (err) {
+    if (reqSeq !== rideDetailRequestSeq || state.selectedUserId !== userId) {
+      return;
+    }
     showToast(`加载骑行详情失败：${err.message}`, "error");
   }
 }
@@ -1565,7 +1646,7 @@ function renderRideDetail(detail) {
       label: "平均速度",
       val: formatSpeedKmh(ride.averageMovingSpeed),
       unit: "km/h",
-      sub: `极速 ${formatSpeedKmh(ride.maxSpeed)} km/h`,
+      sub: `最高速度 ${formatSpeedKmh(ride.maxSpeed)} km/h`,
     },
     {
       label: "移动时长",
@@ -2048,7 +2129,7 @@ function renderAiReport(report) {
           : "";
       const hrText =
         pace.first_half_hr_bpm != null && pace.second_half_hr_bpm != null
-          ? ` · 心率 ${Math.round(pace.first_half_hr_bpm)} → ${Math.round(pace.second_half_hr_bpm)} 次/分`
+          ? ` · 心率 ${Math.round(pace.first_half_hr_bpm)} → ${Math.round(pace.second_half_hr_bpm)} bpm`
           : "";
       metaGrid.appendChild(
         el(
@@ -2346,15 +2427,17 @@ function openCopyRideDialog() {
     `源记录：${ride.title}（${formatDistanceKm(ride.totalDistance)} km）`;
   document.getElementById("copy-custom-title").value = "";
   document.getElementById("copy-clear-hr").checked = true;
+  setDialogError("copy-ride-error", "");
   document.getElementById("dialog-copy-ride").showModal();
 }
 
 async function handleSubmitCopyRide(e) {
   e.preventDefault();
   if (!state.rideDetail || !state.selectedUserId) return;
+  setDialogError("copy-ride-error", "");
   const targetUserId = document.getElementById("copy-target-user").value;
   if (!targetUserId) {
-    showToast("请选择目标用户", "error");
+    setDialogError("copy-ride-error", "请选择目标用户");
     return;
   }
   const customTitle = document.getElementById("copy-custom-title").value.trim() || null;
@@ -2385,7 +2468,7 @@ async function handleSubmitCopyRide(e) {
           await loadUserRides();
         }
       } catch (err) {
-        showToast(`复制失败：${err.message}`, "error");
+        setDialogError("copy-ride-error", `复制失败：${err.message}`);
       }
     },
     { busyText: "复制中...", restoreText: "立即复制" }
@@ -2447,6 +2530,7 @@ const RIDE_EDIT_FIELD_SCHEMA = [
   { id: "edit-max-hr", key: "maxHeartRate", kind: "nullableInt" },
   { id: "edit-avg-power", key: "averagePower", kind: "nullableRounded" },
   { id: "edit-np-power", key: "normalizedPowerWatts", kind: "nullableRounded" },
+  { id: "edit-max-power", key: "maxPower", kind: "nullableRounded" },
   { id: "edit-avg-cadence", key: "averageCadence", kind: "nullableInt" },
   { id: "edit-max-cadence", key: "maxCadence", kind: "nullableInt" },
 ];
@@ -2475,12 +2559,14 @@ function openEditRideDialog() {
     }
   }
 
+  setDialogError("edit-ride-error", "");
   document.getElementById("dialog-edit-ride").showModal();
 }
 
 async function handleSubmitEditRide(e) {
   e.preventDefault();
   if (!state.rideDetail || !state.selectedUserId) return;
+  setDialogError("edit-ride-error", "");
   const orig = state.rideDetail.ride;
   const payload = {};
 
@@ -2490,20 +2576,31 @@ async function handleSubmitEditRide(e) {
     if (field.kind === "text") {
       const next = elNode.value.trim();
       if (field.required && !next) {
-        showToast(field.emptyError || "字段不能为空", "error");
+        setDialogError("edit-ride-error", field.emptyError || "字段不能为空");
         return;
       }
       if (next !== (orig[field.key] || "")) payload[field.key] = next;
     } else if (field.kind === "datetime") {
       const nextLocal = elNode.value;
-      const origLocal = toDatetimeLocalInputValue(orig[field.key]);
-      if (nextLocal && nextLocal !== origLocal) {
-        const iso = fromDatetimeLocalInputValue(nextLocal);
-        if (iso) payload[field.key] = iso;
+      if (nextLocal) {
+        const nextIso = fromDatetimeLocalInputValue(nextLocal);
+        if (!nextIso) {
+          setDialogError("edit-ride-error", "日期时间格式无效");
+          return;
+        }
+        const nextMs = Date.parse(nextIso);
+        const origMs = orig[field.key] ? Date.parse(orig[field.key]) : NaN;
+        if (!Number.isFinite(origMs) || Math.abs(nextMs - origMs) >= 1000) {
+          payload[field.key] = nextIso;
+        }
       }
     } else {
       const rawStr = elNode.value.trim();
       const numVal = rawStr === "" ? null : Number(rawStr);
+      if (numVal !== null && !Number.isFinite(numVal)) {
+        setDialogError("edit-ride-error", "请输入有效数字");
+        return;
+      }
       if (field.kind === "float" || field.kind === "int") {
         const scale = field.scale ?? 1;
         if (numVal !== null && Math.abs(numVal - Number(orig[field.key] || 0) * scale) > field.eps) {
@@ -2571,7 +2668,7 @@ async function handleSubmitEditRide(e) {
         }
       }
     } catch (err) {
-      showToast(`更新失败：${err.message}`, "error");
+      setDialogError("edit-ride-error", `更新失败：${err.message}`);
     }
   });
 }
@@ -2584,11 +2681,13 @@ function openDeleteRideDialog() {
   document.getElementById("delete-ride-desc").textContent =
     `确定永久删除「${r.title}」（${formatDistanceKm(r.totalDistance)} km，${formatDateTimeLocal(r.startDate)}）吗？此操作不可撤销。`;
   document.getElementById("delete-record-tombstone").checked = Boolean(r.healthKitWorkoutUUID);
+  setDialogError("delete-ride-error", "");
   document.getElementById("dialog-delete-ride").showModal();
 }
 
 async function handleConfirmDeleteRide() {
   if (!state.rideDetail || !state.selectedUserId) return;
+  setDialogError("delete-ride-error", "");
   const targetUserId = state.selectedUserId;
   const targetRideId = state.rideDetail.ride.id;
   const recordTombstone = document.getElementById("delete-record-tombstone").checked;
@@ -2612,7 +2711,7 @@ async function handleConfirmDeleteRide() {
         await loadUserRides();
       }
     } catch (err) {
-      showToast(`删除失败：${err.message}`, "error");
+      setDialogError("delete-ride-error", `删除失败：${err.message}`);
     }
   });
 }
@@ -2695,6 +2794,7 @@ function scheduleBatchRegenPoll() {
       if (st && st.running) {
         scheduleBatchRegenPoll();
       } else if (st && st.finishedAt) {
+        rideDetailCache.clear();
         const msg = st.failed > 0
           ? `批量升级结束：成功 ${st.succeeded} 条，失败 ${st.failed} 条`
           : `批量升级完成：共更新 ${st.succeeded} 条 v4 报告`;
@@ -2831,8 +2931,11 @@ async function openSystemOpsView() {
 }
 
 async function loadSystemOpsContent() {
+  const reqSeq = ++opsRequestSeq;
   const bodyEl = document.getElementById("ops-body");
   const metaEl = document.getElementById("ops-server-meta");
+  const refreshBtn = document.getElementById("btn-refresh-ops");
+  if (refreshBtn) refreshBtn.disabled = true;
   metaEl.textContent = "正在读取服务器实时状态...";
   stopBatchRegenPolling();
   batchRegenControls = null;
@@ -2843,6 +2946,10 @@ async function loadSystemOpsContent() {
       api.getSystemStatus(),
       api.getBatchRegenerateStatus().catch(() => null),
     ]);
+    if (reqSeq !== opsRequestSeq || !state.authenticated || state.activeView !== "system") {
+      return;
+    }
+    clear(bodyEl);
     metaEl.textContent =
       `VeloPro Server v${data.serverVersion} · 服务器时间 ${formatDateTimeLocal(data.serverTimeUtc)}`;
 
@@ -3000,8 +3107,16 @@ async function loadSystemOpsContent() {
     }
     bodyEl.appendChild(auditCard);
   } catch (err) {
+    if (reqSeq !== opsRequestSeq || !state.authenticated || state.activeView !== "system") {
+      return;
+    }
     metaEl.textContent = "加载失败";
+    clear(bodyEl);
     bodyEl.appendChild(el("p", { className: "inline-error", text: err.message }));
+  } finally {
+    if (refreshBtn && reqSeq === opsRequestSeq) {
+      refreshBtn.disabled = false;
+    }
   }
 }
 
