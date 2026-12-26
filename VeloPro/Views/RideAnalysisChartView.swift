@@ -755,7 +755,10 @@ private struct ChartScrubOverlayView: View {
                             .frame(width: 1.0, height: plotFrame.height)
                             .position(x: anchorX, y: plotFrame.midY)
 
-                        if let rawVal = metric.value(from: point),
+                        let resolvedDotValue: Double? = (metric == .heartRate)
+                            ? (preparedModel.interpolatedValue(atDistanceKm: clampedActiveKm) ?? metric.value(from: point))
+                            : metric.value(from: point)
+                        if let rawVal = resolvedDotValue,
                            rawVal.isFinite,
                            let yInPlot = proxy.position(forY: min(max(rawVal, domain.lowerBound), domain.upperBound)) {
                             let dotY = plotFrame.minY + yInPlot

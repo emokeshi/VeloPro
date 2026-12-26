@@ -1055,10 +1055,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
             )
         case .heartRate:
             let despiked = despikeHeartRatePoints(sanitizedPoints)
-            let deStaircased = HeartRateChartSmoother.deStaircase(despiked)
-            let downsampled = ChartDownsampler.downsample(deStaircased, metric: .heartRate, maxPoints: maxPoints)
-            let deduped = collapseDuplicateDistances(downsampled, preferMovingSpeed: false)
-            return HeartRateChartSmoother.smoothThreePoint(deduped, preserveGlobalPeak: true)
+            return prepareHeartRateSeries(fromDespiked: despiked, maxPoints: maxPoints)
         case .altitude:
             let despiked = despikeAltitudePoints(sanitizedPoints)
             let downsampled = ChartDownsampler.downsample(despiked, metric: .altitude, maxPoints: maxPoints)
@@ -1107,7 +1104,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         return applyThreePointSmoothing(to: binned, metric: metric)
     }
 
-    /// 供 `RideAnalyticsSnapshot.build` 复用已去毛刺心率轨迹构建心率曲线（避免重复执行 `despikeHeartRatePoints`）。
+    /// 供 `RideAnalyticsSnapshot.build` 复用已去毛刺心率轨迹构建寻点/兼容轨迹序列（不修改原始 `TrackPoint` 持久化数据）。
     static func prepareHeartRateSeries(
         fromDespiked despiked: [TrackPoint],
         maxPoints: Int = ChartDownsampler.defaultMaxPoints
@@ -1115,8 +1112,19 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         guard despiked.count >= 2 else { return despiked }
         let deStaircased = HeartRateChartSmoother.deStaircase(despiked)
         let downsampled = ChartDownsampler.downsample(deStaircased, metric: .heartRate, maxPoints: maxPoints)
-        let deduped = collapseDuplicateDistances(downsampled, preferMovingSpeed: false)
-        return HeartRateChartSmoother.smoothThreePoint(deduped, preserveGlobalPeak: true)
+        return collapseDuplicateDistances(downsampled, preferMovingSpeed: false)
+    }
+
+    /// 供 `RideAnalyticsSnapshot.build` 构建端到端 `Double` 精度心率显示曲线（去阶梯 → 距离分桶均值保峰 → 轻度二项平滑），
+    /// 彻底消除 `Int` 量化导致的水平阶梯，同时严格保留暂停断档边界与真实峰值。
+    static func prepareHeartRateDisplaySeries(
+        fromDespiked despiked: [TrackPoint],
+        targetBins: Int = HeartRateChartSmoother.defaultDisplayBins
+    ) -> [HeartRateDisplaySample] {
+        HeartRateChartSmoother.buildDisplaySeries(
+            from: despiked,
+            targetBins: targetBins
+        )
     }
 
     /// 对轨迹点中的光学心率孤立单点跳变执行与统计层同源的清洗，返回清洗后的轨迹点副本。
@@ -1724,20 +1732,95 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
     }
 }
 
-// MARK: - 心率图表序列去阶梯与轻度平滑器
+// MARK: - 心率图表序列去阶梯与端到端 Double 平滑器
 
-/// 仅用于心率面积图渲染的显示层去阶梯线性插值与 3 点加权平滑（绝不修改原始 `trackPoints` 及平均/最大心率汇总值）。
+/// 心率面积图专用 `Double` 精度显示样本（绝不回写或修改原始 `TrackPoint.heartRate: Int?`）。
+nonisolated struct HeartRateDisplaySample: Sendable, Equatable {
+    let timestamp: Date
+    let distanceMeters: Double
+    let bpm: Double
+    let segmentID: Int
+}
+
+/// 仅用于心率面积图渲染的显示层端到端 `Double` 精度去阶梯、距离分桶均值与轻度二项平滑器
+/// （绝不修改原始 `trackPoints` 及权威 `robustMaxHeartRate` / `averageHeartRate` / `heartRateZoneSeconds`）。
 nonisolated enum HeartRateChartSmoother: Sendable {
     static let defaultMaxBridgeGapSeconds: TimeInterval = 360.0
+    static let defaultPauseSegmentGapSeconds: TimeInterval = PhysiologyBounds.offlineHeartRateSignalTimeoutSeconds
+    static let defaultDisplayBins: Int = 130
+    private static let duplicateDistanceEpsilonMeters: Double = 0.5
 
-    /// 对历史遗留或低频传感器复制产生的等值心率平台执行按时间戳线性插值，消除矩形阶梯跳变。
+    /// 端到端 `Double` 精度心率显示曲线构建管道：
+    /// 1. 按暂停/断流阈值（默认 45s）切分连续段，段内对所有等值平台（含 `±1 bpm` 渐进平台）执行 `Double` 连续去阶梯线性插值（偶长局部峰值平台吸附真实采样时间戳）；
+    /// 2. 合并段内重复距离点（`< 0.5 m`），按距离等宽分桶求 `Double` 均值并精确保留全局峰值桶；
+    /// 3. 执行 2 轮 `Double` 精度 3 点二项平滑（`[0.25, 0.50, 0.25]`），严格保护段首尾、暂停断档与全局峰值，零整数取整回弹。
+    static func buildDisplaySeries(
+        from despikedPoints: [TrackPoint],
+        targetBins: Int = defaultDisplayBins,
+        maxSegmentGapSeconds: TimeInterval = defaultPauseSegmentGapSeconds,
+        smoothingPasses: Int = 2
+    ) -> [HeartRateDisplaySample] {
+        let continuous = deStaircaseContinuous(
+            despikedPoints,
+            maxSegmentGapSeconds: maxSegmentGapSeconds
+        )
+        guard !continuous.isEmpty else { return [] }
+        guard continuous.count >= 2 else { return continuous }
+
+        let globalPeak = continuous.reduce(-Double.infinity) { max($0, $1.bpm) }
+        let deduped = collapseDuplicateDistancesContinuous(continuous, globalPeak: globalPeak)
+        guard deduped.count >= 2 else { return deduped }
+
+        let binned = downsampleByDistanceBinsContinuous(
+            deduped,
+            targetBins: max(20, targetBins),
+            globalPeak: globalPeak
+        )
+        return smoothThreePointContinuous(
+            binned,
+            passes: max(0, smoothingPasses),
+            preserveGlobalPeak: true
+        )
+    }
+
+    /// 兼容入口：对 `[TrackPoint]` 执行与显示层同源的去阶梯插值（供旧调用方与单测验证峰值锚点保持）。
     static func deStaircase(
         _ points: [TrackPoint],
         maxBridgeGapSeconds: TimeInterval = defaultMaxBridgeGapSeconds
     ) -> [TrackPoint] {
-        guard points.count >= 4 else { return points }
+        guard points.count >= 2 else { return points }
 
+        let interpolated = deStaircaseIndexedValues(
+            points,
+            maxSegmentGapSeconds: maxBridgeGapSeconds
+        )
         var result = points
+        for (idx, bpm) in interpolated {
+            let roundedHR = Int(bpm.rounded())
+            if roundedHR != result[idx].heartRate {
+                result[idx] = result[idx].updating(heartRate: roundedHR)
+            }
+        }
+        return result
+    }
+
+    private struct ConstantRun {
+        let start: Int
+        let end: Int
+        let heartRate: Int
+        var length: Int { end - start + 1 }
+    }
+
+    /// 返回按连续有效心率段切分并完成 `Double` 精度去阶梯插值的显示样本数组。
+    static func deStaircaseContinuous(
+        _ points: [TrackPoint],
+        maxSegmentGapSeconds: TimeInterval = defaultPauseSegmentGapSeconds
+    ) -> [HeartRateDisplaySample] {
+        guard !points.isEmpty else { return [] }
+
+        var samples: [HeartRateDisplaySample] = []
+        samples.reserveCapacity(points.count)
+        var segmentID = 0
         var segmentStart = 0
 
         while segmentStart < points.count {
@@ -1754,82 +1837,87 @@ nonisolated enum HeartRateChartSmoother: Sendable {
                 guard let nextHR = next.heartRate,
                       PhysiologyBounds.isValidHeartRateSample(nextHR) else { break }
                 let dt = next.timestamp.timeIntervalSince(curr.timestamp)
-                if !dt.isFinite || dt < 0 || dt > maxBridgeGapSeconds {
+                if !dt.isFinite || dt < 0 || dt > maxSegmentGapSeconds {
                     break
                 }
                 segmentEnd += 1
             }
 
-            if segmentEnd - segmentStart + 1 >= 4 {
-                applyPlateauLinearInterpolation(
-                    to: &result,
-                    source: points,
-                    range: segmentStart...segmentEnd
+            let segmentValues = interpolatePlateauSegment(
+                source: points,
+                range: segmentStart...segmentEnd
+            )
+            for (offset, idx) in (segmentStart...segmentEnd).enumerated() {
+                let pt = points[idx]
+                let dist = pt.distanceFromStart.isFinite ? max(0, pt.distanceFromStart) : 0
+                samples.append(
+                    HeartRateDisplaySample(
+                        timestamp: pt.timestamp,
+                        distanceMeters: dist,
+                        bpm: segmentValues[offset],
+                        segmentID: segmentID
+                    )
                 )
+            }
+
+            segmentID += 1
+            segmentStart = segmentEnd + 1
+        }
+
+        return samples
+    }
+
+    private static func deStaircaseIndexedValues(
+        _ points: [TrackPoint],
+        maxSegmentGapSeconds: TimeInterval
+    ) -> [(index: Int, bpm: Double)] {
+        var output: [(index: Int, bpm: Double)] = []
+        output.reserveCapacity(points.count)
+        var segmentStart = 0
+
+        while segmentStart < points.count {
+            guard let firstHR = points[segmentStart].heartRate,
+                  PhysiologyBounds.isValidHeartRateSample(firstHR) else {
+                segmentStart += 1
+                continue
+            }
+
+            var segmentEnd = segmentStart
+            while segmentEnd + 1 < points.count {
+                let curr = points[segmentEnd]
+                let next = points[segmentEnd + 1]
+                guard let nextHR = next.heartRate,
+                      PhysiologyBounds.isValidHeartRateSample(nextHR) else { break }
+                let dt = next.timestamp.timeIntervalSince(curr.timestamp)
+                if !dt.isFinite || dt < 0 || dt > maxSegmentGapSeconds {
+                    break
+                }
+                segmentEnd += 1
+            }
+
+            let segmentValues = interpolatePlateauSegment(
+                source: points,
+                range: segmentStart...segmentEnd
+            )
+            for (offset, idx) in (segmentStart...segmentEnd).enumerated() {
+                output.append((idx, segmentValues[offset]))
             }
 
             segmentStart = segmentEnd + 1
         }
-
-        return result
+        return output
     }
 
-    /// 对降采样后的心率图表序列执行 1 轮轻度 3 点加权平滑（`0.25 / 0.50 / 0.25`），严格保留每段起终点且不跨断流平滑。
-    /// 当 `preserveGlobalPeak == true` 时保留全局最高心率点不被削平，确保曲线顶点与峰值标注严格自洽。
-    static func smoothThreePoint(
-        _ points: [TrackPoint],
-        maxBridgeGapSeconds: TimeInterval = defaultMaxBridgeGapSeconds,
-        preserveGlobalPeak: Bool = false
-    ) -> [TrackPoint] {
-        guard points.count >= 3 else { return points }
-
-        let globalPeakHR: Int? = preserveGlobalPeak
-            ? points.compactMap(\.heartRate).filter { PhysiologyBounds.isValidHeartRateSample($0) }.max()
-            : nil
-
-        var result = points
-        for index in 1..<(points.count - 1) {
-            let prev = points[index - 1]
-            let curr = points[index]
-            let next = points[index + 1]
-
-            guard let prevHR = prev.heartRate, PhysiologyBounds.isValidHeartRateSample(prevHR),
-                  let currHR = curr.heartRate, PhysiologyBounds.isValidHeartRateSample(currHR),
-                  let nextHR = next.heartRate, PhysiologyBounds.isValidHeartRateSample(nextHR) else {
-                continue
-            }
-
-            if let globalPeakHR, currHR == globalPeakHR {
-                continue
-            }
-
-            let leftDt = curr.timestamp.timeIntervalSince(prev.timestamp)
-            let rightDt = next.timestamp.timeIntervalSince(curr.timestamp)
-            guard leftDt.isFinite, leftDt >= 0, leftDt <= maxBridgeGapSeconds,
-                  rightDt.isFinite, rightDt >= 0, rightDt <= maxBridgeGapSeconds else {
-                continue
-            }
-
-            let smoothedHR = Int((Double(prevHR) * 0.25 + Double(currHR) * 0.50 + Double(nextHR) * 0.25).rounded())
-            if smoothedHR != currHR {
-                result[index] = curr.updating(heartRate: smoothedHR)
-            }
-        }
-        return result
-    }
-
-    private struct ConstantRun {
-        let start: Int
-        let end: Int
-        let heartRate: Int
-        var length: Int { end - start + 1 }
-    }
-
-    private static func applyPlateauLinearInterpolation(
-        to target: inout [TrackPoint],
+    /// 对单个连续有效心率段执行 `Double` 精度去阶梯线性插值（移除 `>= 2 bpm` 跳变门限，消除 `±1 bpm` 渐进平台与多 bpm 持值阶梯）。
+    private static func interpolatePlateauSegment(
         source: [TrackPoint],
         range: ClosedRange<Int>
-    ) {
+    ) -> [Double] {
+        let count = range.upperBound - range.lowerBound + 1
+        if count <= 1 {
+            return [Double(source[range.lowerBound].heartRate ?? 0)]
+        }
+
         var runs: [ConstantRun] = []
         var runStart = range.lowerBound
         var runHR = source[runStart].heartRate ?? 0
@@ -1844,15 +1932,10 @@ nonisolated enum HeartRateChartSmoother: Sendable {
         }
         runs.append(ConstantRun(start: runStart, end: range.upperBound, heartRate: runHR))
 
-        // 仅当存在至少 2 个不同平台且包含连续 >= 3 点的等值平台与 >= 2 bpm 阶跃时才执行去阶梯插值
-        guard runs.count >= 2 else { return }
-        let hasStaircasePlateau = runs.contains { $0.length >= 3 }
-        var hasStepJump = false
-        for i in 1..<runs.count where abs(runs[i].heartRate - runs[i - 1].heartRate) >= 2 {
-            hasStepJump = true
-            break
+        // 仅当存在至少 2 个不同平台且包含连续 >= 2 点的等值平台时执行去阶梯插值
+        guard runs.count >= 2, runs.contains(where: { $0.length >= 2 }) else {
+            return range.map { Double(source[$0].heartRate ?? 0) }
         }
-        guard hasStaircasePlateau && hasStepJump else { return }
 
         // 为每个平台取时间锚点：首段取起点、末段取终点；
         // 中间局部峰值平台若为偶数长度，其中点时间戳落在两采样之间会削平波峰，故吸附到平台内的真实采样时间戳。
@@ -1879,11 +1962,11 @@ nonisolated enum HeartRateChartSmoother: Sendable {
             anchors.append((timestamp: anchorDate, bpm: Double(run.heartRate)))
         }
 
+        var values: [Double] = []
+        values.reserveCapacity(count)
         var cursor = 0
         for idx in range {
-            let point = source[idx]
-            let t = point.timestamp
-
+            let t = source[idx].timestamp
             while cursor + 1 < anchors.count && anchors[cursor + 1].timestamp <= t {
                 cursor += 1
             }
@@ -1904,12 +1987,237 @@ nonisolated enum HeartRateChartSmoother: Sendable {
                     interpolatedBpm = (left.bpm + right.bpm) * 0.5
                 }
             }
+            values.append(interpolatedBpm)
+        }
+        return values
+    }
 
-            let roundedHR = Int(interpolatedBpm.rounded())
-            if roundedHR != point.heartRate {
-                target[idx] = point.updating(heartRate: roundedHR)
+    private static func collapseDuplicateDistancesContinuous(
+        _ samples: [HeartRateDisplaySample],
+        globalPeak: Double
+    ) -> [HeartRateDisplaySample] {
+        guard samples.count >= 2 else { return samples }
+
+        var collapsed: [HeartRateDisplaySample] = []
+        collapsed.reserveCapacity(samples.count)
+
+        var idx = 0
+        while idx < samples.count {
+            let groupStart = idx
+            let anchorDist = samples[idx].distanceMeters
+            let segID = samples[idx].segmentID
+            var groupEnd = idx
+            while groupEnd + 1 < samples.count,
+                  samples[groupEnd + 1].segmentID == segID,
+                  (samples[groupEnd + 1].distanceMeters - anchorDist) < duplicateDistanceEpsilonMeters {
+                groupEnd += 1
+            }
+
+            if groupStart == groupEnd {
+                collapsed.append(samples[groupStart])
+            } else {
+                var sumBpm = 0.0
+                var peakIdx: Int?
+                for j in groupStart...groupEnd {
+                    sumBpm += samples[j].bpm
+                    if samples[j].bpm >= globalPeak - 1e-6 {
+                        peakIdx = j
+                    }
+                }
+                if let peakIdx {
+                    collapsed.append(samples[peakIdx])
+                } else {
+                    let count = Double(groupEnd - groupStart + 1)
+                    let mid = samples[groupStart + (groupEnd - groupStart) / 2]
+                    collapsed.append(
+                        HeartRateDisplaySample(
+                            timestamp: mid.timestamp,
+                            distanceMeters: anchorDist,
+                            bpm: sumBpm / count,
+                            segmentID: segID
+                        )
+                    )
+                }
+            }
+            idx = groupEnd + 1
+        }
+
+        if collapsed.count == 1, let first = samples.first, let last = samples.last {
+            return [first, last]
+        }
+        return collapsed
+    }
+
+    /// 按连续段分配距离等宽分桶并求 `Double` 均值，严格保留全局峰值桶精确值且不跨越暂停断档。
+    private static func downsampleByDistanceBinsContinuous(
+        _ samples: [HeartRateDisplaySample],
+        targetBins: Int,
+        globalPeak: Double
+    ) -> [HeartRateDisplaySample] {
+        guard samples.count > targetBins, samples.count >= 3 else { return samples }
+
+        // 按 segmentID 切分连续段，按各段点数比例分配目标桶数
+        var segments: [Range<Int>] = []
+        var start = 0
+        while start < samples.count {
+            let segID = samples[start].segmentID
+            var end = start + 1
+            while end < samples.count && samples[end].segmentID == segID {
+                end += 1
+            }
+            segments.append(start..<end)
+            start = end
+        }
+
+        let totalPoints = samples.count
+        var output: [HeartRateDisplaySample] = []
+        output.reserveCapacity(targetBins + segments.count * 2)
+
+        for segRange in segments {
+            let segCount = segRange.count
+            let segBudget = max(4, Int((Double(targetBins) * Double(segCount) / Double(totalPoints)).rounded()))
+            if segCount <= segBudget || segCount < 3 {
+                output.append(contentsOf: samples[segRange])
+                continue
+            }
+
+            let first = samples[segRange.lowerBound]
+            let last = samples[segRange.upperBound - 1]
+            let startDist = first.distanceMeters
+            let endDist = last.distanceMeters
+            let span = endDist - startDist
+            let interiorBins = max(2, segBudget - 2)
+
+            output.append(first)
+            let lastIdx = segRange.upperBound - 1
+
+            if span > 10.0 {
+                let binWidth = span / Double(interiorBins)
+                var cursor = segRange.lowerBound + 1
+
+                for bin in 0..<interiorBins {
+                    let binEnd = startDist + Double(bin + 1) * binWidth
+                    var sumDist = 0.0
+                    var sumBpm = 0.0
+                    var sumTime = 0.0
+                    var count = 0
+                    var peakIdx = cursor
+                    var peakVal = -Double.infinity
+
+                    while cursor < lastIdx && samples[cursor].distanceMeters <= binEnd {
+                        let s = samples[cursor]
+                        sumDist += s.distanceMeters
+                        sumBpm += s.bpm
+                        sumTime += s.timestamp.timeIntervalSince1970
+                        if s.bpm > peakVal {
+                            peakVal = s.bpm
+                            peakIdx = cursor
+                        }
+                        count += 1
+                        cursor += 1
+                    }
+
+                    guard count > 0 else { continue }
+                    let usePeak = peakVal >= globalPeak - 1e-6
+                    let targetDist = usePeak ? samples[peakIdx].distanceMeters : (sumDist / Double(count))
+                    let prevDist = output.last?.distanceMeters ?? startDist
+                    let safeDist = max(targetDist, prevDist + 1e-3)
+                    if safeDist >= endDist - 1e-3 { continue }
+
+                    let resolvedBpm = usePeak ? samples[peakIdx].bpm : (sumBpm / Double(count))
+                    let resolvedTime = usePeak
+                        ? samples[peakIdx].timestamp
+                        : Date(timeIntervalSince1970: sumTime / Double(count))
+                    output.append(
+                        HeartRateDisplaySample(
+                            timestamp: resolvedTime,
+                            distanceMeters: safeDist,
+                            bpm: resolvedBpm,
+                            segmentID: first.segmentID
+                        )
+                    )
+                }
+            } else {
+                // 室内/原地骑行兜底：按等点数分桶均值（保留全局峰值）
+                let interiorCount = segCount - 2
+                for bin in 0..<interiorBins {
+                    let lo = segRange.lowerBound + 1 + (bin * interiorCount) / interiorBins
+                    let hi = min(lastIdx, segRange.lowerBound + 1 + ((bin + 1) * interiorCount) / interiorBins)
+                    guard lo < hi else { continue }
+                    var sumDist = 0.0
+                    var sumBpm = 0.0
+                    var sumTime = 0.0
+                    var peakIdx = lo
+                    var peakVal = -Double.infinity
+                    for idx in lo..<hi {
+                        let s = samples[idx]
+                        sumDist += s.distanceMeters
+                        sumBpm += s.bpm
+                        sumTime += s.timestamp.timeIntervalSince1970
+                        if s.bpm > peakVal {
+                            peakVal = s.bpm
+                            peakIdx = idx
+                        }
+                    }
+                    let cnt = Double(hi - lo)
+                    let usePeak = peakVal >= globalPeak - 1e-6
+                    output.append(
+                        HeartRateDisplaySample(
+                            timestamp: usePeak ? samples[peakIdx].timestamp : Date(timeIntervalSince1970: sumTime / cnt),
+                            distanceMeters: usePeak ? samples[peakIdx].distanceMeters : (sumDist / cnt),
+                            bpm: usePeak ? samples[peakIdx].bpm : (sumBpm / cnt),
+                            segmentID: first.segmentID
+                        )
+                    )
+                }
+            }
+
+            if let prev = output.last, last.distanceMeters > prev.distanceMeters + 1e-4 || last.segmentID != prev.segmentID {
+                output.append(last)
             }
         }
+
+        return output
+    }
+
+    /// `Double` 精度 3 点二项平滑（`[0.25, 0.50, 0.25]`），严格保护段边界、暂停断档与全局峰值，不做整数取整。
+    static func smoothThreePointContinuous(
+        _ samples: [HeartRateDisplaySample],
+        passes: Int = 2,
+        preserveGlobalPeak: Bool = true
+    ) -> [HeartRateDisplaySample] {
+        guard samples.count >= 3, passes > 0 else { return samples }
+
+        let globalPeak: Double? = preserveGlobalPeak
+            ? samples.reduce(-Double.infinity) { max($0, $1.bpm) }
+            : nil
+
+        var current = samples
+        for _ in 0..<passes {
+            var next = current
+            for idx in 1..<(current.count - 1) {
+                let prev = current[idx - 1]
+                let curr = current[idx]
+                let after = current[idx + 1]
+
+                guard prev.segmentID == curr.segmentID, after.segmentID == curr.segmentID else {
+                    continue
+                }
+                if let globalPeak, abs(curr.bpm - globalPeak) < 1e-6 {
+                    continue
+                }
+
+                let smoothed = prev.bpm * 0.25 + curr.bpm * 0.50 + after.bpm * 0.25
+                next[idx] = HeartRateDisplaySample(
+                    timestamp: curr.timestamp,
+                    distanceMeters: curr.distanceMeters,
+                    bpm: smoothed,
+                    segmentID: curr.segmentID
+                )
+            }
+            current = next
+        }
+        return current
     }
 }
 
@@ -1969,13 +2277,18 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
         metric: RideChartMetric,
         chartPoints: [TrackPoint],
         fullTrackPoints: [TrackPoint],
-        showElevationSilhouette: Bool
+        showElevationSilhouette: Bool,
+        heartRateDisplaySeries: [HeartRateDisplaySample]? = nil
     ) -> PreparedSolidAreaChartModel {
-        let maxMeters = chartPoints.reduce(0.0) { partial, point in
+        let chartMaxMeters = chartPoints.reduce(0.0) { partial, point in
             let d = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart) : 0
             return max(partial, d)
         }
-        let maxKm = max(0.01, maxMeters / 1000.0)
+        let hrMaxMeters = (heartRateDisplaySeries ?? []).reduce(0.0) { partial, sample in
+            let d = sample.distanceMeters.isFinite ? max(0, sample.distanceMeters) : 0
+            return max(partial, d)
+        }
+        let maxKm = max(0.01, max(chartMaxMeters, hrMaxMeters) / 1000.0)
 
         let scale = ChartElevationScale(
             points: chartPoints,
@@ -1991,11 +2304,19 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
         )
         let allYTicks = [domain.lowerBound] + interiorYTicks + [domain.upperBound]
 
-        let validMetricSeries = buildStrictMonotonicMetricSeries(
-            points: chartPoints,
-            metric: metric,
-            domain: domain
-        )
+        let validMetricSeries: [PreparedMetricSample]
+        if metric == .heartRate, let heartRateDisplaySeries, !heartRateDisplaySeries.isEmpty {
+            validMetricSeries = buildStrictMonotonicHeartRateSeries(
+                samples: heartRateDisplaySeries,
+                domain: domain
+            )
+        } else {
+            validMetricSeries = buildStrictMonotonicMetricSeries(
+                points: chartPoints,
+                metric: metric,
+                domain: domain
+            )
+        }
         let elevationSilhouetteSeries = (showElevationSilhouette && scale.hasMeaningfulElevation)
             ? buildStrictMonotonicElevationSeries(points: chartPoints, scale: scale, domain: domain)
             : []
@@ -2026,6 +2347,63 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
             elevationSilhouetteSeries: elevationSilhouetteSeries,
             scrubSourcePoints: scrubSourcePoints
         )
+    }
+
+    /// 按距离在已平滑曲线序列上做线性插值，供搓擦指示圆点精准贴合渲染曲线（O(log N) 二分查找）。
+    func interpolatedValue(atDistanceKm targetKm: Double) -> Double? {
+        guard !validMetricSeries.isEmpty, targetKm.isFinite else { return nil }
+        if validMetricSeries.count == 1 { return validMetricSeries[0].value }
+        if targetKm <= validMetricSeries[0].distanceKm { return validMetricSeries[0].value }
+        if targetKm >= validMetricSeries[validMetricSeries.count - 1].distanceKm {
+            return validMetricSeries[validMetricSeries.count - 1].value
+        }
+
+        var low = 0
+        var high = validMetricSeries.count - 1
+        while low < high {
+            let mid = low + (high - low) / 2
+            if validMetricSeries[mid].distanceKm < targetKm {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let upper = validMetricSeries[low]
+        guard low > 0 else { return upper.value }
+        let lower = validMetricSeries[low - 1]
+        let span = upper.distanceKm - lower.distanceKm
+        guard span > 1e-9 else { return upper.value }
+        let fraction = min(1.0, max(0.0, (targetKm - lower.distanceKm) / span))
+        return lower.value + (upper.value - lower.value) * fraction
+    }
+
+    private static func buildStrictMonotonicHeartRateSeries(
+        samples: [HeartRateDisplaySample],
+        domain: ClosedRange<Double>
+    ) -> [PreparedMetricSample] {
+        var result: [PreparedMetricSample] = []
+        result.reserveCapacity(samples.count)
+        for (index, sample) in samples.enumerated() {
+            guard sample.bpm.isFinite else { continue }
+            let distanceKm = sample.distanceMeters.isFinite ? max(0, sample.distanceMeters / 1000.0) : 0
+            let clampedValue = min(max(sample.bpm, domain.lowerBound), domain.upperBound)
+            if let last = result.last, distanceKm <= last.distanceKm + 1e-5 {
+                result[result.count - 1] = PreparedMetricSample(
+                    offset: last.offset,
+                    distanceKm: last.distanceKm,
+                    value: (last.value + clampedValue) * 0.5
+                )
+            } else {
+                result.append(
+                    PreparedMetricSample(
+                        offset: index,
+                        distanceKm: distanceKm,
+                        value: clampedValue
+                    )
+                )
+            }
+        }
+        return result
     }
 
     private static func buildStrictMonotonicMetricSeries(
@@ -2538,11 +2916,15 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             )
         }
         if hasHeartRateData {
+            let heartRateDisplaySeries = RideChartSeriesBuilder.prepareHeartRateDisplaySeries(
+                fromDespiked: despikedHRPoints
+            )
             preparedCharts[.heartRate] = PreparedSolidAreaChartModel.build(
                 metric: .heartRate,
                 chartPoints: series[.heartRate] ?? [],
                 fullTrackPoints: sanitizedPoints,
-                showElevationSilhouette: hasMeaningfulElevation
+                showElevationSilhouette: hasMeaningfulElevation,
+                heartRateDisplaySeries: heartRateDisplaySeries
             )
         }
         let powerChartPoints = series[.power] ?? []

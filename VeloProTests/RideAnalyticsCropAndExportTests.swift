@@ -541,6 +541,63 @@ struct RideAnalyticsCropAndExportTests {
         let longTicks = ChartAxisTicks.distanceTicks(maxDistanceKm: 105.0)
         #expect(longTicks.labeledTicks.allSatisfy { $0 < 105.0 * 0.92 })
     }
+
+    @Test("心率端到端 Double 显示管线：消除多 bpm 持值与 ±1 bpm 渐进阶梯平台并保留权威峰值")
+    func heartRateDoubleDisplayPipelineEliminatesStaircasesAndPreservesPeak() {
+        func countFlatRuns(_ values: [Double], epsilon: Double = 1e-6) -> (ge2: Int, ge3: Int) {
+            guard !values.isEmpty else { return (0, 0) }
+            var ge2 = 0
+            var ge3 = 0
+            var start = 0
+            for idx in 1...values.count {
+                if idx == values.count || abs(values[idx] - values[start]) > epsilon {
+                    let len = idx - start
+                    if len >= 2 { ge2 += 1 }
+                    if len >= 3 { ge3 += 1 }
+                    start = idx
+                }
+            }
+            return (ge2, ge3)
+        }
+
+        // Case 1: 1 Hz 5 bpm 持值平台 [140×8, 145×8, 150×8, 145×8, 140×8]
+        let hrs1 = Array(repeating: 140, count: 8)
+            + Array(repeating: 145, count: 8)
+            + Array(repeating: 150, count: 8)
+            + Array(repeating: 145, count: 8)
+            + Array(repeating: 140, count: 8)
+        let track1 = hrs1.enumerated().map { idx, hr in
+            makePoint(second: Double(idx), distanceMeters: Double(idx * 10), speed: 10.0, heartRate: hr)
+        }
+        let snap1 = RideAnalyticsSnapshot.build(from: track1)
+        let values1 = (snap1.preparedChart(for: .heartRate)?.validMetricSeries ?? []).map(\.value)
+        let flats1 = countFlatRuns(values1)
+        #expect(values1.count == hrs1.count)
+        #expect(flats1.ge2 == 0 && flats1.ge3 == 0)
+        #expect((values1.min() ?? 0) >= 140.0 - 1e-6 && (values1.max() ?? 0) <= 150.0 + 1e-6)
+        #expect(abs((values1.max() ?? 0) - 150.0) < 1e-6)
+        #expect(snap1.robustMaxHeartRate == 150)
+
+        // Case 2: ±1 bpm 渐进平台（如 HealthKit 线性插值取整序列）
+        let hrs2 = Array(repeating: 140, count: 10)
+            + Array(repeating: 141, count: 10)
+            + Array(repeating: 142, count: 10)
+            + Array(repeating: 143, count: 10)
+            + Array(repeating: 142, count: 10)
+            + Array(repeating: 141, count: 10)
+            + Array(repeating: 140, count: 10)
+        let track2 = hrs2.enumerated().map { idx, hr in
+            makePoint(second: Double(idx), distanceMeters: Double(idx * 10), speed: 10.0, heartRate: hr)
+        }
+        let snap2 = RideAnalyticsSnapshot.build(from: track2)
+        let values2 = (snap2.preparedChart(for: .heartRate)?.validMetricSeries ?? []).map(\.value)
+        let flats2 = countFlatRuns(values2)
+        #expect(values2.count == hrs2.count)
+        #expect(flats2.ge2 == 0 && flats2.ge3 == 0)
+        #expect((values2.min() ?? 0) >= 140.0 - 1e-6 && (values2.max() ?? 0) <= 143.0 + 1e-6)
+        #expect(abs((values2.max() ?? 0) - 143.0) < 1e-6)
+        #expect(snap2.robustMaxHeartRate == 143)
+    }
 }
 
 // MARK: - 轻量 GPX XML 校验器
