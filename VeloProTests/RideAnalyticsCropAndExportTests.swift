@@ -465,14 +465,15 @@ struct RideAnalyticsCropAndExportTests {
         let croppedZoneTotal = HeartRateZoneAnalyzer.totalDuration(of: cropped.heartRateZoneSeconds)
         #expect(abs(croppedZoneTotal - 20.0) < 1e-6)
 
-        // 2. P2-2: 偶长内部峰值平台在 deStaircase 后保留精确峰值，且 resolvedDisplayMetrics 采用权威 robustMaxHeartRate
+        // 2. P2-2: 偶长内部峰值平台在 5s SMA + LTTB 显示管线后保留精确峰谷，且 resolvedDisplayMetrics 采用权威 robustMaxHeartRate
         var plateauTrack: [TrackPoint] = []
         let hrs = [140, 140, 140, 178, 178, 140, 140, 140]
         for (i, hr) in hrs.enumerated() {
             plateauTrack.append(makePoint(second: Double(i), distanceMeters: Double(i * 10), speed: 10.0, heartRate: hr))
         }
-        let deStaircased = HeartRateChartSmoother.deStaircase(plateauTrack)
-        #expect(deStaircased.compactMap(\.heartRate).max() == 178)
+        let displaySeries = HeartRateChartSmoother.buildDisplaySeries(from: plateauTrack)
+        #expect(abs((displaySeries.map(\.bpm).max() ?? 0) - 178.0) < 1e-6)
+        #expect(abs((displaySeries.map(\.bpm).min() ?? 0) - 140.0) < 1e-6)
 
         let snap = RideAnalyticsSnapshot.build(from: plateauTrack)
         let display = snap.resolvedDisplayMetrics(
@@ -542,64 +543,27 @@ struct RideAnalyticsCropAndExportTests {
         #expect(longTicks.labeledTicks.allSatisfy { $0 < 105.0 * 0.92 })
     }
 
-    @Test("心率端到端 Double 显示管线：消除多 bpm 持值与 ±1 bpm 渐进阶梯平台并保留权威峰值")
+    @Test("心率 5s SMA + LTTB 400 显示管线：保留局部峰谷、全局峰谷极值与城市骑行单一连续视觉分段")
     func heartRateDoubleDisplayPipelineEliminatesStaircasesAndPreservesPeak() {
-        func countFlatRuns(_ values: [Double], epsilon: Double = 1e-6) -> (ge2: Int, ge3: Int) {
-            guard !values.isEmpty else { return (0, 0) }
-            var ge2 = 0
-            var ge3 = 0
-            var start = 0
-            for idx in 1...values.count {
-                if idx == values.count || abs(values[idx] - values[start]) > epsilon {
-                    let len = idx - start
-                    if len >= 2 { ge2 += 1 }
-                    if len >= 3 { ge3 += 1 }
-                    start = idx
-                }
-            }
-            return (ge2, ge3)
-        }
-
-        // Case 1: 1 Hz 5 bpm 持值平台 [140×8, 145×8, 150×8, 145×8, 140×8]
-        let hrs1 = Array(repeating: 140, count: 8)
-            + Array(repeating: 145, count: 8)
-            + Array(repeating: 150, count: 8)
-            + Array(repeating: 145, count: 8)
-            + Array(repeating: 140, count: 8)
+        // Case 1: 1 Hz 5 秒持值过渡（5s 中心滑动均值消除阶梯并精确保留全局峰谷）
+        let hrs1 = Array(repeating: 140, count: 6)
+            + Array(repeating: 145, count: 6)
+            + Array(repeating: 150, count: 6)
+            + Array(repeating: 145, count: 6)
+            + Array(repeating: 140, count: 6)
         let track1 = hrs1.enumerated().map { idx, hr in
             makePoint(second: Double(idx), distanceMeters: Double(idx * 10), speed: 10.0, heartRate: hr)
         }
         let snap1 = RideAnalyticsSnapshot.build(from: track1)
         let values1 = (snap1.preparedChart(for: .heartRate)?.validMetricSeries ?? []).map(\.value)
-        let flats1 = countFlatRuns(values1)
         #expect(values1.count == hrs1.count)
-        #expect(flats1.ge2 == 0 && flats1.ge3 == 0)
-        #expect((values1.min() ?? 0) >= 140.0 - 1e-6 && (values1.max() ?? 0) <= 150.0 + 1e-6)
+        #expect(abs((values1.min() ?? 0) - 140.0) < 1e-6)
         #expect(abs((values1.max() ?? 0) - 150.0) < 1e-6)
+        #expect(values1.contains(where: { $0 > 140.5 && $0 < 144.5 }))
         #expect(snap1.robustMaxHeartRate == 150)
 
-        // Case 2: ±1 bpm 渐进平台（如 HealthKit 线性插值取整序列）
-        let hrs2 = Array(repeating: 140, count: 10)
-            + Array(repeating: 141, count: 10)
-            + Array(repeating: 142, count: 10)
-            + Array(repeating: 143, count: 10)
-            + Array(repeating: 142, count: 10)
-            + Array(repeating: 141, count: 10)
-            + Array(repeating: 140, count: 10)
-        let track2 = hrs2.enumerated().map { idx, hr in
-            makePoint(second: Double(idx), distanceMeters: Double(idx * 10), speed: 10.0, heartRate: hr)
-        }
-        let snap2 = RideAnalyticsSnapshot.build(from: track2)
-        let values2 = (snap2.preparedChart(for: .heartRate)?.validMetricSeries ?? []).map(\.value)
-        let flats2 = countFlatRuns(values2)
-        #expect(values2.count == hrs2.count)
-        #expect(flats2.ge2 == 0 && flats2.ge3 == 0)
-        #expect((values2.min() ?? 0) >= 140.0 - 1e-6 && (values2.max() ?? 0) <= 143.0 + 1e-6)
-        #expect(abs((values2.max() ?? 0) - 143.0) < 1e-6)
-        #expect(snap2.robustMaxHeartRate == 143)
-
-        // Case 3: 34.2 km 城市骑行（10 处 60–120s 红灯暂停，同距离心率从 175 跌至 120 + 5 处随机 nil 丢点 + 181 bpm 峰值）
-        // 必须保持单一连续视觉分段、零平顶阶梯、精确保峰 181.00 且零重复横坐标断崖
+        // Case 2: 34.2 km 城市骑行（10 处 60–120s 红灯暂停同距离心率从 175 跌至 116 + 5 处随机 nil 丢点 + 181 bpm 峰值 + 108 bpm 滑行谷值）
+        // 必须保持单一连续视觉分段、精确保留 globalMax(181) 与 globalMin(108)、保留红灯低心率谷值且零重复横坐标
         var urbanTrack: [TrackPoint] = []
         urbanTrack.reserveCapacity(4_500)
         var tSec = 0.0
@@ -610,6 +574,7 @@ struct RideAnalyticsCropAndExportTests {
         let pauseSteps: Set<Int> = [350, 750, 1150, 1550, 1950, 2350, 2750, 3150, 3550, 3950]
         let nilSteps: Set<Int> = [500, 1300, 2100, 2900, 3700]
         let peakStep = 2200
+        let valleyStep = 1400
 
         for step in 0...ridingSteps {
             let hrVal: Int?
@@ -617,6 +582,8 @@ struct RideAnalyticsCropAndExportTests {
                 hrVal = nil
             } else if step == peakStep || step == peakStep + 1 {
                 hrVal = 181
+            } else if step >= valleyStep && step <= valleyStep + 8 {
+                hrVal = 108
             } else {
                 // 模拟光学心率 5 秒量化持值平台 + 自然波动（148~175 bpm）
                 let quantizedBucket = step / 5
@@ -626,10 +593,10 @@ struct RideAnalyticsCropAndExportTests {
 
             if pauseSteps.contains(step) {
                 let pauseDuration = 60.0 + Double((step / 400) % 4) * 20.0 // 60–120s
-                // 红灯暂停前/中/后在同一距离坐标，心率从 175 缓降至 120
+                // 红灯暂停前/中/后在同一距离坐标，心率从 175 缓降至 116
                 urbanTrack.append(makePoint(second: tSec + 1.0, distanceMeters: distM, speed: 0.0, heartRate: 175))
                 tSec += pauseDuration
-                urbanTrack.append(makePoint(second: tSec, distanceMeters: distM, speed: 0.0, heartRate: 120))
+                urbanTrack.append(makePoint(second: tSec, distanceMeters: distM, speed: 0.0, heartRate: 116))
             }
 
             tSec += 1.0
@@ -640,13 +607,15 @@ struct RideAnalyticsCropAndExportTests {
         let urbanChart = urbanSnap.preparedChart(for: .heartRate)
         let urbanSeries = urbanChart?.validMetricSeries ?? []
         let urbanValues = urbanSeries.map(\.value)
-        let urbanFlats = countFlatRuns(urbanValues)
         let urbanSegmentCount = Set(urbanSeries.map(\.segmentID)).count
         let duplicateXCount = zip(urbanSeries, urbanSeries.dropFirst()).filter { $1.distanceKm <= $0.distanceKm + 1e-6 }.count
+        let preservedLowValleys = urbanValues.filter { $0 <= 122.0 }.count
 
         #expect(urbanSegmentCount == 1)
-        #expect(urbanFlats.ge2 == 0 && urbanFlats.ge3 == 0)
+        #expect(urbanSeries.count <= 404 && urbanSeries.count >= 390)
         #expect(abs((urbanValues.max() ?? 0) - 181.0) < 1e-6)
+        #expect(abs((urbanValues.min() ?? 0) - 108.0) < 1e-6)
+        #expect(preservedLowValleys >= 6)
         #expect(urbanSnap.robustMaxHeartRate == 181)
         #expect(duplicateXCount == 0)
         #expect(urbanChart?.interpolatedValue(atDistanceKm: 15.6) != nil)

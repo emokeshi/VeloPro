@@ -569,7 +569,7 @@ private struct StravaSolidAreaChart: View {
                             series: .value("图层", "\(metric.rawValue)_area_\(item.segmentID)")
                         )
                         .foregroundStyle(areaGradient)
-                        .interpolationMethod(.monotone)
+                        .interpolationMethod(metric == .heartRate ? .linear : .monotone)
                     }
 
                     ForEach(model.validMetricSeries, id: \.offset) { item in
@@ -580,7 +580,7 @@ private struct StravaSolidAreaChart: View {
                         )
                         .foregroundStyle(fillColor)
                         .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
-                        .interpolationMethod(.monotone)
+                        .interpolationMethod(metric == .heartRate ? .linear : .monotone)
                     }
                 }
             }
