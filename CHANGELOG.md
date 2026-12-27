@@ -8,6 +8,11 @@
 
 ## 中文
 
+### v3.9.2 (Build 47) — 2026-12-27
+- 修复重新签名或更换 Bundle ID 后，Apple 健康重复导入可能覆盖原生骑行记录的问题：iOS 端会跳过本应用自身写入的记录，且不把原生骑行误判为待修复；服务端同步写入时也会阻止健康导入记录覆盖原生记录。
+- 优化 iOS 详情页与 Web `/admin` 后台的心率曲线：改为均匀距离分桶与轻量高斯平滑，静止段不再出现密集竖线，并采用动态 Y 轴范围，峰谷走势更清晰、连续。
+- 最高心率、平均心率与心率区间统计口径保持不变。
+
 ### v3.9.1 (Build 46) — 2026-12-26
 - 修复 iOS 详情页与 Web `/admin` 后台心率曲线因整数采样平台产生的阶梯锯齿：展示层改为 `Double` 精度去阶梯、距离分桶均值与轻微平滑，曲线过渡更自然。
 - 最高心率、平均心率与心率区间统计口径保持不变。
@@ -116,6 +121,11 @@
 <a id="english"></a>
 
 ## English
+
+### v3.9.2 (Build 47) — 2026-12-27
+- Prevented Apple Health re-imports from overwriting native rides after re-signing or bundle ID changes: the iOS app skips workouts written by its own base bundle identifier and avoids flagging native rides for repair, and the server blocks imported records from replacing native rides during sync.
+- Updated heart-rate curves on both the iOS ride detail view and the Web `/admin` console to use uniform distance binning with light Gaussian smoothing and dynamic Y-axis scaling, keeping curves single-valued, smooth, and free of dense vertical spikes during stops.
+- Peak heart rate, average heart rate, and heart-rate zone calculations remain unchanged.
 
 ### v3.9.1 (Build 46) — 2026-12-26
 - Smoothed heart-rate chart curves on both the iOS ride detail view and Web `/admin` console by moving display processing to `Double` precision with plateau handling and distance-bucket averaging, removing visible staircase steps.
