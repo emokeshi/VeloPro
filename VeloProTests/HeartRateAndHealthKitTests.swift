@@ -718,9 +718,10 @@ struct HeartRateAndHealthKitTests {
         let maxP = try #require(v3Payload.maxPower)
         #expect(avgP <= np + 1e-6 && np <= maxP + 1e-6)
 
-        for oldVer: Int? in [nil, 1, 2] {
+        for oldVer: Int? in [1, 2] {
             #expect(HealthKitRideImportService.needsRepair(totalDistance: v3Payload.totalDistance, averageMovingSpeed: v3Payload.averageMovingSpeed, maxSpeed: v3Payload.maxSpeed, averagePower: avgP, maxPower: maxP, normalizedPowerWatts: np, averageHeartRate: v3Payload.averageHeartRate, maxHeartRate: v3Payload.maxHeartRate, movingTime: v3Payload.movingTime, elapsedTime: v3Payload.elapsedTime, importAlgorithmVersion: oldVer, trackPoints: v3Payload.trackPoints))
         }
+        #expect(!HealthKitRideImportService.needsRepair(totalDistance: v3Payload.totalDistance, averageMovingSpeed: v3Payload.averageMovingSpeed, maxSpeed: v3Payload.maxSpeed, averagePower: avgP, maxPower: maxP, normalizedPowerWatts: np, averageHeartRate: v3Payload.averageHeartRate, maxHeartRate: v3Payload.maxHeartRate, movingTime: v3Payload.movingTime, elapsedTime: v3Payload.elapsedTime, importAlgorithmVersion: nil, trackPoints: v3Payload.trackPoints))
         #expect(!HealthKitRideImportService.needsRepair(totalDistance: v3Payload.totalDistance, averageMovingSpeed: v3Payload.averageMovingSpeed, maxSpeed: v3Payload.maxSpeed, averagePower: avgP, maxPower: maxP, normalizedPowerWatts: np, averageHeartRate: v3Payload.averageHeartRate, maxHeartRate: v3Payload.maxHeartRate, movingTime: v3Payload.movingTime, elapsedTime: v3Payload.elapsedTime, importAlgorithmVersion: 3, trackPoints: v3Payload.trackPoints))
         #expect(HealthKitRideImportService.needsRepair(totalDistance: 8000, averageMovingSpeed: 7, maxSpeed: 35.1, averagePower: 220, importAlgorithmVersion: 3, trackPoints: v3Payload.trackPoints))
         #expect(HealthKitRideImportService.needsRepair(totalDistance: 8000, averageMovingSpeed: 7, maxSpeed: 11, averagePower: 180, maxPower: 150, normalizedPowerWatts: 190, importAlgorithmVersion: 3, trackPoints: v3Payload.trackPoints))
@@ -900,5 +901,204 @@ struct HeartRateAndHealthKitTests {
         let afterDiscard = hrProc.process(heartRate: 142, at: t0.addingTimeInterval(20)) // dtLeft=10, dtRight=10
         #expect(afterDiscard.maxHeartRate == 142)
         #expect(abs(afterDiscard.effectiveDuration - 20.0) < 1e-6)
+    }
+
+    @Test("P0 防覆盖：跨 Bundle ID / SideStore Team ID 识别、原生 nil 版本禁自动修复与全量重扫不覆写原生轨迹")
+    @MainActor
+    func crossBundleIDSelfSkipAndNativeRecordProtectionAgainstOverwrite() async throws {
+        // 1. Layer 1: 规范基包名跨 Xcode / SideStore Team ID 双向精准识别
+        #expect(HealthKitRideImportService.isVeloProOwnedSourceBundleIdentifier(
+            "com.aaron.VeloPro",
+            currentAppBundleID: "com.aaron.VeloPro.A1B2C3D4E5"
+        ))
+        #expect(HealthKitRideImportService.isVeloProOwnedSourceBundleIdentifier(
+            "com.aaron.VeloPro.A1B2C3D4E5",
+            currentAppBundleID: "com.aaron.VeloPro"
+        ))
+        #expect(HealthKitRideImportService.isVeloProOwnedSourceBundleIdentifier(
+            "COM.AARON.VELOPRO.9Z8Y7X6W5V",
+            currentAppBundleID: "com.aaron.VeloPro.A1B2C3D4E5"
+        ))
+        #expect(HealthKitRideImportService.isVeloProOwnedSourceBundleIdentifier(
+            "com.custom.ForkApp",
+            currentAppBundleID: "com.custom.ForkApp.AB12CD34EF"
+        ))
+        #expect(!HealthKitRideImportService.isVeloProOwnedSourceBundleIdentifier(
+            "com.apple.Fitness",
+            currentAppBundleID: "com.aaron.VeloPro.A1B2C3D4E5"
+        ))
+        #expect(!HealthKitRideImportService.isVeloProOwnedSourceBundleIdentifier(
+            "com.aaron.VeloProOther",
+            currentAppBundleID: "com.aaron.VeloPro"
+        ))
+        #expect(!HealthKitRideImportService.isVeloProOwnedSourceBundleIdentifier(
+            nil,
+            currentAppBundleID: "com.aaron.VeloPro"
+        ))
+
+        // 2. Layer 2: 原生记录 (importAlgorithmVersion == nil) 绝不被 needsRepair 判定为需覆盖
+        #expect(!HealthKitRideImportService.needsRepair(
+            totalDistance: 26_300,
+            averageMovingSpeed: 7.5,
+            maxSpeed: 12.0,
+            averagePower: 180,
+            maxPower: 320,
+            normalizedPowerWatts: 195,
+            averageHeartRate: 145,
+            maxHeartRate: 175,
+            movingTime: 3_500,
+            elapsedTime: 3_800,
+            importAlgorithmVersion: nil,
+            trackPoints: nil
+        ))
+        #expect(!HealthKitRideImportService.needsRepair(
+            totalDistance: 26_300,
+            averageMovingSpeed: 7.5,
+            maxSpeed: 40.0, // 即使存在极端毛刺，原生 nil 记录也不走 HealthKit 自动覆盖
+            importAlgorithmVersion: nil,
+            trackPoints: nil
+        ))
+        #expect(HealthKitRideImportService.needsRepair(
+            totalDistance: 26_300,
+            averageMovingSpeed: 7.5,
+            maxSpeed: 12.0,
+            importAlgorithmVersion: 1,
+            trackPoints: nil
+        ))
+        #expect(HealthKitRideImportService.needsRepair(
+            totalDistance: 26_300,
+            averageMovingSpeed: 7.5,
+            maxSpeed: 12.0,
+            importAlgorithmVersion: 2,
+            trackPoints: nil
+        ))
+
+        // 3. 端到端强力重扫 (forceFullRepairScan: true)：跨 Bundle ID 原生记录与带非空轨迹的 nil 版本记录均零覆写
+        let context = try TestSupport.makeInMemoryModelContext()
+        let tempDir = try TestSupport.makeTempDirectory(prefix: "HKAntiOverwrite")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let (defaults, suiteName) = TestSupport.makeIsolatedUserDefaults(prefix: "HKAntiOverwrite")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let trackStore = RideTrackFileStore(baseDirectoryURL: tempDir)
+        let tombstoneStore = RideSyncTombstoneStore(userDefaults: defaults)
+        let importStateStore = HealthKitImportStateStore(userDefaults: defaults)
+        let startDate = makeMorningStartDate()
+
+        let nativeWorkoutUUID = UUID()
+        let beltWorkoutUUID = UUID()
+        let nativeRideID = UUID()
+        let beltRideID = UUID()
+
+        let nativePoints = (0..<12).map { i in
+            TestSupport.makeTrackPoint(
+                timestamp: startDate.addingTimeInterval(Double(i * 5)),
+                speed: 8.0,
+                heartRate: 152,
+                estimatedPower: 205,
+                distanceFromStart: Double(i * 40),
+                cadence: 90
+            )
+        }
+        let nativeTrackPath = try await trackStore.saveTrackPoints(nativePoints, for: nativeRideID)
+        let beltTrackPath = try await trackStore.saveTrackPoints(nativePoints, for: beltRideID)
+
+        let nativeRecord = RideRecord(
+            id: nativeRideID,
+            title: "原生骑行-跨签",
+            startDate: startDate,
+            endDate: startDate.addingTimeInterval(600),
+            totalDistance: 26_300,
+            movingTime: 3_500,
+            elapsedTime: 3_800,
+            totalElevationGain: 120,
+            totalElevationLoss: 115,
+            averageMovingSpeed: 7.5,
+            maxSpeed: 12.5,
+            averageHeartRate: 152,
+            maxHeartRate: 178,
+            trackFileRelativePath: nativeTrackPath,
+            trackPointCount: nativePoints.count,
+            healthKitWorkoutUUID: nativeWorkoutUUID,
+            importAlgorithmVersion: nil,
+            averageCadence: 90,
+            maxCadence: 102
+        )
+        let beltRecord = RideRecord(
+            id: beltRideID,
+            title: "原生骑行-防呆双保险",
+            startDate: startDate.addingTimeInterval(7200),
+            endDate: startDate.addingTimeInterval(7800),
+            totalDistance: 34_200,
+            movingTime: 4_500,
+            elapsedTime: 4_800,
+            totalElevationGain: 150,
+            totalElevationLoss: 145,
+            averageMovingSpeed: 7.6,
+            maxSpeed: 13.0,
+            averageHeartRate: 154,
+            maxHeartRate: 181,
+            trackFileRelativePath: beltTrackPath,
+            trackPointCount: nativePoints.count,
+            healthKitWorkoutUUID: beltWorkoutUUID,
+            importAlgorithmVersion: nil,
+            averageCadence: 88,
+            maxCadence: 104
+        )
+        context.insert(nativeRecord)
+        context.insert(beltRecord)
+        try context.save()
+
+        let bundles = [
+            HealthKitExternalWorkoutBundle(
+                snapshot: HealthKitExternalWorkoutSnapshot(
+                    workoutUUID: nativeWorkoutUUID,
+                    sourceBundleIdentifier: "com.aaron.VeloPro",
+                    startDate: startDate,
+                    endDate: startDate.addingTimeInterval(600),
+                    duration: 600,
+                    totalDistanceMeters: 9_999,
+                    activeCaloriesKcal: 120
+                ),
+                loadLocations: { [] },
+                loadHeartRateSamples: { [] }
+            ),
+            HealthKitExternalWorkoutBundle(
+                snapshot: HealthKitExternalWorkoutSnapshot(
+                    workoutUUID: beltWorkoutUUID,
+                    sourceBundleIdentifier: "com.apple.Fitness",
+                    startDate: startDate.addingTimeInterval(7200),
+                    endDate: startDate.addingTimeInterval(7800),
+                    duration: 600,
+                    totalDistanceMeters: 8_888,
+                    activeCaloriesKcal: 110
+                ),
+                loadLocations: { [] },
+                loadHeartRateSamples: { [] }
+            ),
+        ]
+
+        let service = HealthKitRideImportService(
+            trackStore: trackStore,
+            tombstoneStore: tombstoneStore,
+            importStateStore: importStateStore,
+            cooldownInterval: 0,
+            healthDataAvailabilityCheck: { true },
+            workoutFetcher: { bundles },
+            currentAppBundleIDProvider: { "com.aaron.VeloPro.A1B2C3D4E5" }
+        )
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+
+        let repairedCount = await service.importNewRidesIfAuthorized(
+            modelContext: context,
+            settings: settings,
+            ignoreCooldown: true,
+            forceFullRepairScan: true,
+            triggerBackgroundSync: false
+        )
+        #expect(repairedCount == 0)
+        #expect(nativeRecord.importAlgorithmVersion == nil && nativeRecord.totalDistance == 26_300 && nativeRecord.averageCadence == 90)
+        #expect(beltRecord.importAlgorithmVersion == nil && beltRecord.totalDistance == 34_200 && beltRecord.averageCadence == 88)
     }
 }

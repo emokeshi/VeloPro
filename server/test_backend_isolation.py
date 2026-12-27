@@ -6227,6 +6227,109 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertIn("bpm", hr_deltas[0]["value_text"])
         self.assertNotIn("次/分", hr_deltas[0]["value_text"])
 
+    def test_79_healthkit_import_cannot_overwrite_native_ride_by_id_or_hk_uuid(self) -> None:
+        base_dt = datetime(2026, 12, 26, 8, 0, 0, tzinfo=timezone.utc)
+        native_pts = _make_track_points(
+            start_dt=base_dt,
+            count=24,
+            step_seconds=5,
+            speed_mps=8.2,
+            hr_base=154,
+        )
+        for pt in native_pts:
+            pt["cadence"] = 90
+        hk_uuid = str(uuid.uuid4()).upper()
+        native_payload = _make_ride_payload(
+            title="原生高密骑行",
+            start_dt=base_dt,
+            track_points=native_pts,
+        )
+        native_payload["healthKitWorkoutUUID"] = hk_uuid
+        native_payload["averageCadence"] = 90
+        native_payload["maxCadence"] = 104
+        native_payload["updatedAt"] = (base_dt + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        native_payload.pop("importAlgorithmVersion", None)
+
+        r_create = self.client.post(
+            "/api/rides",
+            headers=self._sync_headers(self.USER_A),
+            json=native_payload,
+        )
+        self.assertEqual(r_create.status_code, 200, r_create.text)
+        native_id = r_create.json()["serverId"]
+        original_synced_at = r_create.json()["syncedAt"]
+
+        paths = server_main.ensure_user_storage_ready(self.USER_A)
+        original_track_bytes = server_main.track_file_path(paths, native_id).read_bytes()
+
+        # 1. Overwrite attempt matching by SAME ride id with importAlgorithmVersion=3 and NEWER updatedAt -> BLOCKED
+        hk_sparse_pts = _make_track_points(
+            start_dt=base_dt,
+            count=6,
+            step_seconds=20,
+            speed_mps=6.5,
+            hr_base=140,
+        )
+        overwrite_by_id = dict(native_payload)
+        overwrite_by_id["id"] = native_id
+        overwrite_by_id["title"] = "被健康覆盖的标题"
+        overwrite_by_id["totalDistance"] = 777.0
+        overwrite_by_id["averageCadence"] = None
+        overwrite_by_id["maxCadence"] = None
+        overwrite_by_id["importAlgorithmVersion"] = 3
+        overwrite_by_id["trackPoints"] = hk_sparse_pts
+        overwrite_by_id["updatedAt"] = (base_dt + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+
+        r_block_id = self.client.post(
+            "/api/rides",
+            headers=self._sync_headers(self.USER_A),
+            json=overwrite_by_id,
+        )
+        self.assertEqual(r_block_id.status_code, 200, r_block_id.text)
+        self.assertEqual(r_block_id.json()["serverId"], native_id)
+        self.assertEqual(r_block_id.json()["syncedAt"], original_synced_at)
+
+        # 2. Overwrite attempt matching by healthKitWorkoutUUID with DIFFERENT ride id, importAlgorithmVersion=3 & NEWER updatedAt -> BLOCKED
+        overwrite_by_hk = dict(overwrite_by_id)
+        overwrite_by_hk["id"] = str(uuid.uuid4()).upper()
+        overwrite_by_hk["updatedAt"] = (base_dt + timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+
+        r_block_hk = self.client.post(
+            "/api/rides",
+            headers=self._sync_headers(self.USER_A),
+            json=overwrite_by_hk,
+        )
+        self.assertEqual(r_block_hk.status_code, 200, r_block_hk.text)
+        self.assertEqual(r_block_hk.json()["serverId"], native_id)
+        self.assertEqual(r_block_hk.json()["syncedAt"], original_synced_at)
+
+        # Verify DB row and .json.gz track bytes are 100% untouched
+        rides = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()
+        self.assertEqual(len(rides), 1)
+        stored = rides[0]
+        self.assertEqual(stored["id"], native_id)
+        self.assertEqual(stored["title"], "原生高密骑行")
+        self.assertIsNone(stored["importAlgorithmVersion"])
+        self.assertEqual(stored["trackPointCount"], len(native_pts))
+        self.assertEqual(stored["averageCadence"], 90)
+        self.assertEqual(stored["updatedAt"], native_payload["updatedAt"])
+        self.assertEqual(server_main.track_file_path(paths, native_id).read_bytes(), original_track_bytes)
+
+        # 3. Legitimate native edit (importAlgorithmVersion=None) still updates cleanly
+        native_edit = dict(native_payload)
+        native_edit["id"] = native_id
+        native_edit["title"] = "原生高密骑行-已改名"
+        native_edit["updatedAt"] = (base_dt + timedelta(hours=4)).isoformat().replace("+00:00", "Z")
+        r_native_edit = self.client.post(
+            "/api/rides",
+            headers=self._sync_headers(self.USER_A),
+            json=native_edit,
+        )
+        self.assertEqual(r_native_edit.status_code, 200, r_native_edit.text)
+        rides_after_edit = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()
+        self.assertEqual(rides_after_edit[0]["title"], "原生高密骑行-已改名")
+        self.assertIsNone(rides_after_edit[0]["importAlgorithmVersion"])
+
 
 if __name__ == "__main__":
     unittest.main()

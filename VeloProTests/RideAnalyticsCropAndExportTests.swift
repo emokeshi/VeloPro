@@ -543,9 +543,9 @@ struct RideAnalyticsCropAndExportTests {
         #expect(longTicks.labeledTicks.allSatisfy { $0 < 105.0 * 0.92 })
     }
 
-    @Test("心率 5s SMA + LTTB 400 显示管线：保留局部峰谷、全局峰谷极值与城市骑行单一连续视觉分段")
+    @Test("Option B 心率距离网格 + 5 点高斯平滑：零重复 X/条码毛刺、单一连续分段、零阶梯且精确保留峰谷")
     func heartRateDoubleDisplayPipelineEliminatesStaircasesAndPreservesPeak() {
-        // Case 1: 1 Hz 5 秒持值过渡（5s 中心滑动均值消除阶梯并精确保留全局峰谷）
+        // Case 1: 1 Hz 5 秒持值过渡（5 点高斯核消除阶梯并精确保留全局峰谷）
         let hrs1 = Array(repeating: 140, count: 6)
             + Array(repeating: 145, count: 6)
             + Array(repeating: 150, count: 6)
@@ -562,63 +562,110 @@ struct RideAnalyticsCropAndExportTests {
         #expect(values1.contains(where: { $0 > 140.5 && $0 < 144.5 }))
         #expect(snap1.robustMaxHeartRate == 150)
 
-        // Case 2: 34.2 km 城市骑行（10 处 60–120s 红灯暂停同距离心率从 175 跌至 116 + 5 处随机 nil 丢点 + 181 bpm 峰值 + 108 bpm 滑行谷值）
-        // 必须保持单一连续视觉分段、精确保留 globalMax(181) 与 globalMin(108)、保留红灯低心率谷值且零重复横坐标
-        var urbanTrack: [TrackPoint] = []
-        urbanTrack.reserveCapacity(4_500)
+        // Case 2: 46.6 km 高密原生骑行（1 Hz、8.5 km/22 km 红灯 GPS 抖动聚簇、5 秒光学持值、瞬时 nil 丢点、196 bpm 峰与 108 bpm 谷）
+        var denseTrack: [TrackPoint] = []
+        denseTrack.reserveCapacity(6_100)
         var tSec = 0.0
         var distM = 0.0
-        let totalTargetDistM = 34_200.0
-        let stepDistM = 8.0 // ~28.8 km/h
-        let ridingSteps = Int(totalTargetDistM / stepDistM) // 4275 steps
-        let pauseSteps: Set<Int> = [350, 750, 1150, 1550, 1950, 2350, 2750, 3150, 3550, 3950]
-        let nilSteps: Set<Int> = [500, 1300, 2100, 2900, 3700]
-        let peakStep = 2200
-        let valleyStep = 1400
-
-        for step in 0...ridingSteps {
+        for step in 0...5_825 {
             let hrVal: Int?
-            if nilSteps.contains(step) {
+            if step == 1_500 || step == 3_200 || step == 4_500 {
                 hrVal = nil
-            } else if step == peakStep || step == peakStep + 1 {
-                hrVal = 181
-            } else if step >= valleyStep && step <= valleyStep + 8 {
+            } else if step >= 3_000 && step <= 3_004 {
+                hrVal = 196
+            } else if step >= 1_800 && step <= 1_808 {
                 hrVal = 108
             } else {
-                // 模拟光学心率 5 秒量化持值平台 + 自然波动（148~175 bpm）
-                let quantizedBucket = step / 5
-                hrVal = 158 + Int((sin(Double(quantizedBucket) * 0.17) * 14.0).rounded())
+                let q = step / 5
+                hrVal = Int((156.0 + 18.0 * sin(Double(q) * 0.09) + 8.0 * cos(Double(q) * 0.23)).rounded())
             }
-            urbanTrack.append(makePoint(second: tSec, distanceMeters: distM, speed: 8.0, heartRate: hrVal))
+            denseTrack.append(makePoint(second: tSec, distanceMeters: distM, speed: 8.0, heartRate: hrVal))
 
-            if pauseSteps.contains(step) {
-                let pauseDuration = 60.0 + Double((step / 400) % 4) * 20.0 // 60–120s
-                // 红灯暂停前/中/后在同一距离坐标，心率从 175 缓降至 116
-                urbanTrack.append(makePoint(second: tSec + 1.0, distanceMeters: distM, speed: 0.0, heartRate: 175))
-                tSec += pauseDuration
-                urbanTrack.append(makePoint(second: tSec, distanceMeters: distM, speed: 0.0, heartRate: 116))
+            if step == 1_062 || step == 2_750 {
+                // 90s 红灯聚簇（含 2.5m GPS 漂移，心率从 174 降至 118），Option B 必须收口为单值，零竖线毛刺
+                for s in 1...90 {
+                    tSec += 1.0
+                    let jitterD = distM + (Double(s) / 90.0) * 2.5
+                    let stopHR = Int((174.0 - (Double(s) / 90.0) * 56.0).rounded())
+                    denseTrack.append(makePoint(second: tSec, distanceMeters: jitterD, speed: 0.0, heartRate: stopHR))
+                }
+                distM += 2.5
             }
-
             tSec += 1.0
-            distM += stepDistM
+            distM += 8.0
         }
 
-        let urbanSnap = RideAnalyticsSnapshot.build(from: urbanTrack)
-        let urbanChart = urbanSnap.preparedChart(for: .heartRate)
-        let urbanSeries = urbanChart?.validMetricSeries ?? []
-        let urbanValues = urbanSeries.map(\.value)
-        let urbanSegmentCount = Set(urbanSeries.map(\.segmentID)).count
-        let duplicateXCount = zip(urbanSeries, urbanSeries.dropFirst()).filter { $1.distanceKm <= $0.distanceKm + 1e-6 }.count
-        let preservedLowValleys = urbanValues.filter { $0 <= 122.0 }.count
+        let denseRawHRsBefore = denseTrack.map(\.heartRate)
+        let denseSnap = RideAnalyticsSnapshot.build(from: denseTrack)
+        let denseChart = denseSnap.preparedChart(for: .heartRate)
+        let denseSeries = denseChart?.validMetricSeries ?? []
+        let denseValues = denseSeries.map(\.value)
+        let denseSegCount = Set(denseSeries.map(\.segmentID)).count
+        let denseDupX = zip(denseSeries, denseSeries.dropFirst()).filter { $1.distanceKm <= $0.distanceKm + 1e-6 }.count
+        let denseFlatSteps = zip(denseValues, denseValues.dropFirst()).filter { abs($1 - $0) < 1e-6 }.count
 
-        #expect(urbanSegmentCount == 1)
-        #expect(urbanSeries.count <= 404 && urbanSeries.count >= 390)
-        #expect(abs((urbanValues.max() ?? 0) - 181.0) < 1e-6)
-        #expect(abs((urbanValues.min() ?? 0) - 108.0) < 1e-6)
-        #expect(preservedLowValleys >= 6)
-        #expect(urbanSnap.robustMaxHeartRate == 181)
-        #expect(duplicateXCount == 0)
-        #expect(urbanChart?.interpolatedValue(atDistanceKm: 15.6) != nil)
+        #expect(denseSegCount == 1)
+        #expect(denseSeries.count <= 242 && denseSeries.count >= 200)
+        #expect(denseDupX == 0)
+        #expect(denseFlatSteps == 0)
+        #expect(abs((denseValues.max() ?? 0) - 196.0) < 1e-6)
+        #expect(abs((denseValues.min() ?? 0) - 108.0) < 1e-6)
+        #expect(denseSnap.robustMaxHeartRate == 196)
+        #expect(denseTrack.map(\.heartRate) == denseRawHRsBefore)
+        #expect(denseChart?.interpolatedValue(atDistanceKm: 15.6) != nil)
+
+        // Case 3: 26.3 km 稀疏健康导入骑行（每 ~15s 刷新一次心率 + 8.5 km 红灯聚簇 + 瞬时 nil 丢点 + 172 bpm 峰 / 104 bpm 谷）
+        var sparseTrack: [TrackPoint] = []
+        sparseTrack.reserveCapacity(800)
+        var stSec = 0.0
+        var sDistM = 0.0
+        for step in 0...750 {
+            let hrVal: Int?
+            if step == 200 || step == 500 {
+                hrVal = nil
+            } else if step >= 420 && step <= 422 {
+                hrVal = 172
+            } else if step >= 140 && step <= 142 {
+                hrVal = 104
+            } else {
+                let q = step / 3
+                let wave = 140.0 + 16.0 * sin(Double(q) * 0.19) + 7.0 * cos(Double(q) * 0.43) + Double((q % 3) - 1)
+                hrVal = Int(wave.rounded())
+            }
+            sparseTrack.append(makePoint(second: stSec, distanceMeters: sDistM, speed: 7.0, heartRate: hrVal))
+
+            if step == 243 {
+                for s in 1...12 {
+                    stSec += 5.0
+                    sparseTrack.append(
+                        makePoint(
+                            second: stSec,
+                            distanceMeters: sDistM + Double(s) * 0.15,
+                            speed: 0.0,
+                            heartRate: 166 - s * 4
+                        )
+                    )
+                }
+                sDistM += 1.8
+            }
+            stSec += 5.0
+            sDistM += 35.0
+        }
+
+        let sparseSnap = RideAnalyticsSnapshot.build(from: sparseTrack)
+        let sparseSeries = sparseSnap.preparedChart(for: .heartRate)?.validMetricSeries ?? []
+        let sparseValues = sparseSeries.map(\.value)
+        let sparseSegCount = Set(sparseSeries.map(\.segmentID)).count
+        let sparseDupX = zip(sparseSeries, sparseSeries.dropFirst()).filter { $1.distanceKm <= $0.distanceKm + 1e-6 }.count
+        let sparseFlatSteps = zip(sparseValues, sparseValues.dropFirst()).filter { abs($1 - $0) < 1e-6 }.count
+
+        #expect(sparseSegCount == 1)
+        #expect(sparseSeries.count <= 242 && sparseSeries.count >= 200)
+        #expect(sparseDupX == 0)
+        #expect(sparseFlatSteps == 0)
+        #expect(abs((sparseValues.max() ?? 0) - 172.0) < 1e-6)
+        #expect(abs((sparseValues.min() ?? 0) - 104.0) < 1e-6)
+        #expect(sparseSnap.robustMaxHeartRate == 172)
     }
 }
 

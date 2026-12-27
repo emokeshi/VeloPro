@@ -199,6 +199,7 @@ final class HealthKitRideImportService {
     private let nowProvider: @Sendable () -> Date
     private let healthDataAvailabilityCheck: @Sendable () -> Bool
     private let workoutFetcher: (@Sendable () async throws -> [HealthKitExternalWorkoutBundle])?
+    private let currentAppBundleIDProvider: @Sendable () -> String?
 
     private var importGeneration: UInt64 = 0
     private var activeImportTask: Task<Int, Never>?
@@ -215,7 +216,8 @@ final class HealthKitRideImportService {
         cooldownInterval: TimeInterval = 60.0,
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         healthDataAvailabilityCheck: @escaping @Sendable () -> Bool = { HKHealthStore.isHealthDataAvailable() },
-        workoutFetcher: (@Sendable () async throws -> [HealthKitExternalWorkoutBundle])? = nil
+        workoutFetcher: (@Sendable () async throws -> [HealthKitExternalWorkoutBundle])? = nil,
+        currentAppBundleIDProvider: @escaping @Sendable () -> String? = { Bundle.main.bundleIdentifier }
     ) {
         self.trackStore = trackStore
         self.syncService = syncService
@@ -227,6 +229,7 @@ final class HealthKitRideImportService {
         self.nowProvider = nowProvider
         self.healthDataAvailabilityCheck = healthDataAvailabilityCheck
         self.workoutFetcher = workoutFetcher
+        self.currentAppBundleIDProvider = currentAppBundleIDProvider
     }
 
     private func normalizedUserID() -> String {
@@ -418,17 +421,41 @@ final class HealthKitRideImportService {
 
             let snapshot = bundle.snapshot
 
-            // 绝不重复导入或覆盖本应用自己记录并写入 Apple 健康的原生骑行记录
-            if let appBundleID = Bundle.main.bundleIdentifier,
-               !appBundleID.isEmpty,
-               let sourceBundleID = snapshot.sourceBundleIdentifier,
-               sourceBundleID == appBundleID {
+            // Layer 1：无条件跳过任何由本应用（包括 Xcode 原生包名与任意 SideStore Team ID 重签包名）写入 Apple 健康的记录，
+            // 无论普通导入还是 forceFullRepairScan 均绝不触碰原生骑行记录
+            if Self.isVeloProOwnedSourceBundleIdentifier(
+                snapshot.sourceBundleIdentifier,
+                currentAppBundleID: currentAppBundleIDProvider()
+            ) {
                 continue
             }
 
             if let existingRecord = existingByWorkoutUUID[snapshot.workoutUUID] {
                 guard !existingRecord.isDeleted, existingRecord.modelContext != nil else {
                     continue
+                }
+                // Layer 2（防呆双保险）：原生 VeloPro 记录（importAlgorithmVersion == nil）只要本地已有非空轨迹，
+                // 即使在 forceFullRepairScan 下也绝不允许被 HealthKit 导入覆盖
+                if existingRecord.importAlgorithmVersion == nil {
+                    if existingRecord.trackPointCount > 0 {
+                        continue
+                    }
+                    let existingPointsOnDisk = (try? await trackStore.loadTrackPoints(
+                        relativePath: existingRecord.trackFileRelativePath
+                    )) ?? []
+                    guard isImportStillValid(pinnedUserID: pinnedUserID, generation: generation) else {
+                        modelContext.rollback()
+                        for path in newlyCreatedTrackPaths {
+                            try? await trackStore.deleteTrackFile(relativePath: path)
+                        }
+                        return 0
+                    }
+                    guard !existingRecord.isDeleted, existingRecord.modelContext != nil else {
+                        continue
+                    }
+                    if !existingPointsOnDisk.isEmpty {
+                        continue
+                    }
                 }
                 // 0. 用户手动裁剪过的外部健康记录绝对禁止被原始 HealthKit 数据覆盖回滚
                 if importStateStore.isManuallyCropped(
@@ -806,7 +833,46 @@ final class HealthKitRideImportService {
         return importedPairs.count
     }
 
-    // MARK: - 修复尝试指纹与异常旧记录自动修复判定
+    // MARK: - 本应用来源识别、修复尝试指纹与异常旧记录自动修复判定
+
+    /// 判断某条 HealthKit 体能训练是否由本应用写入（覆盖 Xcode 原生 `com.aaron.VeloPro` 与任意 SideStore 重签 `com.aaron.VeloPro.<10位TeamID>`）。
+    nonisolated static func isVeloProOwnedSourceBundleIdentifier(
+        _ sourceBundleID: String?,
+        currentAppBundleID: String? = Bundle.main.bundleIdentifier
+    ) -> Bool {
+        guard let rawSource = sourceBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawSource.isEmpty else {
+            return false
+        }
+        let sourceLower = rawSource.lowercased()
+        let canonicalKnownBase = "com.aaron.velopro"
+        if sourceLower == canonicalKnownBase || sourceLower.hasPrefix(canonicalKnownBase + ".") {
+            return true
+        }
+
+        guard let rawCurrent = currentAppBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawCurrent.isEmpty else {
+            return false
+        }
+        let currentLower = rawCurrent.lowercased()
+        if sourceLower == currentLower {
+            return true
+        }
+        let derivedBase = canonicalBaseBundleIdentifier(from: currentLower)
+        guard !derivedBase.isEmpty else { return false }
+        return sourceLower == derivedBase || sourceLower.hasPrefix(derivedBase + ".")
+    }
+
+    private nonisolated static func canonicalBaseBundleIdentifier(from normalizedBundleID: String) -> String {
+        let components = normalizedBundleID.split(separator: ".", omittingEmptySubsequences: false)
+        guard components.count >= 4,
+              let last = components.last,
+              last.count == 10,
+              last.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "0" && $0 <= "9") }) else {
+            return normalizedBundleID
+        }
+        return components.dropLast().joined(separator: ".")
+    }
 
     nonisolated static func makeRepairAttemptFingerprint(
         snapshot: HealthKitExternalWorkoutSnapshot,
@@ -825,9 +891,10 @@ final class HealthKitRideImportService {
         return "\(HealthKitImportAlgorithm.currentVersion)|\(startSec)|\(endSec)|\(distRounded)|\(locationCount)|\(validHRCount)|\(cadenceSampleCount)|\(snapshot.averageHeartRate ?? -1)|\(snapshot.maxHeartRate ?? -1)"
     }
 
-    /// 判断已导入的 HealthKit 骑行记录是否属于旧算法版本（`< HealthKitImportAlgorithm.currentVersion`）
+    /// 判断已导入的 HealthKit 骑行记录是否属于旧算法版本（`0 < version < HealthKitImportAlgorithm.currentVersion`）
     /// 或存在数学/物理异常（均速大于极速、速度曲线被总均速平顶削波、速度全 0 / 爆表、功率异常、全程耗时误算为移动时间），
     /// 命中时触发从 Apple 健康重新拉取原始路线与心率样本并全量重算覆盖。
+    /// 原生 VeloPro 记录的 `importAlgorithmVersion` 恒为 `nil`，绝不触发 HealthKit 自动修复。
     nonisolated static func needsRepair(
         totalDistance: Double,
         averageMovingSpeed: Double,
@@ -842,8 +909,12 @@ final class HealthKitRideImportService {
         importAlgorithmVersion: Int? = HealthKitImportAlgorithm.currentVersion,
         trackPoints: [TrackPoint]?
     ) -> Bool {
-        // 1. 算法版本号低于当前版本（含未打标、v1、v2 旧版导入记录）无条件触发全量重算洗白
-        if (importAlgorithmVersion ?? 0) < HealthKitImportAlgorithm.currentVersion {
+        // 1. 仅对显式标记为 HealthKit 导入（importAlgorithmVersion > 0）的记录执行自动修复；
+        // 原生 VeloPro 记录（importAlgorithmVersion == nil）绝不当作 0 < currentVersion 触发覆盖
+        guard let version = importAlgorithmVersion, version > 0 else {
+            return false
+        }
+        if version < HealthKitImportAlgorithm.currentVersion {
             return true
         }
 

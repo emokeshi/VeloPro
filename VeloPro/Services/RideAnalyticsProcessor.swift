@@ -1114,15 +1114,16 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
         return collapseDuplicateDistances(downsampled, preferMovingSpeed: false)
     }
 
-    /// 供 `RideAnalyticsSnapshot.build` 构建工业标准 `Double` 精度心率显示曲线（5 秒中心滑动均值 → LTTB 400 点降采样），
-    /// 消除整数持值阶梯，同时严格保留局部峰谷、全局极值与连续单段视觉。
+    /// 供 `RideAnalyticsSnapshot.build` 构建 Option B 距离网格 `Double` 精度心率显示曲线
+    ///（静止点聚簇收口 → ~240 桶均匀距离网格 → 单遍 5 点高斯核 `[0.06, 0.24, 0.40, 0.24, 0.06]`），
+    /// 彻底消除同距离竖线毛刺与整数持值阶梯，同时精确保留全局峰谷极值与连续单段视觉。
     static func prepareHeartRateDisplaySeries(
         fromDespiked despiked: [TrackPoint],
-        targetPoints: Int = HeartRateChartSmoother.defaultDisplayTargetPoints
+        targetBins: Int = HeartRateChartSmoother.defaultDisplayTargetBins
     ) -> [HeartRateDisplaySample] {
         HeartRateChartSmoother.buildDisplaySeries(
             from: despiked,
-            targetPoints: targetPoints
+            targetBins: targetBins
         )
     }
 
@@ -1731,7 +1732,7 @@ nonisolated enum RideChartSeriesBuilder: Sendable {
     }
 }
 
-// MARK: - 心率图表序列：5s 中心滑动均值 + 标准 LTTB 降采样器
+// MARK: - 心率图表序列：Strava 距离模式标准（~240 桶距离网格 + 单遍 5 点高斯平滑）
 
 /// 心率面积图专用 `Double` 精度显示样本（绝不回写或修改原始 `TrackPoint.heartRate: Int?`）。
 nonisolated struct HeartRateDisplaySample: Sendable, Equatable {
@@ -1741,29 +1742,52 @@ nonisolated struct HeartRateDisplaySample: Sendable, Equatable {
     let segmentID: Int
 }
 
-/// 仅用于心率面积图渲染的工业标准显示层管线（绝不修改原始 `trackPoints` 及权威统计指标）：
+/// 仅用于心率面积图渲染的 Option B 显示层管线（Strava 距离模式标准，绝不修改原始 `trackPoints` 及权威统计指标）：
 /// 1. 过滤有效去毛刺心率样本（跳过 `nil`/无效值）；
-/// 2. 轻度 5 秒中心时间窗滑动均值（`±2.5s`，不跨越 `dt > 15s` 断档，保留精确 `globalPeak` 与 `globalMin`）；
-/// 3. 仅在大跨度空间断流（`> max(1.0 km, totalDistance * 0.08)`）时切分视觉段，绝不因红灯暂停或瞬时丢点切碎曲线；
-/// 4. 合并同距离红灯停顿点（`< 0.5m`）时保留峰谷极值而非均值抹平；
-/// 5. 标准 Sveinn Steinarsson LTTB（400 点）降采样，显式保留全局峰值与全局谷值，无后置二项涂抹。
+/// 2. 仅在大跨度空间断流（`> max(1.0 km, totalDistance * 0.08)`）时切分视觉段，红灯暂停与瞬时丢点保持单一连续曲线；
+/// 3. 将距离聚簇（`< max(5m, totalDistance / 600)`）收口为严格单值点（杜绝同距离竖线毛刺，仅在规范极值簇保留精确 `globalPeak`/`globalMin`）；
+/// 4. 构建采样率无关的 `~240` 桶均匀距离 `Double` 网格（精确保留 `globalPeak` 与 `globalMin`）；
+/// 5. 对每段连续曲线执行单遍 5 点离散高斯核 `[0.06, 0.24, 0.40, 0.24, 0.06]`（边缘权重归一化并钉死精确 `globalPeak` 与 `globalMin`）。
 nonisolated enum HeartRateChartSmoother: Sendable {
-    static let defaultDisplayTargetPoints: Int = 400
-    static let defaultSmoothingHalfWindowSeconds: TimeInterval = 2.5
-    static let defaultSmoothingMaxGapSeconds: TimeInterval = 15.0
+    static let defaultDisplayTargetBins: Int = 240
     static let defaultSpatialBlackoutMinMeters: Double = 1_000.0
     static let defaultSpatialBlackoutFraction: Double = 0.08
-    private static let duplicateDistanceEpsilonMeters: Double = 0.5
+    static let stationaryClusterMinMeters: Double = 5.0
+    static let stationaryClusterDistanceDivisor: Double = 600.0
+    static let gaussianKernel5Tap: [Double] = [0.06, 0.24, 0.40, 0.24, 0.06]
+
+    private struct RawPoint {
+        let timestamp: Date
+        let distanceMeters: Double
+        let bpm: Double
+    }
+
+    private struct RawCluster {
+        let segmentIndex: Int
+        let segmentID: Int
+        let timestamp: Date
+        let distanceMeters: Double
+        let meanBpm: Double
+        let peakCount: Int
+        let minCount: Int
+    }
+
+    private struct GridPoint {
+        let timestamp: Date
+        let distanceMeters: Double
+        let bpm: Double
+        let segmentID: Int
+        let isPeakAnchor: Bool
+        let isMinAnchor: Bool
+    }
 
     static func buildDisplaySeries(
         from despikedPoints: [TrackPoint],
-        targetPoints: Int = defaultDisplayTargetPoints,
-        smoothingHalfWindowSeconds: TimeInterval = defaultSmoothingHalfWindowSeconds,
-        smoothingMaxGapSeconds: TimeInterval = defaultSmoothingMaxGapSeconds
+        targetBins: Int = defaultDisplayTargetBins
     ) -> [HeartRateDisplaySample] {
         guard !despikedPoints.isEmpty else { return [] }
 
-        var valid: [(timestamp: Date, distanceMeters: Double, bpm: Double)] = []
+        var valid: [RawPoint] = []
         valid.reserveCapacity(despikedPoints.count)
         for pt in despikedPoints {
             guard let hr = pt.heartRate,
@@ -1771,290 +1795,371 @@ nonisolated enum HeartRateChartSmoother: Sendable {
                 continue
             }
             let dist = pt.distanceFromStart.isFinite ? max(0, pt.distanceFromStart) : 0
-            valid.append((timestamp: pt.timestamp, distanceMeters: dist, bpm: Double(hr)))
+            valid.append(RawPoint(timestamp: pt.timestamp, distanceMeters: dist, bpm: Double(hr)))
         }
         guard !valid.isEmpty else { return [] }
         if valid.count == 1 {
             let s = valid[0]
-            return [HeartRateDisplaySample(timestamp: s.timestamp, distanceMeters: s.distanceMeters, bpm: s.bpm, segmentID: 0)]
+            return [
+                HeartRateDisplaySample(
+                    timestamp: s.timestamp,
+                    distanceMeters: s.distanceMeters,
+                    bpm: s.bpm,
+                    segmentID: 0
+                )
+            ]
         }
 
         let globalPeak = valid.reduce(-Double.infinity) { max($0, $1.bpm) }
         let globalMin = valid.reduce(Double.infinity) { min($0, $1.bpm) }
+        let totalGlobalPeakCount = valid.reduce(0) { $0 + ($1.bpm >= globalPeak - 1e-6 ? 1 : 0) }
+        let totalGlobalMinCount = valid.reduce(0) { $0 + ($1.bpm <= globalMin + 1e-6 ? 1 : 0) }
 
-        // 1. 5 秒中心时间窗滑动均值（±2.5s，不跨越 > 15s 连续断档，精确保留全局峰谷）
-        let halfWindow = max(0, smoothingHalfWindowSeconds)
-        let maxGap = max(1.0, smoothingMaxGapSeconds)
-        var smoothed = [Double](repeating: 0, count: valid.count)
-        if halfWindow > 0 {
-            var left = 0
-            var right = 0
-            for idx in valid.indices {
-                let rawBpm = valid[idx].bpm
-                if abs(rawBpm - globalPeak) < 1e-6 || abs(rawBpm - globalMin) < 1e-6 {
-                    smoothed[idx] = rawBpm
-                    continue
-                }
-                let centerT = valid[idx].timestamp.timeIntervalSince1970
-                if idx > 0 {
-                    let stepDt = centerT - valid[idx - 1].timestamp.timeIntervalSince1970
-                    if !stepDt.isFinite || stepDt < 0 || stepDt > maxGap {
-                        left = idx
-                    }
-                }
-                while left < idx && (centerT - valid[left].timestamp.timeIntervalSince1970) > halfWindow {
-                    left += 1
-                }
-                if right < idx {
-                    right = idx
-                }
-                while right + 1 < valid.count {
-                    let prevT = valid[right].timestamp.timeIntervalSince1970
-                    let nextT = valid[right + 1].timestamp.timeIntervalSince1970
-                    let stepDt = nextT - prevT
-                    if !stepDt.isFinite || stepDt < 0 || stepDt > maxGap || (nextT - centerT) > halfWindow {
-                        break
-                    }
-                    right += 1
-                }
-                var sum = 0.0
-                for j in left...right {
-                    sum += valid[j].bpm
-                }
-                smoothed[idx] = sum / Double(right - left + 1)
-            }
-        } else {
-            for idx in valid.indices {
-                smoothed[idx] = valid[idx].bpm
-            }
-        }
-
-        // 2. 仅按大跨度空间断流（> max(1.0 km, totalDistance * 0.08)）切分视觉段
+        // 1. 仅按大跨度空间断流（> max(1.0 km, totalDistance * 0.08)）切分视觉段
         let totalDistanceMeters = max(0, valid[valid.count - 1].distanceMeters - valid[0].distanceMeters)
+        let hasMeaningfulDistance = totalDistanceMeters > 1.0
         let spatialBlackoutThreshold = max(
             defaultSpatialBlackoutMinMeters,
             totalDistanceMeters * defaultSpatialBlackoutFraction
         )
-        let enableSpatialSplit = totalDistanceMeters > spatialBlackoutThreshold
+        let enableSpatialSplit = hasMeaningfulDistance && totalDistanceMeters > spatialBlackoutThreshold
 
-        var segments: [[HeartRateDisplaySample]] = []
-        var currentSeg: [HeartRateDisplaySample] = []
+        var rawSegments: [(segmentID: Int, points: [RawPoint])] = []
+        var currentSeg: [RawPoint] = []
         var segID = 0
         for idx in valid.indices {
             if idx > 0 && enableSpatialSplit {
                 let distGap = valid[idx].distanceMeters - valid[idx - 1].distanceMeters
                 if distGap > spatialBlackoutThreshold {
                     if !currentSeg.isEmpty {
-                        segments.append(currentSeg)
+                        rawSegments.append((segID, currentSeg))
                     }
                     segID += 1
                     currentSeg = []
                 }
             }
-            let item = valid[idx]
-            currentSeg.append(
-                HeartRateDisplaySample(
-                    timestamp: item.timestamp,
-                    distanceMeters: item.distanceMeters,
-                    bpm: smoothed[idx],
-                    segmentID: segID
-                )
-            )
+            currentSeg.append(valid[idx])
         }
         if !currentSeg.isEmpty {
-            segments.append(currentSeg)
+            rawSegments.append((segID, currentSeg))
         }
 
-        // 3. 每段去重同距离红灯停顿点（保留谷底/峰值而非均值抹平）并执行标准 LTTB 降采样
-        let totalValid = segments.reduce(0) { $0 + $1.count }
-        let safeTarget = max(20, targetPoints)
-        var output: [HeartRateDisplaySample] = []
-        output.reserveCapacity(safeTarget + segments.count * 2)
+        // 2. 收口静止/近距聚簇（< max(5m, totalDistance / 600)）为严格单值点，彻底消除红灯同距离竖线毛刺
+        let rawClusterRadius = max(
+            stationaryClusterMinMeters,
+            totalDistanceMeters / stationaryClusterDistanceDivisor
+        )
+        let clusterRadiusMeters = totalDistanceMeters >= stationaryClusterMinMeters * 2.0
+            ? rawClusterRadius
+            : 0.5
+        var allClusters: [RawCluster] = []
+        allClusters.reserveCapacity(valid.count)
 
-        for seg in segments {
-            let deduped = collapseDuplicateDistancesPreservingExtrema(
-                seg,
-                globalPeak: globalPeak,
-                globalMin: globalMin
-            )
-            let segBudget = max(4, Int((Double(safeTarget) * Double(seg.count) / Double(max(1, totalValid))).rounded()))
-            let sampled = downsampleLTTB(
-                deduped,
-                threshold: segBudget,
-                globalPeak: globalPeak,
-                globalMin: globalMin
-            )
-            output.append(contentsOf: sampled)
-        }
-
-        return output
-    }
-
-    /// 合并距离几乎相同（`< 0.5m`）的红灯停顿点：优先保留全局峰/谷与真实回落谷底，杜绝均值抹平低心率波谷。
-    private static func collapseDuplicateDistancesPreservingExtrema(
-        _ samples: [HeartRateDisplaySample],
-        globalPeak: Double,
-        globalMin: Double
-    ) -> [HeartRateDisplaySample] {
-        guard samples.count >= 2 else { return samples }
-
-        var collapsed: [HeartRateDisplaySample] = []
-        collapsed.reserveCapacity(samples.count)
-
-        var idx = 0
-        while idx < samples.count {
-            let groupStart = idx
-            let anchorDist = samples[idx].distanceMeters
-            let segID = samples[idx].segmentID
-            var groupEnd = idx
-            while groupEnd + 1 < samples.count,
-                  samples[groupEnd + 1].segmentID == segID,
-                  (samples[groupEnd + 1].distanceMeters - anchorDist) < duplicateDistanceEpsilonMeters {
-                groupEnd += 1
-            }
-
-            if groupStart == groupEnd {
-                collapsed.append(samples[groupStart])
-            } else {
-                var globalPeakIdx: Int?
-                var globalMinIdx: Int?
-                var localMaxIdx = groupStart
-                var localMinIdx = groupStart
-                var sumBpm = 0.0
-                for j in groupStart...groupEnd {
-                    let b = samples[j].bpm
-                    sumBpm += b
-                    if b >= globalPeak - 1e-6 { globalPeakIdx = j }
-                    if b <= globalMin + 1e-6 { globalMinIdx = j }
-                    if b > samples[localMaxIdx].bpm { localMaxIdx = j }
-                    if b < samples[localMinIdx].bpm { localMinIdx = j }
-                }
-                let startBpm = samples[groupStart].bpm
-                let chosen: HeartRateDisplaySample
-                if let globalPeakIdx {
-                    chosen = samples[globalPeakIdx]
-                } else if let globalMinIdx {
-                    chosen = samples[globalMinIdx]
-                } else if samples[localMinIdx].bpm < startBpm - 2.0 {
-                    chosen = samples[localMinIdx]
-                } else if samples[localMaxIdx].bpm > startBpm + 2.0 {
-                    chosen = samples[localMaxIdx]
+        for (segIdx, seg) in rawSegments.enumerated() {
+            let pts = seg.points
+            var idx = 0
+            while idx < pts.count {
+                let start = idx
+                let anchorDist = pts[idx].distanceMeters
+                let anchorTime = pts[idx].timestamp.timeIntervalSince1970
+                var end = idx
+                if hasMeaningfulDistance {
+                    while end + 1 < pts.count,
+                          (pts[end + 1].distanceMeters - anchorDist) < clusterRadiusMeters {
+                        end += 1
+                    }
                 } else {
-                    let mid = samples[groupStart + (groupEnd - groupStart) / 2]
-                    chosen = HeartRateDisplaySample(
-                        timestamp: mid.timestamp,
-                        distanceMeters: anchorDist,
-                        bpm: sumBpm / Double(groupEnd - groupStart + 1),
-                        segmentID: segID
-                    )
+                    while end + 1 < pts.count,
+                          abs(pts[end + 1].timestamp.timeIntervalSince1970 - anchorTime) < 1e-3 {
+                        end += 1
+                    }
                 }
-                collapsed.append(
-                    HeartRateDisplaySample(
-                        timestamp: chosen.timestamp,
-                        distanceMeters: anchorDist,
-                        bpm: chosen.bpm,
-                        segmentID: segID
+
+                var sumBpm = 0.0
+                var sumDist = 0.0
+                var sumTime = 0.0
+                var peakCount = 0
+                var minCount = 0
+                for j in start...end {
+                    let p = pts[j]
+                    sumBpm += p.bpm
+                    sumDist += p.distanceMeters
+                    sumTime += p.timestamp.timeIntervalSince1970
+                    if p.bpm >= globalPeak - 1e-6 { peakCount += 1 }
+                    if p.bpm <= globalMin + 1e-6 { minCount += 1 }
+                }
+                let count = Double(end - start + 1)
+                let repDist: Double
+                if start == 0 {
+                    repDist = pts[0].distanceMeters
+                } else if end == pts.count - 1 {
+                    repDist = pts[pts.count - 1].distanceMeters
+                } else {
+                    repDist = sumDist / count
+                }
+                allClusters.append(
+                    RawCluster(
+                        segmentIndex: segIdx,
+                        segmentID: seg.segmentID,
+                        timestamp: Date(timeIntervalSince1970: sumTime / count),
+                        distanceMeters: repDist,
+                        meanBpm: sumBpm / count,
+                        peakCount: peakCount,
+                        minCount: minCount
                     )
                 )
+                idx = end + 1
             }
-            idx = groupEnd + 1
         }
 
-        if collapsed.count == 1, let first = samples.first, let last = samples.last {
-            return [first, last]
-        }
-        return collapsed
-    }
+        // 选取唯一规范 globalPeak 与 globalMin 聚簇：
+        // 若全局极值仅出现在某一聚簇中则在该聚簇精确保留；若跨多簇则优先选最高均值簇（峰值）/最低均值簇（谷值）
+        let canonicalPeakClusterIdx = selectCanonicalClusterIndex(
+            in: allClusters,
+            totalExtremaCount: totalGlobalPeakCount,
+            preferHighestMean: true
+        )
+        let canonicalMinClusterIdx = selectCanonicalClusterIndex(
+            in: allClusters,
+            totalExtremaCount: totalGlobalMinCount,
+            preferHighestMean: false
+        )
 
-    /// 标准 Sveinn Steinarsson (2013) LTTB 降采样，显式保留所属桶内的 `globalPeak` 与 `globalMin`。
-    private static func downsampleLTTB(
-        _ samples: [HeartRateDisplaySample],
-        threshold: Int,
-        globalPeak: Double,
-        globalMin: Double
-    ) -> [HeartRateDisplaySample] {
-        let n = samples.count
-        guard n > threshold, threshold > 2 else { return samples }
-
-        let useDistanceX = (samples[n - 1].distanceMeters - samples[0].distanceMeters) > 1.0
-        func xCoord(_ idx: Int) -> Double {
-            useDistanceX ? samples[idx].distanceMeters : samples[idx].timestamp.timeIntervalSince1970
+        var collapsedBySegment: [[GridPoint]] = Array(repeating: [], count: rawSegments.count)
+        for (clusterIdx, cluster) in allClusters.enumerated() {
+            let isPeak = (clusterIdx == canonicalPeakClusterIdx)
+            let isMin = (!isPeak && clusterIdx == canonicalMinClusterIdx)
+            let resolvedBpm: Double
+            if isPeak {
+                resolvedBpm = globalPeak
+            } else if isMin {
+                resolvedBpm = globalMin
+            } else {
+                resolvedBpm = cluster.meanBpm
+            }
+            collapsedBySegment[cluster.segmentIndex].append(
+                GridPoint(
+                    timestamp: cluster.timestamp,
+                    distanceMeters: cluster.distanceMeters,
+                    bpm: resolvedBpm,
+                    segmentID: cluster.segmentID,
+                    isPeakAnchor: isPeak,
+                    isMinAnchor: isMin
+                )
+            )
         }
+
+        // 3. 按距离（无有效距离时按时间）构建采样率无关的均匀 ~240 桶 Double 网格 + 单遍 5 点高斯平滑
+        let safeTargetBins = max(20, targetBins)
+        let totalSegmentsSpan: Double = collapsedBySegment.reduce(0.0) { acc, seg in
+            guard let first = seg.first, let last = seg.last else { return acc }
+            let span = hasMeaningfulDistance
+                ? max(0, last.distanceMeters - first.distanceMeters)
+                : max(0, last.timestamp.timeIntervalSince1970 - first.timestamp.timeIntervalSince1970)
+            return acc + span
+        }
+        let totalCollapsedCount = collapsedBySegment.reduce(0) { $0 + $1.count }
 
         var output: [HeartRateDisplaySample] = []
-        output.reserveCapacity(threshold + 2)
-        output.append(samples[0])
+        output.reserveCapacity(safeTargetBins + rawSegments.count)
 
-        let every = Double(n - 2) / Double(threshold - 2)
-        var a = 0
-
-        for bucket in 0..<(threshold - 2) {
-            let avgStart = Int(floor(Double(bucket + 1) * every)) + 1
-            let avgEnd = min(n, Int(floor(Double(bucket + 2) * every)) + 1)
-            let avgX: Double
-            let avgY: Double
-            if avgStart < avgEnd {
-                var sumX = 0.0
-                var sumY = 0.0
-                for j in avgStart..<avgEnd {
-                    sumX += xCoord(j)
-                    sumY += samples[j].bpm
-                }
-                let cnt = Double(avgEnd - avgStart)
-                avgX = sumX / cnt
-                avgY = sumY / cnt
+        for seg in collapsedBySegment where !seg.isEmpty {
+            let segBins: Int
+            if rawSegments.count == 1 {
+                segBins = safeTargetBins
+            } else if totalSegmentsSpan > 1e-6, let first = seg.first, let last = seg.last {
+                let segSpan = hasMeaningfulDistance
+                    ? max(0, last.distanceMeters - first.distanceMeters)
+                    : max(0, last.timestamp.timeIntervalSince1970 - first.timestamp.timeIntervalSince1970)
+                segBins = max(4, Int((Double(safeTargetBins) * segSpan / totalSegmentsSpan).rounded()))
             } else {
-                avgX = xCoord(n - 1)
-                avgY = samples[n - 1].bpm
+                segBins = max(4, Int((Double(safeTargetBins) * Double(seg.count) / Double(max(1, totalCollapsedCount))).rounded()))
             }
 
-            let rangeStart = Int(floor(Double(bucket) * every)) + 1
-            let rangeEnd = min(n - 1, Int(floor(Double(bucket + 1) * every)) + 1)
-            guard rangeStart < rangeEnd else { continue }
+            let gridded = binSegmentUniformly(
+                seg,
+                binCount: segBins,
+                useDistanceAxis: hasMeaningfulDistance,
+                globalPeak: globalPeak,
+                globalMin: globalMin
+            )
+            let smoothed = applySinglePassGaussian5Tap(to: gridded)
+            output.append(contentsOf: smoothed)
+        }
 
-            let ax = xCoord(a)
-            let ay = samples[a].bpm
-            var maxArea = -1.0
-            var nextA = rangeStart
-            var bucketGlobalPeakIdx: Int?
-            var bucketGlobalMinIdx: Int?
+        return output
+    }
 
-            for j in rangeStart..<rangeEnd {
-                let bx = xCoord(j)
-                let by = samples[j].bpm
-                if by >= globalPeak - 1e-6 && bucketGlobalPeakIdx == nil {
-                    bucketGlobalPeakIdx = j
-                }
-                if by <= globalMin + 1e-6 && bucketGlobalMinIdx == nil {
-                    bucketGlobalMinIdx = j
-                }
-                let area = abs((ax - avgX) * (by - ay) - (ax - bx) * (avgY - ay))
-                if area > maxArea {
-                    maxArea = area
-                    nextA = j
-                }
+    private static func selectCanonicalClusterIndex(
+        in clusters: [RawCluster],
+        totalExtremaCount: Int,
+        preferHighestMean: Bool
+    ) -> Int? {
+        var candidates: [Int] = []
+        for (idx, c) in clusters.enumerated() {
+            let hitCount = preferHighestMean ? c.peakCount : c.minCount
+            guard hitCount > 0 else { continue }
+            if hitCount == totalExtremaCount {
+                return idx
             }
+            candidates.append(idx)
+        }
+        guard !candidates.isEmpty else { return nil }
 
-            if let pk = bucketGlobalPeakIdx, let mn = bucketGlobalMinIdx, pk != mn {
-                let firstIdx = min(pk, mn)
-                let secondIdx = max(pk, mn)
-                output.append(samples[firstIdx])
-                output.append(samples[secondIdx])
-                a = secondIdx
-            } else if let pk = bucketGlobalPeakIdx {
-                output.append(samples[pk])
-                a = pk
-            } else if let mn = bucketGlobalMinIdx {
-                output.append(samples[mn])
-                a = mn
+        let targetMean: Double
+        if preferHighestMean {
+            targetMean = candidates.reduce(-Double.infinity) { max($0, clusters[$1].meanBpm) }
+        } else {
+            targetMean = candidates.reduce(Double.infinity) { min($0, clusters[$1].meanBpm) }
+        }
+        let tied = candidates.filter { abs(clusters[$0].meanBpm - targetMean) <= 1e-6 }
+        return tied[tied.count / 2]
+    }
+
+    private static func binSegmentUniformly(
+        _ segment: [GridPoint],
+        binCount: Int,
+        useDistanceAxis: Bool,
+        globalPeak: Double,
+        globalMin: Double
+    ) -> [GridPoint] {
+        guard segment.count > binCount, binCount >= 2,
+              let first = segment.first, let last = segment.last else {
+            return segment
+        }
+
+        func axisCoord(_ pt: GridPoint) -> Double {
+            useDistanceAxis ? pt.distanceMeters : pt.timestamp.timeIntervalSince1970
+        }
+
+        let startX = axisCoord(first)
+        let endX = axisCoord(last)
+        let span = endX - startX
+        guard span > 1e-6 else { return segment }
+
+        struct BinAccumulator {
+            var count: Int = 0
+            var sumDist: Double = 0
+            var sumTime: Double = 0
+            var sumBpm: Double = 0
+            var hasPeakAnchor: Bool = false
+            var hasMinAnchor: Bool = false
+        }
+
+        var bins = Array(repeating: BinAccumulator(), count: binCount)
+        let scale = Double(binCount) / span
+        for pt in segment {
+            let rawIdx = Int(floor((axisCoord(pt) - startX) * scale))
+            let b = min(binCount - 1, max(0, rawIdx))
+            bins[b].count += 1
+            bins[b].sumDist += pt.distanceMeters
+            bins[b].sumTime += pt.timestamp.timeIntervalSince1970
+            bins[b].sumBpm += pt.bpm
+            if pt.isPeakAnchor { bins[b].hasPeakAnchor = true }
+            if pt.isMinAnchor { bins[b].hasMinAnchor = true }
+        }
+
+        let nonEmptyIndices = bins.indices.filter { bins[$0].count > 0 }
+        guard let firstNonEmpty = nonEmptyIndices.first,
+              let lastNonEmpty = nonEmptyIndices.last else {
+            return segment
+        }
+
+        var result: [GridPoint] = []
+        result.reserveCapacity(nonEmptyIndices.count)
+        let segID = first.segmentID
+
+        for b in nonEmptyIndices {
+            let acc = bins[b]
+            let cnt = Double(acc.count)
+            let dist: Double
+            if b == firstNonEmpty {
+                dist = first.distanceMeters
+            } else if b == lastNonEmpty {
+                dist = last.distanceMeters
             } else {
-                output.append(samples[nextA])
-                a = nextA
+                dist = acc.sumDist / cnt
+            }
+            let ts: Date
+            if b == firstNonEmpty {
+                ts = first.timestamp
+            } else if b == lastNonEmpty {
+                ts = last.timestamp
+            } else {
+                ts = Date(timeIntervalSince1970: acc.sumTime / cnt)
+            }
+            let isPeak = acc.hasPeakAnchor
+            let isMin = !isPeak && acc.hasMinAnchor
+            let bpm: Double
+            if isPeak {
+                bpm = globalPeak
+            } else if isMin {
+                bpm = globalMin
+            } else {
+                bpm = acc.sumBpm / cnt
+            }
+            result.append(
+                GridPoint(
+                    timestamp: ts,
+                    distanceMeters: dist,
+                    bpm: bpm,
+                    segmentID: segID,
+                    isPeakAnchor: isPeak,
+                    isMinAnchor: isMin
+                )
+            )
+        }
+        return result
+    }
+
+    private static func applySinglePassGaussian5Tap(
+        to segment: [GridPoint]
+    ) -> [HeartRateDisplaySample] {
+        let m = segment.count
+        guard m > 0 else { return [] }
+        if m <= 2 {
+            return segment.map {
+                HeartRateDisplaySample(
+                    timestamp: $0.timestamp,
+                    distanceMeters: $0.distanceMeters,
+                    bpm: $0.bpm,
+                    segmentID: $0.segmentID
+                )
             }
         }
 
-        output.append(samples[n - 1])
-        return output
+        var smoothed: [HeartRateDisplaySample] = []
+        smoothed.reserveCapacity(m)
+        let kernel = gaussianKernel5Tap
+
+        for i in 0..<m {
+            let pt = segment[i]
+            let resolvedBpm: Double
+            if pt.isPeakAnchor || pt.isMinAnchor {
+                resolvedBpm = pt.bpm
+            } else {
+                var weightedSum = 0.0
+                var weightTotal = 0.0
+                for offset in -2...2 {
+                    let j = i + offset
+                    if j >= 0 && j < m {
+                        let w = kernel[offset + 2]
+                        weightedSum += segment[j].bpm * w
+                        weightTotal += w
+                    }
+                }
+                resolvedBpm = weightTotal > 0 ? (weightedSum / weightTotal) : pt.bpm
+            }
+            smoothed.append(
+                HeartRateDisplaySample(
+                    timestamp: pt.timestamp,
+                    distanceMeters: pt.distanceMeters,
+                    bpm: resolvedBpm,
+                    segmentID: pt.segmentID
+                )
+            )
+        }
+        return smoothed
     }
 }
 

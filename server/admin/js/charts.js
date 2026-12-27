@@ -104,41 +104,36 @@ const PAD_RIGHT = 14;
 const PAD_TOP = 30;
 const PAD_BOTTOM = 24;
 const CANVAS_FONT_STACK = '"Figtree", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-const HR_DISPLAY_TARGET_POINTS = 450;
-const HR_SMA_HALF_WINDOW_SEC = 2.5;
-const HR_SMA_MAX_GAP_SEC = 15.0;
+const HR_DISPLAY_TARGET_BINS = 260;
+const HR_GAUSSIAN_KERNEL_5TAP = [0.06, 0.24, 0.40, 0.24, 0.06];
 const HR_SPIKE_JUMP_BPM = 40.0;
 const HR_SPIKE_MAX_SIDE_GAP_SEC = 30.0;
 const HR_ENDPOINT_SPIKE_BPM = 45.0;
 const HR_DISPLAY_SPATIAL_BLACKOUT_MIN_METERS = 1000.0;
 const HR_DISPLAY_SPATIAL_BLACKOUT_FRACTION = 0.08;
+const HR_STATIONARY_CLUSTER_MIN_METERS = 5.0;
+const HR_STATIONARY_CLUSTER_DISTANCE_DIVISOR = 600.0;
 const HR_MIN_VALID_BPM = 30;
 const HR_MAX_VALID_BPM = 240;
 
 /**
- * 工业标准心率显示层管线（与 iOS HeartRateChartSmoother 100% 同源，绝不修改原始 points 或统计值）：
+ * Strava 距离模式标准心率显示层管线（Option B，与 iOS HeartRateChartSmoother 100% 同源，绝不修改原始 points 或统计值）：
  * 1. 保守光学单点毛刺保护（双侧 >= 40 bpm 且间隔 <= 30s，绝不误删真实低心率谷值）；
- * 2. 轻度 5 秒中心时间窗滑动均值（±2.5s，不跨越 > 15s 断档，精确保留全局峰谷）；
- * 3. 仅在大跨度空间断流（> max(1.0 km, totalDistance * 0.08)）时切分视觉段；
- * 4. 合并同距离红灯停顿点（< 0.5m）时保留谷底/峰值而非均值抹平；
- * 5. 标准 Sveinn Steinarsson (2013) LTTB（450 点）降采样，显式保留全局峰与谷，零后置二项涂抹。
+ * 2. 仅在大跨度空间断流（> max(1.0 km, totalDistance * 0.08)）时切分视觉段；
+ * 3. 静止/近距聚簇（< max(5m, totalDistance / 600)）收口为严格单值点（杜绝同距离竖线毛刺）；
+ * 4. 采样率无关的 ~260 桶均匀距离 Double 网格（精确保留 globalPeak 与 globalMin）；
+ * 5. 单遍 5 点离散高斯核 [0.06, 0.24, 0.40, 0.24, 0.06]（边缘归一化并钉死精确 globalPeak 与 globalMin）。
  *
  * @param {Array<object>} points
  * @param {Array<number>} xFractions
- * @param {{ targetPoints?: number, halfWindowSeconds?: number, maxGapSeconds?: number }} [options]
+ * @param {{ targetBins?: number }} [options]
  * @returns {Array<Array<{ xFrac: number, bpm: number }>>}
  */
 export function buildSmoothHeartRateDisplaySeries(points, xFractions, options = {}) {
   const n = Array.isArray(points) ? points.length : 0;
   if (n === 0) return [];
 
-  const targetPoints = Math.max(20, Number(options.targetPoints) || HR_DISPLAY_TARGET_POINTS);
-  const halfWindowSec = Number.isFinite(options.halfWindowSeconds)
-    ? Math.max(0, options.halfWindowSeconds)
-    : HR_SMA_HALF_WINDOW_SEC;
-  const maxGapSec = Number.isFinite(options.maxGapSeconds)
-    ? Math.max(1, options.maxGapSeconds)
-    : HR_SMA_MAX_GAP_SEC;
+  const targetBins = Math.max(20, Number(options.targetBins) || HR_DISPLAY_TARGET_BINS);
 
   // 提取有效心率点（跳过 nil / 无效心率值）
   const rawValid = [];
@@ -212,195 +207,318 @@ export function buildSmoothHeartRateDisplaySeries(points, xFractions, options = 
     if (s.bpm > globalPeak) globalPeak = s.bpm;
     if (s.bpm < globalMin) globalMin = s.bpm;
   }
-
-  // 2. 轻度 5 秒中心时间窗滑动均值（±2.5s，不跨越 > 15s 连续断档，精确保留全局峰谷）
-  const smoothed = new Array(despiked.length);
-  const allHaveTimes = despiked.every((s) => s.tSec !== null);
-  if (halfWindowSec > 0 && allHaveTimes) {
-    let left = 0;
-    let right = 0;
-    for (let i = 0; i < despiked.length; i++) {
-      const rawBpm = despiked[i].bpm;
-      if (Math.abs(rawBpm - globalPeak) < 1e-6 || Math.abs(rawBpm - globalMin) < 1e-6) {
-        smoothed[i] = { ...despiked[i] };
-        continue;
-      }
-      const centerT = despiked[i].tSec;
-      if (i > 0) {
-        const stepDt = centerT - despiked[i - 1].tSec;
-        if (!Number.isFinite(stepDt) || stepDt < 0 || stepDt > maxGapSec) {
-          left = i;
-        }
-      }
-      while (left < i && centerT - despiked[left].tSec > halfWindowSec) {
-        left += 1;
-      }
-      if (right < i) right = i;
-      while (right + 1 < despiked.length) {
-        const stepDt = despiked[right + 1].tSec - despiked[right].tSec;
-        if (!Number.isFinite(stepDt) || stepDt < 0 || stepDt > maxGapSec || despiked[right + 1].tSec - centerT > halfWindowSec) {
-          break;
-        }
-        right += 1;
-      }
-      let sum = 0;
-      for (let j = left; j <= right; j++) sum += despiked[j].bpm;
-      smoothed[i] = { ...despiked[i], bpm: sum / (right - left + 1) };
-    }
-  } else {
-    for (let i = 0; i < despiked.length; i++) smoothed[i] = { ...despiked[i] };
+  let totalGlobalPeakCount = 0;
+  let totalGlobalMinCount = 0;
+  for (const s of despiked) {
+    if (s.bpm >= globalPeak - 1e-6) totalGlobalPeakCount += 1;
+    if (s.bpm <= globalMin + 1e-6) totalGlobalMinCount += 1;
   }
 
-  // 3. 仅按大跨度空间断流（> max(1.0 km, totalDistance * 0.08)）切分视觉段
-  const allHaveDist = smoothed.every((s) => s.distMeters !== null);
+  // 2. 仅按大跨度空间断流（> max(1.0 km, totalDistance * 0.08)）切分视觉段
+  const allHaveDist = despiked.every((s) => s.distMeters !== null);
   const totalDistMeters = allHaveDist
-    ? Math.max(0, smoothed[smoothed.length - 1].distMeters - smoothed[0].distMeters)
+    ? Math.max(0, despiked[despiked.length - 1].distMeters - despiked[0].distMeters)
     : 0;
+  const hasMeaningfulDistance = allHaveDist && totalDistMeters > 1.0;
   const spatialBlackoutMeters = Math.max(
     HR_DISPLAY_SPATIAL_BLACKOUT_MIN_METERS,
     totalDistMeters * HR_DISPLAY_SPATIAL_BLACKOUT_FRACTION
   );
-  const enableSpatialSplit = allHaveDist && totalDistMeters > spatialBlackoutMeters;
+  const enableSpatialSplit = hasMeaningfulDistance && totalDistMeters > spatialBlackoutMeters;
 
-  const spatialSegments = [];
-  let currentSeg = [smoothed[0]];
-  for (let i = 1; i < smoothed.length; i++) {
-    if (enableSpatialSplit && (smoothed[i].distMeters - smoothed[i - 1].distMeters) > spatialBlackoutMeters) {
-      spatialSegments.push(currentSeg);
-      currentSeg = [smoothed[i]];
+  const rawSegments = [];
+  let currentSeg = [despiked[0]];
+  for (let i = 1; i < despiked.length; i++) {
+    if (enableSpatialSplit && (despiked[i].distMeters - despiked[i - 1].distMeters) > spatialBlackoutMeters) {
+      rawSegments.push(currentSeg);
+      currentSeg = [despiked[i]];
     } else {
-      currentSeg.push(smoothed[i]);
+      currentSeg.push(despiked[i]);
     }
   }
-  spatialSegments.push(currentSeg);
+  rawSegments.push(currentSeg);
 
-  const totalValid = spatialSegments.reduce((acc, s) => acc + s.length, 0);
-
-  // 4. 每段去重同距离红灯停顿点（保留谷底/峰值）并执行标准 LTTB 降采样
-  return spatialSegments.map((segment) => {
-    const deduped = [];
+  // 3. 收口静止/近距聚簇（< max(5m, totalDistance / 600)）为严格单值点
+  const rawClusterRadius = Math.max(
+    HR_STATIONARY_CLUSTER_MIN_METERS,
+    totalDistMeters / HR_STATIONARY_CLUSTER_DISTANCE_DIVISOR
+  );
+  const clusterRadiusMeters = totalDistMeters >= HR_STATIONARY_CLUSTER_MIN_METERS * 2
+    ? rawClusterRadius
+    : 0.5;
+  const allClusters = [];
+  for (let segIdx = 0; segIdx < rawSegments.length; segIdx++) {
+    const seg = rawSegments[segIdx];
     let i = 0;
-    while (i < segment.length) {
+    while (i < seg.length) {
       const start = i;
-      const anchorX = segment[i].xFrac;
-      const anchorDist = segment[i].distMeters;
+      const anchorDist = seg[i].distMeters;
+      const anchorX = seg[i].xFrac;
       let end = i;
-      while (
-        end + 1 < segment.length &&
-        (Math.abs(segment[end + 1].xFrac - anchorX) < 1e-5 ||
-          (anchorDist !== null &&
-            segment[end + 1].distMeters !== null &&
-            (segment[end + 1].distMeters - anchorDist) < 0.5))
-      ) {
-        end += 1;
-      }
-      if (start === end) {
-        deduped.push({ xFrac: segment[start].xFrac, bpm: segment[start].bpm });
-      } else {
-        let gPeakIdx = -1;
-        let gMinIdx = -1;
-        let lMaxIdx = start;
-        let lMinIdx = start;
-        let sumBpm = 0;
-        for (let j = start; j <= end; j++) {
-          const b = segment[j].bpm;
-          sumBpm += b;
-          if (b >= globalPeak - 1e-6) gPeakIdx = j;
-          if (b <= globalMin + 1e-6) gMinIdx = j;
-          if (b > segment[lMaxIdx].bpm) lMaxIdx = j;
-          if (b < segment[lMinIdx].bpm) lMinIdx = j;
+      if (hasMeaningfulDistance) {
+        while (end + 1 < seg.length && (seg[end + 1].distMeters - anchorDist) < clusterRadiusMeters) {
+          end += 1;
         }
-        const startBpm = segment[start].bpm;
-        let chosenBpm;
-        if (gPeakIdx >= 0) chosenBpm = segment[gPeakIdx].bpm;
-        else if (gMinIdx >= 0) chosenBpm = segment[gMinIdx].bpm;
-        else if (segment[lMinIdx].bpm < startBpm - 2.0) chosenBpm = segment[lMinIdx].bpm;
-        else if (segment[lMaxIdx].bpm > startBpm + 2.0) chosenBpm = segment[lMaxIdx].bpm;
-        else chosenBpm = sumBpm / (end - start + 1);
-        deduped.push({ xFrac: anchorX, bpm: chosenBpm });
+      } else {
+        while (end + 1 < seg.length && Math.abs(seg[end + 1].xFrac - anchorX) < 1e-5) {
+          end += 1;
+        }
       }
+      let sumBpm = 0;
+      let sumDist = 0;
+      let sumXFrac = 0;
+      let peakCount = 0;
+      let minCount = 0;
+      for (let j = start; j <= end; j++) {
+        const s = seg[j];
+        sumBpm += s.bpm;
+        sumDist += s.distMeters ?? 0;
+        sumXFrac += s.xFrac;
+        if (s.bpm >= globalPeak - 1e-6) peakCount += 1;
+        if (s.bpm <= globalMin + 1e-6) minCount += 1;
+      }
+      const cnt = end - start + 1;
+      let repDist;
+      let repXFrac;
+      if (start === 0) {
+        repDist = seg[0].distMeters;
+        repXFrac = seg[0].xFrac;
+      } else if (end === seg.length - 1) {
+        repDist = seg[seg.length - 1].distMeters;
+        repXFrac = seg[seg.length - 1].xFrac;
+      } else {
+        repDist = hasMeaningfulDistance ? sumDist / cnt : null;
+        repXFrac = sumXFrac / cnt;
+      }
+      allClusters.push({
+        segIdx,
+        distMeters: repDist,
+        xFrac: repXFrac,
+        meanBpm: sumBpm / cnt,
+        peakCount,
+        minCount,
+      });
       i = end + 1;
     }
+  }
 
-    const segBudget = Math.max(4, Math.round((targetPoints * segment.length) / Math.max(1, totalValid)));
-    return downsampleLTTB(deduped, segBudget, globalPeak, globalMin);
-  });
+  const canonicalPeakClusterIdx = selectCanonicalClusterIndex(allClusters, totalGlobalPeakCount, true);
+  const canonicalMinClusterIdx = selectCanonicalClusterIndex(allClusters, totalGlobalMinCount, false);
+
+  const collapsedBySegment = rawSegments.map(() => []);
+  for (let cIdx = 0; cIdx < allClusters.length; cIdx++) {
+    const c = allClusters[cIdx];
+    const isPeakAnchor = cIdx === canonicalPeakClusterIdx;
+    const isMinAnchor = !isPeakAnchor && cIdx === canonicalMinClusterIdx;
+    const bpm = isPeakAnchor ? globalPeak : (isMinAnchor ? globalMin : c.meanBpm);
+    collapsedBySegment[c.segIdx].push({
+      distMeters: c.distMeters,
+      xFrac: c.xFrac,
+      bpm,
+      isPeakAnchor,
+      isMinAnchor,
+    });
+  }
+
+  // 4. 均匀距离（或 xFrac）分桶 Double 网格 + 5. 单遍 5 点离散高斯平滑
+  const totalSegmentsSpan = collapsedBySegment.reduce((acc, seg) => {
+    if (!seg.length) return acc;
+    const first = seg[0];
+    const last = seg[seg.length - 1];
+    const span = hasMeaningfulDistance
+      ? Math.max(0, last.distMeters - first.distMeters)
+      : Math.max(0, last.xFrac - first.xFrac);
+    return acc + span;
+  }, 0);
+  const totalCollapsedCount = collapsedBySegment.reduce((acc, seg) => acc + seg.length, 0);
+
+  return collapsedBySegment
+    .filter((seg) => seg.length > 0)
+    .map((seg) => {
+      let segBins;
+      if (rawSegments.length === 1) {
+        segBins = targetBins;
+      } else if (totalSegmentsSpan > 1e-6) {
+        const span = hasMeaningfulDistance
+          ? Math.max(0, seg[seg.length - 1].distMeters - seg[0].distMeters)
+          : Math.max(0, seg[seg.length - 1].xFrac - seg[0].xFrac);
+        segBins = Math.max(4, Math.round((targetBins * span) / totalSegmentsSpan));
+      } else {
+        segBins = Math.max(4, Math.round((targetBins * seg.length) / Math.max(1, totalCollapsedCount)));
+      }
+      const gridded = binSegmentUniformly(seg, segBins, hasMeaningfulDistance, globalPeak, globalMin);
+      return applySinglePassGaussian5Tap(gridded);
+    });
+}
+
+function selectCanonicalClusterIndex(clusters, totalExtremaCount, preferHighestMean) {
+  const candidates = [];
+  for (let i = 0; i < clusters.length; i++) {
+    const hitCount = preferHighestMean ? clusters[i].peakCount : clusters[i].minCount;
+    if (hitCount <= 0) continue;
+    if (hitCount === totalExtremaCount) return i;
+    candidates.push(i);
+  }
+  if (!candidates.length) return -1;
+
+  let targetMean = preferHighestMean ? -Infinity : Infinity;
+  for (const idx of candidates) {
+    if (preferHighestMean) {
+      if (clusters[idx].meanBpm > targetMean) targetMean = clusters[idx].meanBpm;
+    } else {
+      if (clusters[idx].meanBpm < targetMean) targetMean = clusters[idx].meanBpm;
+    }
+  }
+  const tied = candidates.filter((idx) => Math.abs(clusters[idx].meanBpm - targetMean) <= 1e-6);
+  return tied[Math.floor(tied.length / 2)];
+}
+
+function binSegmentUniformly(segment, binCount, useDistanceAxis, globalPeak, globalMin) {
+  const n = segment.length;
+  if (n <= binCount || binCount < 2) return segment;
+
+  const first = segment[0];
+  const last = segment[n - 1];
+  const axisOf = (pt) => (useDistanceAxis ? pt.distMeters : pt.xFrac);
+  const startX = axisOf(first);
+  const endX = axisOf(last);
+  const span = endX - startX;
+  if (!Number.isFinite(span) || span <= 1e-9) return segment;
+
+  const bins = Array.from({ length: binCount }, () => ({
+    count: 0,
+    sumXFrac: 0,
+    sumBpm: 0,
+    hasPeakAnchor: false,
+    hasMinAnchor: false,
+  }));
+  const scale = binCount / span;
+  for (let i = 0; i < n; i++) {
+    const pt = segment[i];
+    const b = Math.min(binCount - 1, Math.max(0, Math.floor((axisOf(pt) - startX) * scale)));
+    const acc = bins[b];
+    acc.count += 1;
+    acc.sumXFrac += pt.xFrac;
+    acc.sumBpm += pt.bpm;
+    if (pt.isPeakAnchor) acc.hasPeakAnchor = true;
+    if (pt.isMinAnchor) acc.hasMinAnchor = true;
+  }
+
+  let firstNonEmpty = -1;
+  let lastNonEmpty = -1;
+  for (let b = 0; b < binCount; b++) {
+    if (bins[b].count > 0) {
+      if (firstNonEmpty < 0) firstNonEmpty = b;
+      lastNonEmpty = b;
+    }
+  }
+  if (firstNonEmpty < 0) return segment;
+
+  const result = [];
+  for (let b = firstNonEmpty; b <= lastNonEmpty; b++) {
+    const acc = bins[b];
+    if (acc.count === 0) continue;
+    let xFrac;
+    if (b === firstNonEmpty) xFrac = first.xFrac;
+    else if (b === lastNonEmpty) xFrac = last.xFrac;
+    else xFrac = acc.sumXFrac / acc.count;
+    const isPeakAnchor = acc.hasPeakAnchor;
+    const isMinAnchor = !isPeakAnchor && acc.hasMinAnchor;
+    const bpm = isPeakAnchor ? globalPeak : (isMinAnchor ? globalMin : acc.sumBpm / acc.count);
+    result.push({ xFrac, bpm, isPeakAnchor, isMinAnchor });
+  }
+  return result;
+}
+
+function applySinglePassGaussian5Tap(segment) {
+  const m = segment.length;
+  if (m === 0) return [];
+  if (m <= 2) {
+    return segment.map((pt) => ({ xFrac: pt.xFrac, bpm: pt.bpm }));
+  }
+
+  const out = new Array(m);
+  for (let i = 0; i < m; i++) {
+    const pt = segment[i];
+    if (pt.isPeakAnchor || pt.isMinAnchor) {
+      out[i] = { xFrac: pt.xFrac, bpm: pt.bpm };
+      continue;
+    }
+    let weightedSum = 0;
+    let weightTotal = 0;
+    for (let offset = -2; offset <= 2; offset++) {
+      const j = i + offset;
+      if (j >= 0 && j < m) {
+        const w = HR_GAUSSIAN_KERNEL_5TAP[offset + 2];
+        weightedSum += segment[j].bpm * w;
+        weightTotal += w;
+      }
+    }
+    out[i] = {
+      xFrac: pt.xFrac,
+      bpm: weightTotal > 0 ? weightedSum / weightTotal : pt.bpm,
+    };
+  }
+  return out;
 }
 
 /**
- * 标准 Sveinn Steinarsson (2013) LTTB 降采样，显式保留所属桶内的 globalPeak 与 globalMin。
+ * Fritsch–Carlson 单调三次 Hermite 样条路径绘制（零过冲，与 Swift Charts `.monotone` 视觉等价）。
+ * @param {CanvasRenderingContext2D} ctx
+ * @param {Array<{ x: number, y: number }>} pts
  */
-function downsampleLTTB(samples, threshold, globalPeak, globalMin) {
-  const n = samples.length;
-  if (n <= threshold || threshold <= 2) return samples;
+function traceMonotoneCubicSegments(ctx, pts) {
+  const n = pts.length;
+  if (n < 2) return;
+  if (n === 2) {
+    ctx.lineTo(pts[1].x, pts[1].y);
+    return;
+  }
 
-  const out = [samples[0]];
-  const every = (n - 2) / (threshold - 2);
-  let a = 0;
+  const dx = new Array(n - 1);
+  const d = new Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = pts[i + 1].x - pts[i].x;
+    d[i] = dx[i] > 1e-9 ? (pts[i + 1].y - pts[i].y) / dx[i] : 0;
+  }
 
-  for (let bucket = 0; bucket < threshold - 2; bucket++) {
-    const avgStart = Math.floor((bucket + 1) * every) + 1;
-    const avgEnd = Math.min(n, Math.floor((bucket + 2) * every) + 1);
-    let avgX;
-    let avgY;
-    if (avgStart < avgEnd) {
-      let sumX = 0;
-      let sumY = 0;
-      for (let j = avgStart; j < avgEnd; j++) {
-        sumX += samples[j].xFrac;
-        sumY += samples[j].bpm;
-      }
-      const cnt = avgEnd - avgStart;
-      avgX = sumX / cnt;
-      avgY = sumY / cnt;
+  const m = new Array(n);
+  m[0] = d[0];
+  m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (d[i - 1] * d[i] <= 0) {
+      m[i] = 0;
     } else {
-      avgX = samples[n - 1].xFrac;
-      avgY = samples[n - 1].bpm;
-    }
-
-    const rangeStart = Math.floor(bucket * every) + 1;
-    const rangeEnd = Math.min(n - 1, Math.floor((bucket + 1) * every) + 1);
-    if (rangeStart >= rangeEnd) continue;
-
-    const ax = samples[a].xFrac;
-    const ay = samples[a].bpm;
-    let maxArea = -1;
-    let nextA = rangeStart;
-    let bucketPeakIdx = -1;
-    let bucketMinIdx = -1;
-
-    for (let j = rangeStart; j < rangeEnd; j++) {
-      const bx = samples[j].xFrac;
-      const by = samples[j].bpm;
-      if (by >= globalPeak - 1e-6 && bucketPeakIdx < 0) bucketPeakIdx = j;
-      if (by <= globalMin + 1e-6 && bucketMinIdx < 0) bucketMinIdx = j;
-      const area = Math.abs((ax - avgX) * (by - ay) - (ax - bx) * (avgY - ay));
-      if (area > maxArea) {
-        maxArea = area;
-        nextA = j;
-      }
-    }
-
-    if (bucketPeakIdx >= 0 && bucketMinIdx >= 0 && bucketPeakIdx !== bucketMinIdx) {
-      const firstIdx = Math.min(bucketPeakIdx, bucketMinIdx);
-      const secondIdx = Math.max(bucketPeakIdx, bucketMinIdx);
-      out.push(samples[firstIdx]);
-      out.push(samples[secondIdx]);
-      a = secondIdx;
-    } else if (bucketPeakIdx >= 0) {
-      out.push(samples[bucketPeakIdx]);
-      a = bucketPeakIdx;
-    } else if (bucketMinIdx >= 0) {
-      out.push(samples[bucketMinIdx]);
-      a = bucketMinIdx;
-    } else {
-      out.push(samples[nextA]);
-      a = nextA;
+      const w1 = 2 * dx[i] + dx[i - 1];
+      const w2 = dx[i] + 2 * dx[i - 1];
+      m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
     }
   }
 
-  out.push(samples[n - 1]);
-  return out;
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(d[i]) < 1e-12) {
+      m[i] = 0;
+      m[i + 1] = 0;
+    } else {
+      const alpha = m[i] / d[i];
+      const beta = m[i + 1] / d[i];
+      const hypot2 = alpha * alpha + beta * beta;
+      if (hypot2 > 9) {
+        const tau = 3 / Math.sqrt(hypot2);
+        m[i] = tau * alpha * d[i];
+        m[i + 1] = tau * beta * d[i];
+      }
+    }
+  }
+
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i] / 3;
+    const cp1x = pts[i].x + h;
+    const cp1y = pts[i].y + m[i] * h;
+    const cp2x = pts[i + 1].x - h;
+    const cp2y = pts[i + 1].y - m[i + 1] * h;
+    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, pts[i + 1].x, pts[i + 1].y);
+  }
 }
 
 function interpolateDisplaySegments(segments, xFrac, requireInBounds = false) {
@@ -872,22 +990,23 @@ export class TelemetryChartsPanel {
           continue;
         }
 
-        // 柔淡面积填充（锐利折线）
+        // 柔淡面积填充（Fritsch–Carlson 单调三次曲线）
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(pts[0].x, baseY);
-        for (let i = 0; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.lineTo(pts[0].x, pts[0].y);
+        traceMonotoneCubicSegments(ctx, pts);
         ctx.lineTo(pts[pts.length - 1].x, baseY);
         ctx.closePath();
         ctx.fillStyle = fillGrad;
         ctx.fill();
         ctx.restore();
 
-        // 清晰克制折线描边
+        // 清晰克制单调三次曲线描边
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(pts[0].x, pts[0].y);
-        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        traceMonotoneCubicSegments(ctx, pts);
         ctx.strokeStyle = strokeColor;
         ctx.lineWidth = 2.0;
         ctx.lineJoin = "round";

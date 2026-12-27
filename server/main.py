@@ -2265,7 +2265,8 @@ def upsert_ride(
             existing_row = conn.execute(
                 """
                 SELECT id, start_date, end_date, total_distance, moving_time, elapsed_time,
-                       track_point_count, average_cadence, max_cadence, updated_at, synced_at
+                       track_point_count, average_cadence, max_cadence,
+                       import_algorithm_version, updated_at, synced_at
                 FROM rides WHERE id = ?;
                 """,
                 (ride_id,),
@@ -2274,7 +2275,8 @@ def upsert_ride(
                 existing_hk_row = conn.execute(
                     """
                     SELECT id, start_date, end_date, total_distance, moving_time, elapsed_time,
-                           track_point_count, average_cadence, max_cadence, updated_at, synced_at
+                           track_point_count, average_cadence, max_cadence,
+                           import_algorithm_version, updated_at, synced_at
                     FROM rides WHERE healthkit_workout_uuid = ? ORDER BY start_date ASC LIMIT 1;
                     """,
                     (hk_uuid_str,),
@@ -2292,6 +2294,25 @@ def upsert_ride(
                 )
 
             if existing_row is not None:
+                existing_import_ver = existing_row["import_algorithm_version"]
+                existing_db_track_count = int(existing_row["track_point_count"] or 0)
+                if (
+                    existing_import_ver is None
+                    and existing_db_track_count > 0
+                    and payload.importAlgorithmVersion is not None
+                ):
+                    logger.warning(
+                        "Blocked HealthKit overwrite (importAlgorithmVersion=%s) of native ride user=%s ride=%s (track_point_count=%d)",
+                        payload.importAlgorithmVersion,
+                        user_id,
+                        ride_id,
+                        existing_db_track_count,
+                    )
+                    return RideUploadResponse(
+                        serverId=ride_id,
+                        syncedAt=str(existing_row["synced_at"]),
+                    )
+
                 existing_updated_dt = _parse_utc_datetime(existing_row["updated_at"])
                 if (
                     incoming_updated_dt is not None
