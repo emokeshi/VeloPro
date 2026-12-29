@@ -550,11 +550,16 @@ protocol AudioSessionControlling: AnyObject, Sendable {
     func activateVoicePromptDucking() throws
     func activateVoicePromptFallbackMixing() throws
     func deactivateVoicePromptDucking()
+    func deactivateVoicePromptDuckingThrowing() throws
 }
 
 extension AudioSessionControlling {
     func activateVoicePromptFallbackMixing() throws {
         try activateVoicePromptDucking()
+    }
+
+    func deactivateVoicePromptDuckingThrowing() throws {
+        deactivateVoicePromptDucking()
     }
 }
 
@@ -628,9 +633,13 @@ final class SystemAudioSessionController: AudioSessionControlling {
         }
     }
 
+    func deactivateVoicePromptDuckingThrowing() throws {
+        try audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
     func deactivateVoicePromptDucking() {
         do {
-            try audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+            try deactivateVoicePromptDuckingThrowing()
         } catch {
             let nsError = error as NSError
             Self.logger.warning("Failed to deactivate AVAudioSession (domain=\(nsError.domain, privacy: .public), code=\(nsError.code)): \(error.localizedDescription, privacy: .public)")
@@ -693,17 +702,26 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     static let naturalSpeechRate: Float = 0.49
     static let duckingSettleDelaySeconds: TimeInterval = 0.04
     static let mp3BoostGainDecibels: Float = 6.0
+    static let defaultDeactivationRetryDelays: [Duration] = [
+        .milliseconds(100),
+        .milliseconds(150),
+        .milliseconds(200),
+        .milliseconds(250),
+    ]
 
     private var synthesizerStorage: AVSpeechSynthesizer?
     private let audioSessionController: any AudioSessionControlling
+    private let deactivationRetryDelays: [Duration]
     private var audioPlayer: AVAudioPlayer?
     private var audioEngine: AVAudioEngine?
     private var audioPlayerNode: AVAudioPlayerNode?
     private var audioTempFileURL: URL?
     private var activeUtteranceID: ObjectIdentifier?
     private var activePlaybackToken: UInt64 = 0
-    private var isAudioSessionActive = false
+    private var audioSessionGeneration: UInt64 = 0
+    private(set) var isAudioSessionActive = false
     private var deactivationWatchdogTask: Task<Void, Never>?
+    private var deactivationRetryTask: Task<Void, Never>?
     private nonisolated(unsafe) var interruptionObserver: (any NSObjectProtocol)?
 
     /// 实机音频解码有效性校验：使用 `AVAudioPlayer(data:)` 验证 CoreAudio 可解码且时长有效，防止坏包污染 `TTSCache`。
@@ -737,6 +755,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     ) {
         self.synthesizerStorage = synthesizer
         self.audioSessionController = SystemAudioSessionController(audioSession: audioSession)
+        self.deactivationRetryDelays = Self.defaultDeactivationRetryDelays
         super.init()
         if let synthesizer {
             configureSynthesizer(synthesizer)
@@ -745,10 +764,12 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 
     init(
         synthesizer: AVSpeechSynthesizer? = nil,
-        audioSessionController: any AudioSessionControlling
+        audioSessionController: any AudioSessionControlling,
+        deactivationRetryDelays: [Duration] = SystemSpeechAudioDriver.defaultDeactivationRetryDelays
     ) {
         self.synthesizerStorage = synthesizer
         self.audioSessionController = audioSessionController
+        self.deactivationRetryDelays = deactivationRetryDelays
         super.init()
         if let synthesizer {
             configureSynthesizer(synthesizer)
@@ -1000,7 +1021,6 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         activeUtteranceID = nil
         stopSynthesizerIfSpeaking()
         deactivateDuckingSession()
-        removeInterruptionObserver()
     }
 
     // MARK: - AVAudioPlayerDelegate
@@ -1173,6 +1193,8 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 
     @discardableResult
     private func activateDuckingSessionWithFallback() -> Bool {
+        audioSessionGeneration &+= 1
+        cancelDeactivationRetry()
         registerInterruptionObserverIfNeeded()
         do {
             try audioSessionController.activateVoicePromptDucking()
@@ -1187,6 +1209,8 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
 
     @discardableResult
     private func activateFallbackSessionOnly() -> Bool {
+        audioSessionGeneration &+= 1
+        cancelDeactivationRetry()
         registerInterruptionObserverIfNeeded()
         do {
             try audioSessionController.activateVoicePromptFallbackMixing()
@@ -1220,10 +1244,21 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
         deactivationWatchdogTask = nil
     }
 
+    private func cancelDeactivationRetry() {
+        deactivationRetryTask?.cancel()
+        deactivationRetryTask = nil
+    }
+
+    private static func isAudioSessionBusyError(_ error: any Error) -> Bool {
+        (error as NSError).code == AVAudioSession.ErrorCode.isBusy.rawValue
+    }
+
     private func handleAudioSessionInterruptionBegan() {
         Self.logger.info("AVAudioSession interruption began; releasing active voice playback state")
         activePlaybackToken &+= 1
+        audioSessionGeneration &+= 1
         cancelDeactivationWatchdog()
+        cancelDeactivationRetry()
         stopCurrentAudioPlayerWithoutDeactivating()
         activeUtteranceID = nil
         stopSynthesizerIfSpeaking()
@@ -1240,6 +1275,7 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
             Self.logger.warning("AVAudioPlayer finished unsuccessfully")
         }
         currentPlayer.delegate = nil
+        currentPlayer.stop()
         audioPlayer = nil
         if activeUtteranceID == nil, audioEngine == nil, !isSynthesizerSpeaking {
             cancelDeactivationWatchdog()
@@ -1256,10 +1292,80 @@ final class SystemSpeechAudioDriver: NSObject, SpeechAudioDriverProtocol, AVSpee
     }
 
     private func deactivateDuckingSession() {
-        removeInterruptionObserver()
-        guard isAudioSessionActive else { return }
-        isAudioSessionActive = false
-        audioSessionController.deactivateVoicePromptDucking()
+        cancelDeactivationRetry()
+        guard isAudioSessionActive else {
+            removeInterruptionObserver()
+            return
+        }
+
+        // 先彻底停止音频引擎/播放器与合成器，避免 CoreAudio I/O 尚未释放时 setActive(false) 触发 isBusy(560030580)
+        stopCurrentAudioPlayerWithoutDeactivating()
+        stopSynthesizerIfSpeaking()
+
+        let generation = audioSessionGeneration
+        do {
+            try audioSessionController.deactivateVoicePromptDuckingThrowing()
+            isAudioSessionActive = false
+            removeInterruptionObserver()
+        } catch {
+            let nsError = error as NSError
+            if Self.isAudioSessionBusyError(error) {
+                Self.logger.warning("AVAudioSession deactivation returned isBusy (domain=\(nsError.domain, privacy: .public), code=\(nsError.code)); scheduling bounded backoff retries")
+                scheduleDeactivationBackoffRetry(for: generation)
+            } else {
+                Self.logger.warning("Failed to deactivate AVAudioSession (domain=\(nsError.domain, privacy: .public), code=\(nsError.code)): \(error.localizedDescription, privacy: .public)")
+                isAudioSessionActive = false
+                removeInterruptionObserver()
+            }
+        }
+    }
+
+    private func scheduleDeactivationBackoffRetry(for generation: UInt64) {
+        cancelDeactivationRetry()
+        let retryDelays = deactivationRetryDelays
+        deactivationRetryTask = Task { @MainActor [weak self] in
+            for (index, delay) in retryDelays.enumerated() {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled,
+                      let self,
+                      self.audioSessionGeneration == generation,
+                      self.isAudioSessionActive else {
+                    return
+                }
+                do {
+                    try self.audioSessionController.deactivateVoicePromptDuckingThrowing()
+                    self.isAudioSessionActive = false
+                    self.removeInterruptionObserver()
+                    self.deactivationRetryTask = nil
+                    Self.logger.info("AVAudioSession deactivation succeeded on backoff retry \(index + 1)/\(retryDelays.count)")
+                    return
+                } catch {
+                    let nsError = error as NSError
+                    if Self.isAudioSessionBusyError(error) {
+                        Self.logger.warning("AVAudioSession deactivation retry \(index + 1)/\(retryDelays.count) still busy (domain=\(nsError.domain, privacy: .public), code=\(nsError.code))")
+                        continue
+                    }
+                    Self.logger.warning("AVAudioSession deactivation retry \(index + 1)/\(retryDelays.count) failed (domain=\(nsError.domain, privacy: .public), code=\(nsError.code)): \(error.localizedDescription, privacy: .public)")
+                    self.isAudioSessionActive = false
+                    self.removeInterruptionObserver()
+                    self.deactivationRetryTask = nil
+                    return
+                }
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.audioSessionGeneration == generation else {
+                return
+            }
+            Self.logger.error("AVAudioSession deactivation remained busy after \(retryDelays.count) backoff retries; releasing active state")
+            self.isAudioSessionActive = false
+            self.removeInterruptionObserver()
+            self.deactivationRetryTask = nil
+        }
     }
 }
 

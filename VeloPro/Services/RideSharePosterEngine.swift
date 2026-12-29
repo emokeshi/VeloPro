@@ -1435,6 +1435,56 @@ nonisolated enum RideSharePhotoFraming: Sendable {
             canvasSize: canvasSize
         )
     }
+
+    /// 拖拽先于双指缩放结束时，仅将已结束的拖拽位移折算并烘焙至基底变换（不烘焙仍在进行的缩放倍率），
+    /// 保证在后续仍活跃的缩放手势下零视觉跳变、零二次叠加，且最终落位仍受合法夹逼边界约束。
+    static func bakingCompletedDrag(
+        base: RideSharePhotoTransform,
+        previewTranslation: CGSize,
+        activeMagnification: CGFloat,
+        previewSize: CGSize,
+        photoSize: CGSize?,
+        canvasSize: CGSize
+    ) -> RideSharePhotoTransform {
+        let safeBaseScale = clampedScale(base.scale)
+        let safeMag = (activeMagnification.isFinite && activeMagnification > 0) ? activeMagnification : 1.0
+        let activeTargetScale = clampedScale(safeBaseScale * safeMag)
+        let scaleRatio = activeTargetScale / safeBaseScale
+        let currentLive = applyingInteraction(
+            base: base,
+            previewTranslation: previewTranslation,
+            magnification: safeMag,
+            previewSize: previewSize,
+            photoSize: photoSize,
+            canvasSize: canvasSize
+        )
+        return RideSharePhotoTransform(
+            scale: safeBaseScale,
+            offset: CGSize(
+                width: currentLive.offset.width / scaleRatio,
+                height: currentLive.offset.height / scaleRatio
+            )
+        )
+    }
+
+    /// 双指缩放先于拖拽结束时，仅烘焙已结束的缩放倍率到基底变换（不烘焙仍在进行的拖拽位移），
+    /// 保证松手瞬间与后续拖拽连续零跳变、零二次叠加。
+    static func bakingCompletedMagnification(
+        base: RideSharePhotoTransform,
+        magnification: CGFloat,
+        previewSize: CGSize,
+        photoSize: CGSize?,
+        canvasSize: CGSize
+    ) -> RideSharePhotoTransform {
+        applyingInteraction(
+            base: base,
+            previewTranslation: .zero,
+            magnification: magnification,
+            previewSize: previewSize,
+            photoSize: photoSize,
+            canvasSize: canvasSize
+        )
+    }
 }
 
 // MARK: - 照片安全解码、方向归一化与降采样（防 48MP OOM）

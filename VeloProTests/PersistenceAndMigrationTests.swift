@@ -128,6 +128,27 @@ struct PersistenceAndMigrationTests {
         ctx.insert(TestSupport.makeRideRecord(title: "恢复后新记录"))
         try ctx.save()
         #expect(try ctx.fetchCount(FetchDescriptor<RideRecord>()) == 1)
+
+        // A5: 若主库文件无法移出（如目录只读），必须立刻中止隔离且绝不触碰 -wal/-shm 伴生文件
+        let lockedDir = tempDir.appending(path: "LockedStoreDir", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path(percentEncoded: false)) }
+        let lockedStore = lockedDir.appending(path: "Locked.store", directoryHint: .notDirectory)
+        let lockedWal = URL(fileURLWithPath: lockedStore.path(percentEncoded: false) + "-wal")
+        let lockedShm = URL(fileURLWithPath: lockedStore.path(percentEncoded: false) + "-shm")
+        try Data("NOT_A_SQLITE_HEADER_000000".utf8).write(to: lockedStore)
+        try Data("LOCKED_WAL".utf8).write(to: lockedWal)
+        try Data("LOCKED_SHM".utf8).write(to: lockedShm)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: lockedDir.path(percentEncoded: false))
+
+        let failedQuarantine = VeloProModelContainerFactory.quarantineCorruptedStoreFiles(
+            at: lockedStore,
+            quarantineBaseDirectory: quarantineBase
+        )
+        #expect(failedQuarantine == nil)
+        #expect(FileManager.default.fileExists(atPath: lockedStore.path(percentEncoded: false)))
+        #expect(FileManager.default.fileExists(atPath: lockedWal.path(percentEncoded: false)))
+        #expect(FileManager.default.fileExists(atPath: lockedShm.path(percentEncoded: false)))
     }
 
     // MARK: - 2. JSONL WAL 断点防丢与 RideTrackFileStore 精度

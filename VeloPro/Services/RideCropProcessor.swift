@@ -85,6 +85,12 @@ nonisolated enum RideCropProcessor: Sendable {
     static let movingSpeedThresholdMetersPerSecond: Double = RideMotionThresholds.offlineMovingSpeedMetersPerSecond
     static let pauseGapThresholdSeconds: TimeInterval = RideMotionThresholds.offlinePauseGapSeconds
 
+    /// 裁剪后保留原生记录身份不变量：原生 VeloPro 骑行（`importAlgorithmVersion == nil`）无论是否已导出至 Apple 健康，
+    /// 裁剪后必须保持 `nil`；仅已标记为 HealthKit 导入（非 `nil`）的记录升级至当前导入算法版本。
+    static func resolvedImportAlgorithmVersion(existing: Int?) -> Int? {
+        existing == nil ? nil : HealthKitImportAlgorithm.currentVersion
+    }
+
     /// 构建供裁剪双滑块 O(1) 实时预览的前缀距离与移动时间数组，与正式 `crop(...)` 共享唯一口径。
     static func buildPreviewPrefix(from trackPoints: [TrackPoint]) -> RideCropPreviewPrefix {
         guard !trackPoints.isEmpty else { return .empty }

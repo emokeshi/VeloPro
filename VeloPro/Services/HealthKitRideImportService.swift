@@ -671,7 +671,9 @@ final class HealthKitRideImportService {
                 existingRecord.maxCadence = payload.maxCadence
                 existingRecord.trackFileRelativePath = relativePath
                 existingRecord.trackPointCount = payload.trackPoints.count
-                existingRecord.importAlgorithmVersion = HealthKitImportAlgorithm.currentVersion
+                if existingRecord.importAlgorithmVersion != nil {
+                    existingRecord.importAlgorithmVersion = HealthKitImportAlgorithm.currentVersion
+                }
                 let isTooShort = RideRecord.shouldExcludeFromCloudSync(
                     totalDistance: payload.totalDistance,
                     movingTime: payload.movingTime,

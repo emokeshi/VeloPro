@@ -213,15 +213,14 @@ nonisolated enum VeloProModelContainerFactory {
                 UserDefaults.standard.set(primaryError.localizedDescription, forKey: recoveryReasonDefaultsKey)
             }
 
-            // 若隔离目录创建或主库移出失败导致原库文件仍在原位，绝不强行覆写重建，安全降级内存容器
-            if quarantinedDir == nil,
-               FileManager.default.fileExists(atPath: targetStoreURL.path(percentEncoded: false)) {
+            // 严格以主库文件是否仍留在原位为准：若主库未成功移出，绝不强行覆写重建，安全降级内存容器
+            if FileManager.default.fileExists(atPath: targetStoreURL.path(percentEncoded: false)) {
                 logger.fault("Failed to quarantine corrupted store cleanly; preserving remaining files and falling back to in-memory store.")
                 return VeloProModelContainerOutcome(
                     container: makeInMemoryFallbackContainer(schema: schema),
                     didRecoverFromCorruption: false,
                     isInMemoryFallback: true,
-                    quarantinedDirectoryURL: nil,
+                    quarantinedDirectoryURL: quarantinedDir,
                     recoveryErrorDescription: primaryError.localizedDescription
                 )
             }
@@ -273,13 +272,12 @@ nonisolated enum VeloProModelContainerFactory {
         let destinationDir = baseDir.appending(path: timestampTag, directoryHint: .isDirectory)
 
         let basePath = storeURL.path(percentEncoded: false)
-        let companionURLs: [URL] = [
-            storeURL,
+        let primaryExists = fileManager.fileExists(atPath: basePath)
+        let sidecarURLs: [URL] = [
             URL(fileURLWithPath: basePath + "-wal"),
             URL(fileURLWithPath: basePath + "-shm"),
-        ]
-        let existingURLs = companionURLs.filter { fileManager.fileExists(atPath: $0.path(percentEncoded: false)) }
-        guard !existingURLs.isEmpty else {
+        ].filter { fileManager.fileExists(atPath: $0.path(percentEncoded: false)) }
+        guard primaryExists || !sidecarURLs.isEmpty else {
             return nil
         }
 
@@ -291,13 +289,25 @@ nonisolated enum VeloProModelContainerFactory {
         }
 
         var movedAny = false
-        for sourceURL in existingURLs {
-            let destURL = destinationDir.appending(path: sourceURL.lastPathComponent, directoryHint: .notDirectory)
+        if primaryExists {
+            let primaryDestURL = destinationDir.appending(path: storeURL.lastPathComponent, directoryHint: .notDirectory)
             do {
-                try fileManager.moveItem(at: sourceURL, to: destURL)
+                try fileManager.moveItem(at: storeURL, to: primaryDestURL)
                 movedAny = true
             } catch {
-                logger.error("Failed to move corrupted store file \(sourceURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                logger.error("Failed to move primary corrupted store file \(storeURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                try? fileManager.removeItem(at: destinationDir)
+                return nil
+            }
+        }
+
+        for sidecarURL in sidecarURLs {
+            let destURL = destinationDir.appending(path: sidecarURL.lastPathComponent, directoryHint: .notDirectory)
+            do {
+                try fileManager.moveItem(at: sidecarURL, to: destURL)
+                movedAny = true
+            } catch {
+                logger.error("Failed to move corrupted store sidecar \(sidecarURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
         return movedAny ? destinationDir : nil

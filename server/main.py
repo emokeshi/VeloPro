@@ -1657,20 +1657,6 @@ def track_file_path(paths: UserStoragePaths, ride_id: str) -> Path:
     return paths.tracks_dir / f"{ride_id}.json.gz"
 
 
-def _count_existing_track_points(paths: UserStoragePaths, ride_id: str) -> int:
-    target = track_file_path(paths, ride_id)
-    if not target.exists():
-        return 0
-    try:
-        raw = decompress_gzip_file_bounded(target)
-        parsed = json.loads(raw.decode("utf-8"))
-        if isinstance(parsed, list):
-            return len(parsed)
-    except Exception:
-        logger.warning("Failed to inspect existing track file %s", target)
-    return 0
-
-
 def _serialize_tracks_gzip_bytes(points: list[TrackPointModel]) -> bytes:
     serialized_points: list[dict[str, Any]] = []
     for pt in points:
@@ -2218,6 +2204,147 @@ async def synthesize_tts(
     )
 
 
+def _evaluate_upsert_guard(
+    conn: sqlite3.Connection,
+    *,
+    user_id: str,
+    requested_ride_id: str,
+    hk_uuid_str: str | None,
+    payload_import_algorithm_version: int | None,
+    incoming_updated_dt: datetime | None,
+    updated_at_str: str,
+    log_dedup: bool,
+) -> tuple[str, sqlite3.Row | None, RideUploadResponse | None]:
+    """Resolve canonical ride ID and evaluate native-protection / LWW / tombstone / ignored-HK guards."""
+    ride_id = requested_ride_id
+    existing_row = conn.execute(
+        """
+        SELECT id, start_date, end_date, total_distance, moving_time, elapsed_time,
+               track_point_count, average_cadence, max_cadence,
+               import_algorithm_version, updated_at, synced_at
+        FROM rides WHERE id = ?;
+        """,
+        (ride_id,),
+    ).fetchone()
+    if existing_row is None and hk_uuid_str is not None:
+        existing_hk_row = conn.execute(
+            """
+            SELECT id, start_date, end_date, total_distance, moving_time, elapsed_time,
+                   track_point_count, average_cadence, max_cadence,
+                   import_algorithm_version, updated_at, synced_at
+            FROM rides WHERE healthkit_workout_uuid = ? ORDER BY start_date ASC LIMIT 1;
+            """,
+            (hk_uuid_str,),
+        ).fetchone()
+        if existing_hk_row is not None:
+            ride_id = str(existing_hk_row["id"])
+            existing_row = existing_hk_row
+
+    if log_dedup and ride_id != requested_ride_id:
+        logger.info(
+            "Deduplicated upload for user=%s by healthkit_workout_uuid=%s -> canonical ride=%s",
+            user_id,
+            hk_uuid_str,
+            ride_id,
+        )
+
+    if existing_row is not None:
+        existing_import_ver = existing_row["import_algorithm_version"]
+        existing_db_track_count = int(existing_row["track_point_count"] or 0)
+        if (
+            existing_import_ver is None
+            and existing_db_track_count > 0
+            and payload_import_algorithm_version is not None
+        ):
+            logger.warning(
+                "Blocked HealthKit overwrite (importAlgorithmVersion=%s) of native ride user=%s ride=%s (track_point_count=%d)",
+                payload_import_algorithm_version,
+                user_id,
+                ride_id,
+                existing_db_track_count,
+            )
+            return (
+                ride_id,
+                existing_row,
+                RideUploadResponse(
+                    serverId=ride_id,
+                    syncedAt=str(existing_row["synced_at"]),
+                ),
+            )
+
+        existing_updated_dt = _parse_utc_datetime(existing_row["updated_at"])
+        if (
+            incoming_updated_dt is not None
+            and existing_updated_dt is not None
+            and incoming_updated_dt < existing_updated_dt
+        ):
+            logger.info(
+                "Ignored stale upsert for user=%s ride=%s (incoming=%s < existing=%s)",
+                user_id,
+                ride_id,
+                updated_at_str,
+                existing_row["updated_at"],
+            )
+            return (
+                ride_id,
+                existing_row,
+                RideUploadResponse(
+                    serverId=ride_id,
+                    syncedAt=str(existing_row["synced_at"]),
+                ),
+            )
+    else:
+        tombstone_row = conn.execute(
+            "SELECT deleted_at FROM deleted_rides WHERE ride_id = ?;",
+            (ride_id,),
+        ).fetchone()
+        if tombstone_row is not None:
+            tombstone_dt = _parse_utc_datetime(tombstone_row["deleted_at"])
+            if (
+                incoming_updated_dt is not None
+                and tombstone_dt is not None
+                and incoming_updated_dt <= tombstone_dt
+            ):
+                logger.info(
+                    "Blocked stale tombstone resurrection for user=%s ride=%s (incoming=%s <= deleted_at=%s)",
+                    user_id,
+                    ride_id,
+                    updated_at_str,
+                    tombstone_row["deleted_at"],
+                )
+                return (
+                    ride_id,
+                    None,
+                    RideUploadResponse(
+                        serverId=ride_id,
+                        syncedAt=str(tombstone_row["deleted_at"]),
+                    ),
+                )
+
+        if hk_uuid_str is not None:
+            ignored_row = conn.execute(
+                "SELECT created_at FROM ignored_healthkit_uuids WHERE uuid = ?;",
+                (hk_uuid_str,),
+            ).fetchone()
+            if ignored_row is not None:
+                logger.info(
+                    "Blocked ignored HealthKit resurrection for user=%s ride=%s hk_uuid=%s",
+                    user_id,
+                    ride_id,
+                    hk_uuid_str,
+                )
+                return (
+                    ride_id,
+                    None,
+                    RideUploadResponse(
+                        serverId=ride_id,
+                        syncedAt=str(ignored_row["created_at"] or utc_now_iso()),
+                    ),
+                )
+
+    return ride_id, existing_row, None
+
+
 @app.post(
     "/api/rides",
     response_model=RideUploadResponse,
@@ -2252,148 +2379,76 @@ def upsert_ride(
 
     incoming_updated_dt = _parse_utc_datetime(updated_at_str)
 
+    # Phase 0: pre-flight guard evaluation under a WAL read snapshot BEFORE staging any .json.gz temp file
+    with _read_snapshot_db(paths) as conn:
+        preflight_ride_id, preflight_row, preflight_early = _evaluate_upsert_guard(
+            conn,
+            user_id=user_id,
+            requested_ride_id=requested_ride_id,
+            hk_uuid_str=hk_uuid_str,
+            payload_import_algorithm_version=payload.importAlgorithmVersion,
+            incoming_updated_dt=incoming_updated_dt,
+            updated_at_str=updated_at_str,
+            log_dedup=False,
+        )
+        preflight_existing_db_count = (
+            int(preflight_row["track_point_count"] or 0)
+            if preflight_row is not None
+            else 0
+        )
+    if preflight_early is not None:
+        return preflight_early
+
     # Phase 1: serialize and stage gzip track file to a request-unique temp file OUTSIDE SQLite write lock
-    staged_tmp = stage_tracks_gzip_temp(paths, requested_ride_id, payload.trackPoints)
-    ride_id = requested_ride_id
+    needs_staged_track = incoming_track_count > 0 or preflight_existing_db_count == 0
+    staged_tmp: Path | None = (
+        stage_tracks_gzip_temp(paths, preflight_ride_id, payload.trackPoints)
+        if needs_staged_track
+        else None
+    )
+    ride_id = preflight_ride_id
     effective_track_count = incoming_track_count
     cached_report_row = None
 
     try:
-        # Phase 2: resolve canonical ID, LWW/tombstone/ignored-HK guards, DB writes, and atomic os.replace
-        # ALL inside the exclusive BEGIN IMMEDIATE transaction so disk & SQLite cannot diverge.
+        # Phase 2: re-evaluate guards, write DB row, and atomically os.replace inside BEGIN IMMEDIATE
+        # so concurrent mutations cannot cause disk & SQLite divergence (and with zero .json.gz decompression under lock).
         with _write_transaction(paths) as conn:
-            existing_row = conn.execute(
-                """
-                SELECT id, start_date, end_date, total_distance, moving_time, elapsed_time,
-                       track_point_count, average_cadence, max_cadence,
-                       import_algorithm_version, updated_at, synced_at
-                FROM rides WHERE id = ?;
-                """,
-                (ride_id,),
-            ).fetchone()
-            if existing_row is None and hk_uuid_str is not None:
-                existing_hk_row = conn.execute(
-                    """
-                    SELECT id, start_date, end_date, total_distance, moving_time, elapsed_time,
-                           track_point_count, average_cadence, max_cadence,
-                           import_algorithm_version, updated_at, synced_at
-                    FROM rides WHERE healthkit_workout_uuid = ? ORDER BY start_date ASC LIMIT 1;
-                    """,
-                    (hk_uuid_str,),
-                ).fetchone()
-                if existing_hk_row is not None:
-                    ride_id = str(existing_hk_row["id"])
-                    existing_row = existing_hk_row
-
-            if ride_id != requested_ride_id:
-                logger.info(
-                    "Deduplicated upload for user=%s by healthkit_workout_uuid=%s -> canonical ride=%s",
-                    user_id,
-                    hk_uuid_str,
-                    ride_id,
-                )
-
-            if existing_row is not None:
-                existing_import_ver = existing_row["import_algorithm_version"]
-                existing_db_track_count = int(existing_row["track_point_count"] or 0)
-                if (
-                    existing_import_ver is None
-                    and existing_db_track_count > 0
-                    and payload.importAlgorithmVersion is not None
-                ):
-                    logger.warning(
-                        "Blocked HealthKit overwrite (importAlgorithmVersion=%s) of native ride user=%s ride=%s (track_point_count=%d)",
-                        payload.importAlgorithmVersion,
-                        user_id,
-                        ride_id,
-                        existing_db_track_count,
-                    )
-                    return RideUploadResponse(
-                        serverId=ride_id,
-                        syncedAt=str(existing_row["synced_at"]),
-                    )
-
-                existing_updated_dt = _parse_utc_datetime(existing_row["updated_at"])
-                if (
-                    incoming_updated_dt is not None
-                    and existing_updated_dt is not None
-                    and incoming_updated_dt < existing_updated_dt
-                ):
-                    logger.info(
-                        "Ignored stale upsert for user=%s ride=%s (incoming=%s < existing=%s)",
-                        user_id,
-                        ride_id,
-                        updated_at_str,
-                        existing_row["updated_at"],
-                    )
-                    return RideUploadResponse(
-                        serverId=ride_id,
-                        syncedAt=str(existing_row["synced_at"]),
-                    )
-            else:
-                tombstone_row = conn.execute(
-                    "SELECT deleted_at FROM deleted_rides WHERE ride_id = ?;",
-                    (ride_id,),
-                ).fetchone()
-                if tombstone_row is not None:
-                    tombstone_dt = _parse_utc_datetime(tombstone_row["deleted_at"])
-                    if (
-                        incoming_updated_dt is not None
-                        and tombstone_dt is not None
-                        and incoming_updated_dt <= tombstone_dt
-                    ):
-                        logger.info(
-                            "Blocked stale tombstone resurrection for user=%s ride=%s (incoming=%s <= deleted_at=%s)",
-                            user_id,
-                            ride_id,
-                            updated_at_str,
-                            tombstone_row["deleted_at"],
-                        )
-                        return RideUploadResponse(
-                            serverId=ride_id,
-                            syncedAt=str(tombstone_row["deleted_at"]),
-                        )
-
-                if hk_uuid_str is not None:
-                    ignored_row = conn.execute(
-                        "SELECT created_at FROM ignored_healthkit_uuids WHERE uuid = ?;",
-                        (hk_uuid_str,),
-                    ).fetchone()
-                    if ignored_row is not None:
-                        logger.info(
-                            "Blocked ignored HealthKit resurrection for user=%s ride=%s hk_uuid=%s",
-                            user_id,
-                            ride_id,
-                            hk_uuid_str,
-                        )
-                        return RideUploadResponse(
-                            serverId=ride_id,
-                            syncedAt=str(ignored_row["created_at"] or utc_now_iso()),
-                        )
+            ride_id, existing_row, early_response = _evaluate_upsert_guard(
+                conn,
+                user_id=user_id,
+                requested_ride_id=requested_ride_id,
+                hk_uuid_str=hk_uuid_str,
+                payload_import_algorithm_version=payload.importAlgorithmVersion,
+                incoming_updated_dt=incoming_updated_dt,
+                updated_at_str=updated_at_str,
+                log_dedup=True,
+            )
+            if early_response is not None:
+                return early_response
 
             existing_db_count = int(existing_row["track_point_count"] or 0) if existing_row is not None else 0
             should_replace_track = True
             if incoming_track_count > 0:
                 effective_track_count = incoming_track_count
+            elif existing_db_count > 0:
+                should_replace_track = False
+                effective_track_count = existing_db_count
+                if existing_row is not None:
+                    if effective_avg_cadence is None:
+                        effective_avg_cadence = existing_row["average_cadence"]
+                    if effective_max_cadence is None:
+                        effective_max_cadence = existing_row["max_cadence"]
+                logger.warning(
+                    "Preserved existing %d track point(s) for user=%s ride=%s; ignored empty trackPoints overwrite",
+                    existing_db_count,
+                    user_id,
+                    ride_id,
+                )
             else:
-                existing_file_count = _count_existing_track_points(paths, ride_id)
-                preserved_track_count = existing_file_count if existing_file_count > 0 else existing_db_count
-                if preserved_track_count > 0:
-                    should_replace_track = False
-                    effective_track_count = preserved_track_count
-                    if existing_row is not None:
-                        if effective_avg_cadence is None:
-                            effective_avg_cadence = existing_row["average_cadence"]
-                        if effective_max_cadence is None:
-                            effective_max_cadence = existing_row["max_cadence"]
-                    logger.warning(
-                        "Preserved existing %d track point(s) for user=%s ride=%s; ignored empty trackPoints overwrite",
-                        preserved_track_count,
-                        user_id,
-                        ride_id,
-                    )
-                else:
-                    effective_track_count = 0
+                effective_track_count = 0
+                if staged_tmp is None:
+                    staged_tmp = stage_tracks_gzip_temp(paths, ride_id, [])
 
             did_track_or_time_change = False
             if existing_row is not None:
@@ -2459,10 +2514,10 @@ def upsert_ride(
                 """,
                 (ride_id,),
             ).fetchone()
-            if should_replace_track:
+            if should_replace_track and staged_tmp is not None:
                 os.replace(staged_tmp, track_file_path(paths, ride_id))
     finally:
-        if staged_tmp.exists():
+        if staged_tmp is not None and staged_tmp.exists():
             staged_tmp.unlink(missing_ok=True)
 
     schedule_rolling_backup_if_needed(paths)
@@ -7936,7 +7991,7 @@ ADMIN_LOGIN_MAX_FAILURES = 10
 ADMIN_CSRF_HEADER_NAME = "X-Requested-With"
 ADMIN_CSRF_HEADER_VALUE = "VeloProAdmin"
 ADMIN_REVOKED_TOKENS_MAX_SIZE = 4096
-ADMIN_DEFAULT_TAG_COLOR = "#FC4C02"
+ADMIN_DEFAULT_TAG_COLOR = "#007AFF"
 ADMIN_AUDIT_MAX_LINES = 2000
 ADMIN_AUDIT_KEEP_LINES = 1000
 ADMIN_AUDIT_MAX_BYTES = 512 * 1024
@@ -8396,7 +8451,7 @@ def ensure_admin_meta_db() -> Path:
                 CREATE TABLE IF NOT EXISTS user_meta (
                     user_id TEXT PRIMARY KEY,
                     alias TEXT NOT NULL DEFAULT '',
-                    tag_color TEXT NOT NULL DEFAULT '#FC4C02',
+                    tag_color TEXT NOT NULL DEFAULT '#007AFF',
                     updated_at TEXT NOT NULL
                 );
                 """
@@ -10591,7 +10646,7 @@ def admin_get_ride_detail(
     paths = ensure_existing_user_paths(user_id)
     normalized_id = normalize_ride_id(ride_id)
 
-    with _write_transaction(paths) as conn:
+    with _read_snapshot_db(paths) as conn:
         row = conn.execute("SELECT * FROM rides WHERE id = ?;", (normalized_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")

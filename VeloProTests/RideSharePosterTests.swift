@@ -631,7 +631,62 @@ struct RideSharePosterTests {
         #expect(zoomedBack.scale == 1.0)
         #expect(abs(zoomedBack.offset.height) < 1e-6)
 
-        // 5. 配置复位归零
+        // 5. A4: 同步拖拽 + 双指缩放错峰抬指零二次烘焙与零视觉跳变
+        let simultaneousTranslation = CGSize(width: 20, height: -40)
+        let simultaneousMag: CGFloat = 2.0
+        let preLiftLive = RideSharePhotoFraming.applyingInteraction(
+            base: .identity,
+            previewTranslation: simultaneousTranslation,
+            magnification: simultaneousMag,
+            previewSize: previewSize,
+            photoSize: landscapePhotoSize,
+            canvasSize: canvasSize
+        )
+        // 5a. 拖拽先结束、缩放仍在进行：仅烘焙拖拽（不烘焙缩放），下一帧与抬指前完全一致
+        let baseAfterDragEnd = RideSharePhotoFraming.bakingCompletedDrag(
+            base: .identity,
+            previewTranslation: simultaneousTranslation,
+            activeMagnification: simultaneousMag,
+            previewSize: previewSize,
+            photoSize: landscapePhotoSize,
+            canvasSize: canvasSize
+        )
+        #expect(abs(baseAfterDragEnd.scale - 1.0) < 1e-6)
+        let liveAfterDragEnd = RideSharePhotoFraming.applyingInteraction(
+            base: baseAfterDragEnd,
+            previewTranslation: .zero,
+            magnification: simultaneousMag,
+            previewSize: previewSize,
+            photoSize: landscapePhotoSize,
+            canvasSize: canvasSize
+        )
+        #expect(abs(liveAfterDragEnd.scale - preLiftLive.scale) < 1e-6)
+        #expect(abs(liveAfterDragEnd.offset.width - preLiftLive.offset.width) < 1e-6)
+        #expect(abs(liveAfterDragEnd.offset.height - preLiftLive.offset.height) < 1e-6)
+
+        // 5b. 缩放先结束、拖拽仍在进行：仅烘焙缩放（不烘焙拖拽），下一帧与抬指前完全一致
+        let baseAfterPinchEnd = RideSharePhotoFraming.bakingCompletedMagnification(
+            base: .identity,
+            magnification: simultaneousMag,
+            previewSize: previewSize,
+            photoSize: landscapePhotoSize,
+            canvasSize: canvasSize
+        )
+        #expect(abs(baseAfterPinchEnd.scale - 2.0) < 1e-6)
+        #expect(abs(baseAfterPinchEnd.offset.width) < 1e-6 && abs(baseAfterPinchEnd.offset.height) < 1e-6)
+        let liveAfterPinchEnd = RideSharePhotoFraming.applyingInteraction(
+            base: baseAfterPinchEnd,
+            previewTranslation: simultaneousTranslation,
+            magnification: 1.0,
+            previewSize: previewSize,
+            photoSize: landscapePhotoSize,
+            canvasSize: canvasSize
+        )
+        #expect(abs(liveAfterPinchEnd.scale - preLiftLive.scale) < 1e-6)
+        #expect(abs(liveAfterPinchEnd.offset.width - preLiftLive.offset.width) < 1e-6)
+        #expect(abs(liveAfterPinchEnd.offset.height - preLiftLive.offset.height) < 1e-6)
+
+        // 6. 配置复位归零
         var config = RideSharePosterConfiguration(
             template: .photoStory,
             aspectRatio: .portrait4x5,

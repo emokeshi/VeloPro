@@ -962,9 +962,9 @@ struct RideCropView: View {
             ride.maxCadence = result.maxCadence
             ride.trackFileRelativePath = savedPath
             ride.trackPointCount = result.trackPoints.count
-            if ride.healthKitWorkoutUUID != nil {
-                ride.importAlgorithmVersion = HealthKitImportAlgorithm.currentVersion
-            }
+            ride.importAlgorithmVersion = RideCropProcessor.resolvedImportAlgorithmVersion(
+                existing: ride.importAlgorithmVersion
+            )
             if didStartShiftSignificantly {
                 ride.locationName = nil
             }

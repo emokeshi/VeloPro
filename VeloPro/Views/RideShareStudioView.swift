@@ -1048,17 +1048,24 @@ private struct RideShareInteractivePosterStageView: View {
                     scale: configuration.photoScale,
                     offset: configuration.photoOffset
                 )
-                let finalTransform = RideSharePhotoFraming.applyingInteraction(
-                    base: base,
-                    previewTranslation: value.translation,
-                    magnification: isPinchActive ? pinchMagnification : 1.0,
-                    previewSize: posterPreviewSize,
-                    photoSize: userPhoto?.size,
-                    canvasSize: configuration.aspectRatio.canvasSize
-                )
                 if isPinchActive {
-                    gestureBaseTransform = finalTransform
+                    gestureBaseTransform = RideSharePhotoFraming.bakingCompletedDrag(
+                        base: base,
+                        previewTranslation: value.translation,
+                        activeMagnification: pinchMagnification,
+                        previewSize: posterPreviewSize,
+                        photoSize: userPhoto?.size,
+                        canvasSize: configuration.aspectRatio.canvasSize
+                    )
                 } else {
+                    let finalTransform = RideSharePhotoFraming.applyingInteraction(
+                        base: base,
+                        previewTranslation: value.translation,
+                        magnification: 1.0,
+                        previewSize: posterPreviewSize,
+                        photoSize: userPhoto?.size,
+                        canvasSize: configuration.aspectRatio.canvasSize
+                    )
                     configuration.photoScale = finalTransform.scale
                     configuration.photoOffset = finalTransform.offset
                     gestureBaseTransform = nil
@@ -1091,17 +1098,23 @@ private struct RideShareInteractivePosterStageView: View {
                     scale: configuration.photoScale,
                     offset: configuration.photoOffset
                 )
-                let finalTransform = RideSharePhotoFraming.applyingInteraction(
-                    base: base,
-                    previewTranslation: isDragActive ? dragTranslation : .zero,
-                    magnification: value.magnification,
-                    previewSize: posterPreviewSize,
-                    photoSize: userPhoto?.size,
-                    canvasSize: configuration.aspectRatio.canvasSize
-                )
                 if isDragActive {
-                    gestureBaseTransform = finalTransform
+                    gestureBaseTransform = RideSharePhotoFraming.bakingCompletedMagnification(
+                        base: base,
+                        magnification: value.magnification,
+                        previewSize: posterPreviewSize,
+                        photoSize: userPhoto?.size,
+                        canvasSize: configuration.aspectRatio.canvasSize
+                    )
                 } else {
+                    let finalTransform = RideSharePhotoFraming.applyingInteraction(
+                        base: base,
+                        previewTranslation: .zero,
+                        magnification: value.magnification,
+                        previewSize: posterPreviewSize,
+                        photoSize: userPhoto?.size,
+                        canvasSize: configuration.aspectRatio.canvasSize
+                    )
                     configuration.photoScale = finalTransform.scale
                     configuration.photoOffset = finalTransform.offset
                     gestureBaseTransform = nil

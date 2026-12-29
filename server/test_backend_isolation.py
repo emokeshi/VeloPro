@@ -528,7 +528,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             f"/api/admin/users/{self.USER_A}",
             json={
                 "alias": "我自己",
-                "tagColor": "#FC4C02",
+                "tagColor": "#007AFF",
                 "maxHr": 195,
                 "restHr": 52,
                 "bikeType": "road",
@@ -6329,6 +6329,156 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         rides_after_edit = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()
         self.assertEqual(rides_after_edit[0]["title"], "原生高密骑行-已改名")
         self.assertIsNone(rides_after_edit[0]["importAlgorithmVersion"])
+
+    def test_79_cropped_native_ride_updates_and_upsert_guards_skip_staging_and_gzip_decompress(self) -> None:
+        base_dt = datetime(2026, 12, 28, 7, 30, 0, tzinfo=timezone.utc)
+        native_pts = _make_track_points(
+            start_dt=base_dt,
+            count=24,
+            step_seconds=5,
+            speed_mps=8.2,
+            hr_base=148,
+        )
+        for pt in native_pts:
+            pt["cadence"] = 92
+        hk_uuid = str(uuid.uuid4()).upper()
+        native_payload = _make_ride_payload(
+            title="原生高密骑行-待裁剪",
+            start_dt=base_dt,
+            track_points=native_pts,
+        )
+        native_payload["healthKitWorkoutUUID"] = hk_uuid
+        native_payload["averageCadence"] = 92
+        native_payload["maxCadence"] = 104
+        native_payload["updatedAt"] = _iso(base_dt + timedelta(hours=1))
+        native_payload.pop("importAlgorithmVersion", None)
+
+        r_create = self.client.post(
+            "/api/rides",
+            headers=self._sync_headers(self.USER_A),
+            json=native_payload,
+        )
+        self.assertEqual(r_create.status_code, 200, r_create.text)
+        native_id = r_create.json()["serverId"]
+        paths = server_main.ensure_user_storage_ready(self.USER_A)
+
+        # 1. Cropped native ride (importAlgorithmVersion=None, healthKitWorkoutUUID set, fewer track points)
+        #    MUST update DB row and track file cleanly, while keeping importAlgorithmVersion=None.
+        cropped_pts = native_pts[4:18]
+        cropped_payload = dict(native_payload)
+        cropped_payload["id"] = native_id
+        cropped_payload["startDate"] = cropped_pts[0]["timestamp"]
+        cropped_payload["endDate"] = cropped_pts[-1]["timestamp"]
+        cropped_payload["totalDistance"] = 600.0
+        cropped_payload["movingTime"] = 65.0
+        cropped_payload["elapsedTime"] = 65.0
+        cropped_payload["trackPoints"] = cropped_pts
+        cropped_payload["updatedAt"] = _iso(base_dt + timedelta(hours=2))
+        cropped_payload.pop("importAlgorithmVersion", None)
+
+        r_crop = self.client.post(
+            "/api/rides",
+            headers=self._sync_headers(self.USER_A),
+            json=cropped_payload,
+        )
+        self.assertEqual(r_crop.status_code, 200, r_crop.text)
+        rides_after_crop = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()
+        self.assertEqual(len(rides_after_crop), 1)
+        self.assertEqual(rides_after_crop[0]["trackPointCount"], len(cropped_pts))
+        self.assertIsNone(rides_after_crop[0]["importAlgorithmVersion"])
+        cropped_tracks = self.client.get(
+            f"/api/rides/{native_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        ).json()
+        self.assertEqual(len(cropped_tracks), len(cropped_pts))
+
+        # 2. Rejected/guarded upserts (native protection, LWW stale) MUST NOT call stage_tracks_gzip_temp
+        #    or leave any temp files on disk.
+        stage_calls = 0
+        original_stage = server_main.stage_tracks_gzip_temp
+
+        def _counting_stage(*args: Any, **kwargs: Any) -> Path:
+            nonlocal stage_calls
+            stage_calls += 1
+            return original_stage(*args, **kwargs)
+
+        with mock.patch.object(server_main, "stage_tracks_gzip_temp", side_effect=_counting_stage):
+            # 2a. Imported overwrite attempt (importAlgorithmVersion=3) targeting native ride -> blocked, 0 stage calls
+            blocked_import = dict(cropped_payload)
+            blocked_import["importAlgorithmVersion"] = 3
+            blocked_import["updatedAt"] = _iso(base_dt + timedelta(hours=3))
+            r_blocked = self.client.post(
+                "/api/rides",
+                headers=self._sync_headers(self.USER_A),
+                json=blocked_import,
+            )
+            self.assertEqual(r_blocked.status_code, 200, r_blocked.text)
+
+            # 2b. Stale LWW upsert -> ignored, 0 stage calls
+            stale_payload = dict(cropped_payload)
+            stale_payload["title"] = "陈旧标题"
+            stale_payload["updatedAt"] = _iso(base_dt + timedelta(minutes=30))
+            r_stale = self.client.post(
+                "/api/rides",
+                headers=self._sync_headers(self.USER_A),
+                json=stale_payload,
+            )
+            self.assertEqual(r_stale.status_code, 200, r_stale.text)
+
+            self.assertEqual(stage_calls, 0)
+
+        self.assertEqual(list(paths.tracks_dir.glob("*.tmp")), [])
+
+        # 3. Empty trackPoints metadata update preserves existing SQLite track_point_count & .json.gz
+        #    WITHOUT decompressing .json.gz under write lock (nor staging a temp file).
+        empty_meta_payload = dict(cropped_payload)
+        empty_meta_payload["title"] = "原生裁剪-仅改标题"
+        empty_meta_payload["trackPoints"] = []
+        empty_meta_payload["averageCadence"] = None
+        empty_meta_payload["maxCadence"] = None
+        empty_meta_payload["updatedAt"] = _iso(base_dt + timedelta(hours=4))
+
+        with (
+            mock.patch.object(server_main, "stage_tracks_gzip_temp", side_effect=AssertionError("should not stage")),
+            mock.patch.object(
+                server_main,
+                "decompress_gzip_file_bounded",
+                side_effect=AssertionError("must not decompress .json.gz during upsert_ride"),
+            ),
+        ):
+            r_empty = self.client.post(
+                "/api/rides",
+                headers=self._sync_headers(self.USER_A),
+                json=empty_meta_payload,
+            )
+            self.assertEqual(r_empty.status_code, 200, r_empty.text)
+
+        rides_after_empty = self.client.get("/api/rides", headers=self._sync_headers(self.USER_A)).json()
+        self.assertEqual(rides_after_empty[0]["title"], "原生裁剪-仅改标题")
+        self.assertEqual(rides_after_empty[0]["trackPointCount"], len(cropped_pts))
+        self.assertEqual(rides_after_empty[0]["averageCadence"], 92)
+        self.assertIsNone(rides_after_empty[0]["importAlgorithmVersion"])
+        preserved_tracks = self.client.get(
+            f"/api/rides/{native_id}/tracks",
+            headers=self._sync_headers(self.USER_A),
+        ).json()
+        self.assertEqual(len(preserved_tracks), len(cropped_pts))
+
+        # 4. admin_get_ride_detail uses WAL read snapshot (does not block behind an active write lock)
+        self._login_admin()
+        writer_conn = sqlite3.connect(paths.db_path, check_same_thread=False, isolation_level=None)
+        try:
+            server_main.configure_sqlite_connection(writer_conn)
+            writer_conn.execute("BEGIN IMMEDIATE;")
+            r_detail = self.client.get(f"/api/admin/users/{self.USER_A}/rides/{native_id}")
+            self.assertEqual(r_detail.status_code, 200, r_detail.text)
+            self.assertEqual(r_detail.json()["ride"]["title"], "原生裁剪-仅改标题")
+            self.assertEqual(r_detail.json()["totalTrackPointCount"], len(cropped_pts))
+            writer_conn.execute("ROLLBACK;")
+        finally:
+            if writer_conn.in_transaction:
+                writer_conn.execute("ROLLBACK;")
+            writer_conn.close()
 
 
 if __name__ == "__main__":

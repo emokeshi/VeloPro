@@ -183,6 +183,22 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         var activeHandle: ActiveSyncHandle?
     }
 
+    private struct InFlightUploadHandle: Sendable {
+        let token: UUID
+        let cancel: @Sendable () -> Void
+        let completion: Task<Void, Never>
+    }
+
+    private struct InFlightUploadRegistry: Sendable {
+        var active: [UUID: [UUID: InFlightUploadHandle]] = [:]
+        var preFinishedTokens: Set<UUID> = []
+    }
+
+    private struct BackgroundMutationRegistry: Sendable {
+        var active: [UUID: Task<Void, Never>] = [:]
+        var preFinishedTokens: Set<UUID> = []
+    }
+
     private let session: URLSession
     private let trackStore: any TrackFileStoreProtocol
     private let tombstoneStore: RideSyncTombstoneStore
@@ -191,8 +207,8 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     private nonisolated(unsafe) let userDefaults: UserDefaults
     private let lastSyncState: Mutex<[String: Date?]>
     private let inFlightTrackFetches: Mutex<[UUID: (token: UUID, task: Task<[TrackPoint], Error>)]>
-    private let inFlightUploads: Mutex<[UUID: [UUID: Task<Void, Never>]]>
-    private let backgroundMutationTasks: Mutex<[UUID: Task<Void, Never>]>
+    private let inFlightUploads: Mutex<InFlightUploadRegistry>
+    private let backgroundMutationTasks: Mutex<BackgroundMutationRegistry>
     private let canonicalRedirectMap: Mutex<[UUID: UUID]>
     private let activeSyncState: Mutex<ActiveSyncState>
 
@@ -219,8 +235,8 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         self.userDefaults = userDefaults
         self.lastSyncState = Mutex([:])
         self.inFlightTrackFetches = Mutex([:])
-        self.inFlightUploads = Mutex([:])
-        self.backgroundMutationTasks = Mutex([:])
+        self.inFlightUploads = Mutex(InFlightUploadRegistry())
+        self.backgroundMutationTasks = Mutex(BackgroundMutationRegistry())
         self.canonicalRedirectMap = Mutex([:])
         self.activeSyncState = Mutex(ActiveSyncState())
     }
@@ -308,52 +324,115 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         }
     }
 
-    /// 登记单条骑行在途上传任务，供删除前排空或切号隔离取消。
-    private func registerInFlightUpload(_ task: Task<Void, Never>, for rideID: UUID) -> UUID {
-        let token = UUID()
-        inFlightUploads.withLock { table in
-            table[rideID, default: [:]][token] = task
+    /// 登记单条骑行在途上传句柄，供删除前排空或切号隔离取消。
+    /// 若完成任务在登记前已率先结束，通过 `preFinishedTokens` 消解竞态，防止残留陈旧句柄。
+    private func registerInFlightUpload(_ handle: InFlightUploadHandle, for rideID: UUID) {
+        inFlightUploads.withLock { registry in
+            if registry.preFinishedTokens.remove(handle.token) != nil {
+                return
+            }
+            registry.active[rideID, default: [:]][handle.token] = handle
         }
-        return token
     }
 
     private func unregisterInFlightUpload(token: UUID, for rideID: UUID) {
-        inFlightUploads.withLock { table in
-            table[rideID]?.removeValue(forKey: token)
-            if table[rideID]?.isEmpty == true {
-                table.removeValue(forKey: rideID)
+        inFlightUploads.withLock { registry in
+            if registry.active[rideID]?.removeValue(forKey: token) != nil {
+                if registry.active[rideID]?.isEmpty == true {
+                    registry.active.removeValue(forKey: rideID)
+                }
+            } else {
+                registry.preFinishedTokens.insert(token)
             }
+        }
+    }
+
+    private func nextUndrainedInFlightUploads(
+        for rideID: UUID?,
+        excluding drainedTokens: Set<UUID>
+    ) -> [InFlightUploadHandle]? {
+        let handles: [InFlightUploadHandle] = inFlightUploads.withLock { registry in
+            if let rideID {
+                guard let bucket = registry.active[rideID], !bucket.isEmpty else { return [] }
+                return bucket.values.filter { !drainedTokens.contains($0.token) }
+            }
+            return registry.active.values
+                .flatMap { $0.values }
+                .filter { !drainedTokens.contains($0.token) }
+        }
+        return handles.isEmpty ? nil : handles
+    }
+
+    /// 统一执行带结构化取消传播与自注销保障的单条骑行上传：
+    /// 外部任务取消或 `cancelAndWaitInFlightUpload` 触发时均会立即取消底层 `networkTask`，
+    /// 并确保当前世代令牌在返回前已完成自注销，绝不误删同 `rideID` 的新上传。
+    private func runTrackedUpload(
+        rideID: UUID,
+        payload: RideUploadPayload,
+        settings: RideSettings,
+        userID: String
+    ) async throws -> RideSyncReceipt {
+        let token = UUID()
+        let networkTask = Task<RideSyncReceipt, Error> { [self] in
+            try await self.uploadRide(payload, settings: settings, userID: userID)
+        }
+        let completionTask = Task<Void, Never> { [self] in
+            defer {
+                self.unregisterInFlightUpload(token: token, for: rideID)
+            }
+            await withTaskCancellationHandler {
+                _ = try? await networkTask.value
+            } onCancel: {
+                networkTask.cancel()
+            }
+        }
+        let handle = InFlightUploadHandle(
+            token: token,
+            cancel: {
+                networkTask.cancel()
+                completionTask.cancel()
+            },
+            completion: completionTask
+        )
+        registerInFlightUpload(handle, for: rideID)
+
+        return try await withTaskCancellationHandler {
+            do {
+                let receipt = try await networkTask.value
+                await completionTask.value
+                return receipt
+            } catch {
+                await completionTask.value
+                throw error
+            }
+        } onCancel: {
+            handle.cancel()
         }
     }
 
     /// 取消并等待指定 `rideID` 全部在途上传彻底结束后再返回（防止删除前并发 POST 与 DELETE 竞态复活）。
     func cancelAndWaitInFlightUpload(for rideID: UUID) async {
-        while true {
-            let tasks = inFlightUploads.withLock { table -> [Task<Void, Never>] in
-                guard let bucket = table[rideID], !bucket.isEmpty else { return [] }
-                return Array(bucket.values)
+        var drainedTokens = Set<UUID>()
+        while let handles = nextUndrainedInFlightUploads(for: rideID, excluding: drainedTokens) {
+            for handle in handles {
+                drainedTokens.insert(handle.token)
+                handle.cancel()
             }
-            guard !tasks.isEmpty else { return }
-            for task in tasks {
-                task.cancel()
-            }
-            for task in tasks {
-                await task.value
+            for handle in handles {
+                await handle.completion.value
             }
         }
     }
 
     private func cancelAndDrainAllInFlightUploads() async {
-        while true {
-            let tasks = inFlightUploads.withLock { table -> [Task<Void, Never>] in
-                table.values.flatMap { $0.values }
+        var drainedTokens = Set<UUID>()
+        while let handles = nextUndrainedInFlightUploads(for: nil, excluding: drainedTokens) {
+            for handle in handles {
+                drainedTokens.insert(handle.token)
+                handle.cancel()
             }
-            guard !tasks.isEmpty else { return }
-            for task in tasks {
-                task.cancel()
-            }
-            for task in tasks {
-                await task.value
+            for handle in handles {
+                await handle.completion.value
             }
         }
     }
@@ -361,19 +440,43 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     /// 登记删除/墓碑/后台上传等异步变更任务，确保账号切换前全部安全排空，杜绝跨账号脏写。
     func registerBackgroundMutationTask(_ task: Task<Void, Never>) {
         let token = UUID()
-        backgroundMutationTasks.withLock { $0[token] = task }
-        Task<Void, Never> { [self] in
+        let trackedCompletion = Task<Void, Never> { [self] in
+            defer {
+                self.backgroundMutationTasks.withLock { registry in
+                    if registry.active.removeValue(forKey: token) == nil {
+                        registry.preFinishedTokens.insert(token)
+                    }
+                }
+            }
             await task.value
-            self.backgroundMutationTasks.withLock { _ = $0.removeValue(forKey: token) }
+        }
+        backgroundMutationTasks.withLock { registry in
+            if registry.preFinishedTokens.remove(token) != nil {
+                return
+            }
+            registry.active[token] = trackedCompletion
         }
     }
 
+    private func nextUndrainedBackgroundMutationTasks(
+        excluding drainedTokens: Set<UUID>
+    ) -> [(token: UUID, task: Task<Void, Never>)]? {
+        let entries = backgroundMutationTasks.withLock { registry in
+            registry.active
+                .filter { !drainedTokens.contains($0.key) }
+                .map { (token: $0.key, task: $0.value) }
+        }
+        return entries.isEmpty ? nil : entries
+    }
+
     private func drainBackgroundMutationTasks() async {
-        while true {
-            let tasks = backgroundMutationTasks.withLock { Array($0.values) }
-            guard !tasks.isEmpty else { return }
-            for task in tasks {
-                await task.value
+        var drainedTokens = Set<UUID>()
+        while let entries = nextUndrainedBackgroundMutationTasks(excluding: drainedTokens) {
+            for entry in entries {
+                drainedTokens.insert(entry.token)
+            }
+            for entry in entries {
+                await entry.task.value
             }
         }
     }
@@ -381,26 +484,35 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
     /// 取消并排空当前在途的 `syncAll`、单条上传、后台删除/墓碑变更与轨迹拉取任务（用于账号切换前彻底隔离旧账号异步写回）。
     func cancelAndDrainActiveSync() async {
         cancelAllInFlightTrackFetches()
-        while true {
+        var drainedSyncGenerations = Set<UInt64>()
+        var hasPendingWork = true
+        while hasPendingWork {
             let handleToDrain: ActiveSyncHandle? = activeSyncState.withLock { state in
                 state.generation &+= 1
-                let current = state.activeHandle
-                current?.cancel()
+                guard let current = state.activeHandle,
+                      !drainedSyncGenerations.contains(current.generation) else {
+                    state.activeHandle?.cancel()
+                    return nil
+                }
+                current.cancel()
                 return current
             }
             if let handleToDrain {
+                drainedSyncGenerations.insert(handleToDrain.generation)
                 await handleToDrain.completion.value
             }
             await cancelAndDrainAllInFlightUploads()
             await drainBackgroundMutationTasks()
-            let hasRemaining = activeSyncState.withLock { $0.activeHandle != nil }
-                || !inFlightUploads.withLock { $0.isEmpty }
-                || !backgroundMutationTasks.withLock { $0.isEmpty }
-            if !hasRemaining {
-                canonicalRedirectMap.withLock { $0.removeAll() }
-                return
+            hasPendingWork = activeSyncState.withLock { state in
+                if let active = state.activeHandle {
+                    return !drainedSyncGenerations.contains(active.generation)
+                }
+                return false
             }
+                || !inFlightUploads.withLock { $0.active.isEmpty }
+                || !backgroundMutationTasks.withLock { $0.active.isEmpty }
         }
+        canonicalRedirectMap.withLock { $0.removeAll() }
     }
 
     private func isSyncStillValid(pinnedUserID: String, syncGeneration: UInt64) -> Bool {
@@ -488,21 +600,13 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         let pinnedUserID = normalizedUserID()
         let payload = ride.makeUploadPayload(trackPoints: trackPoints)
 
-        let networkTask = Task<RideSyncReceipt, Error> { [self] in
-            try await self.uploadRide(payload, settings: settings, userID: pinnedUserID)
-        }
-        let completionTask = Task<Void, Never> {
-            _ = try? await networkTask.value
-        }
-        let token = registerInFlightUpload(completionTask, for: rideID)
-        defer { unregisterInFlightUpload(token: token, for: rideID) }
-
         do {
-            let receipt = try await withTaskCancellationHandler {
-                try await networkTask.value
-            } onCancel: {
-                networkTask.cancel()
-            }
+            let receipt = try await runTrackedUpload(
+                rideID: rideID,
+                payload: payload,
+                settings: settings,
+                userID: pinnedUserID
+            )
             guard !Task.isCancelled, normalizedUserID() == pinnedUserID, !ride.isDeleted, ride.modelContext != nil else {
                 return nil
             }
@@ -573,8 +677,11 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             if existingCanonical.healthKitWorkoutUUID == nil {
                 existingCanonical.healthKitWorkoutUUID = localRide.healthKitWorkoutUUID
             }
-            if existingCanonical.importAlgorithmVersion == nil {
-                existingCanonical.importAlgorithmVersion = localRide.importAlgorithmVersion
+            // 原生 VeloPro 记录（importAlgorithmVersion == nil）绝不被重定向的导入记录反向污染；
+            // 仅当规范记录本身已为 HealthKit 导入记录时保留更高导入算法版本。
+            if let existingVersion = existingCanonical.importAlgorithmVersion,
+               let localVersion = localRide.importAlgorithmVersion {
+                existingCanonical.importAlgorithmVersion = max(existingVersion, localVersion)
             }
             if (existingCanonical.locationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty,
                let loc = localRide.locationName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -918,20 +1025,13 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
             }
 
             let payload = ride.makeUploadPayload(trackPoints: points)
-            let uploadTask = Task<RideSyncReceipt, Error> { [self] in
-                try await self.uploadRide(payload, settings: settings, userID: pinnedUserID)
-            }
-            let completionTask = Task<Void, Never> {
-                _ = try? await uploadTask.value
-            }
-            let uploadToken = registerInFlightUpload(completionTask, for: rideID)
-            defer { unregisterInFlightUpload(token: uploadToken, for: rideID) }
             do {
-                let receipt = try await withTaskCancellationHandler {
-                    try await uploadTask.value
-                } onCancel: {
-                    uploadTask.cancel()
-                }
+                let receipt = try await runTrackedUpload(
+                    rideID: rideID,
+                    payload: payload,
+                    settings: settings,
+                    userID: pinnedUserID
+                )
                 guard isSyncStillValid(pinnedUserID: pinnedUserID, syncGeneration: syncGeneration) else {
                     throw CancellationError()
                 }
@@ -1180,8 +1280,11 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
                         existing.trackFileRelativePath = canonicalTrackPath
                     }
                     existing.healthKitWorkoutUUID = remote.healthKitWorkoutUUID ?? existing.healthKitWorkoutUUID
-                    if let remoteImportVersion = remote.importAlgorithmVersion {
-                        existing.importAlgorithmVersion = remoteImportVersion
+                    // 原生 VeloPro 记录（importAlgorithmVersion == nil）在同步合并中恒为 nil；
+                    // 仅已导入记录可随远端记录升级导入算法版本。
+                    if let existingVersion = existing.importAlgorithmVersion,
+                       let remoteImportVersion = remote.importAlgorithmVersion {
+                        existing.importAlgorithmVersion = max(existingVersion, remoteImportVersion)
                     }
                     existing.updatedAt = remote.updatedAt
                     existing.syncedAt = remote.syncedAt
@@ -1947,7 +2050,14 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             throw RideSyncError.networkError(error.localizedDescription)
         }
 

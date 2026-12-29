@@ -55,9 +55,11 @@ private actor MockNeuralTTSClient: NeuralTTSClientProtocol {
 private final class MockAudioSessionController: AudioSessionControlling {
     var primaryActivationError: (any Error)?
     var fallbackActivationError: (any Error)?
+    var busyDeactivationFailuresRemaining = 0
     private(set) var activateCount = 0
     private(set) var fallbackActivateCount = 0
     private(set) var deactivateCount = 0
+    private(set) var successfulDeactivateCount = 0
 
     func activateVoicePromptDucking() throws {
         activateCount += 1
@@ -69,7 +71,22 @@ private final class MockAudioSessionController: AudioSessionControlling {
         if let fallbackActivationError { throw fallbackActivationError }
     }
 
-    func deactivateVoicePromptDucking() { deactivateCount += 1 }
+    func deactivateVoicePromptDucking() {
+        deactivateCount += 1
+        successfulDeactivateCount += 1
+    }
+
+    func deactivateVoicePromptDuckingThrowing() throws {
+        deactivateCount += 1
+        if busyDeactivationFailuresRemaining > 0 {
+            busyDeactivationFailuresRemaining -= 1
+            throw NSError(
+                domain: NSOSStatusErrorDomain,
+                code: AVAudioSession.ErrorCode.isBusy.rawValue
+            )
+        }
+        successfulDeactivateCount += 1
+    }
 }
 
 private actor MockLiveActivityTransport: RideLiveActivityTransportProtocol {
@@ -770,5 +787,47 @@ struct CyclingSessionAndAudioLiveTests {
         let cuesAfterFinish = await voice.recordedCues.map(\.cue)
         let trailingCues = Array(cuesAfterFinish.dropFirst(cuesBeforeFinish))
         #expect(trailingCues == [.rideFinished])
+    }
+
+    @Test("A6: AVAudioSession 去激活遇 isBusy(560030580) 执行有界退避重试，且新播报到达立即作废旧世代重试")
+    @MainActor
+    func audioSessionDeactivationIsBusyBackoffAndGenerationGuard() async throws {
+        let controller = MockAudioSessionController()
+        let driver = SystemSpeechAudioDriver(
+            audioSessionController: controller,
+            deactivationRetryDelays: [.milliseconds(15), .milliseconds(15), .milliseconds(15)]
+        )
+
+        // 1. 前 2 次 isBusy 退避重试，第 3 次成功释放；释放成功前 isAudioSessionActive 必须保持 true
+        controller.busyDeactivationFailuresRemaining = 2
+        driver.speak("测试播报一", languageCode: "zh-CN")
+        #expect(driver.isAudioSessionActive == true)
+        driver.stopAll()
+        #expect(controller.deactivateCount == 1)
+        #expect(controller.successfulDeactivateCount == 0)
+        #expect(driver.isAudioSessionActive == true)
+
+        for _ in 0..<40 where driver.isAudioSessionActive {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(driver.isAudioSessionActive == false)
+        #expect(controller.deactivateCount == 3)
+        #expect(controller.successfulDeactivateCount == 1)
+
+        // 2. 重试休眠期间新播报激活：世代递增立即取消旧重试，绝不误停新播报会话
+        controller.busyDeactivationFailuresRemaining = 1
+        driver.speak("测试播报二", languageCode: "zh-CN")
+        driver.stopAll()
+        #expect(driver.isAudioSessionActive == true)
+        let deactivatesBeforeNewCue = controller.deactivateCount
+
+        driver.speak("测试播报三", languageCode: "zh-CN")
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(driver.isAudioSessionActive == true)
+        #expect(controller.deactivateCount == deactivatesBeforeNewCue)
+        #expect(controller.successfulDeactivateCount == 1)
+
+        driver.stopAll()
+        #expect(driver.isAudioSessionActive == false)
     }
 }

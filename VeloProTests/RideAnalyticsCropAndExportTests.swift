@@ -153,18 +153,41 @@ struct RideAnalyticsCropAndExportTests {
         let dispMaxP = try #require(display.maxPower)
         #expect(abs(dispMaxP - chartPeakP) <= 10.0 && dispMaxP < 250.0)
         #expect(display.maxHeartRate == 158 && snap.chartPeakHeartRate == 158)
+        let dirtyPreparedHR = try #require(snap.preparedChart(for: .heartRate))
+        #expect((dirtyPreparedHR.validMetricSeries.map(\.value).max() ?? 0) <= 158.0 + 1e-6)
         #expect(abs(display.maxSpeed - (snap.chartPeakSpeed ?? 0)) <= 0.5)
         #expect((display.maxAltitude ?? 999) < 20.0)
 
-        // 2. 阶梯心率平滑消除 60 bpm 直角跳变，同时保留真实统计值
-        let stairPts: [TrackPoint] = (0..<30).map { i in
+        // 2. 3.9.2 距离域 preparedChart(for: .heartRate) 契约：
+        //    静止聚簇收口确保严格单值递增距离轴、5 点高斯平滑消除 60 bpm 直角跳变、精确保留全局峰谷极值与统计真值
+        var stairPts: [TrackPoint] = (0..<30).map { i in
             let hr = i < 10 ? 120 : (i < 20 ? 180 : 140)
             return makePoint(second: Double(i * 5), distanceMeters: Double(i * 35), speed: 7, heartRate: hr)
         }
+        // 在中途同一距离处插入静止聚簇，验证距离轴严格递增无竖线毛刺
+        stairPts.insert(makePoint(second: 72, distanceMeters: 14 * 35.0, speed: 0, heartRate: 176), at: 15)
+        stairPts.insert(makePoint(second: 74, distanceMeters: 14 * 35.0, speed: 0, heartRate: 178), at: 16)
         let stairSnap = RideAnalyticsSnapshot.build(from: stairPts)
-        let chartHRs = stairSnap.chartPoints(for: .heartRate).compactMap(\.heartRate)
-        #expect(stairSnap.maxHeartRate == 180 && stairSnap.averageHeartRate == 147)
-        #expect(zip(chartHRs, chartHRs.dropFirst()).map { abs($1 - $0) }.max() ?? 99 <= 12)
+        let preparedHR = try #require(stairSnap.preparedChart(for: .heartRate))
+        let hrSeries = preparedHR.validMetricSeries
+        let hrValues = hrSeries.map(\.value)
+        #expect(stairSnap.maxHeartRate == 180 && (147...149).contains(stairSnap.averageHeartRate ?? 0))
+        #expect(hrSeries.count >= 10)
+        #expect(zip(hrSeries, hrSeries.dropFirst()).allSatisfy { $1.distanceKm > $0.distanceKm })
+        #expect(abs((hrValues.min() ?? 0) - 120.0) < 1e-6)
+        #expect(abs((hrValues.max() ?? 0) - 180.0) < 1e-6)
+        let maxStepBpm = zip(hrValues, hrValues.dropFirst()).map { abs($1 - $0) }.max() ?? 99
+        #expect(maxStepBpm > 0 && maxStepBpm <= 25.0)
+        // 验证 120 -> 180 过渡段被 5 点高斯核单调软化，而非原始 60 bpm 直角台阶
+        if let firstAboveBase = hrValues.firstIndex(where: { $0 > 120.5 }),
+           let peakIdx = hrValues.firstIndex(where: { $0 >= 179.5 }),
+           firstAboveBase < peakIdx {
+            let riseSlice = Array(hrValues[firstAboveBase...peakIdx])
+            #expect(riseSlice.count >= 4)
+            #expect(zip(riseSlice, riseSlice.dropFirst()).allSatisfy { $1 >= $0 - 1e-6 })
+        } else {
+            Issue.record("Expected monotonic Gaussian rise from 120 bpm to pinned 180 bpm peak")
+        }
 
         // 3. 历史 100% 坍缩 Z1 自动修复
         let hrPts = (0..<120).map { s in makePoint(second: Double(s), distanceMeters: Double(s) * 4.5, speed: 4.5, heartRate: s < 80 ? 120 : (s < 110 ? 145 : 153)) }
@@ -225,6 +248,13 @@ struct RideAnalyticsCropAndExportTests {
         let legacyNil = (0..<20).map { s in makePoint(second: Double(s), distanceMeters: Double(s) * 10, speed: 10, power: 240, cadence: nil) }
         let legacyCrop = try RideCropProcessor.crop(trackPoints: legacyNil, startIndex: 10, endIndex: 19, settings: .default)
         #expect(abs((legacyCrop.averagePower ?? 0) - 240) < 1.0 && legacyCrop.activeCalories > 2.0)
+
+        // 5. A1 不变量：原生骑行（importAlgorithmVersion == nil，即使已导出 HealthKit）裁剪后必须保持 nil；
+        //    仅已导入记录（非 nil）升级至 HealthKitImportAlgorithm.currentVersion
+        #expect(RideCropProcessor.resolvedImportAlgorithmVersion(existing: nil) == nil)
+        #expect(RideCropProcessor.resolvedImportAlgorithmVersion(existing: 1) == HealthKitImportAlgorithm.currentVersion)
+        #expect(RideCropProcessor.resolvedImportAlgorithmVersion(existing: 2) == HealthKitImportAlgorithm.currentVersion)
+        #expect(RideCropProcessor.resolvedImportAlgorithmVersion(existing: HealthKitImportAlgorithm.currentVersion) == HealthKitImportAlgorithm.currentVersion)
     }
 
     // MARK: - 3. GPX 1.1 导出（含踏频扩展与路径清理）

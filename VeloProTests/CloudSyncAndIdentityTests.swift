@@ -986,4 +986,246 @@ struct CloudSyncAndIdentityTests {
         #expect(tombstoneStore.isHealthKitWorkoutIgnored(offlinePendingUUID, userID: "u_ignoredhk01"))
         #expect(tombstoneStore.pendingIgnoredHealthKitWorkoutUUIDs(for: "u_ignoredhk01").isEmpty)
     }
+
+    @Test("A1/A2: 原生记录在重定向收敛与同步合并中恒保持 importAlgorithmVersion == nil；在途上传取消透传底层网络且不驱逐新上传")
+    @MainActor
+    func nativeImportVersionInvariantAndUploadCancellationPropagation() async throws {
+        // 1. A1: 原生规范记录（nil + healthKitWorkoutUUID）在重定向收敛和远端同步合并中绝不被非 nil 导入版本污染
+        let (defaults, suite) = TestSupport.makeIsolatedUserDefaults(prefix: "NativeVerCancel")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let identity = StubUserIdentityStore(userID: "u_a1a2_001")
+        let tombstoneStore = RideSyncTombstoneStore(userDefaults: defaults, identityStore: identity)
+        let trackStore = StubTrackFileStore()
+        let mock = MockURLProtocol.makeSession()
+        defer { mock.invalidate() }
+        let service = RideSyncService(
+            session: mock.session,
+            trackStore: trackStore,
+            tombstoneStore: tombstoneStore,
+            identityStore: identity,
+            userDefaults: defaults
+        )
+        let context = try TestSupport.makeInMemoryModelContext()
+        let baseSettings = RideSettings(serverBaseURL: "http://127.0.0.1:8765", serverAPIKey: "k")
+        let start = Date(timeIntervalSince1970: 1_767_500_000)
+        let hkUUID = UUID()
+        let nativeID = UUID()
+        let dupImportedID = UUID()
+        let importedUpgradeID = UUID()
+
+        let nativeRecord = TestSupport.makeRideRecord(
+            id: nativeID,
+            title: "原生骑行",
+            startDate: start,
+            duration: 600,
+            totalDistance: 5000,
+            movingTime: 600,
+            trackPointCount: 10,
+            syncStatus: .synced,
+            serverId: nativeID.uuidString,
+            updatedAt: start.addingTimeInterval(700),
+            healthKitWorkoutUUID: hkUUID,
+            importAlgorithmVersion: nil
+        )
+        let dupImported = TestSupport.makeRideRecord(
+            id: dupImportedID,
+            title: "重定向导入副本",
+            startDate: start,
+            duration: 600,
+            totalDistance: 5000,
+            movingTime: 600,
+            trackPointCount: 10,
+            syncStatus: .pendingUpload,
+            updatedAt: start.addingTimeInterval(800),
+            healthKitWorkoutUUID: hkUUID,
+            importAlgorithmVersion: HealthKitImportAlgorithm.currentVersion
+        )
+        let importedUpgrade = TestSupport.makeRideRecord(
+            id: importedUpgradeID,
+            title: "旧版导入骑行",
+            startDate: start.addingTimeInterval(3600),
+            duration: 600,
+            totalDistance: 4000,
+            movingTime: 500,
+            trackPointCount: 8,
+            syncStatus: .synced,
+            serverId: importedUpgradeID.uuidString,
+            updatedAt: start.addingTimeInterval(4300),
+            healthKitWorkoutUUID: UUID(),
+            importAlgorithmVersion: 2
+        )
+        context.insert(nativeRecord)
+        context.insert(dupImported)
+        context.insert(importedUpgrade)
+        try context.save()
+
+        mock.setHandler { req, _ in
+            let p = req.url?.path ?? ""
+            if p == "/api/rides", req.httpMethod == "POST" {
+                let body = #"{"serverId":"\#(nativeID.uuidString)","syncedAt":"2026-12-28T01:00:00Z"}"#
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(body.utf8))
+            }
+            if p == "/api/rides", req.httpMethod == "GET" {
+                let list = """
+                [
+                  {
+                    "id":"\(nativeID.uuidString)","title":"原生骑行-远端改名",
+                    "startDate":"2025-12-31T10:13:20Z","endDate":"2025-12-31T10:23:20Z",
+                    "totalDistance":5000,"movingTime":600,"elapsedTime":600,
+                    "totalElevationGain":50,"totalElevationLoss":50,
+                    "averageMovingSpeed":8.33,"maxSpeed":10.0,"activeCalories":120,
+                    "heartRateZoneSeconds":{},"trackPointCount":10,
+                    "healthKitWorkoutUUID":"\(hkUUID.uuidString)","importAlgorithmVersion":3,
+                    "updatedAt":"2026-12-28T02:00:00Z","syncedAt":"2026-12-28T02:00:00Z",
+                    "serverId":"\(nativeID.uuidString)"
+                  },
+                  {
+                    "id":"\(importedUpgradeID.uuidString)","title":"旧版导入骑行-已升级",
+                    "startDate":"2025-12-31T11:13:20Z","endDate":"2025-12-31T11:23:20Z",
+                    "totalDistance":4000,"movingTime":500,"elapsedTime":500,
+                    "totalElevationGain":40,"totalElevationLoss":40,
+                    "averageMovingSpeed":8.0,"maxSpeed":10.0,"activeCalories":100,
+                    "heartRateZoneSeconds":{},"trackPointCount":8,
+                    "importAlgorithmVersion":3,
+                    "updatedAt":"2026-12-28T02:00:00Z","syncedAt":"2026-12-28T02:00:00Z",
+                    "serverId":"\(importedUpgradeID.uuidString)"
+                  }
+                ]
+                """
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(list.utf8))
+            }
+            if p == "/api/ignored-healthkit" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"uuids":[]}"#.utf8))
+            }
+            if p == "/api/user/profile" {
+                return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data(#"{"maxHr":190,"restHr":60,"hasCustomHr":false}"#.utf8))
+            }
+            return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: Data("{}".utf8))
+        }
+
+        // 重定向收敛：imported dup -> native canonical，native 必须保持 nil
+        let convergedID = await service.uploadReturningCanonicalID(
+            ride: dupImported,
+            trackPoints: [TestSupport.makeTrackPoint(timestamp: start)],
+            settings: baseSettings
+        )
+        #expect(convergedID == nativeID)
+        #expect(nativeRecord.importAlgorithmVersion == nil)
+
+        // 远端拉取合并：native 仍保持 nil，已导入记录 2 -> 3 正常升级
+        _ = try await service.syncAll(modelContext: context, settings: baseSettings)
+        #expect(nativeRecord.title == "原生骑行-远端改名")
+        #expect(nativeRecord.importAlgorithmVersion == nil)
+        #expect(importedUpgrade.importAlgorithmVersion == HealthKitImportAlgorithm.currentVersion)
+
+        // 2. A2: 取消在途上传立即透传至底层 URLSession，不自旋等待，且新上传可正常完成
+        let cancelRideID = UUID()
+        let cancelRide = TestSupport.makeRideRecord(
+            id: cancelRideID,
+            title: "取消传播测试",
+            startDate: start,
+            duration: 300,
+            totalDistance: 2000,
+            movingTime: 300,
+            trackPointCount: 5,
+            syncStatus: .pendingUpload
+        )
+        context.insert(cancelRide)
+        try context.save()
+
+        BlockingCancelURLProtocol.reset(responseServerID: cancelRideID.uuidString)
+        let cancelConfig = URLSessionConfiguration.ephemeral
+        cancelConfig.protocolClasses = [BlockingCancelURLProtocol.self]
+        let cancelSession = URLSession(configuration: cancelConfig)
+        defer { cancelSession.invalidateAndCancel() }
+
+        let cancelService = RideSyncService(
+            session: cancelSession,
+            trackStore: trackStore,
+            tombstoneStore: tombstoneStore,
+            identityStore: identity,
+            userDefaults: defaults
+        )
+        let firstUpload = Task { @MainActor in
+            await cancelService.uploadReturningCanonicalID(
+                ride: cancelRide,
+                trackPoints: [TestSupport.makeTrackPoint(timestamp: start)],
+                settings: baseSettings
+            )
+        }
+        for _ in 0..<200 {
+            if BlockingCancelURLProtocol.snapshot().started >= 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(BlockingCancelURLProtocol.snapshot().started == 1)
+
+        await cancelService.cancelAndWaitInFlightUpload(for: cancelRideID)
+        let firstResult = await firstUpload.value
+        #expect(firstResult == nil)
+        #expect(BlockingCancelURLProtocol.snapshot().stopped >= 1)
+        #expect(cancelRide.syncStatus == .pendingUpload)
+
+        // 取消自注销后，同一 rideID 的后续新上传正常完成且不被陈旧令牌误驱逐
+        let secondResult = await cancelService.uploadReturningCanonicalID(
+            ride: cancelRide,
+            trackPoints: [TestSupport.makeTrackPoint(timestamp: start)],
+            settings: baseSettings
+        )
+        #expect(secondResult == cancelRideID)
+        #expect(cancelRide.syncStatus == .synced)
+    }
+}
+
+private nonisolated final class BlockingCancelURLProtocol: URLProtocol, @unchecked Sendable {
+    struct State: Sendable {
+        var started: Int = 0
+        var stopped: Int = 0
+        var shouldHoldFirst: Bool = true
+        var responseServerID: String = ""
+    }
+
+    private static let state = Mutex<State>(State())
+
+    static func reset(responseServerID: String) {
+        state.withLock {
+            $0 = State(started: 0, stopped: 0, shouldHoldFirst: true, responseServerID: responseServerID)
+        }
+    }
+
+    static func snapshot() -> State {
+        state.withLock { $0 }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let (hold, serverID) = Self.state.withLock { s -> (Bool, String) in
+            s.started += 1
+            if s.shouldHoldFirst {
+                s.shouldHoldFirst = false
+                return (true, s.responseServerID)
+            }
+            return (false, s.responseServerID)
+        }
+        if hold {
+            // 挂起等待 URLSession 任务取消触发 stopLoading()
+            return
+        }
+        let url = request.url ?? URL(string: "http://127.0.0.1:8765/api/rides")!
+        let resp = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        let body = Data(#"{"serverId":"\#(serverID)","syncedAt":"2026-12-28T03:00:00Z"}"#.utf8)
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {
+        Self.state.withLock { $0.stopped += 1 }
+    }
 }
