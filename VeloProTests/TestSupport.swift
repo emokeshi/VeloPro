@@ -449,6 +449,8 @@ actor StubLocationService: LocationTrackingServiceProtocol {
     var authorized = true
     private(set) var startCount = 0
     private(set) var stopCount = 0
+    private(set) var pausedTransitions: [Bool] = []
+    private(set) var foregroundTransitions: [Bool] = []
     private var continuation: AsyncStream<LocationTelemetrySample>.Continuation?
 
     func setAuthorized(_ value: Bool) {
@@ -470,6 +472,14 @@ actor StubLocationService: LocationTrackingServiceProtocol {
         stopCount += 1
         continuation?.finish()
         continuation = nil
+    }
+
+    func setTrackingPaused(_ isPaused: Bool) async {
+        pausedTransitions.append(isPaused)
+    }
+
+    func setApplicationInForeground(_ isForeground: Bool) async {
+        foregroundTransitions.append(isForeground)
     }
 
     func emit(_ sample: LocationTelemetrySample) {

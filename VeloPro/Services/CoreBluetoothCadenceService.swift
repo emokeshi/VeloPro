@@ -107,14 +107,8 @@ nonisolated struct CadenceBatteryLevelSmoother: Sendable {
         stableLevel = median
         let didChangeDisplay = previous != median
 
-        let shouldPersist: Bool
-        if lastPersistedLevel != median {
-            shouldPersist = true
-        } else if let lastAt = lastPersistedAt {
-            shouldPersist = timestamp.timeIntervalSince(lastAt) >= persistenceCooldownSeconds
-        } else {
-            shouldPersist = true
-        }
+        // 严格按整数百分比变化去重：同值绝不因冷却超时重复落盘 UserDefaults 或触发 syncPreferences()
+        let shouldPersist = lastPersistedLevel != median
 
         if shouldPersist {
             lastPersistedLevel = median
@@ -238,8 +232,7 @@ actor CoreBluetoothCadenceService: CadenceSensorServiceProtocol {
     }
 
     func resetCadenceAnchor() async {
-        guard let driver else { return }
-        driver.resetCadenceAnchor()
+        // 踏频曲柄锚点与滑行归零已收口至单一权威消费端（CyclingSessionManager / ExternalDevicesSettingsView）
     }
 
     private func ensureDriver() -> CoreBluetoothCadenceDriver {
@@ -282,7 +275,6 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
     private var batteryLevelCharacteristic: CBCharacteristic?
     private var latestBatteryLevel: Int?
     private var batterySmoother = CadenceBatteryLevelSmoother()
-    private var cadenceProcessor = CadenceMetricsProcessor()
 
     private let telemetryChannel = BLEQueuedTelemetryChannel<CadenceTelemetrySample>()
     private let batteryBroker = BLEBatteryReadBroker()
@@ -330,7 +322,6 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
             guard let self else { return }
             self.latestBatteryLevel = nil
             self.batterySmoother.reset(initialStableLevel: binding.lastBatteryLevel)
-            self.cadenceProcessor.reset()
             if self.verifiedPeripheralID != targetUUID {
                 self.isProtocolVerified = false
                 self.verifiedWrongModeSpeedOnly = false
@@ -377,12 +368,6 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
         }
     }
 
-    func resetCadenceAnchor() {
-        coordinator.performOnQueue {
-            self.cadenceProcessor.resetAnchorForResumeOrReconnect()
-        }
-    }
-
     // MARK: - BLEPeripheralProfileHandler（均在 coordinator.bleQueue 上回调）
 
     func coordinatorDidPrepareNewConnection(_ coordinator: BLECentralPeripheralCoordinator, isRideSession: Bool) {
@@ -398,7 +383,6 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
         }
         let effectiveState: CadenceSensorConnectionState = verifiedWrongModeSpeedOnly ? .wrongModeSpeedOnly : .connected
         domainConnectionState = effectiveState
-        cadenceProcessor.resetAnchorForResumeOrReconnect()
         emitTelemetryLocked(
             timestamp: Date(),
             currentCadence: nil,
@@ -429,7 +413,6 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
         verifiedWrongModeSpeedOnly = false
         verifiedPeripheralID = peripheral.identifier
         domainConnectionState = .connected
-        cadenceProcessor.resetAnchorForResumeOrReconnect()
         emitTelemetryLocked(
             timestamp: Date(),
             currentCadence: nil,
@@ -498,11 +481,9 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
         if finishTelemetryStream {
             latestBatteryLevel = nil
             batterySmoother.reset()
-            cadenceProcessor.reset()
             domainConnectionState = Self.mapState(coordinator.connectionState)
             telemetryChannel.finishLocked()
         } else {
-            cadenceProcessor.resetAnchorForResumeOrReconnect()
             domainConnectionState = Self.mapState(coordinator.connectionState)
         }
 
@@ -585,7 +566,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
             domainConnectionState = .connected
             emitTelemetryLocked(
                 timestamp: Date(),
-                currentCadence: cadenceProcessor.currentCadence,
+                currentCadence: nil,
                 connectionState: .connected,
                 batteryLevel: nil,
                 isProtocolVerified: true
@@ -622,7 +603,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
                 domainConnectionState = .connected
                 emitTelemetryLocked(
                     timestamp: now,
-                    currentCadence: cadenceProcessor.currentCadence,
+                    currentCadence: nil,
                     connectionState: .connected,
                     batteryLevel: nil,
                     isProtocolVerified: true
@@ -634,10 +615,9 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
                 coordinator.markConnectedLocked()
                 domainConnectionState = .connected
                 isProtocolVerified = true
-                let snapshot = cadenceProcessor.ingest(measurement, at: now)
                 emitTelemetryLocked(
                     timestamp: now,
-                    currentCadence: snapshot.currentCadence,
+                    currentCadence: nil,
                     connectionState: .connected,
                     batteryLevel: nil,
                     crankMeasurement: measurement,
@@ -665,7 +645,7 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
                 batteryLevelHandler?(smoothed.smoothedLevel, now)
                 emitTelemetryLocked(
                     timestamp: now,
-                    currentCadence: cadenceProcessor.currentCadence,
+                    currentCadence: nil,
                     connectionState: domainConnectionState,
                     batteryLevel: smoothed.smoothedLevel,
                     isProtocolVerified: isProtocolVerified
@@ -720,8 +700,8 @@ private nonisolated final class CoreBluetoothCadenceDriver: BLEPeripheralProfile
         let sample = CadenceTelemetrySample(
             timestamp: timestamp,
             currentCadence: currentCadence,
-            averageCadence: cadenceProcessor.averageCadence,
-            maxCadence: cadenceProcessor.maxCadence,
+            averageCadence: nil,
+            maxCadence: nil,
             connectionState: connectionState,
             batteryLevel: batteryLevel,
             crankMeasurement: crankMeasurement,

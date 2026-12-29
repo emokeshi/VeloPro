@@ -256,18 +256,24 @@ private struct ObservingUserLocationRadarMarker: View {
 #endif
 
 /// 实时地图增量坐标缓存与局部平滑管道（纯逻辑，支持单元测试）。
-/// - 每次新增轨迹点时，仅对新增的末端点执行中国大陆 `WGS-84 → GCJ-02` 纠偏与局部 3 点平滑；
-/// - 当缓存点数超过 `maxRenderedPoints` 时执行增量抽稀压缩，彻底避免长途万点骑行每秒全量重算。
+/// - 常规增量追加时仅对新增末端点执行中国大陆 `WGS-84 → GCJ-02` 纠偏与局部 3 点平滑；
+/// - 长时间锁屏回前台面对海量积压轨迹（如 4 小时 14,400 点）时，先在 WGS-84 源数组上等距抽稀至渲染预算内再执行 `WGS-84 → GCJ-02` 纠偏，
+///   严格保留精确起终点且不触碰全精度骑行落盘轨迹，彻底消除解锁主线程卡顿。
 nonisolated struct IncrementalDisplayRouteBuffer: Sendable {
     let maxRenderedPoints: Int
+    private let coordinateConverter: @Sendable (CLLocationCoordinate2D) -> CLLocationCoordinate2D
     private(set) var processedSourceCount: Int = 0
     private(set) var rawDisplayCoordinates: [CLLocationCoordinate2D] = []
     private(set) var smoothedCoordinates: [CLLocationCoordinate2D] = []
     /// 结构变更代际号（重置或长途抽稀压缩时递增，用于通知地图覆盖层决定增量更新尾段还是重建分片）。
     private(set) var layoutGeneration: UInt64 = 0
 
-    init(maxRenderedPoints: Int = 3_000) {
+    init(
+        maxRenderedPoints: Int = 3_000,
+        coordinateConverter: @escaping @Sendable (CLLocationCoordinate2D) -> CLLocationCoordinate2D = ChinaCoordinateConverter.wgs84ToGcj02
+    ) {
         self.maxRenderedPoints = max(4, maxRenderedPoints)
+        self.coordinateConverter = coordinateConverter
     }
 
     mutating func reset() {
@@ -294,8 +300,17 @@ nonisolated struct IncrementalDisplayRouteBuffer: Sendable {
         }
 
         let startIndex = processedSourceCount
+        let backlogCount = points.count - startIndex
+        let targetCount = max(2, (maxRenderedPoints * 2) / 3)
+
+        // 海量积压（例如锁屏 4 小时回前台补齐 14,400 点）先在 WGS-84 源域抽稀再转 GCJ-02，避免对将被丢弃的点做上万次三角运算
+        if rawDisplayCoordinates.count + backlogCount > maxRenderedPoints && backlogCount > targetCount {
+            rebuildDownsampledFromSource(points, targetCount: targetCount)
+            return smoothedCoordinates
+        }
+
         for index in startIndex..<points.count {
-            let displayCoord = ChinaCoordinateConverter.wgs84ToGcj02(points[index].coordinate)
+            let displayCoord = coordinateConverter(points[index].coordinate)
             appendConvertedCoordinate(displayCoord)
         }
         processedSourceCount = points.count
@@ -305,6 +320,57 @@ nonisolated struct IncrementalDisplayRouteBuffer: Sendable {
         }
 
         return smoothedCoordinates
+    }
+
+    private mutating func rebuildDownsampledFromSource(_ points: [TrackPoint], targetCount: Int) {
+        let clampedTarget = min(points.count, max(2, targetCount))
+        var sampledDisplay: [CLLocationCoordinate2D] = []
+        sampledDisplay.reserveCapacity(clampedTarget)
+
+        let lastIndex = points.count - 1
+        var lastSelectedSourceIndex = -1
+        for i in 0..<clampedTarget {
+            let sourceIndex: Int
+            if i == 0 {
+                sourceIndex = 0
+            } else if i == clampedTarget - 1 {
+                sourceIndex = lastIndex
+            } else {
+                let rawIndex = Int((Double(i) * Double(lastIndex) / Double(clampedTarget - 1)).rounded())
+                sourceIndex = min(max(rawIndex, 0), lastIndex)
+            }
+            guard sourceIndex != lastSelectedSourceIndex else { continue }
+            lastSelectedSourceIndex = sourceIndex
+
+            let rawCoord = points[sourceIndex].coordinate
+            guard rawCoord.latitude.isFinite,
+                  rawCoord.longitude.isFinite,
+                  abs(rawCoord.latitude) <= 90.0,
+                  abs(rawCoord.longitude) <= 180.0 else {
+                continue
+            }
+            let displayCoord = coordinateConverter(rawCoord)
+            guard displayCoord.latitude.isFinite,
+                  displayCoord.longitude.isFinite,
+                  abs(displayCoord.latitude) <= 90.0,
+                  abs(displayCoord.longitude) <= 180.0 else {
+                continue
+            }
+            if let last = sampledDisplay.last,
+               abs(last.latitude - displayCoord.latitude) < 1e-8,
+               abs(last.longitude - displayCoord.longitude) < 1e-8 {
+                if sourceIndex == lastIndex {
+                    sampledDisplay[sampledDisplay.count - 1] = displayCoord
+                }
+                continue
+            }
+            sampledDisplay.append(displayCoord)
+        }
+
+        rawDisplayCoordinates = sampledDisplay
+        smoothedCoordinates = RouteSmoothing.smooth(sampledDisplay)
+        processedSourceCount = points.count
+        layoutGeneration &+= 1
     }
 
     private mutating func appendConvertedCoordinate(_ coord: CLLocationCoordinate2D) {
@@ -1614,8 +1680,10 @@ struct LiveRideMapView: View {
                 }
                 syncStandbyLocationTracking()
                 // 从锁屏或后台回到前台时一次性补齐后台累计轨迹并触发单次 GPU 折线刷新
-                routeBuffer.update(with: liveState.trackPoints)
-                routeRenderVersion &+= 1
+                if routeBuffer.processedSourceCount != liveState.trackPoints.count {
+                    routeBuffer.update(with: liveState.trackPoints)
+                    routeRenderVersion &+= 1
+                }
                 restoreFollowOnResume()
             } else {
                 // 退后台或非活跃时立即停止指南针与前台待命定位，取消滞留定时，保证后台 0 耗电
@@ -2133,7 +2201,7 @@ struct LiveRideMapView: View {
     }
 }
 
-/// 左上角极简浮层子视图：收敛 `liveState.gpsHorizontalAccuracy` 的观测范围，避免待命 GPS 精度抖动重建整张实时地图。
+/// 左上角极简浮层子视图：骑行活跃态完全不读取 `liveState.gpsHorizontalAccuracy`，彻底消除 1Hz 精度抖动触发的 SwiftUI 视图失效。
 private struct TopLeftLiveMapOverlayView: View {
     let liveState: LiveRideState
     let standbyHorizontalAccuracy: Double?
@@ -2141,11 +2209,6 @@ private struct TopLeftLiveMapOverlayView: View {
     let onLockScreen: () -> Void
     let onLockedTap: () -> Void
     let onOpenSettings: () -> Void
-
-    private var isGpsReady: Bool {
-        let effectiveAccuracy = liveState.gpsHorizontalAccuracy ?? standbyHorizontalAccuracy
-        return ForegroundStandbyLocationPolicy.isStandbyGpsReady(horizontalAccuracy: effectiveAccuracy)
-    }
 
     var body: some View {
         VStack {
@@ -2156,13 +2219,14 @@ private struct TopLeftLiveMapOverlayView: View {
                         topLeftSettingsButton
                             .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
-                } else if !isGpsReady {
-                    standbyGpsPill
-                        .transition(.opacity)
+                } else {
+                    StandbyGpsCapsuleView(
+                        liveState: liveState,
+                        standbyHorizontalAccuracy: standbyHorizontalAccuracy
+                    )
                 }
                 Spacer()
             }
-            .animation(.easeInOut(duration: 0.22), value: isGpsReady)
             .animation(.easeInOut(duration: 0.2), value: isScreenLocked)
             .padding(.leading, 14)
             .padding(.top, 6)
@@ -2205,21 +2269,40 @@ private struct TopLeftLiveMapOverlayView: View {
         .buttonStyle(.veloTactilePress)
         .accessibilityLabel(isScreenLocked ? "屏幕已锁定，长按底部解锁" : "锁定防误触")
     }
+}
 
-    private var standbyGpsPill: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(VeloPalette.statusAmber)
-                .frame(width: 6, height: 6)
+/// 待命态 GPS 定位胶囊叶视图：仅在非骑行态挂载，待命精度已就绪时短路跳过 `liveState.gpsHorizontalAccuracy` 观测。
+private struct StandbyGpsCapsuleView: View {
+    let liveState: LiveRideState
+    let standbyHorizontalAccuracy: Double?
 
-            Text("定位中")
-                .font(.system(size: 12, weight: .semibold, design: .default))
-                .foregroundStyle(VeloPalette.primaryText)
+    private var isGpsReady: Bool {
+        if ForegroundStandbyLocationPolicy.isStandbyGpsReady(horizontalAccuracy: standbyHorizontalAccuracy) {
+            return true
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .veloFloatingGlassCapsule()
-        .allowsHitTesting(false)
+        return ForegroundStandbyLocationPolicy.isStandbyGpsReady(horizontalAccuracy: liveState.gpsHorizontalAccuracy)
+    }
+
+    var body: some View {
+        Group {
+            if !isGpsReady {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(VeloPalette.statusAmber)
+                        .frame(width: 6, height: 6)
+
+                    Text("定位中")
+                        .font(.system(size: 12, weight: .semibold, design: .default))
+                        .foregroundStyle(VeloPalette.primaryText)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .veloFloatingGlassCapsule()
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.22), value: isGpsReady)
     }
 }
 

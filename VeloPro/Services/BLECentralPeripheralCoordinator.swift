@@ -111,13 +111,19 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
     private var connectionMode: ConnectionMode = .none
     private(set) var connectionState: BLECentralConnectionState = .disconnected
     private var isUserScanning = false
-    private var isTargetReconnectScanning = false
+    private var strategy3DutyCycle = BLEDeviceConnectionGuard.Strategy3ReconnectScanDutyCycle()
     private var hasConnectedOnceInCurrentSession = false
     private var consecutiveConnectFailureCount = 0
+
+    private var isTargetReconnectScanning: Bool {
+        strategy3DutyCycle.isActivelyScanning
+    }
 
     private static let scanBroadcastThrottleIntervalSeconds: TimeInterval = 0.35
 
     private var pendingReconnectWorkItem: DispatchWorkItem?
+    private var pendingStrategy3ScanWindowWorkItem: DispatchWorkItem?
+    private var pendingStrategy3SleepWorkItem: DispatchWorkItem?
     private var pendingScanTimeoutWorkItem: DispatchWorkItem?
     private var pendingScanBroadcastWorkItem: DispatchWorkItem?
     private var lastScanBroadcastUptimeSeconds: TimeInterval?
@@ -156,6 +162,8 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
             NotificationCenter.default.removeObserver(backgroundObserver)
         }
         pendingReconnectWorkItem?.cancel()
+        pendingStrategy3ScanWindowWorkItem?.cancel()
+        pendingStrategy3SleepWorkItem?.cancel()
         pendingScanTimeoutWorkItem?.cancel()
         pendingScanBroadcastWorkItem?.cancel()
     }
@@ -212,8 +220,8 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
             // 非骑行会话下切入主动扫描时，先清理残留的设置页定向验证连接意图与外设，防旧绑定设备偷偷回连
             if !self.connectionMode.isRideSession {
                 self.cancelPendingReconnectWorkItemLocked()
+                self.cancelStrategy3DutyCycleLocked()
                 self.connectionMode = .none
-                self.isTargetReconnectScanning = false
                 self.hasConnectedOnceInCurrentSession = false
                 self.consecutiveConnectFailureCount = 0
                 if let existing = self.activePeripheral {
@@ -301,12 +309,12 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
     ) {
         bleQueue.async {
             self.cancelPendingReconnectWorkItemLocked()
+            self.cancelStrategy3DutyCycleLocked()
             self.consecutiveConnectFailureCount = 0
 
             if self.isUserScanning {
                 self.stopUserScanLocked()
             }
-            self.isTargetReconnectScanning = false
 
             if let existing = self.activePeripheral,
                existing.identifier != targetUUID || existing.state == .connecting {
@@ -418,9 +426,8 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
             return
         }
 
-        // 策略 3：定向扫描目标服务，并在 didDiscover 中严格丢弃非 boundUUID 广播
-        isTargetReconnectScanning = true
-        beginCentralScanLocked(allowDuplicates: false)
+        // 策略 3：定向扫描目标服务（10s 活跃 / 45s 休眠占空比循环），并在 didDiscover 中严格丢弃非 boundUUID 广播
+        beginStrategy3ReconnectDutyCycleLocked()
     }
 
     private func connectMatchedPeripheralLocked(_ peripheral: CBPeripheral) {
@@ -432,7 +439,7 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
             return
         }
 
-        isTargetReconnectScanning = false
+        cancelStrategy3DutyCycleLocked()
         if !isUserScanning, centralManager.state == .poweredOn {
             centralManager.stopScan()
         }
@@ -461,6 +468,7 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
         hasConnectedOnceInCurrentSession = true
         consecutiveConnectFailureCount = 0
         cancelPendingReconnectWorkItemLocked()
+        cancelStrategy3DutyCycleLocked()
         connectionState = .connected
 
         handler?.coordinator(self, didConnectPeripheral: peripheral, isReconnect: isReconnect)
@@ -475,6 +483,109 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
             withServices: handler.scanServiceCBUUIDs,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: allowDuplicates]
         )
+    }
+
+    private func beginStrategy3ReconnectDutyCycleLocked() {
+        cancelStrategy3DutyCycleLocked()
+        guard centralManager.state == .poweredOn,
+              connectionMode.targetUUID != nil else {
+            return
+        }
+        let action = strategy3DutyCycle.begin()
+        applyStrategy3DutyCycleActionLocked(action)
+    }
+
+    private func applyStrategy3DutyCycleActionLocked(
+        _ action: BLEDeviceConnectionGuard.Strategy3ReconnectScanDutyCycle.TransitionAction
+    ) {
+        switch action {
+        case .none:
+            return
+        case .stopAll:
+            cancelStrategy3DutyCycleTimersLocked()
+            if !isUserScanning, centralManager.state == .poweredOn {
+                centralManager.stopScan()
+            }
+        case .startScan(let generation, let activeDuration):
+            cancelStrategy3DutyCycleTimersLocked()
+            guard centralManager.state == .poweredOn,
+                  connectionMode.targetUUID != nil,
+                  activePeripheral == nil else {
+                cancelStrategy3DutyCycleLocked()
+                return
+            }
+            beginCentralScanLocked(allowDuplicates: false)
+            let expectedScope = connectionMode.sessionScope
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingStrategy3ScanWindowWorkItem = nil
+                guard self.connectionMode.sessionScope == expectedScope,
+                      self.activePeripheral == nil,
+                      self.centralManager.state == .poweredOn else {
+                    self.cancelStrategy3DutyCycleLocked()
+                    return
+                }
+                let nextAction = self.strategy3DutyCycle.handleActiveWindowExpired(generation: generation)
+                self.applyStrategy3DutyCycleActionLocked(nextAction)
+            }
+            pendingStrategy3ScanWindowWorkItem = workItem
+            bleQueue.asyncAfter(deadline: .now() + activeDuration, execute: workItem)
+        case .stopScanAndSleep(let generation, let sleepDuration):
+            cancelStrategy3DutyCycleTimersLocked()
+            if !isUserScanning, centralManager.state == .poweredOn {
+                centralManager.stopScan()
+            }
+            let expectedScope = connectionMode.sessionScope
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingStrategy3SleepWorkItem = nil
+                guard self.connectionMode.sessionScope == expectedScope,
+                      let targetUUID = self.connectionMode.targetUUID,
+                      self.activePeripheral == nil,
+                      self.centralManager.state == .poweredOn else {
+                    self.cancelStrategy3DutyCycleLocked()
+                    return
+                }
+                // 休眠醒来先尝试零盲扫的策略 1/2 直连，若传感器已在系统缓存或已连列表中则立即直连
+                if let matched = self.retrieveDirectMatchedPeripheralLocked(for: targetUUID) {
+                    self.connectMatchedPeripheralLocked(matched)
+                    return
+                }
+                let nextAction = self.strategy3DutyCycle.handleSleepWindowExpired(generation: generation)
+                self.applyStrategy3DutyCycleActionLocked(nextAction)
+            }
+            pendingStrategy3SleepWorkItem = workItem
+            bleQueue.asyncAfter(deadline: .now() + sleepDuration, execute: workItem)
+        }
+    }
+
+    private func retrieveDirectMatchedPeripheralLocked(for targetUUID: UUID) -> CBPeripheral? {
+        guard let handler else { return nil }
+        let knownPeripherals = centralManager.retrievePeripherals(withIdentifiers: [targetUUID])
+        if let matched = knownPeripherals.first(where: {
+            BLEDeviceConnectionGuard.matchesTargetPeripheral(discoveredUUID: $0.identifier, boundUUID: targetUUID)
+        }) {
+            return matched
+        }
+        let systemConnected = centralManager.retrieveConnectedPeripherals(withServices: handler.scanServiceCBUUIDs)
+        return systemConnected.first(where: {
+            BLEDeviceConnectionGuard.matchesTargetPeripheral(discoveredUUID: $0.identifier, boundUUID: targetUUID)
+        })
+    }
+
+    private func cancelStrategy3DutyCycleTimersLocked() {
+        pendingStrategy3ScanWindowWorkItem?.cancel()
+        pendingStrategy3ScanWindowWorkItem = nil
+        pendingStrategy3SleepWorkItem?.cancel()
+        pendingStrategy3SleepWorkItem = nil
+    }
+
+    private func cancelStrategy3DutyCycleLocked(stopCentralScanIfIdle: Bool = false) {
+        cancelStrategy3DutyCycleTimersLocked()
+        let hadCycle = strategy3DutyCycle.stop() != .none
+        if stopCentralScanIfIdle, hadCycle, !isUserScanning, centralManager.state == .poweredOn {
+            centralManager.stopScan()
+        }
     }
 
     private func scheduleScanTimeoutLocked(for token: UUID, timeoutSeconds: TimeInterval) {
@@ -577,8 +688,8 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
     private func clearNonRideSessionAfterTerminalEventLocked() {
         guard !connectionMode.isRideSession else { return }
         cancelPendingReconnectWorkItemLocked()
+        cancelStrategy3DutyCycleLocked(stopCentralScanIfIdle: true)
         connectionMode = .none
-        isTargetReconnectScanning = false
         hasConnectedOnceInCurrentSession = false
         consecutiveConnectFailureCount = 0
         activePeripheral = nil
@@ -600,8 +711,8 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
         }
 
         cancelPendingReconnectWorkItemLocked()
+        cancelStrategy3DutyCycleLocked()
         connectionMode = .none
-        isTargetReconnectScanning = false
         hasConnectedOnceInCurrentSession = false
         consecutiveConnectFailureCount = 0
 
@@ -623,9 +734,9 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
 
     private func performFullPhysicalDisconnectLocked(clearBatteryHandler: Bool = false) {
         cancelPendingReconnectWorkItemLocked()
+        cancelStrategy3DutyCycleLocked()
         cancelPendingScanTimeoutWorkItemLocked()
         connectionMode = .none
-        isTargetReconnectScanning = false
         isUserScanning = false
         hasConnectedOnceInCurrentSession = false
         consecutiveConnectFailureCount = 0
@@ -676,8 +787,8 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
             if action.shouldCancelPendingReconnect {
                 cancelPendingReconnectWorkItemLocked()
             }
+            cancelStrategy3DutyCycleLocked()
             consecutiveConnectFailureCount = 0
-            isTargetReconnectScanning = false
             activePeripheral?.delegate = nil
             activePeripheral = nil
             handler?.coordinatorDidResetPeripheralState(
@@ -711,8 +822,8 @@ nonisolated final class BLECentralPeripheralCoordinator: NSObject, CBCentralMana
             if action.shouldCancelPendingReconnect {
                 cancelPendingReconnectWorkItemLocked()
             }
+            cancelStrategy3DutyCycleLocked()
             consecutiveConnectFailureCount = 0
-            isTargetReconnectScanning = false
             activePeripheral?.delegate = nil
             activePeripheral = nil
             handler?.coordinatorDidResetPeripheralState(

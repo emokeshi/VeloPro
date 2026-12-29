@@ -249,6 +249,50 @@ struct MapRouteAndDetailUITests {
         #expect(lastResult.allSatisfy { $0.latitude.isFinite && $0.longitude.isFinite })
     }
 
+    @Test("B6: 4 小时 14,400 点解锁积压先在 WGS-84 源域抽稀再转 GCJ-02，保留精确起终点且不改动全精度源轨迹")
+    func backlogDownsamplesBeforeGcj02ConversionPreservingEndpoints() {
+        let displayBudget = 3_000
+        let conversionCounter = Mutex<Int>(0)
+        var buffer = IncrementalDisplayRouteBuffer(maxRenderedPoints: displayBudget) { coord in
+            conversionCounter.withLock { $0 += 1 }
+            return ChinaCoordinateConverter.wgs84ToGcj02(coord)
+        }
+
+        let fourHourPoints = (0..<14_400).map { sec in
+            makePoint(
+                second: Double(sec),
+                latOffset: Double(sec) * 0.00003,
+                lonOffset: Double(sec) * 0.00002,
+                speed: 8.0
+            )
+        }
+
+        let displayed = buffer.update(with: fourHourPoints)
+        let unlockConversions = conversionCounter.withLock { $0 }
+
+        #expect(fourHourPoints.count == 14_400)
+        #expect(buffer.processedSourceCount == 14_400)
+        #expect(unlockConversions <= displayBudget)
+        #expect(unlockConversions <= (displayBudget * 2) / 3)
+        #expect(displayed.count <= displayBudget && displayed.count >= 2)
+
+        let expectedFirst = ChinaCoordinateConverter.wgs84ToGcj02(fourHourPoints.first!.coordinate)
+        let expectedLast = ChinaCoordinateConverter.wgs84ToGcj02(fourHourPoints.last!.coordinate)
+        #expect(abs(displayed.first!.latitude - expectedFirst.latitude) < 1e-9)
+        #expect(abs(displayed.first!.longitude - expectedFirst.longitude) < 1e-9)
+        #expect(abs(displayed.last!.latitude - expectedLast.latitude) < 1e-9)
+        #expect(abs(displayed.last!.longitude - expectedLast.longitude) < 1e-9)
+
+        // 解锁后继续 1Hz 增量追加仅转换新增点（1 点 = 1 次纠偏）
+        let extraPoint = makePoint(second: 14_400, latOffset: 14_400 * 0.00003, lonOffset: 14_400 * 0.00002, speed: 8.0)
+        var extended = fourHourPoints
+        extended.append(extraPoint)
+        let afterExtra = buffer.update(with: extended)
+        #expect(conversionCounter.withLock { $0 } == unlockConversions + 1)
+        let expectedExtra = ChinaCoordinateConverter.wgs84ToGcj02(extraPoint.coordinate)
+        #expect(abs(afterExtra.last!.latitude - expectedExtra.latitude) < 1e-9)
+    }
+
     // MARK: - 3. 高德 3D 配置、相机防脱跟与待命定位门槛
 
     @Test("AmapMapConfiguration 屏锚偏移、3D 缩放底线、连续点去重、渐变折线与初始化幂等")

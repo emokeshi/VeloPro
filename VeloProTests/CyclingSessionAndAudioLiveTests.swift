@@ -830,4 +830,142 @@ struct CyclingSessionAndAudioLiveTests {
         driver.stopAll()
         #expect(driver.isAudioSessionActive == false)
     }
+
+    @Test("B2/B3/B6/B7: 后台 18s 灵动岛节流与状态穿透、30s 断点与退后台脏刷盘、活跃态跳过健康刷新及手动暂停停启气压计平滑重锚")
+    @MainActor
+    func longRideLiveActivity18sThrottleCheckpoint30sIdleRefreshGateAndAltimeterManualPause() async throws {
+        // 1. B2: 后台 18s 节流 + 暂停/恢复状态切换零延迟穿透
+        #expect(RideLiveActivityManager.defaultThrottleInterval == 6.0)
+        #expect(RideLiveActivityManager.backgroundThrottleInterval == 18.0)
+
+        let t0 = Date(timeIntervalSince1970: 1_768_000_000)
+        let laTransport = MockLiveActivityTransport(areActivitiesEnabled: true)
+        let laManager = RideLiveActivityManager(transport: laTransport)
+        await laManager.setBackgroundMode(true)
+        await laManager.start(
+            rideID: UUID(),
+            startDate: t0,
+            initialState: .init(averageSpeedKmh: 25.0, distanceKm: 1.00, movingTimeSeconds: 144, status: .riding, movingTimerStartDate: t0.addingTimeInterval(-144))
+        )
+        #expect(await laTransport.publishedStates.count == 1)
+
+        // 后台 +6s / +12s / +17s 即使距离可见变化也一律节流跳过
+        for offset in [6.0, 12.0, 17.0] {
+            await laManager.update(
+                state: .init(averageSpeedKmh: 25.0, distanceKm: 1.00 + offset * 0.01, movingTimeSeconds: Int(144 + offset), status: .riding, movingTimerStartDate: t0.addingTimeInterval(-144)),
+                timestamp: t0.addingTimeInterval(offset),
+                force: false
+            )
+        }
+        #expect(await laTransport.publishedStates.count == 1)
+
+        // 满 +18s 正常放行一次 IPC
+        await laManager.update(
+            state: .init(averageSpeedKmh: 25.0, distanceKm: 1.25, movingTimeSeconds: 162, status: .riding, movingTimerStartDate: t0.addingTimeInterval(-144)),
+            timestamp: t0.addingTimeInterval(18.0),
+            force: false
+        )
+        #expect(await laTransport.publishedStates.count == 2)
+
+        // +20s（距上次仅 2s）进入 .manualPaused 必须立即穿透，+22s 恢复 .riding 同样立即穿透
+        await laManager.update(
+            state: .init(averageSpeedKmh: 25.0, distanceKm: 1.25, movingTimeSeconds: 162, status: .manualPaused),
+            timestamp: t0.addingTimeInterval(20.0),
+            force: false
+        )
+        #expect(await laTransport.publishedStates.count == 3)
+        #expect(await laTransport.publishedStates.last?.status == .manualPaused)
+
+        await laManager.update(
+            state: .init(averageSpeedKmh: 25.0, distanceKm: 1.25, movingTimeSeconds: 162, status: .riding, movingTimerStartDate: t0.addingTimeInterval(-142)),
+            timestamp: t0.addingTimeInterval(22.0),
+            force: false
+        )
+        #expect(await laTransport.publishedStates.count == 4)
+        #expect(await laTransport.publishedStates.last?.status == .riding)
+        await laManager.end(finalState: nil)
+
+        // 2. B6: 前台空闲刷新门控在骑行活跃态（riding / autoPaused / manualPaused）全部跳过，仅 idle / finished 放行
+        #expect(!RideStartupSyncCoordinator.shouldRunForegroundIdleRefresh(for: .riding))
+        #expect(!RideStartupSyncCoordinator.shouldRunForegroundIdleRefresh(for: .autoPaused))
+        #expect(!RideStartupSyncCoordinator.shouldRunForegroundIdleRefresh(for: .manualPaused))
+        #expect(RideStartupSyncCoordinator.shouldRunForegroundIdleRefresh(for: .idle))
+        #expect(RideStartupSyncCoordinator.shouldRunForegroundIdleRefresh(for: .finished))
+
+        // 3. B1 + B3 + B7: 30s 断点节流、退后台脏刷盘、定位精度暂停联动，以及手动暂停停/启 CMAltimeter 平滑重锚无虚假爬升
+        #expect(CyclingSessionManager.checkpointIntervalSeconds == 30.0)
+        let clock = MutableTestClock(t0)
+        let location = StubLocationService()
+        let altimeter = StubAltimeterService(isRelativeAltitudeAvailable: true)
+        let checkpointStore = StubCheckpointStore()
+        let manager = CyclingSessionManager(
+            locationService: location,
+            altimeterService: altimeter,
+            workoutService: StubWorkoutService(),
+            voiceService: StubVoiceService(),
+            liveActivityService: StubLiveActivityService(),
+            trackStore: StubTrackFileStore(),
+            checkpointStore: checkpointStore,
+            syncService: StubSyncService(),
+            nowProvider: { clock.now },
+            autoStartTickLoop: false
+        )
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        settings.isAutoPauseEnabled = false
+        await manager.startRide(settings: settings)
+        let initialAltStarts = await altimeter.startCount
+        let initialAltStops = await altimeter.stopCount
+        #expect(initialAltStarts == 1 && initialAltStops == 0)
+
+        // 骑行 20 秒并爬升 15m（< 30s 周期不触发定期断点落盘）
+        await location.emit(TestSupport.makeNorthLocation(at: t0, northMeters: 0, gpsAltitude: 100.0, verticalAccuracy: 6.0, dopplerSpeed: 7.0))
+        await altimeter.emit(AltimeterSample(timestamp: t0, relativeAltitude: 0.0, pressureKPa: 101.2))
+        await drainMainActor()
+        for sec in 1...20 {
+            let tick = clock.advance(by: 1.0)
+            let relAlt = Double(sec) * 0.75
+            await location.emit(TestSupport.makeNorthLocation(at: tick, northMeters: Double(sec) * 7.0, gpsAltitude: 100.0 + relAlt, verticalAccuracy: 6.0, dopplerSpeed: 7.0))
+            await altimeter.emit(AltimeterSample(timestamp: tick, relativeAltitude: relAlt, pressureKPa: 101.2))
+            await drainMainActor()
+            manager.stepTick(at: tick)
+        }
+        await manager.flushPendingEffects()
+        #expect(await checkpointStore.saveCallCount == 0)
+        #expect(abs(manager.liveState.currentAltitude - 115.0) < 0.2)
+        #expect(abs(manager.liveState.totalElevationGain - 15.0) < 0.2)
+
+        // 切入后台（脏轨迹）立即落盘断点并通知定位服务降级精度
+        manager.handleApplicationScenePhaseChange(isForeground: false)
+        await manager.flushPendingEffects()
+        #expect(await checkpointStore.saveCallCount == 1)
+        #expect(await location.foregroundTransitions.last == false)
+
+        // 手动暂停停止 CMAltimeter 并通知定位暂停；恢复后重启 CMAltimeter（相对高度从 0 重新归零）平滑衔接无尖峰无虚假爬升
+        manager.manualPause()
+        await manager.flushPendingEffects()
+        #expect(await altimeter.stopCount == 1)
+        #expect(await location.pausedTransitions.last == true)
+
+        _ = clock.advance(by: 60.0)
+        manager.manualResume()
+        await manager.flushPendingEffects()
+        #expect(await altimeter.startCount == 2)
+        #expect(await location.pausedTransitions.last == false)
+
+        // 模拟真实 iOS 重启 CMAltimeter 后 relativeAltitude 归零重新计起（0.0 -> 0.5 -> 3.0）
+        let r1 = clock.advance(by: 1.0)
+        await altimeter.emit(AltimeterSample(timestamp: r1, relativeAltitude: 0.0, pressureKPa: 101.0))
+        let r2 = clock.advance(by: 1.0)
+        await altimeter.emit(AltimeterSample(timestamp: r2, relativeAltitude: 0.5, pressureKPa: 101.0))
+        let r3 = clock.advance(by: 1.0)
+        await altimeter.emit(AltimeterSample(timestamp: r3, relativeAltitude: 3.0, pressureKPa: 101.0))
+        await drainMainActor()
+
+        #expect(abs(manager.liveState.currentAltitude - 118.0) < 0.2)
+        #expect(abs(manager.liveState.totalElevationGain - 18.0) < 0.2)
+
+        await manager.discardRide()
+    }
 }

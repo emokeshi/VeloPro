@@ -638,10 +638,14 @@ nonisolated protocol LocationTrackingServiceProtocol: Sendable {
     func startTracking() async throws -> AsyncStream<LocationTelemetrySample>
     func stopTracking() async
     func setAuthorizationLossHandler(_ handler: (@Sendable (Bool) -> Void)?) async
+    func setTrackingPaused(_ isPaused: Bool) async
+    func setApplicationInForeground(_ isForeground: Bool) async
 }
 
 nonisolated extension LocationTrackingServiceProtocol {
     func setAuthorizationLossHandler(_ handler: (@Sendable (Bool) -> Void)?) async {}
+    func setTrackingPaused(_ isPaused: Bool) async {}
+    func setApplicationInForeground(_ isForeground: Bool) async {}
 }
 
 /// 气压计相对海拔服务协议（CMAltimeter）。

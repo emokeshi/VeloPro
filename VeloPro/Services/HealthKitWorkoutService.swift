@@ -774,6 +774,11 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
     private let routeConfiguration: WorkoutRouteBatchConfiguration
     private let startupRetryDelay: Duration
 
+    private nonisolated struct AnchoredHeartRateQueryState: @unchecked Sendable {
+        var sessionID: UUID?
+        var anchor: HKQueryAnchor?
+    }
+
     private var healthStore: HKHealthStore?
     private var activeSession: HKWorkoutSession?
     private var activeBuilder: HKLiveWorkoutBuilder?
@@ -781,7 +786,7 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
     private var activeDelegateBridge: HealthKitSessionDelegateBridge?
     private var activeStreamContinuation: AsyncStream<WorkoutMetricsSample>.Continuation?
     private var activeHeartRateAnchoredQuery: HKAnchoredObjectQuery?
-    private var activeHeartRateQueryAnchor: HKQueryAnchor?
+    private nonisolated let heartRateAnchorStorage = Mutex<AnchoredHeartRateQueryState>(AnchoredHeartRateQueryState())
     private var activeSessionID: UUID?
     private var activeStartDate: Date?
     private var startupGeneration: UInt64 = 0
@@ -1151,10 +1156,13 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
            let startDate = activeStartDate,
            let sessionID = activeSessionID,
            let bridge = activeDelegateBridge {
+            let savedAnchor = heartRateAnchorStorage.withLock { state -> HKQueryAnchor? in
+                state.sessionID == sessionID ? state.anchor : nil
+            }
             startAnchoredHeartRateQuery(
                 in: store,
                 startDate: startDate,
-                anchor: activeHeartRateQueryAnchor,
+                anchor: savedAnchor,
                 sessionID: sessionID,
                 bridge: bridge
             )
@@ -1204,6 +1212,11 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         bridge.pullLatestHeartRate(from: builder)
 
         // 3. 重建实时 HKAnchoredObjectQuery（重置锚点扫描本场全部新写入样本，由 UUID 去重器严格防重）
+        heartRateAnchorStorage.withLock { state in
+            if state.sessionID == sessionID {
+                state.anchor = nil
+            }
+        }
         startAnchoredHeartRateQuery(
             in: store,
             startDate: startDate,
@@ -1311,6 +1324,10 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         activeDelegateBridge = nil
         activeSessionID = nil
         activeStartDate = nil
+        heartRateAnchorStorage.withLock { state in
+            state.sessionID = nil
+            state.anchor = nil
+        }
         finishAndClearStream()
         sessionState = .idle
         heartRateSessionStatus = .idle
@@ -1698,7 +1715,10 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         activeStreamContinuation = continuation
         activeSessionID = sessionID
         activeStartDate = startDate
-        activeHeartRateQueryAnchor = nil
+        heartRateAnchorStorage.withLock { state in
+            state.sessionID = sessionID
+            state.anchor = nil
+        }
 
         session.prepare()
         session.startActivity(with: startDate)
@@ -1739,8 +1759,9 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
             limit: HKObjectQueryNoLimit
         ) { [weak self, weak bridge] _, addedSamples, _, newAnchor, error in
             if let newAnchor {
-                Task { [weak self] in
-                    await self?.updateHeartRateQueryAnchor(newAnchor, sessionID: sessionID)
+                self?.heartRateAnchorStorage.withLock { state in
+                    guard state.sessionID == sessionID else { return }
+                    state.anchor = newAnchor
                 }
             }
             guard error == nil, let addedSamples, !addedSamples.isEmpty else { return }
@@ -1749,8 +1770,9 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
 
         query.updateHandler = { [weak self, weak bridge] _, addedSamples, _, newAnchor, error in
             if let newAnchor {
-                Task { [weak self] in
-                    await self?.updateHeartRateQueryAnchor(newAnchor, sessionID: sessionID)
+                self?.heartRateAnchorStorage.withLock { state in
+                    guard state.sessionID == sessionID else { return }
+                    state.anchor = newAnchor
                 }
             }
             guard error == nil, let addedSamples, !addedSamples.isEmpty else { return }
@@ -1767,11 +1789,6 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         store?.stop(query)
     }
 
-    private func updateHeartRateQueryAnchor(_ anchor: HKQueryAnchor, sessionID: UUID) {
-        guard activeSessionID == sessionID else { return }
-        activeHeartRateQueryAnchor = anchor
-    }
-
     private func discardWorkoutInternal(finishStream: Bool = true) {
         let session = activeSession
         let builder = activeBuilder
@@ -1786,7 +1803,10 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         activeDelegateBridge = nil
         activeSessionID = nil
         activeStartDate = nil
-        activeHeartRateQueryAnchor = nil
+        heartRateAnchorStorage.withLock { state in
+            state.sessionID = nil
+            state.anchor = nil
+        }
 
         if finishStream {
             finishAndClearStream()

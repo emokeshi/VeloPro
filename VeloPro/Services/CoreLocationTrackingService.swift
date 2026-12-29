@@ -6,12 +6,37 @@
 import CoreLocation
 import Foundation
 import Observation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// 定位服务错误类型。
 nonisolated enum LocationTrackingError: Error, Sendable, Equatable {
     case authorizationDenied
     case authorizationRestricted
     case failed(String)
+}
+
+/// 骑行追踪期动态定位精度模式（纯值类型 SSOT）：
+/// - 仅在前台活跃骑行（未暂停）时启用 `kCLLocationAccuracyBestForNavigation`；
+/// - 退后台/锁屏或进入任意暂停态（`.manualPaused` / `.autoPaused`）立即降级为 `kCLLocationAccuracyBest`，
+///   保留连续后台记录能力（`allowsBackgroundLocationUpdates = true`）同时大幅降低多小时口袋骑行射频与传感器功耗。
+nonisolated enum ActiveLocationAccuracyMode: Sendable, Equatable {
+    case foregroundActiveRiding
+    case backgroundOrPaused
+
+    var desiredAccuracy: CLLocationAccuracy {
+        switch self {
+        case .foregroundActiveRiding:
+            kCLLocationAccuracyBestForNavigation
+        case .backgroundOrPaused:
+            kCLLocationAccuracyBest
+        }
+    }
+
+    static func resolve(isForeground: Bool, isPaused: Bool) -> ActiveLocationAccuracyMode {
+        (isForeground && !isPaused) ? .foregroundActiveRiding : .backgroundOrPaused
+    }
 }
 
 /// 前台待命态定位策略与精度阈值（纯值类型，支持确定性单元测试）。
@@ -238,6 +263,8 @@ final class ForegroundStandbyLocationTracker: NSObject, CLLocationManagerDelegat
 /// 跳点拦截与暂停恢复重锚由 `CyclingSessionManager` 唯一 `LocationTelemetryProcessor` 统一执行。
 actor CoreLocationTrackingService: LocationTrackingServiceProtocol {
     private var driver: CoreLocationDriver?
+    private var isTrackingPaused = false
+    private var isApplicationInForeground: Bool?
 
     init() {}
 
@@ -269,10 +296,16 @@ actor CoreLocationTrackingService: LocationTrackingServiceProtocol {
 
     func startTracking() async throws -> AsyncStream<LocationTelemetrySample> {
         let driver = await ensureDriver()
+        isTrackingPaused = false
+        await driver.setTrackingPaused(false)
+        if let isForeground = isApplicationInForeground {
+            await driver.setApplicationInForeground(isForeground)
+        }
         return try await driver.startTracking()
     }
 
     func stopTracking() async {
+        isTrackingPaused = false
         guard let driver else { return }
         await driver.stopTracking()
     }
@@ -282,12 +315,28 @@ actor CoreLocationTrackingService: LocationTrackingServiceProtocol {
         await driver.setAuthorizationLossHandler(handler)
     }
 
+    func setTrackingPaused(_ isPaused: Bool) async {
+        isTrackingPaused = isPaused
+        guard let driver else { return }
+        await driver.setTrackingPaused(isPaused)
+    }
+
+    func setApplicationInForeground(_ isForeground: Bool) async {
+        isApplicationInForeground = isForeground
+        guard let driver else { return }
+        await driver.setApplicationInForeground(isForeground)
+    }
+
     private func ensureDriver() async -> CoreLocationDriver {
         if let driver {
             return driver
         }
+        let initialForeground = isApplicationInForeground
+        let initialPaused = isTrackingPaused
         let created = await MainActor.run {
-            CoreLocationDriver()
+            let instance = CoreLocationDriver(initialIsForeground: initialForeground)
+            instance.setTrackingPaused(initialPaused)
+            return instance
         }
         driver = created
         return created
@@ -306,17 +355,73 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
     private var trackingStartDate: Date?
     private var isSuspendedByAuthorizationLoss = false
     private var authorizationLossHandler: (@Sendable (Bool) -> Void)?
+    private var isTrackingActive = false
+    private var isAppInForeground: Bool
+    private var isRidePaused = false
+    private(set) var accuracyAssignmentCount = 0
+    nonisolated(unsafe) private var lifecycleObserverTokens: [any NSObjectProtocol] = []
+
+    var currentDesiredAccuracy: CLLocationAccuracy {
+        manager.desiredAccuracy
+    }
+
+    var activeAccuracyMode: ActiveLocationAccuracyMode {
+        ActiveLocationAccuracyMode.resolve(isForeground: isAppInForeground, isPaused: isRidePaused)
+    }
 
     func setAuthorizationLossHandler(_ handler: (@Sendable (Bool) -> Void)?) {
         authorizationLossHandler = handler
     }
 
-    override init() {
+    init(initialIsForeground: Bool? = nil) {
         self.manager = CLLocationManager()
+        #if canImport(UIKit)
+        self.isAppInForeground = initialIsForeground ?? (UIApplication.shared.applicationState != .background)
+        #else
+        self.isAppInForeground = initialIsForeground ?? true
+        #endif
         super.init()
 
         manager.delegate = self
         configureStandbyLowPowerSettings()
+    }
+
+    deinit {
+        for token in lifecycleObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    func setTrackingPaused(_ isPaused: Bool) {
+        guard isRidePaused != isPaused else { return }
+        isRidePaused = isPaused
+        applyDynamicTrackingAccuracyIfNeeded()
+    }
+
+    func setApplicationInForeground(_ isForeground: Bool) {
+        guard isAppInForeground != isForeground else { return }
+        isAppInForeground = isForeground
+        applyDynamicTrackingAccuracyIfNeeded()
+    }
+
+    /// 测试专用：在不触发系统定位权限弹窗的前提下进入/退出动态精度生命周期（完整复用生产精度与观察者逻辑）。
+    func beginTrackingAccuracySessionForTesting(isForeground: Bool, isPaused: Bool = false) {
+        isAppInForeground = isForeground
+        isRidePaused = isPaused
+        isTrackingActive = true
+        installLifecycleObserversIfNeeded()
+        configureHighPrecisionCyclingSettings()
+    }
+
+    func endTrackingAccuracySessionForTesting() {
+        isTrackingActive = false
+        isRidePaused = false
+        removeLifecycleObservers()
+        configureStandbyLowPowerSettings()
+    }
+
+    var activeLifecycleObserverCountForTesting: Int {
+        lifecycleObserverTokens.count
     }
 
     func requestAuthorization() async -> Bool {
@@ -360,6 +465,9 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
         }
 
         stopTrackingInternal()
+        isTrackingActive = true
+        isRidePaused = false
+        installLifecycleObserversIfNeeded()
         configureHighPrecisionCyclingSettings()
 
         let sessionID = UUID()
@@ -389,7 +497,9 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
 
     private func configureStandbyLowPowerSettings() {
         let standby = ForegroundStandbyLocationPolicy.foregroundRealtime
-        manager.desiredAccuracy = standby.desiredAccuracy
+        if manager.desiredAccuracy != standby.desiredAccuracy {
+            manager.desiredAccuracy = standby.desiredAccuracy
+        }
         manager.activityType = standby.activityType
         manager.distanceFilter = standby.distanceFilter
         manager.pausesLocationUpdatesAutomatically = standby.pausesLocationUpdatesAutomatically
@@ -400,7 +510,7 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
     }
 
     private func configureHighPrecisionCyclingSettings() {
-        manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        applyDynamicTrackingAccuracyIfNeeded()
         manager.activityType = .fitness
         manager.distanceFilter = kCLDistanceFilterNone
         manager.pausesLocationUpdatesAutomatically = false
@@ -408,6 +518,48 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
         if Self.hasLocationBackgroundMode {
             manager.allowsBackgroundLocationUpdates = true
         }
+    }
+
+    private func applyDynamicTrackingAccuracyIfNeeded() {
+        guard isTrackingActive else { return }
+        let targetAccuracy = activeAccuracyMode.desiredAccuracy
+        guard manager.desiredAccuracy != targetAccuracy else { return }
+        manager.desiredAccuracy = targetAccuracy
+        accuracyAssignmentCount += 1
+    }
+
+    private func installLifecycleObserversIfNeeded() {
+        guard lifecycleObserverTokens.isEmpty else { return }
+        #if canImport(UIKit)
+        let center = NotificationCenter.default
+        let bgToken = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.setApplicationInForeground(false)
+            }
+        }
+        let fgToken = center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.setApplicationInForeground(true)
+            }
+        }
+        lifecycleObserverTokens = [bgToken, fgToken]
+        #endif
+    }
+
+    private func removeLifecycleObservers() {
+        guard !lifecycleObserverTokens.isEmpty else { return }
+        for token in lifecycleObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        lifecycleObserverTokens.removeAll()
     }
 
     private static var hasLocationBackgroundMode: Bool {
@@ -420,6 +572,9 @@ final class CoreLocationDriver: NSObject, CLLocationManagerDelegate {
             return
         }
 
+        isTrackingActive = false
+        isRidePaused = false
+        removeLifecycleObservers()
         manager.stopUpdatingLocation()
         backgroundActivitySession?.invalidate()
         backgroundActivitySession = nil

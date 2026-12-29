@@ -39,10 +39,86 @@ nonisolated enum BLEDeviceConnectionGuard: Sendable {
     static let extendedLowFrequencyReconnectIntervalSeconds: TimeInterval = 60.0
     /// 扫描配对弹窗自动停止扫描超时时长（秒），防止持续空扫耗电并确保「重新扫描」可点击。
     static let userScanTimeoutSeconds: TimeInterval = 15.0
+    /// 策略 3 定向回连扫描单次激活窗口时长（秒），避免未携带传感器时 100% 持续空扫耗电。
+    static let strategy3ReconnectScanActiveSeconds: TimeInterval = 10.0
+    /// 策略 3 定向回连扫描两次激活窗口之间的休眠静默时长（秒）。
+    static let strategy3ReconnectScanSleepSeconds: TimeInterval = 45.0
     /// 详情页首次验证连接等待硬件唤醒超时时长（秒）。
     static let verificationWakeupTimeoutSeconds: TimeInterval = 8.0
     /// 扫描选中候选设备后协议握手验证超时时长（秒）。
     static let pairingHandshakeTimeoutSeconds: TimeInterval = 10.0
+
+    /// 策略 3 开放回连扫描占空比状态机（纯值类型，支持确定性单元测试）：
+    /// 扫描 `activeScanSeconds`（默认 10s）后停扫休眠 `sleepSeconds`（默认 45s），循环探测直至建连或显式停止。
+    struct Strategy3ReconnectScanDutyCycle: Sendable, Equatable {
+        enum Phase: Sendable, Equatable {
+            case idle
+            case scanning(generation: UInt64)
+            case sleeping(generation: UInt64)
+        }
+
+        enum TransitionAction: Sendable, Equatable {
+            case none
+            case startScan(generation: UInt64, activeDuration: TimeInterval)
+            case stopScanAndSleep(generation: UInt64, sleepDuration: TimeInterval)
+            case stopAll
+        }
+
+        let activeScanSeconds: TimeInterval
+        let sleepSeconds: TimeInterval
+        private(set) var phase: Phase = .idle
+        private(set) var generation: UInt64 = 0
+
+        var isActivelyScanning: Bool {
+            if case .scanning = phase {
+                return true
+            }
+            return false
+        }
+
+        var isEnabled: Bool {
+            phase != .idle
+        }
+
+        init(
+            activeScanSeconds: TimeInterval = BLEDeviceConnectionGuard.strategy3ReconnectScanActiveSeconds,
+            sleepSeconds: TimeInterval = BLEDeviceConnectionGuard.strategy3ReconnectScanSleepSeconds
+        ) {
+            self.activeScanSeconds = max(0.05, activeScanSeconds)
+            self.sleepSeconds = max(0.05, sleepSeconds)
+        }
+
+        mutating func begin() -> TransitionAction {
+            generation &+= 1
+            phase = .scanning(generation: generation)
+            return .startScan(generation: generation, activeDuration: activeScanSeconds)
+        }
+
+        mutating func handleActiveWindowExpired(generation expectedGeneration: UInt64) -> TransitionAction {
+            guard case .scanning(let currentGen) = phase, currentGen == expectedGeneration else {
+                return .none
+            }
+            phase = .sleeping(generation: currentGen)
+            return .stopScanAndSleep(generation: currentGen, sleepDuration: sleepSeconds)
+        }
+
+        mutating func handleSleepWindowExpired(generation expectedGeneration: UInt64) -> TransitionAction {
+            guard case .sleeping(let currentGen) = phase, currentGen == expectedGeneration else {
+                return .none
+            }
+            phase = .scanning(generation: currentGen)
+            return .startScan(generation: currentGen, activeDuration: activeScanSeconds)
+        }
+
+        mutating func stop() -> TransitionAction {
+            guard phase != .idle else {
+                return .none
+            }
+            generation &+= 1
+            phase = .idle
+            return .stopAll
+        }
+    }
 
     /// 外设读电、低电告警与平滑/落盘冷却策略配置表（唯一数据源，区分 CR2032 纽扣电池与主锂电池）。
     struct BatteryReadPolicy: Sendable, Equatable {

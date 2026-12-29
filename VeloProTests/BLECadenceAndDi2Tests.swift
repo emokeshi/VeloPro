@@ -254,7 +254,9 @@ struct BLECadenceAndDi2Tests {
         #expect(smoother.ingest(10, at: baseDate.addingTimeInterval(4))?.smoothedLevel == 20)
         let r4 = smoother.ingest(25, at: baseDate.addingTimeInterval(6))
         #expect(r4?.smoothedLevel == 23 && smoother.ingest(23, at: baseDate.addingTimeInterval(8))?.shouldPersist == false)
-        #expect(smoother.ingest(23, at: baseDate.addingTimeInterval(70))?.shouldPersist == true)
+        // B5: 整数电量未变化时即使超过冷却窗口也不再重复写盘，仅在真实变化时落盘
+        #expect(smoother.ingest(23, at: baseDate.addingTimeInterval(70))?.shouldPersist == false)
+        #expect(smoother.ingest(20, at: baseDate.addingTimeInterval(72))?.shouldPersist == true)
 
         var cold = CadenceBatteryLevelSmoother(initialStableLevel: 99)
         #expect(cold.ingest(86, at: baseDate)?.smoothedLevel == 93)
@@ -740,5 +742,90 @@ struct BLECadenceAndDi2Tests {
         let customSummary = try #require(RideGearAnalyticsProcessor.analyze(trackPoints: customPts, fallbackDrivetrain: .default1x52))
         let customCog5 = try #require(customSummary.groups.first?.cogs.first(where: { $0.rearGearIndex == 5 }))
         #expect(customCog5.rearTeeth == nil)
+    }
+
+    @Test("B4 & B5: BLE 策略 3 占空比状态机与对称清理，及踏频/Di2 电量同值去重防重复落盘")
+    @MainActor
+    func strategy3DutyCycleAndBatteryPersistenceDeduplication() async throws {
+        // 1. B4: Strategy-3 10s/45s 占空比循环、过期世代拦截与对称 stop() 清理
+        #expect(BLEDeviceConnectionGuard.strategy3ReconnectScanActiveSeconds == 10.0)
+        #expect(BLEDeviceConnectionGuard.strategy3ReconnectScanSleepSeconds == 45.0)
+
+        var cycle = BLEDeviceConnectionGuard.Strategy3ReconnectScanDutyCycle()
+        #expect(cycle.phase == .idle && !cycle.isEnabled && !cycle.isActivelyScanning)
+
+        let startAction = cycle.begin()
+        #expect(startAction == .startScan(generation: 1, activeDuration: 10.0))
+        #expect(cycle.isEnabled && cycle.isActivelyScanning)
+
+        let sleepAction = cycle.handleActiveWindowExpired(generation: 1)
+        #expect(sleepAction == .stopScanAndSleep(generation: 1, sleepDuration: 45.0))
+        #expect(cycle.isEnabled && !cycle.isActivelyScanning)
+
+        // 过期世代回调完全忽略
+        #expect(cycle.handleSleepWindowExpired(generation: 99) == .none)
+        let resumeScanAction = cycle.handleSleepWindowExpired(generation: 1)
+        #expect(resumeScanAction == .startScan(generation: 1, activeDuration: 10.0))
+        #expect(cycle.isActivelyScanning)
+
+        // 对称清理（建连/断连/关开关/结束骑行）：幂等 stop 并作废旧世代全部定时器
+        #expect(cycle.stop() == .stopAll)
+        #expect(cycle.phase == .idle && !cycle.isEnabled && !cycle.isActivelyScanning)
+        #expect(cycle.stop() == .none)
+        #expect(cycle.handleActiveWindowExpired(generation: 1) == .none)
+        #expect(cycle.handleSleepWindowExpired(generation: 1) == .none)
+
+        // 2. B5: 踏频与 Di2 主电池仅在整数百分比变化（含 nil -> 有效值）时触发持久化，同值重复上报零写入，且次级手变电池完整保留
+        let (defaults, suiteName) = TestSupport.makeIsolatedUserDefaults(prefix: "BatteryDedup")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let clock = MutableTestClock(baseDate)
+        let location = StubLocationService()
+        let cadence = StubCadenceSensorService()
+        let di2 = StubDi2ControllerService()
+        let settingsStore = RideSettingsStore(userDefaults: defaults, syncService: StubSyncService(), autoSyncProfileOnChange: false)
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        settings.pairedCadenceSensor = CadenceSensorBinding(peripheralUUID: UUID().uuidString, name: "XOSS_ARENA_C5368", lastBatteryLevel: nil)
+        settings.pairedDi2Device = Di2DeviceBinding(peripheralUUID: UUID().uuidString, name: "RD-R7150", lastBatteryLevel: nil)
+        settingsStore.settings = settings
+
+        var calibrationCallbacks = 0
+        let manager = makeManager(clock: clock, location: location, cadence: cadence, di2: di2)
+        manager.onSettingsCalibrated = { updated in
+            calibrationCallbacks += 1
+            settingsStore.settings = updated
+        }
+
+        await manager.startRide(settings: settingsStore.settings)
+
+        // nil -> 85%（踏频）与 nil -> 90%（Di2）各持久化 1 次
+        await cadence.emitBattery(85, at: baseDate.addingTimeInterval(2))
+        await di2.emitBattery(90, at: baseDate.addingTimeInterval(3))
+        await drainMainActor()
+        #expect(calibrationCallbacks == 2)
+        #expect(settingsStore.settings.pairedCadenceSensor?.lastBatteryLevel == 85)
+        #expect(settingsStore.settings.pairedDi2Device?.lastBatteryLevel == 90)
+
+        // 超过 60s 冷却窗后重复上报相同电量（85% / 90%）：零 onSettingsCalibrated / 零 UserDefaults 重写
+        await cadence.emitBattery(85, at: baseDate.addingTimeInterval(120))
+        await cadence.emitBattery(85, at: baseDate.addingTimeInterval(240))
+        await di2.emitBattery(90, at: baseDate.addingTimeInterval(120))
+        await di2.emitBattery(90, at: baseDate.addingTimeInterval(240))
+        await drainMainActor()
+        #expect(calibrationCallbacks == 2)
+
+        // 电量真实变化（85 -> 84，90 -> 80）立即落盘；次级手变电池正常同步更新
+        await cadence.emitBattery(84, at: baseDate.addingTimeInterval(300))
+        await di2.emitBattery(80, at: baseDate.addingTimeInterval(301))
+        await di2.emitSample(Di2TelemetrySample(timestamp: baseDate.addingTimeInterval(302), connectionState: .connected, secondaryBatteryLevels: [80, 70]))
+        await drainMainActor()
+        #expect(calibrationCallbacks == 4)
+        #expect(settingsStore.settings.pairedCadenceSensor?.lastBatteryLevel == 84)
+        #expect(settingsStore.settings.pairedDi2Device?.lastBatteryLevel == 80)
+        #expect(manager.liveState.di2SecondaryBatteryLevels == [80, 70])
+
+        await manager.discardRide()
     }
 }

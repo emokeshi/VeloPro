@@ -17,6 +17,12 @@ enum AppTab: Hashable {
 enum RideStartupSyncCoordinator {
     static let foregroundAutoRetryCooldownSeconds: TimeInterval = 30.0
 
+    /// 判定回到前台时是否允许执行空闲态后台同步与 Apple 健康身体档案/锻炼导入刷新；
+    /// 骑行活跃期（`.riding` / `.autoPaused` / `.manualPaused`）一律跳过，避免 4 小时锁屏解锁瞬间主线程与健康库抖动。
+    static func shouldRunForegroundIdleRefresh(for rideState: RideState) -> Bool {
+        !rideState.isActiveSession
+    }
+
     /// 校验本地 SwiftData 骑行库是否为空（用于识别重装/换机空库首启场景）。
     static func isLocalRideStoreEmpty(modelContext: ModelContext) -> Bool {
         let count = (try? modelContext.fetchCount(FetchDescriptor<RideRecord>())) ?? 0
@@ -225,20 +231,43 @@ struct MainTabView: View {
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background {
+                sceneActiveImportTask?.cancel()
+                sceneActiveImportTask = nil
+                sessionManager.handleApplicationScenePhaseChange(isForeground: false)
+                return
+            }
             guard newPhase == .active else { return }
+            sessionManager.handleApplicationScenePhaseChange(isForeground: true)
             sceneActiveImportTask?.cancel()
+            guard RideStartupSyncCoordinator.shouldRunForegroundIdleRefresh(for: sessionManager.liveState.state) else {
+                sceneActiveImportTask = nil
+                return
+            }
             sceneActiveImportTask = Task(priority: .utility) {
                 try? await Task.sleep(for: .milliseconds(450))
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      RideStartupSyncCoordinator.shouldRunForegroundIdleRefresh(for: sessionManager.liveState.state) else {
+                    return
+                }
                 let didRunRetrySync = await triggerPendingAutoRetrySyncIfNeeded()
                 if !didRunRetrySync {
                     await reconcileUserProfileIfNeeded(ignoreCooldown: false)
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      RideStartupSyncCoordinator.shouldRunForegroundIdleRefresh(for: sessionManager.liveState.state) else {
+                    return
+                }
                 await refreshBodyProfile(ignoreCooldown: false)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      RideStartupSyncCoordinator.shouldRunForegroundIdleRefresh(for: sessionManager.liveState.state) else {
+                    return
+                }
                 await triggerSilentHealthKitImport()
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      RideStartupSyncCoordinator.shouldRunForegroundIdleRefresh(for: sessionManager.liveState.state) else {
+                    return
+                }
                 let latestSettings = settingsStore.settings
                 if !isRiding, latestSettings.hasConfiguredServer {
                     await VoiceCueService.shared.prewarmFixedVoiceCuesIfNeeded(

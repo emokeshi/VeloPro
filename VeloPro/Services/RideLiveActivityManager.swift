@@ -23,12 +23,15 @@ nonisolated protocol RideLiveActivityServiceProtocol: Sendable {
         initialState: RideActivityAttributes.ContentState
     ) async
 
-    /// 骑行中推送实时状态更新（受 6 秒节流与状态切换即时穿透控制）。
+    /// 骑行中推送实时状态更新（前台 6 秒 / 后台 18 秒节流，状态切换即时穿透）。
     func update(
         state: RideActivityAttributes.ContentState,
         timestamp: Date,
         force: Bool
     ) async
+
+    /// 切换前后台节流模式（后台/锁屏放松至 18 秒以降低跨进程 IPC 唤醒，状态切换仍即时穿透）。
+    func setBackgroundMode(_ isBackgrounded: Bool) async
 
     /// 结束或舍弃骑行时立即终止并清除锁屏卡片（`.immediate`）。
     func end(finalState: RideActivityAttributes.ContentState?) async
@@ -43,6 +46,8 @@ extension RideLiveActivityServiceProtocol {
     ) async {
         await start(rideID: rideID, startDate: startDate, initialState: initialState)
     }
+
+    func setBackgroundMode(_ isBackgrounded: Bool) async {}
 }
 
 /// 底层 ActivityKit 传输抽象（默认使用系统 `Activity<RideActivityAttributes>`，便于单元测试验证节流、staleDate、Coalescing 与清理）。
@@ -132,6 +137,7 @@ nonisolated struct SystemRideLiveActivityTransport: RideLiveActivityTransportPro
 /// 骑行锁屏实时活动生命周期、单槽 Coalescing、渲染字段去重、节流与 `staleDate` 管理器。
 actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
     static let defaultThrottleInterval: TimeInterval = 6.0
+    static let backgroundThrottleInterval: TimeInterval = 18.0
     static let activeStaleWindowSeconds: TimeInterval = 120.0
     static let pausedStaleWindowSeconds: TimeInterval = 600.0
     /// 距离 `staleDate` 剩余 TTL 低于该比例（30%）时，绕过视觉去重强制发送续期心跳，防止锁屏卡片变暗过期。
@@ -145,6 +151,8 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
 
     private let transport: any RideLiveActivityTransportProtocol
     private let throttleInterval: TimeInterval
+    private let backgroundThrottleInterval: TimeInterval
+    private var isBackgrounded: Bool = false
 
     private var activeActivityID: String?
     private var lastPublishedState: RideActivityAttributes.ContentState?
@@ -156,10 +164,20 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
 
     init(
         transport: any RideLiveActivityTransportProtocol = SystemRideLiveActivityTransport(),
-        throttleInterval: TimeInterval = RideLiveActivityManager.defaultThrottleInterval
+        throttleInterval: TimeInterval = RideLiveActivityManager.defaultThrottleInterval,
+        backgroundThrottleInterval: TimeInterval = RideLiveActivityManager.backgroundThrottleInterval
     ) {
         self.transport = transport
         self.throttleInterval = max(0, throttleInterval)
+        self.backgroundThrottleInterval = max(self.throttleInterval, backgroundThrottleInterval)
+    }
+
+    private var activeThrottleInterval: TimeInterval {
+        isBackgrounded ? backgroundThrottleInterval : throttleInterval
+    }
+
+    func setBackgroundMode(_ isBackgrounded: Bool) {
+        self.isBackgrounded = isBackgrounded
     }
 
     nonisolated static func staleDate(
@@ -279,7 +297,7 @@ actor RideLiveActivityManager: RideLiveActivityServiceProtocol {
             let elapsedSinceLastUpdate = lastUpdateTimestamp.map {
                 next.timestamp.timeIntervalSince($0)
             } ?? .greatestFiniteMagnitude
-            let intervalReached = elapsedSinceLastUpdate >= throttleInterval
+            let intervalReached = elapsedSinceLastUpdate >= activeThrottleInterval
 
             guard next.force || statusChanged || needsStaleRenewal || intervalReached else {
                 continue

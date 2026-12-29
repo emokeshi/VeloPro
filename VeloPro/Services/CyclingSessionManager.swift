@@ -48,7 +48,7 @@ nonisolated enum RideTitleGenerator: Sendable {
 @MainActor
 @Observable
 final class CyclingSessionManager {
-    static let checkpointIntervalSeconds: TimeInterval = 15.0
+    static let checkpointIntervalSeconds: TimeInterval = 30.0
     /// 超过该时长未收到新有效定位点即判定为 GPS 丢星/长隧道态：衰减瞬时速度与坡度并停止追加入口重复轨迹点。
     static let gpsSignalStalenessThresholdSeconds: TimeInterval = 5.0
     /// Di2 主动按键语音播报防重按抖动节流间隔（秒），保护在途云端 TTS 合成不被误连按取消。
@@ -109,6 +109,10 @@ final class CyclingSessionManager {
     private var wasGpsSignalStale: Bool = false
     private var isCadenceMonitoringActive: Bool = false
     private var isDi2MonitoringActive: Bool = false
+    private var isApplicationInBackground: Bool = false
+    private var isBarometerEnabledForSession: Bool = false
+    private var isAltimeterPausedForManualPause: Bool = false
+    @ObservationIgnored private var altimeterLifecycleGeneration: UInt64 = 0
     private var hasAnnouncedLowDi2BatteryInCurrentRide: Bool = false
     private var lastDi2MetricsAnnouncementDate: Date?
     private var hasReceivedRawCrankPacket: Bool = false
@@ -155,6 +159,8 @@ final class CyclingSessionManager {
     private var cadenceTask: Task<Void, Never>?
     private var di2Task: Task<Void, Never>?
     private var pendingWorkoutEffectTask: Task<Void, Never>?
+    private var pendingLocationEffectTask: Task<Void, Never>?
+    private var pendingAltimeterEffectTask: Task<Void, Never>?
     private var pendingCadenceEffectTask: Task<Void, Never>?
     private var pendingDi2EffectTask: Task<Void, Never>?
     private var pendingHeartRateWakeupTask: Task<Void, Never>?
@@ -166,6 +172,7 @@ final class CyclingSessionManager {
 
     private var liveActivityWorkerTask: Task<Void, Never>?
     private var pendingLiveActivityCommand: PendingLiveActivityCommand?
+    private var pendingLiveActivityBackgroundMode: Bool?
     private var lastLiveActivityDispatchedAt: Date?
     private var lastLiveActivityDispatchedStatus: RideActivityStatus?
     private var pendingCheckpointTask: Task<Void, Never>?
@@ -250,6 +257,9 @@ final class CyclingSessionManager {
 
         let startDate = nowProvider()
         currentWorkoutSegmentStartDate = startDate
+        isBarometerEnabledForSession = (altimeterStream != nil)
+        isAltimeterPausedForManualPause = false
+        altimeterLifecycleGeneration &+= 1
         resetSessionState(
             settings: settings,
             startDate: startDate,
@@ -279,6 +289,30 @@ final class CyclingSessionManager {
         applyPauseTransition(targetState: .manualPaused, voiceCue: .manualPaused, at: pauseDate)
     }
 
+    /// 响应 App 前后台切换：同步动态调整定位精度、Live Activity 后台节流间隔，并在带脏轨迹切入后台时立即刷盘断点。
+    func handleApplicationScenePhaseChange(isForeground: Bool) {
+        let nextBackground = !isForeground
+        let didChange = isApplicationInBackground != nextBackground
+        isApplicationInBackground = nextBackground
+
+        enqueueLocationEffect { [locationService] in
+            await locationService.setApplicationInForeground(isForeground)
+        }
+
+        if didChange {
+            pendingLiveActivityBackgroundMode = nextBackground
+            startLiveActivityWorkerIfNeeded()
+        }
+
+        if nextBackground, liveState.state.isActiveSession {
+            let hasDirtyCheckpoint = needsCheckpointTrackLogReset
+                || liveState.trackPoints.count > checkpointedTrackPointCount
+            if hasDirtyCheckpoint, (!liveState.trackPoints.isEmpty || liveState.movingTime > 0) {
+                enqueueCheckpointSave(at: nowProvider())
+            }
+        }
+    }
+
     /// 打开结束结算弹窗时静默将 `.autoPaused` 冻结为 `.manualPaused`，防止弹窗后方定位波动意外触发自动恢复。
     func freezeAutoPauseForFinishSheet() {
         guard liveState.state == .autoPaused else { return }
@@ -290,6 +324,10 @@ final class CyclingSessionManager {
         wasGpsSignalStale = false
         autoPauseController.reset()
         resetAutoPauseCadenceMonitor()
+        enqueueLocationEffect { [locationService] in
+            await locationService.setTrackingPaused(true)
+        }
+        pauseAltimeterForManualPause()
         enqueueLiveActivityUpdate(at: nowProvider(), force: true)
     }
 
@@ -323,6 +361,10 @@ final class CyclingSessionManager {
         resetCadenceAnchorForPauseOrResume()
         powerEstimator.resume()
 
+        enqueueLocationEffect { [locationService] in
+            await locationService.setTrackingPaused(false)
+        }
+        resumeAltimeterAfterManualPause()
         enqueueWorkoutEffect { [workoutService] in
             try? await workoutService.resumeWorkout()
         }
@@ -437,6 +479,13 @@ final class CyclingSessionManager {
 
         await pendingCheckpointTask?.value
         pendingCheckpointTask = nil
+        pendingLocationEffectTask?.cancel()
+        pendingLocationEffectTask = nil
+        altimeterLifecycleGeneration &+= 1
+        pendingAltimeterEffectTask?.cancel()
+        pendingAltimeterEffectTask = nil
+        isBarometerEnabledForSession = false
+        isAltimeterPausedForManualPause = false
         await locationService.setAuthorizationLossHandler(nil)
         await locationService.stopTracking()
         await altimeterService.stopUpdates()
@@ -754,6 +803,9 @@ final class CyclingSessionManager {
         await inFlightCheckpointTask?.value
         await liveActivityService.end(finalState: nil)
 
+        altimeterLifecycleGeneration &+= 1
+        isBarometerEnabledForSession = false
+        isAltimeterPausedForManualPause = false
         await locationService.setAuthorizationLossHandler(nil)
         await locationService.stopTracking()
         await altimeterService.stopUpdates()
@@ -827,6 +879,9 @@ final class CyclingSessionManager {
 
         let resumeNow = nowProvider()
         currentWorkoutSegmentStartDate = resumeNow
+        isBarometerEnabledForSession = (altimeterStream != nil)
+        isAltimeterPausedForManualPause = false
+        altimeterLifecycleGeneration &+= 1
 
         liveState.reset()
         liveState.rideID = checkpoint.rideID
@@ -1116,6 +1171,8 @@ final class CyclingSessionManager {
 
     /// 等待当前排队中的 HealthKit 控制副作用、踏频/Di2 副作用、心率唤醒、语音播报、实时活动、断点落盘与后台同步任务完成（便于确定性测试断言）。
     func flushPendingEffects() async {
+        await pendingLocationEffectTask?.value
+        await pendingAltimeterEffectTask?.value
         await pendingWorkoutEffectTask?.value
         await pendingCadenceEffectTask?.value
         await pendingDi2EffectTask?.value
@@ -1316,18 +1373,15 @@ final class CyclingSessionManager {
 
     private func handleCadenceBatteryUpdate(level: Int, updatedAt: Date) {
         guard (0...100).contains(level) else { return }
-        liveState.cadenceBatteryLevel = level
-        guard var sensor = currentSettings.pairedCadenceSensor else { return }
-        let levelChanged = sensor.lastBatteryLevel != level
-        let cooldownElapsed = sensor.lastBatteryUpdatedAt.map {
-            updatedAt.timeIntervalSince($0) >= BLEDeviceConnectionGuard.BatteryReadPolicy.coinCellSmoothed.persistenceCooldownSeconds
-        } ?? true
-        if levelChanged || cooldownElapsed {
-            sensor.lastBatteryLevel = level
-            sensor.lastBatteryUpdatedAt = updatedAt
-            currentSettings.pairedCadenceSensor = sensor
-            onSettingsCalibrated?(currentSettings)
+        if liveState.cadenceBatteryLevel != level {
+            liveState.cadenceBatteryLevel = level
         }
+        guard var sensor = currentSettings.pairedCadenceSensor else { return }
+        guard sensor.lastBatteryLevel != level else { return }
+        sensor.lastBatteryLevel = level
+        sensor.lastBatteryUpdatedAt = updatedAt
+        currentSettings.pairedCadenceSensor = sensor
+        onSettingsCalibrated?(currentSettings)
     }
 
     private func startDi2MonitoringIfPaired(using settings: RideSettings) async {
@@ -1442,7 +1496,8 @@ final class CyclingSessionManager {
             if let gear = sample.gearState {
                 liveState.currentDi2Gear = gear
             }
-            if !sample.secondaryBatteryLevels.isEmpty {
+            if !sample.secondaryBatteryLevels.isEmpty,
+               liveState.di2SecondaryBatteryLevels != sample.secondaryBatteryLevels {
                 liveState.di2SecondaryBatteryLevels = sample.secondaryBatteryLevels
             }
         }
@@ -1497,19 +1552,16 @@ final class CyclingSessionManager {
     private func handleDi2BatteryUpdate(level: Int, updatedAt: Date) {
         guard isDi2MonitoringActive, liveState.state.isActiveSession else { return }
         guard (0...100).contains(level) else { return }
-        liveState.di2BatteryLevel = level
+        if liveState.di2BatteryLevel != level {
+            liveState.di2BatteryLevel = level
+        }
 
-        if var device = currentSettings.pairedDi2Device {
-            let levelChanged = device.lastBatteryLevel != level
-            let cooldownElapsed = device.lastBatteryUpdatedAt.map {
-                updatedAt.timeIntervalSince($0) >= BLEDeviceConnectionGuard.BatteryReadPolicy.directPrimary.persistenceCooldownSeconds
-            } ?? true
-            if levelChanged || cooldownElapsed {
-                device.lastBatteryLevel = level
-                device.lastBatteryUpdatedAt = updatedAt
-                currentSettings.pairedDi2Device = device
-                onSettingsCalibrated?(currentSettings)
-            }
+        if var device = currentSettings.pairedDi2Device,
+           device.lastBatteryLevel != level {
+            device.lastBatteryLevel = level
+            device.lastBatteryUpdatedAt = updatedAt
+            currentSettings.pairedDi2Device = device
+            onSettingsCalibrated?(currentSettings)
         }
 
         if liveState.state.isActiveSession,
@@ -1852,6 +1904,12 @@ final class CyclingSessionManager {
         resetAutoPauseCadenceMonitor()
         powerEstimator.pause()
 
+        enqueueLocationEffect { [locationService] in
+            await locationService.setTrackingPaused(true)
+        }
+        if targetState == .manualPaused {
+            pauseAltimeterForManualPause()
+        }
         enqueueWorkoutEffect { [workoutService] in
             try? await workoutService.pauseWorkout()
         }
@@ -1905,6 +1963,9 @@ final class CyclingSessionManager {
         resetAutoPauseCadenceMonitor()
         powerEstimator.resume()
 
+        enqueueLocationEffect { [locationService] in
+            await locationService.setTrackingPaused(false)
+        }
         enqueueWorkoutEffect { [workoutService] in
             try? await workoutService.resumeWorkout()
         }
@@ -2223,6 +2284,52 @@ final class CyclingSessionManager {
         }
     }
 
+    private func enqueueLocationEffect(_ operation: @escaping @Sendable () async -> Void) {
+        enqueueSerialEffect(into: &pendingLocationEffectTask, operation)
+    }
+
+    private func enqueueAltimeterEffect(_ operation: @escaping @Sendable () async -> Void) {
+        enqueueSerialEffect(into: &pendingAltimeterEffectTask, operation)
+    }
+
+    /// 手动暂停期间停止 `CMAltimeter` 相对高度采集以省电；恢复骑行时再按世代围栏重启并平滑重锚。
+    private func pauseAltimeterForManualPause() {
+        guard isBarometerEnabledForSession, !isAltimeterPausedForManualPause else { return }
+        isAltimeterPausedForManualPause = true
+        altimeterLifecycleGeneration &+= 1
+        altimeterTask?.cancel()
+        altimeterTask = nil
+        enqueueAltimeterEffect { [altimeterService] in
+            await altimeterService.stopUpdates()
+        }
+    }
+
+    private func resumeAltimeterAfterManualPause() {
+        guard isBarometerEnabledForSession, isAltimeterPausedForManualPause else { return }
+        isAltimeterPausedForManualPause = false
+        altimeterLifecycleGeneration &+= 1
+        let expectedSessionGen = sessionGeneration
+        let expectedAltGen = altimeterLifecycleGeneration
+        let service = altimeterService
+        enqueueAltimeterEffect { [weak self] in
+            guard let stream = try? await service.startUpdates() else { return }
+            let shouldAttach: Bool = await MainActor.run {
+                guard let self,
+                      self.sessionGeneration == expectedSessionGen,
+                      self.altimeterLifecycleGeneration == expectedAltGen,
+                      self.liveState.state == .riding,
+                      !self.isAltimeterPausedForManualPause else {
+                    return false
+                }
+                self.startAltimeterTask(stream)
+                return true
+            }
+            if !shouldAttach {
+                await service.stopUpdates()
+            }
+        }
+    }
+
     private func enqueueCadenceEffect(_ operation: @escaping @Sendable () async -> Void) {
         enqueueSerialEffect(into: &pendingCadenceEffectTask, operation)
     }
@@ -2337,6 +2444,7 @@ final class CyclingSessionManager {
     ) {
         lastLiveActivityDispatchedAt = referenceDate
         lastLiveActivityDispatchedStatus = initialState.status
+        pendingLiveActivityBackgroundMode = isApplicationInBackground
         pendingLiveActivityCommand = .start(
             rideID: rideID,
             startDate: startDate,
@@ -2351,10 +2459,13 @@ final class CyclingSessionManager {
         let isStatusTransition = lastLiveActivityDispatchedStatus != currentStatus
         let effectiveForce = force || isStatusTransition
 
-        // 1Hz 心跳前置 6 秒节流守卫：状态切换（骑行/手动暂停/自动暂停/恢复）或 force 必须立即穿透零延迟
+        // 1Hz 心跳前置节流守卫（前台 6s / 后台锁屏 18s）：状态切换（骑行/手动暂停/自动暂停/恢复）或 force 必须立即穿透零延迟
+        let throttleInterval = isApplicationInBackground
+            ? RideLiveActivityManager.backgroundThrottleInterval
+            : RideLiveActivityManager.defaultThrottleInterval
         if !effectiveForce,
            let lastDispatchedAt = lastLiveActivityDispatchedAt,
-           timestamp.timeIntervalSince(lastDispatchedAt) < RideLiveActivityManager.defaultThrottleInterval {
+           timestamp.timeIntervalSince(lastDispatchedAt) < throttleInterval {
             return
         }
 
@@ -2393,7 +2504,13 @@ final class CyclingSessionManager {
         let service = liveActivityService
         liveActivityWorkerTask = Task { @MainActor [weak self] in
             defer { self?.liveActivityWorkerTask = nil }
-            while !Task.isCancelled, let self, let command = self.pendingLiveActivityCommand {
+            while !Task.isCancelled, let self {
+                if let bgMode = self.pendingLiveActivityBackgroundMode {
+                    self.pendingLiveActivityBackgroundMode = nil
+                    await service.setBackgroundMode(bgMode)
+                    continue
+                }
+                guard let command = self.pendingLiveActivityCommand else { break }
                 self.pendingLiveActivityCommand = nil
                 switch command {
                 case .start(let rideID, let startDate, let referenceDate, let initialState):
@@ -2606,6 +2723,12 @@ final class CyclingSessionManager {
     private func cancelAllTasks() {
         stopStreamAndTickerTasks()
 
+        pendingLocationEffectTask?.cancel()
+        pendingLocationEffectTask = nil
+
+        pendingAltimeterEffectTask?.cancel()
+        pendingAltimeterEffectTask = nil
+
         pendingWorkoutEffectTask?.cancel()
         pendingWorkoutEffectTask = nil
 
@@ -2619,6 +2742,7 @@ final class CyclingSessionManager {
         pendingVoiceEffectTask = nil
 
         pendingLiveActivityCommand = nil
+        pendingLiveActivityBackgroundMode = nil
         lastLiveActivityDispatchedAt = nil
         lastLiveActivityDispatchedStatus = nil
         liveActivityWorkerTask?.cancel()

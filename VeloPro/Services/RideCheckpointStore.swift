@@ -538,6 +538,7 @@ actor RideCheckpointStore: RideCheckpointStoreProtocol {
     static let trackLogFileExtension = ".jsonl"
 
     private let customFileURL: URL?
+    private let encoder: JSONEncoder = TrackDateCoding.makeEncoder()
     /// 当从旧版内嵌断点、旧文件名或含截断/超额尾行的 JSONL 恢复后，记住完整干净轨迹点，以便下次增量追加前先无损重写干净 WAL。
     private var pendingTrackLogRecovery: (rideID: UUID, points: [TrackPoint])?
 
@@ -595,8 +596,6 @@ actor RideCheckpointStore: RideCheckpointStoreProtocol {
             at: directoryURL,
             withIntermediateDirectories: true
         )
-
-        let encoder = TrackDateCoding.makeEncoder()
 
         // 1. 先落盘/追加按 rideID 隔离的 WAL 轨迹日志（仅在磁盘写入成功后才清空 pendingTrackLogRecovery）
         if resetTrackLog {

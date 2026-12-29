@@ -584,15 +584,11 @@ final class ExternalSensorDetailSessionController {
         if let battery = sample.batteryLevel, (0...100).contains(battery) {
             verificationBatteryLevel = battery
             if var current = settingsStore.settings.pairedCadenceSensor,
-               current.peripheralUUID == expectedUUID {
-                let changed = current.lastBatteryLevel != battery
-                let cooldown = BLEDeviceConnectionGuard.BatteryReadPolicy.coinCellSmoothed.persistenceCooldownSeconds
-                let cooled = current.lastBatteryUpdatedAt.map { sample.timestamp.timeIntervalSince($0) >= cooldown } ?? true
-                if changed || cooled {
-                    current.lastBatteryLevel = battery
-                    current.lastBatteryUpdatedAt = sample.timestamp
-                    settingsStore.settings.pairedCadenceSensor = current
-                }
+               current.peripheralUUID == expectedUUID,
+               current.lastBatteryLevel != battery {
+                current.lastBatteryLevel = battery
+                current.lastBatteryUpdatedAt = sample.timestamp
+                settingsStore.settings.pairedCadenceSensor = current
             }
         }
 
@@ -691,12 +687,11 @@ final class ExternalSensorDetailSessionController {
         if let battery = sample.batteryLevel, (0...100).contains(battery) {
             verificationBatteryLevel = battery
             if var current = settingsStore.settings.pairedDi2Device,
-               current.peripheralUUID == expectedUUID {
-                if current.lastBatteryLevel != battery || current.lastBatteryUpdatedAt != sample.timestamp {
-                    current.lastBatteryLevel = battery
-                    current.lastBatteryUpdatedAt = sample.timestamp
-                    settingsStore.settings.pairedDi2Device = current
-                }
+               current.peripheralUUID == expectedUUID,
+               current.lastBatteryLevel != battery {
+                current.lastBatteryLevel = battery
+                current.lastBatteryUpdatedAt = sample.timestamp
+                settingsStore.settings.pairedDi2Device = current
             }
         }
 

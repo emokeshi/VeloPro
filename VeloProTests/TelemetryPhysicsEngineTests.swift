@@ -325,6 +325,57 @@ struct TelemetryPhysicsEngineTests {
         ))
     }
 
+    @Test("B1: CoreLocation 动态精度在前台骑行与后台/暂停间无损切换、幂等防重复赋值且退追踪对称清理观察者")
+    @MainActor
+    func dynamicCoreLocationAccuracyTransitionsIdempotencyAndObserverCleanup() {
+        #expect(ActiveLocationAccuracyMode.resolve(isForeground: true, isPaused: false).desiredAccuracy == kCLLocationAccuracyBestForNavigation)
+        #expect(ActiveLocationAccuracyMode.resolve(isForeground: false, isPaused: false).desiredAccuracy == kCLLocationAccuracyBest)
+        #expect(ActiveLocationAccuracyMode.resolve(isForeground: true, isPaused: true).desiredAccuracy == kCLLocationAccuracyBest)
+        #expect(ActiveLocationAccuracyMode.resolve(isForeground: false, isPaused: true).desiredAccuracy == kCLLocationAccuracyBest)
+
+        let driver = CoreLocationDriver(initialIsForeground: true)
+        #expect(driver.currentDesiredAccuracy == kCLLocationAccuracyBest)
+        #expect(driver.activeLifecycleObserverCountForTesting == 0)
+
+        // 1. 进入前台活跃骑行 -> 升至 BestForNavigation 并挂载前后台观察者
+        driver.beginTrackingAccuracySessionForTesting(isForeground: true, isPaused: false)
+        #expect(driver.currentDesiredAccuracy == kCLLocationAccuracyBestForNavigation)
+        #expect(driver.activeLifecycleObserverCountForTesting == 2)
+        let countAfterStart = driver.accuracyAssignmentCount
+
+        // 幂等校验：重复切前台不产生多余 desiredAccuracy 赋值
+        driver.setApplicationInForeground(true)
+        #expect(driver.accuracyAssignmentCount == countAfterStart)
+
+        // 2. 锁屏/退后台 -> 降级 kCLLocationAccuracyBest，重复通知幂等
+        driver.setApplicationInForeground(false)
+        #expect(driver.currentDesiredAccuracy == kCLLocationAccuracyBest)
+        let countAfterBg = driver.accuracyAssignmentCount
+        #expect(countAfterBg == countAfterStart + 1)
+        driver.setApplicationInForeground(false)
+        #expect(driver.accuracyAssignmentCount == countAfterBg)
+
+        // 3. 后台期间暂停再恢复仍保持 Best，回前台后才恢复 BestForNavigation
+        driver.setTrackingPaused(true)
+        #expect(driver.currentDesiredAccuracy == kCLLocationAccuracyBest)
+        #expect(driver.accuracyAssignmentCount == countAfterBg)
+        driver.setTrackingPaused(false)
+        #expect(driver.currentDesiredAccuracy == kCLLocationAccuracyBest)
+        driver.setApplicationInForeground(true)
+        #expect(driver.currentDesiredAccuracy == kCLLocationAccuracyBestForNavigation)
+
+        // 4. 前台暂停 -> 降级 Best；恢复 -> 升回 BestForNavigation
+        driver.setTrackingPaused(true)
+        #expect(driver.currentDesiredAccuracy == kCLLocationAccuracyBest)
+        driver.setTrackingPaused(false)
+        #expect(driver.currentDesiredAccuracy == kCLLocationAccuracyBestForNavigation)
+
+        // 5. 停止追踪对称移除观察者并回到待命精度
+        driver.endTrackingAccuracySessionForTesting()
+        #expect(driver.activeLifecycleObserverCountForTesting == 0)
+        #expect(driver.currentDesiredAccuracy == kCLLocationAccuracyBest)
+    }
+
     // MARK: - 气压计、1.8m 滞回爬升与 30m 滑动坡度
 
     @Test("气压计首次高置信度 GPS 校准、乱序到达、长途防漂移与无气压计降级滤波")
