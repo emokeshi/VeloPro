@@ -824,21 +824,6 @@ def _startup_bootstrap_dirs_sync() -> None:
     ensure_admin_meta_db()
 
 
-def _startup_storage_maintenance_sync() -> None:
-    _startup_bootstrap_dirs_sync()
-    with _tts_cache_lock:
-        _cleanup_stale_tts_cache_locked()
-
-    # 保留根目录原有 data/velopro.db 与 data/tracks/ 作为安全存档，仅维护 users/<user_id>/ 隔离库
-    for user_id in list_existing_user_ids():
-        try:
-            paths = ensure_user_storage_ready(user_id)
-            cleanup_orphan_track_files(paths)
-            run_rolling_backup_if_needed(paths, force=False)
-        except Exception:
-            logger.exception("Failed startup maintenance for user %s", user_id)
-
-
 def _maintain_single_user_sync(user_id: str) -> None:
     paths = get_existing_user_storage_ready(user_id)
     if paths is None:
@@ -1702,20 +1687,6 @@ def stage_tracks_gzip_temp(
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
-
-
-def write_tracks_gzip_atomic(
-    paths: UserStoragePaths,
-    ride_id: str,
-    points: list[TrackPointModel],
-) -> None:
-    tmp_path = stage_tracks_gzip_temp(paths, ride_id, points)
-    target = track_file_path(paths, ride_id)
-    try:
-        os.replace(tmp_path, target)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
 
 
 # MARK: - API Routes
@@ -3896,7 +3867,7 @@ def _compute_km_split_highlights(
 
 def _compute_historical_baseline(
     conn: sqlite3.Connection,
-    ride_row: sqlite3.Row,
+    ride_row: sqlite3.Row | dict[str, Any],
     this_distance_km: float,
     this_speed_kmh: float,
     this_avg_hr: int | None,
@@ -4591,8 +4562,11 @@ def _karvonen_zone_boundaries(max_hr: int, rest_hr: int) -> tuple[int, int, int,
     return z2_lower, z3_lower, z4_lower, z5_lower
 
 
-def _karvonen_zone(hr_bpm: float, max_hr: int, rest_hr: int) -> str:
-    z2_lower, z3_lower, z4_lower, z5_lower = _karvonen_zone_boundaries(max_hr, rest_hr)
+def _karvonen_zone_for_boundaries(
+    hr_bpm: float,
+    boundaries: tuple[int, int, int, int],
+) -> str:
+    z2_lower, z3_lower, z4_lower, z5_lower = boundaries
     hr_int = int(math.floor(hr_bpm + 0.5))
     if hr_int < z2_lower:
         return "Z1"
@@ -4603,6 +4577,10 @@ def _karvonen_zone(hr_bpm: float, max_hr: int, rest_hr: int) -> str:
     if hr_int < z5_lower:
         return "Z4"
     return "Z5"
+
+
+def _karvonen_zone(hr_bpm: float, max_hr: int, rest_hr: int) -> str:
+    return _karvonen_zone_for_boundaries(hr_bpm, _karvonen_zone_boundaries(max_hr, rest_hr))
 
 
 def _is_isolated_hr_spike(
@@ -4746,6 +4724,7 @@ def _recompute_hr_zones_from_track(
     despiked_samples = _despike_heart_rate_samples(
         [(sanitized_points[idx]["ts"], float(sanitized_points[idx]["heartRate"])) for idx in hr_indices]
     )
+    hr_zone_boundaries = _karvonen_zone_boundaries(max_hr, rest_hr)
 
     accumulated = 0.0
     for j in range(1, len(hr_indices)):
@@ -4756,13 +4735,13 @@ def _recompute_hr_zones_from_track(
         dt = (curr_ts - prev_ts).total_seconds()
         if _is_hr_pause_span(sanitized_points, prev_idx, curr_idx, dt):
             continue
-        zone = _karvonen_zone(float(prev_hr), max_hr, rest_hr)
+        zone = _karvonen_zone_for_boundaries(float(prev_hr), hr_zone_boundaries)
         zones[zone] += dt
         accumulated += dt
 
     if accumulated <= 0.0:
         for _, hr_val in despiked_samples:
-            zone = _karvonen_zone(float(hr_val), max_hr, rest_hr)
+            zone = _karvonen_zone_for_boundaries(float(hr_val), hr_zone_boundaries)
             zones[zone] += 1.0
 
     return zones
@@ -5733,7 +5712,7 @@ def _drivetrain_fingerprint_token(drivetrain: dict[str, Any] | None) -> str | No
 
 def compute_ride_analysis_features(
     conn: sqlite3.Connection,
-    ride_row: sqlite3.Row,
+    ride_row: sqlite3.Row | dict[str, Any],
     raw_track_points: list[dict[str, Any]],
     user_profile: dict[str, Any] | None = None,
     post_workout_recovery: dict[str, Any] | None = None,
@@ -6698,9 +6677,6 @@ def _resolve_gear_token_cached(
     paths: UserStoragePaths,
     ride_id: str,
     profile: dict[str, Any],
-    *,
-    preloaded_raw_points: list[dict[str, Any]] | None = None,
-    precomputed_drivetrain: Any = _UNSET,
 ) -> tuple[str | None, list[dict[str, Any]] | None, Any]:
     """LRU 缓存 (user_id, ride_id, track_st_mtime_ns, track_st_size, dt_token) -> gear_token。
     命中时跳过 gzip 解压与 json.loads；未命中时返回加载的轨迹与齿比结果供下游复用。
@@ -6709,30 +6685,22 @@ def _resolve_gear_token_cached(
     try:
         st = target.stat()
     except OSError:
-        return None, ([] if preloaded_raw_points is None else preloaded_raw_points), None
+        return None, [], None
 
     dt_token = _drivetrain_config_fingerprint_token(profile.get("di2_drivetrain")) or ""
     cache_key = (paths.user_id, ride_id, st.st_mtime_ns, st.st_size, dt_token)
 
-    if precomputed_drivetrain is _UNSET:
-        with _gear_token_cache_lock:
-            if cache_key in _gear_token_cache:
-                _gear_token_cache.move_to_end(cache_key)
-                return _gear_token_cache[cache_key], preloaded_raw_points, _UNSET
+    with _gear_token_cache_lock:
+        if cache_key in _gear_token_cache:
+            _gear_token_cache.move_to_end(cache_key)
+            return _gear_token_cache[cache_key], None, _UNSET
 
-    raw_points = (
-        preloaded_raw_points
-        if preloaded_raw_points is not None
-        else _load_ride_track_points_for_analysis(paths, ride_id)
+    raw_points = _load_ride_track_points_for_analysis(paths, ride_id)
+    drivetrain = _compute_drivetrain_usage(
+        raw_points,
+        drivetrain_config=profile.get("di2_drivetrain"),
+        bike_type=profile.get("bike_type"),
     )
-    if precomputed_drivetrain is _UNSET:
-        drivetrain = _compute_drivetrain_usage(
-            raw_points,
-            drivetrain_config=profile.get("di2_drivetrain"),
-            bike_type=profile.get("bike_type"),
-        )
-    else:
-        drivetrain = precomputed_drivetrain
     gear_token = _drivetrain_fingerprint_token(drivetrain)
 
     with _gear_token_cache_lock:
@@ -7447,8 +7415,6 @@ class RideAnalysisScheduler:
         di2_drivetrain: dict[str, Any] | str | None = None,
         post_workout_recovery: dict[str, Any] | None = None,
         preserve_cached_recovery: bool = False,
-        preloaded_raw_points: list[dict[str, Any]] | None = None,
-        precomputed_drivetrain: Any = _UNSET,
     ) -> tuple[
         sqlite3.Row,
         str,
@@ -7487,8 +7453,6 @@ class RideAnalysisScheduler:
             paths,
             ride_id,
             profile,
-            preloaded_raw_points=preloaded_raw_points,
-            precomputed_drivetrain=precomputed_drivetrain,
         )
         expected_fingerprint = _build_analysis_context_fingerprint(
             profile,
@@ -7531,16 +7495,16 @@ class RideAnalysisScheduler:
         di2_drivetrain: dict[str, Any] | str | None = None,
         post_workout_recovery: dict[str, Any] | None = None,
         preserve_cached_recovery: bool = False,
-    ) -> tuple[str, str, RideAnalysisReportResponse | None, list[dict[str, Any]] | None, Any]:
+    ) -> tuple[str, str, RideAnalysisReportResponse | None, dict[str, Any] | None]:
         paths = get_existing_user_storage_ready(user_id)
         if paths is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
         with get_user_db(paths) as conn:
             (
-                _,
+                ride_row,
                 ride_updated_at,
-                _,
-                _,
+                profile,
+                eff_recovery,
                 expected_fingerprint,
                 cached,
                 preloaded_raw_points,
@@ -7560,13 +7524,19 @@ class RideAnalysisScheduler:
                 post_workout_recovery=post_workout_recovery,
                 preserve_cached_recovery=preserve_cached_recovery,
             )
-            return (
-                ride_updated_at,
-                expected_fingerprint,
-                cached,
-                None if cached is not None else preloaded_raw_points,
-                _UNSET if cached is not None else precomputed_drivetrain,
-            )
+            if cached is not None:
+                return ride_updated_at, expected_fingerprint, cached, None
+            preloaded_lookup: dict[str, Any] = {
+                "paths": paths,
+                "ride_row": dict(ride_row),
+                "ride_updated_at": ride_updated_at,
+                "profile": profile,
+                "eff_recovery": eff_recovery,
+                "expected_fingerprint": expected_fingerprint,
+                "raw_track_points": preloaded_raw_points,
+                "drivetrain_usage": precomputed_drivetrain,
+            }
+            return ride_updated_at, expected_fingerprint, None, preloaded_lookup
 
     @staticmethod
     def _prepare_analysis_payload_sync(
@@ -7583,8 +7553,7 @@ class RideAnalysisScheduler:
         di2_drivetrain: dict[str, Any] | str | None = None,
         post_workout_recovery: dict[str, Any] | None = None,
         preserve_cached_recovery: bool = False,
-        preloaded_raw_points: list[dict[str, Any]] | None = None,
-        precomputed_drivetrain: Any = _UNSET,
+        preloaded_lookup: dict[str, Any] | None = None,
     ) -> tuple[
         UserStoragePaths,
         str,
@@ -7594,6 +7563,28 @@ class RideAnalysisScheduler:
         dict[str, Any] | None,
         str | None,
     ]:
+        if preloaded_lookup is not None:
+            paths = preloaded_lookup["paths"]
+            ride_row = preloaded_lookup["ride_row"]
+            ride_updated_at = preloaded_lookup["ride_updated_at"]
+            profile = preloaded_lookup["profile"]
+            eff_recovery = preloaded_lookup["eff_recovery"]
+            expected_fingerprint = preloaded_lookup["expected_fingerprint"]
+            raw_track_points = preloaded_lookup["raw_track_points"]
+            drivetrain_usage = preloaded_lookup["drivetrain_usage"]
+            if raw_track_points is None:
+                raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
+            with get_user_db(paths) as conn:
+                llm_features, visual_payload, tag_tone = compute_ride_analysis_features(
+                    conn=conn,
+                    ride_row=ride_row,
+                    raw_track_points=raw_track_points,
+                    user_profile=profile,
+                    post_workout_recovery=eff_recovery,
+                    precomputed_drivetrain=drivetrain_usage,
+                )
+            return paths, ride_updated_at, expected_fingerprint, None, llm_features, visual_payload, tag_tone
+
         paths = get_existing_user_storage_ready(user_id)
         if paths is None:
             detail = "Ride not found" if is_foreground else "User storage removed"
@@ -7622,8 +7613,6 @@ class RideAnalysisScheduler:
                 di2_drivetrain=di2_drivetrain,
                 post_workout_recovery=post_workout_recovery,
                 preserve_cached_recovery=preserve_cached_recovery,
-                preloaded_raw_points=preloaded_raw_points,
-                precomputed_drivetrain=precomputed_drivetrain,
             )
             if cached is not None:
                 return paths, ride_updated_at, expected_fingerprint, cached, None, None, None
@@ -7719,8 +7708,7 @@ class RideAnalysisScheduler:
             ride_updated_at,
             expected_fingerprint,
             cached,
-            preloaded_raw_points,
-            precomputed_drivetrain,
+            preloaded_lookup,
         ) = await asyncio.to_thread(
             self._lookup_foreground_ride_and_cache_sync,
             user_id=user_id,
@@ -7749,6 +7737,7 @@ class RideAnalysisScheduler:
         while True:
             existing_task = self._inflight.get(key)
             if existing_task is not None and not existing_task.done():
+                preloaded_lookup = None
                 try:
                     result = await asyncio.shield(existing_task)
                     if (
@@ -7785,8 +7774,7 @@ class RideAnalysisScheduler:
                 di2_drivetrain=di2_drivetrain,
                 post_workout_recovery=post_workout_recovery,
                 preserve_cached_recovery=preserve_cached_recovery,
-                preloaded_raw_points=preloaded_raw_points,
-                precomputed_drivetrain=precomputed_drivetrain,
+                preloaded_lookup=preloaded_lookup,
             )
         )
         self._register_inflight(key, task)
@@ -7839,8 +7827,7 @@ class RideAnalysisScheduler:
         di2_drivetrain: dict[str, Any] | str | None = None,
         post_workout_recovery: dict[str, Any] | None = None,
         preserve_cached_recovery: bool = False,
-        preloaded_raw_points: list[dict[str, Any]] | None = None,
-        precomputed_drivetrain: Any = _UNSET,
+        preloaded_lookup: dict[str, Any] | None = None,
     ) -> RideAnalysisReportResponse:
         assert self._slot_gate is not None
         (
@@ -7865,8 +7852,7 @@ class RideAnalysisScheduler:
             di2_drivetrain=di2_drivetrain,
             post_workout_recovery=post_workout_recovery,
             preserve_cached_recovery=preserve_cached_recovery,
-            preloaded_raw_points=preloaded_raw_points,
-            precomputed_drivetrain=precomputed_drivetrain,
+            preloaded_lookup=preloaded_lookup,
         )
         if cached is not None:
             return cached
@@ -9341,6 +9327,7 @@ def _recompute_ride_metrics(
 
     # 4. Heart rate (despiked optical spikes, 45s gap cap, pause exclusion, time-weighted average, max, Karvonen HRR Z1~Z5)
     zones = {f"Z{i}": 0.0 for i in range(1, 6)}
+    hr_zone_boundaries = _karvonen_zone_boundaries(max_hr, rest_hr)
     hr_weighted_sum = 0.0
     hr_weighted_time = 0.0
     valid_hrs: list[int] = []
@@ -9368,7 +9355,7 @@ def _recompute_ride_metrics(
                 continue
             hr_weighted_sum += float(prev_hr) * dt
             hr_weighted_time += dt
-            zones[_karvonen_zone(float(prev_hr), max_hr, rest_hr)] += dt
+            zones[_karvonen_zone_for_boundaries(float(prev_hr), hr_zone_boundaries)] += dt
 
     if valid_hrs:
         if hr_weighted_time > 0.0:
@@ -9376,7 +9363,7 @@ def _recompute_ride_metrics(
         else:
             average_heart_rate = int(round(sum(valid_hrs) / len(valid_hrs)))
             for hr_val in valid_hrs:
-                zones[_karvonen_zone(float(hr_val), max_hr, rest_hr)] += 1.0
+                zones[_karvonen_zone_for_boundaries(float(hr_val), hr_zone_boundaries)] += 1.0
         max_heart_rate: int | None = max(max(valid_hrs), average_heart_rate)
     else:
         average_heart_rate = None

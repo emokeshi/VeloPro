@@ -446,14 +446,6 @@ nonisolated extension ExternalSensorBindingRepresentable {
         return name
     }
 
-    /// 是否设置了区别于硬件广播名的自定义别名。
-    var hasCustomAlias: Bool {
-        guard let trimmed = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return false
-        }
-        return trimmed != name
-    }
-
     /// 短设备标识（UUID 末 4 位大写），用于防重名识别。
     var shortIdentifier: String {
         BLEDeviceConnectionGuard.shortIdentifier(for: peripheralUUID)
@@ -811,8 +803,6 @@ nonisolated enum Di2ChainringConfig: Codable, Equatable, Sendable {
 
     static let single1xTeethRange: ClosedRange<Int> = 24...62
     static let double2xTeethRange: ClosedRange<Int> = 20...65
-    static let default1x: Di2ChainringConfig = .single1x(teeth: 52)
-    static let default2x: Di2ChainringConfig = .double2x(smallTeeth: 36, largeTeeth: 52)
 
     struct Double2xPreset: Equatable, Sendable, Identifiable {
         let smallTeeth: Int
@@ -820,7 +810,6 @@ nonisolated enum Di2ChainringConfig: Codable, Equatable, Sendable {
 
         var id: String { "\(largeTeeth)-\(smallTeeth)" }
         var displayLabel: String { "\(largeTeeth)-\(smallTeeth)T" }
-        var config: Di2ChainringConfig { .double2x(smallTeeth: smallTeeth, largeTeeth: largeTeeth) }
     }
 
     static let single1xQuickPresets: [Int] = [32, 36, 40, 42, 46, 48, 50, 52, 54]
@@ -1083,10 +1072,6 @@ nonisolated struct Di2DrivetrainConfig: Codable, Equatable, Sendable {
         Self.sanitizeCustomCassetteCogs(customCassetteCogs) ?? cassettePreset.cogTeeth
     }
 
-    var rearSpeedCount: Int {
-        effectiveCassetteCogs.count
-    }
-
     var cassetteDisplayLabel: String {
         if let custom = Self.sanitizeCustomCassetteCogs(customCassetteCogs),
            let largest = custom.first,
@@ -1094,10 +1079,6 @@ nonisolated struct Di2DrivetrainConfig: Codable, Equatable, Sendable {
             return "\(smallest)-\(largest)T(\(custom.count)速)"
         }
         return cassettePreset.displayLabel
-    }
-
-    var specSummaryLabel: String {
-        "\(chainring.displayLabel) · \(cassetteDisplayLabel)"
     }
 
     /// 稳定指纹摘要（供云端档案签名与 AI 上下文指纹双端对齐）。

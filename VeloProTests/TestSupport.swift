@@ -670,25 +670,6 @@ actor StubVoiceService: VoiceAnnouncementServiceProtocol {
         distanceMeters: Double,
         averageSpeedKmh: Double,
         heartRateBpm: Int?,
-        cadenceRpm: Int?
-    ) async {
-        liveMetricsAnnouncements.append(
-            RecordedLiveMetrics(
-                distanceMeters: distanceMeters,
-                averageSpeedKmh: averageSpeedKmh,
-                currentSpeedKmh: nil,
-                speedMode: nil,
-                heartRateBpm: heartRateBpm,
-                cadenceRpm: cadenceRpm,
-                speakerStyle: nil
-            )
-        )
-    }
-
-    func announceLiveRideMetrics(
-        distanceMeters: Double,
-        averageSpeedKmh: Double,
-        heartRateBpm: Int?,
         cadenceRpm: Int?,
         speakerStyle: VoiceCueSpeakerStyle,
         serverSettings: RideSettings?
@@ -727,10 +708,6 @@ actor StubVoiceService: VoiceAnnouncementServiceProtocol {
                 speakerStyle: speakerStyle
             )
         )
-    }
-
-    func announceLowDi2Battery(percent: Int) async {
-        lowBatteryAnnouncements.append(RecordedLowBattery(percent: percent, speakerStyle: nil))
     }
 
     func announceLowDi2Battery(
@@ -893,7 +870,7 @@ nonisolated final class StubSyncService: RideSyncServiceProtocol, Sendable {
     }
 
     func updateRemoteTitle(rideID: UUID, title: String, updatedAt: Date, settings: RideSettings) async -> Bool { true }
-    func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool { true }
+    func deleteRemoteRide(rideID: UUID, settings: RideSettings, userID: String) async -> Bool { true }
 
     func syncUserProfile(settings: RideSettings) async -> Bool {
         state.withLock { $0.syncedProfileSettings.append(settings) }

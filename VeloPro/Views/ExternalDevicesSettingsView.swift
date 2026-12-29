@@ -64,115 +64,6 @@ nonisolated enum ExternalSensorBadgeState: Equatable, Sendable {
     }
 }
 
-/// 设置首页「外接设备」瓷砖副标题格式化器（同时兼顾 Apple 健康心率通道与已启用 BLE 传感器状态）。
-nonisolated enum ExternalDevicesEntrySummary: Sendable {
-    struct DisplaySummary: Equatable, Sendable {
-        let subtitle: String
-        let isHighlighted: Bool
-    }
-
-    static func resolve(
-        isHeartRateActive: Bool,
-        isHeartRateAuthorized: Bool,
-        pairedCadence: CadenceSensorBinding?,
-        cadenceBattery: Int?,
-        cadenceState: CadenceSensorConnectionState,
-        pairedDi2: Di2DeviceBinding?,
-        di2Battery: Int?,
-        di2State: Di2ConnectionState,
-        isRidingSessionActive: Bool
-    ) -> DisplaySummary {
-        let activeCadence = pairedCadence?.isEnabled == true ? pairedCadence : nil
-        let activeDi2 = pairedDi2?.isEnabled == true ? pairedDi2 : nil
-        let hasDisabledSensor = (pairedCadence?.isEnabled == false) || (pairedDi2?.isEnabled == false)
-
-        let hrCompactLabel: String? = if isHeartRateActive {
-            "心率在线"
-        } else if isHeartRateAuthorized {
-            "心率就绪"
-        } else {
-            nil
-        }
-
-        let enabledCount = (activeCadence != nil ? 1 : 0) + (activeDi2 != nil ? 1 : 0)
-        let isHighlighted = isHeartRateActive || isHeartRateAuthorized || enabledCount > 0
-
-        if enabledCount == 0 {
-            if isHeartRateActive {
-                let text = hasDisabledSensor ? "心率在线 · 外设停用" : "心率已连接"
-                return DisplaySummary(subtitle: text, isHighlighted: true)
-            }
-            if isHeartRateAuthorized {
-                let text = hasDisabledSensor ? "心率就绪 · 外设停用" : "心率已就绪"
-                return DisplaySummary(subtitle: text, isHighlighted: true)
-            }
-            return DisplaySummary(
-                subtitle: hasDisabledSensor ? "外设已停用" : "未连接",
-                isHighlighted: false
-            )
-        }
-
-        if enabledCount == 1 {
-            let sensorSegment: String
-            if activeCadence != nil {
-                if isRidingSessionActive {
-                    if cadenceState == .connected {
-                        sensorSegment = cadenceBattery.map { "踏频 \($0)%" } ?? "踏频在线"
-                    } else {
-                        sensorSegment = "踏频\(cadenceState.displayName)"
-                    }
-                } else {
-                    sensorSegment = cadenceBattery.map { "踏频 \($0)%" } ?? "踏频"
-                }
-            } else {
-                if isRidingSessionActive {
-                    if di2State == .connected {
-                        sensorSegment = di2Battery.map { "电变 \($0)%" } ?? "电变在线"
-                    } else {
-                        sensorSegment = "电变\(di2State.displayName)"
-                    }
-                } else {
-                    sensorSegment = di2Battery.map { "电变 \($0)%" } ?? "电变"
-                }
-            }
-
-            if let hrCompactLabel {
-                return DisplaySummary(
-                    subtitle: "\(hrCompactLabel) · \(sensorSegment)",
-                    isHighlighted: isHighlighted
-                )
-            }
-            return DisplaySummary(subtitle: sensorSegment, isHighlighted: isHighlighted)
-        }
-
-        // 同时启用踏频与电变
-        if isRidingSessionActive {
-            let connectedBLECount = (cadenceState == .connected ? 1 : 0) + (di2State == .connected ? 1 : 0)
-            let bleSegment = connectedBLECount > 0
-                ? "\(connectedBLECount)/\(enabledCount) 外设在线"
-                : "2 项外设连接中"
-            if let hrCompactLabel {
-                return DisplaySummary(
-                    subtitle: "\(hrCompactLabel) · \(bleSegment)",
-                    isHighlighted: true
-                )
-            }
-            return DisplaySummary(subtitle: bleSegment, isHighlighted: true)
-        }
-
-        if let hrCompactLabel {
-            return DisplaySummary(
-                subtitle: "\(hrCompactLabel) · 踏频 · 电变",
-                isHighlighted: true
-            )
-        }
-        var parts: [String] = []
-        parts.append(cadenceBattery.map { "踏频 \($0)%" } ?? "踏频")
-        parts.append(di2Battery.map { "电变 \($0)%" } ?? "电变")
-        return DisplaySummary(subtitle: parts.joined(separator: " · "), isHighlighted: true)
-    }
-}
-
 /// 扫描配对前实连协议握手验证结果。
 nonisolated enum ExternalSensorPairingResult: Equatable, Sendable {
     case verified(batteryLevel: Int?)
@@ -796,10 +687,6 @@ struct ExternalDevicesSettingsView: View {
 
     private var unconfiguredKinds: [ExternalSensorKind] {
         ExternalSensorKind.allCases.filter { !pairedKinds.contains($0) }
-    }
-
-    private func isPaired(_ kind: ExternalSensorKind) -> Bool {
-        pairedKinds.contains(kind)
     }
 
     var body: some View {

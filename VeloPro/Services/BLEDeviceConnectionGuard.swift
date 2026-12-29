@@ -229,15 +229,6 @@ nonisolated enum BLEDeviceConnectionGuard: Sendable {
         }
     }
 
-    /// 将新发现的外设更新至去重字典并返回按 RSSI 降序排列的稳定列表。
-    static func upsertAndSortDiscovered<Device: BLEDiscoveredDeviceRepresentable>(
-        _ device: Device,
-        in storage: inout [String: Device]
-    ) -> [Device] {
-        storage[device.peripheralUUID] = device
-        return sortDiscovered(Array(storage.values))
-    }
-
     /// 严格按 Bluetooth SIG Battery Level（0x2A19）规范解析首个无符号字节（0...100，过滤 > 100 保留/异常值）。
     static func parseBatteryLevel(_ data: Data) -> Int? {
         guard let rawByte = data.first, rawByte <= 100 else { return nil }

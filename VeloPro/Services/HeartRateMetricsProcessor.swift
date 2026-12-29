@@ -884,7 +884,6 @@ nonisolated enum HeartRateBaselineCalibrator: Sendable {
     static let maxValidRestingHeartRate: Int = PhysiologyBounds.validRestingHeartRateRange.upperBound
     static let fallbackRestingHeartRate: Int = PhysiologyBounds.fallbackRestingHeartRate
     static let minValidActiveHeartRate: Int = PhysiologyBounds.minValidActiveHeartRate
-    static let minPhysiologicalMaxHeartRate: Int = PhysiologyBounds.validMaxHeartRateRange.lowerBound
     static let maxPhysiologicalMaxHeartRate: Int = PhysiologyBounds.validMaxHeartRateRange.upperBound
     static let sustainedWindowSeconds: TimeInterval = 5.0
     /// 兼容常规 1–5s 实时心率与外部导入/手表 15–45s 稀疏心率采样，防止有效高心率冲刺因采样间隔略超 15s 被整段丢弃。

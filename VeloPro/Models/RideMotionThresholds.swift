@@ -23,12 +23,6 @@ nonisolated enum RideMotionThresholds: Sendable {
     /// 与 `liveStationarySpeedMetersPerSecond` 对齐，判定静止冻结后 UI 显示速度干净归零为 `0.0`，杜绝 `0.8–1.4 km/h` 拖尾抖动。
     static let liveStationaryZeroSnapMetersPerSecond: Double = 0.5
 
-    /// 自动暂停默认触发速度（3.0 km/h ≈ 0.833 m/s），与恢复速度构成滞回防抖区间。
-    static let defaultAutoPauseSpeedKmh: Double = 3.0
-
-    /// 自动恢复默认触发速度（5.0 km/h ≈ 1.389 m/s），高于暂停阈值避免低速抖动频繁切换。
-    static let defaultAutoResumeSpeedKmh: Double = 5.0
-
     // MARK: - 2. 离线移动时间与停顿判定（Offline / Post-processing）
 
     /// 离线移动速度门槛（0.7 m/s ≈ 2.5 km/h）：
@@ -91,7 +85,6 @@ nonisolated enum PhysiologyBounds: Sendable {
 
     /// 有效骑行速度物理上限（`35.0 m/s = 126.0 km/h`）。
     static let maxValidSpeedMetersPerSecond: Double = 35.0
-    static let maxValidSpeedKmh: Double = maxValidSpeedMetersPerSecond * 3.6
 
     /// 合法机械/估算功率上限（`2000.0 W`）。
     static let maxValidPowerWatts: Double = 2000.0

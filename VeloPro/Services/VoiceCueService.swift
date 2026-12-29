@@ -381,15 +381,6 @@ actor VoiceTTSCacheStore {
         return url
     }
 
-    func loadAudio(for text: String, style: VoiceCueSpeakerStyle) -> Data? {
-        guard let url = cachedAudioURL(for: text, style: style),
-              let data = try? Data(contentsOf: url),
-              !data.isEmpty else {
-            return nil
-        }
-        return data
-    }
-
     func saveAudio(
         _ data: Data,
         for text: String,
@@ -549,17 +540,12 @@ nonisolated final class URLSessionNeuralTTSClient: NeuralTTSClientProtocol, Send
 protocol AudioSessionControlling: AnyObject, Sendable {
     func activateVoicePromptDucking() throws
     func activateVoicePromptFallbackMixing() throws
-    func deactivateVoicePromptDucking()
     func deactivateVoicePromptDuckingThrowing() throws
 }
 
 extension AudioSessionControlling {
     func activateVoicePromptFallbackMixing() throws {
         try activateVoicePromptDucking()
-    }
-
-    func deactivateVoicePromptDuckingThrowing() throws {
-        deactivateVoicePromptDucking()
     }
 }
 
@@ -635,15 +621,6 @@ final class SystemAudioSessionController: AudioSessionControlling {
 
     func deactivateVoicePromptDuckingThrowing() throws {
         try audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
-    }
-
-    func deactivateVoicePromptDucking() {
-        do {
-            try deactivateVoicePromptDuckingThrowing()
-        } catch {
-            let nsError = error as NSError
-            Self.logger.warning("Failed to deactivate AVAudioSession (domain=\(nsError.domain, privacy: .public), code=\(nsError.code)): \(error.localizedDescription, privacy: .public)")
-        }
     }
 }
 
@@ -1450,22 +1427,6 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
         distanceMeters: Double,
         averageSpeedKmh: Double,
         heartRateBpm: Int?,
-        cadenceRpm: Int?
-    ) async {
-        await announceLiveRideMetrics(
-            distanceMeters: distanceMeters,
-            averageSpeedKmh: averageSpeedKmh,
-            heartRateBpm: heartRateBpm,
-            cadenceRpm: cadenceRpm,
-            speakerStyle: .female,
-            serverSettings: nil
-        )
-    }
-
-    func announceLiveRideMetrics(
-        distanceMeters: Double,
-        averageSpeedKmh: Double,
-        heartRateBpm: Int?,
         cadenceRpm: Int?,
         speakerStyle: VoiceCueSpeakerStyle,
         serverSettings: RideSettings?
@@ -1508,10 +1469,6 @@ actor VoiceCueService: VoiceAnnouncementServiceProtocol {
     }
 
     /// 电变主电池低电量语音提醒（参数化电池标签与剩余百分比，压低背景音乐不打断播放）。
-    func announceLowDi2Battery(percent: Int) async {
-        await announceLowDi2Battery(percent: percent, speakerStyle: .female, serverSettings: nil)
-    }
-
     func announceLowDi2Battery(
         percent: Int,
         speakerStyle: VoiceCueSpeakerStyle,

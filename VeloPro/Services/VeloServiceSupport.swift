@@ -97,14 +97,6 @@ nonisolated final class MutexLRUCache<Key: Hashable & Sendable, Value: Sendable>
         }
     }
 
-    func touch(_ key: Key) {
-        storage.withLock { state in
-            guard state.entries[key] != nil else { return }
-            state.accessOrder.removeAll { $0 == key }
-            state.accessOrder.append(key)
-        }
-    }
-
     func insert(_ value: Value, forKey key: Key) {
         storage.withLock { state in
             state.entries[key] = value

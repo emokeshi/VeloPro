@@ -80,11 +80,6 @@ nonisolated enum RideSharePosterTemplate: String, CaseIterable, Identifiable, Se
         }
     }
 
-    /// 是否支持用户实拍照片背景。
-    var supportsUserPhoto: Bool {
-        self == .photoStory
-    }
-
     /// 模板所需地图快照底图风格（无地图需求的模板返回 `nil`）。
     var requiredMapSnapshotStyle: RideShareMapSnapshotStyle? {
         switch self {
@@ -628,10 +623,6 @@ nonisolated struct RideShareElevationProfile: Sendable, Equatable {
         minAltitudeMeters: 0,
         maxAltitudeMeters: 0
     )
-
-    var elevationSpanMeters: Double {
-        max(0, maxAltitudeMeters - minAltitudeMeters)
-    }
 
     var isDrawable: Bool {
         points.count >= 2

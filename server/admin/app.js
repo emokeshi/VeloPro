@@ -371,6 +371,30 @@ async function loadUsers(autoSelectFirst = false) {
   }
 }
 
+async function refreshSingleUserInRoster(userId) {
+  if (!userId) return;
+  try {
+    const refreshed = await api.getUser(userId);
+    const idx = state.users.findIndex((u) => u.userId === userId);
+    if (idx >= 0) {
+      state.users[idx] = refreshed;
+    } else {
+      state.users.push(refreshed);
+    }
+    renderUsersStrip();
+    updateTopbarSummary();
+    if (state.selectedUserId === userId) {
+      renderRiderProfile(refreshed);
+    }
+  } catch (err) {
+    if (err?.status === 404) {
+      await loadUsers(false);
+    } else {
+      showToast(`刷新用户汇总失败：${err.message}`, "error");
+    }
+  }
+}
+
 function updateTopbarSummary() {
   const summaryEl = document.getElementById("topbar-summary");
   if (!summaryEl) return;
@@ -1068,9 +1092,7 @@ async function handleClearUserTombstones() {
       showToast(`已重置 ${res.clearedCount || 0} 条健康忽略记录`, "success");
       document.getElementById("danger-hk-desc").textContent =
         "当前共 0 条已忽略健康记录，清空后手机端可重新导入";
-      const refreshed = await api.getUser(userId);
-      const idx = state.users.findIndex((u) => u.userId === userId);
-      if (idx >= 0) state.users[idx] = refreshed;
+      await refreshSingleUserInRoster(userId);
     } catch (err) {
       setDialogError("user-ops-error", err.message);
     }
@@ -1463,7 +1485,7 @@ async function handleConfirmMerge() {
         });
         rideDetailCache.invalidateUser(targetUserId);
         showToast(`合并完成：${res.ride.title}`, "success");
-        await loadUsers(false);
+        await refreshSingleUserInRoster(targetUserId);
         if (state.selectedUserId === targetUserId) {
           exitMergeMode(false);
           await loadUserRides();
@@ -1511,7 +1533,7 @@ async function handleGpxFiles(files) {
 
   if (successCount > 0) {
     rideDetailCache.invalidateUser(targetUserId);
-    await loadUsers(false);
+    await refreshSingleUserInRoster(targetUserId);
     if (state.selectedUserId === targetUserId) {
       await loadUserRides();
       if (lastImportedId && state.selectedUserId === targetUserId) {
@@ -2392,7 +2414,7 @@ async function handleApplyCrop() {
           exitCropMode();
         }
         showToast(`裁剪完成：保留 ${res.croppedPointCount} / ${res.originalPointCount} 点`, "success");
-        await loadUsers(false);
+        await refreshSingleUserInRoster(targetUserId);
         if (state.selectedUserId === targetUserId) {
           await loadUserRides();
           if (state.selectedRideId === targetRideId) {
@@ -2463,7 +2485,7 @@ async function handleSubmitCopyRide(e) {
           `已复制至 ${userDisplayName(tgtUser || { userId: targetUserId })}：${res.ride.title}`,
           "success"
         );
-        await loadUsers(false);
+        await refreshSingleUserInRoster(targetUserId);
         if (targetUserId === state.selectedUserId) {
           await loadUserRides();
         }
@@ -2659,7 +2681,7 @@ async function handleSubmitEditRide(e) {
         }
       } else {
         rideDetailCache.invalidate(targetUserId, targetRideId);
-        await loadUsers(false);
+        await refreshSingleUserInRoster(targetUserId);
         if (state.selectedUserId === targetUserId) {
           await loadUserRides();
           if (state.selectedRideId === targetRideId) {
@@ -2706,7 +2728,7 @@ async function handleConfirmDeleteRide() {
         res.tombstoneRecorded ? "骑行已删除并加入健康忽略列表" : "骑行已删除",
         "success"
       );
-      await loadUsers(false);
+      await refreshSingleUserInRoster(targetUserId);
       if (state.selectedUserId === targetUserId) {
         await loadUserRides();
       }

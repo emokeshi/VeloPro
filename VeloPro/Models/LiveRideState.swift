@@ -756,12 +756,6 @@ nonisolated protocol VoiceAnnouncementServiceProtocol: Sendable {
         distanceMeters: Double,
         averageSpeedKmh: Double,
         heartRateBpm: Int?,
-        cadenceRpm: Int?
-    ) async
-    func announceLiveRideMetrics(
-        distanceMeters: Double,
-        averageSpeedKmh: Double,
-        heartRateBpm: Int?,
         cadenceRpm: Int?,
         speakerStyle: VoiceCueSpeakerStyle,
         serverSettings: RideSettings?
@@ -776,7 +770,6 @@ nonisolated protocol VoiceAnnouncementServiceProtocol: Sendable {
         speakerStyle: VoiceCueSpeakerStyle,
         serverSettings: RideSettings?
     ) async
-    func announceLowDi2Battery(percent: Int) async
     func announceLowDi2Battery(
         percent: Int,
         speakerStyle: VoiceCueSpeakerStyle,
@@ -806,24 +799,10 @@ nonisolated extension VoiceAnnouncementServiceProtocol {
         distanceMeters: Double,
         averageSpeedKmh: Double,
         heartRateBpm: Int?,
-        cadenceRpm: Int?
-    ) async {}
-
-    func announceLiveRideMetrics(
-        distanceMeters: Double,
-        averageSpeedKmh: Double,
-        heartRateBpm: Int?,
         cadenceRpm: Int?,
         speakerStyle: VoiceCueSpeakerStyle,
         serverSettings: RideSettings?
-    ) async {
-        await announceLiveRideMetrics(
-            distanceMeters: distanceMeters,
-            averageSpeedKmh: averageSpeedKmh,
-            heartRateBpm: heartRateBpm,
-            cadenceRpm: cadenceRpm
-        )
-    }
+    ) async {}
 
     func announceLiveRideMetrics(
         distanceMeters: Double,
@@ -846,15 +825,11 @@ nonisolated extension VoiceAnnouncementServiceProtocol {
         )
     }
 
-    func announceLowDi2Battery(percent: Int) async {}
-
     func announceLowDi2Battery(
         percent: Int,
         speakerStyle: VoiceCueSpeakerStyle,
         serverSettings: RideSettings?
-    ) async {
-        await announceLowDi2Battery(percent: percent)
-    }
+    ) async {}
 
     func previewSpeakerStyle(
         _ speakerStyle: VoiceCueSpeakerStyle,
@@ -1158,10 +1133,8 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
         updatedAt: Date,
         settings: RideSettings
     ) async -> Bool
-    func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool
     func deleteRemoteRide(rideID: UUID, settings: RideSettings, userID: String) async -> Bool
     func syncUserProfile(settings: RideSettings) async -> Bool
-    func fetchUserProfile(settings: RideSettings) async -> RemoteUserProfile?
     func fetchUserProfileResult(settings: RideSettings) async -> RemoteUserProfileFetchResult
     @MainActor
     func reconcileUserProfile(
@@ -1169,7 +1142,6 @@ nonisolated protocol RideSyncServiceProtocol: Sendable {
         onRemoteProfileMerged: (@MainActor (RideSettings) -> Void)?
     ) async -> RideSettings
     func needsUserProfileSync(settings: RideSettings) -> Bool
-    func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings) async -> Bool
     func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings, userID: String) async -> Bool
     func clearRemoteIgnoredHealthKitWorkoutUUIDs(settings: RideSettings) async -> Bool
     func clearRemoteUserData(settings: RideSettings) async throws
@@ -1196,7 +1168,7 @@ extension RideSyncServiceProtocol {
     }
 
     nonisolated func deleteRemoteRide(rideID: UUID, settings: RideSettings, userID: String) async -> Bool {
-        await deleteRemoteRide(rideID: rideID, settings: settings)
+        true
     }
 
     nonisolated func reportIgnoredHealthKitWorkoutUUID(
@@ -1204,7 +1176,7 @@ extension RideSyncServiceProtocol {
         settings: RideSettings,
         userID: String
     ) async -> Bool {
-        await reportIgnoredHealthKitWorkoutUUID(workoutUUID, settings: settings)
+        true
     }
 
     nonisolated func cancelAndWaitInFlightUpload(for rideID: UUID) async {}
@@ -1251,15 +1223,8 @@ extension RideSyncServiceProtocol {
         true
     }
 
-    nonisolated func fetchUserProfile(settings: RideSettings) async -> RemoteUserProfile? {
-        nil
-    }
-
     nonisolated func fetchUserProfileResult(settings: RideSettings) async -> RemoteUserProfileFetchResult {
-        if let profile = await fetchUserProfile(settings: settings) {
-            return .found(profile)
-        }
-        return .notFound
+        .notFound
     }
 
     @MainActor
@@ -1272,10 +1237,6 @@ extension RideSyncServiceProtocol {
 
     nonisolated func needsUserProfileSync(settings: RideSettings) -> Bool {
         false
-    }
-
-    nonisolated func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings) async -> Bool {
-        true
     }
 
     nonisolated func clearRemoteIgnoredHealthKitWorkoutUUIDs(settings: RideSettings) async -> Bool {

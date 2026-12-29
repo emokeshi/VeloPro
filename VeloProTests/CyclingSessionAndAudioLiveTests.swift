@@ -71,11 +71,6 @@ private final class MockAudioSessionController: AudioSessionControlling {
         if let fallbackActivationError { throw fallbackActivationError }
     }
 
-    func deactivateVoicePromptDucking() {
-        deactivateCount += 1
-        successfulDeactivateCount += 1
-    }
-
     func deactivateVoicePromptDuckingThrowing() throws {
         deactivateCount += 1
         if busyDeactivationFailuresRemaining > 0 {

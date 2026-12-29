@@ -1766,11 +1766,6 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         )
     }
 
-    func deleteRemoteRide(rideID: UUID, settings: RideSettings) async -> Bool {
-        let pinnedUserID = normalizedUserID()
-        return await deleteRemoteRide(rideID: rideID, settings: settings, userID: pinnedUserID)
-    }
-
     func deleteRemoteRide(rideID: UUID, settings: RideSettings, userID: String) async -> Bool {
         await deleteRemoteRideWithStatus(rideID: rideID, settings: settings, userID: normalizedUserID(userID)) == .deleted
     }
@@ -1812,15 +1807,6 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         return ok
     }
 
-    func fetchUserProfile(settings: RideSettings) async -> RemoteUserProfile? {
-        switch await fetchUserProfileResult(settings: settings) {
-        case .found(let profile):
-            return profile
-        case .notFound, .transientFailure:
-            return nil
-        }
-    }
-
     func fetchUserProfileResult(settings: RideSettings) async -> RemoteUserProfileFetchResult {
         let pinnedUserID = normalizedUserID()
         return await fetchUserProfileResult(settings: settings, userID: pinnedUserID)
@@ -1850,11 +1836,6 @@ nonisolated final class RideSyncService: RideSyncServiceProtocol, Sendable {
         } catch {
             return .transientFailure
         }
-    }
-
-    func reportIgnoredHealthKitWorkoutUUID(_ workoutUUID: UUID, settings: RideSettings) async -> Bool {
-        let pinnedUserID = normalizedUserID()
-        return await reportIgnoredHealthKitWorkoutUUID(workoutUUID, settings: settings, userID: pinnedUserID)
     }
 
     func reportIgnoredHealthKitWorkoutUUID(

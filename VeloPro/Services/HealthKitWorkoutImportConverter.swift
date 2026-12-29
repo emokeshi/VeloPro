@@ -291,7 +291,6 @@ nonisolated enum HealthKitWorkoutImportConverter: Sendable {
     private static let minPointIntervalSeconds: TimeInterval = 0.5
     private static let minValidDopplerSpeedMetersPerSecond: Double = 0.3
     private static let maxReasonableCyclingSpeedMetersPerSecond: Double = PhysiologyBounds.maxValidSpeedMetersPerSecond
-    private static let maxReasonablePowerWatts: Double = PhysiologyBounds.maxValidPowerWatts
     private static let speedSmoothingHalfWindowSeconds: TimeInterval = 1.5
     private static let heartRateEdgeMatchWindowSeconds: TimeInterval = 20.0
     private static let heartRateMaxBridgeGapSeconds: TimeInterval = PhysiologyBounds.importedHeartRateMaxBridgeGapSeconds

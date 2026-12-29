@@ -1027,13 +1027,6 @@ nonisolated protocol RideAnalysisServiceProtocol: Sendable {
     func memoryCachedReportIfAvailable(for ride: RideRecord) -> RideAnalysisReport?
 
     @MainActor
-    func memoryCachedReportIfAvailable(
-        for ride: RideRecord,
-        settings: RideSettings,
-        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
-    ) -> RideAnalysisReport?
-
-    @MainActor
     func loadCachedReport(
         for ride: RideRecord,
         settings: RideSettings,
@@ -1066,26 +1059,6 @@ nonisolated extension RideAnalysisServiceProtocol {
     }
 
     @MainActor
-    func memoryCachedReportIfAvailable(
-        for ride: RideRecord,
-        settings: RideSettings,
-        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
-    ) -> RideAnalysisReport? {
-        guard let cached = memoryCachedReportIfAvailable(for: ride) else { return nil }
-        let expected = RideAnalysisContextFingerprint(
-            settings: settings,
-            postWorkoutRecovery: postWorkoutRecovery,
-            averageCadence: ride.averageCadence,
-            maxCadence: ride.maxCadence
-        )
-        return cached.isValidCache(
-            forUserID: currentUserID(),
-            rideUpdatedAt: ride.updatedAt,
-            expectedContextFingerprint: expected
-        ) ? cached : nil
-    }
-
-    @MainActor
     func loadCachedReport(
         for ride: RideRecord,
         settings: RideSettings,
@@ -1105,20 +1078,6 @@ nonisolated extension RideAnalysisServiceProtocol {
             rideUpdatedAt: ride.updatedAt,
             expectedContextFingerprint: expected
         ) ? cached : nil
-    }
-
-    @MainActor
-    func loadCachedReport(
-        for ride: RideRecord,
-        settings: RideSettings,
-        postWorkoutRecovery: PostWorkoutHeartRateRecovery?
-    ) async -> RideAnalysisReport? {
-        await loadCachedReport(
-            for: ride,
-            settings: settings,
-            postWorkoutRecovery: postWorkoutRecovery,
-            gearUsageSummary: nil
-        )
     }
 
     @MainActor

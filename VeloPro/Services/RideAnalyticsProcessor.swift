@@ -2526,12 +2526,6 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         robustMaxCadence
     }
 
-    /// 可选平滑降采样后的踏频曲线序列；无有效踏频数据时返回 `nil`。
-    var cadenceSeries: [TrackPoint]? {
-        let points = chartPoints(for: .cadence)
-        return points.isEmpty ? nil : points
-    }
-
     /// 速度图表渲染序列的视觉峰值（m/s）。
     var chartPeakSpeed: Double? {
         let values = chartPoints(for: .speed).map(\.speed).filter { $0.isFinite && $0 >= 0 }

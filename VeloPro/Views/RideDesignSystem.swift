@@ -52,25 +52,13 @@ enum VeloPalette {
     /// 自适应主画布背景（浅色原生冷灰白 `#F2F2F7` / 深色纯正 OLED 黑 `#000000`）。
     static let canvasBackground = adaptiveRGB(light: (242, 242, 247, 1), dark: (0, 0, 0, 1))
     static let canvas = canvasBackground
-    static let groupedBackground = canvasBackground
-    static let detailCanvas = canvasBackground
 
     /// 统一卡片与内容面底色（浅色 `#FFFFFF` / 深色 `#1C1C1E`）。
     static let cardSurface = adaptiveRGB(light: (255, 255, 255, 1), dark: (28, 28, 30, 1))
-    static let cardBackground = cardSurface
-    static let floatingCard = cardSurface
-    static let quickPanelSurface = cardSurface
-    static let mapControlFill = cardSurface
     static let detailCardBackground = cardSurface
 
     /// 次级内容面（浅色原生灰 `#E5E5EA` / 深色 `#2C2C2E`）。
     static let secondarySurface = adaptiveRGB(light: (229, 229, 234, 1), dark: (44, 44, 46, 1))
-    static let surface = secondarySurface
-    static let secondaryControlFill = secondarySurface
-    static let detailInnerSurface = secondarySurface
-
-    /// 暂停态“长按结束”深色圆形按钮底色。
-    static let darkActionButton = adaptiveRGB(light: (17, 17, 17, 1), dark: (44, 44, 46, 1))
 
     /// 地图悬浮控件的轻微阴影。
     static let softShadow = adaptive(
@@ -88,12 +76,6 @@ enum VeloPalette {
     static let cardAmbientShadow = adaptive(
         light: .black.withAlphaComponent(0.03),
         dark: .clear
-    )
-
-    /// 地图悬浮圆形按钮 0.5pt 极淡分割边框。
-    static let mapControlHighlightBorder = adaptive(
-        light: .black.withAlphaComponent(0.08),
-        dark: .white.withAlphaComponent(0.16)
     )
 
     /// Apple 原生 0.5pt 系统分割线。
@@ -115,8 +97,6 @@ enum VeloPalette {
 
     /// Apple Health 心率珊瑚红（浅 `#FF2D55` / 深 `#FF375F`）。
     static let semanticHeartRate = adaptiveRGB(light: (255, 45, 85, 1), dark: (255, 55, 95, 1))
-    /// 踏频语义色（对齐运动活力绿）。
-    static let semanticCadence = athleticGreen
 
     /// 面积图 5 通道鲜活遥测色（速度电光蓝 / 心率珊瑚红 / 功率苹果靛蓝 / 踏频湖水青 / 海拔山岚蓝灰）。
     static let chartSpeedFill = athleticBlue
@@ -348,15 +328,6 @@ enum RideMetricsFormatter {
         return String(Int(clamped.rounded()))
     }
 
-    /// 实时坡度（%）。
-    static func gradePercent(_ grade: Double) -> String {
-        let safeGrade = grade.isFinite ? grade : 0
-        if abs(safeGrade) < 0.05 {
-            return "0.0"
-        }
-        return String(format: "%+.1f", safeGrade)
-    }
-
     /// 海拔爬升（米，取整）。
     static func elevationMeters(_ meters: Double) -> String {
         let clamped = max(0, meters.isFinite ? meters : 0)
@@ -392,14 +363,6 @@ enum RideMetricsFormatter {
         }
         let minutes = roundedSeconds / 60
         let secs = roundedSeconds % 60
-        return String(format: "%02d:%02d", minutes, secs)
-    }
-
-    /// 区间时长格式化为 `mm:ss`。
-    static func minutesSeconds(_ seconds: TimeInterval) -> String {
-        let clamped = max(0, Int(seconds.isFinite ? seconds.rounded() : 0))
-        let minutes = clamped / 60
-        let secs = clamped % 60
         return String(format: "%02d:%02d", minutes, secs)
     }
 
@@ -794,22 +757,6 @@ struct RideDetailCard<Content: View>: View {
     }
 }
 
-/// 精简表单/卡片分组标题（标准级联次级灰，无多余字距装饰）。
-struct VeloSectionEyebrow: View {
-    let title: String
-
-    init(_ title: String) {
-        self.title = title
-    }
-
-    var body: some View {
-        Text(title)
-            .font(VeloTypography.metricLabel(size: 13.5, weight: .medium))
-            .foregroundStyle(VeloPalette.secondaryText)
-            .padding(.horizontal, 4)
-    }
-}
-
 /// 统一区块外标题（`18pt` Semibold，置于各自圆角卡片上方左对齐）。
 struct RideDetailSectionHeader<Trailing: View>: View {
     let title: String
@@ -1076,68 +1023,7 @@ struct MapTopStatusBarScrim: View {
     }
 }
 
-/// 地图悬浮圆形/胶囊控制面统一装饰（支持常规微边框与高亮激活边框）。
-struct VeloFloatingMapControlModifier<S: InsettableShape>: ViewModifier {
-    let shape: S
-    let fillColor: Color
-    let borderColor: Color
-    let borderWidth: CGFloat
-    let shadowColor: Color
-    let shadowRadius: CGFloat
-    let shadowY: CGFloat
-
-    func body(content: Content) -> some View {
-        content
-            .background(fillColor, in: shape)
-            .overlay {
-                shape.strokeBorder(borderColor, lineWidth: borderWidth)
-            }
-            .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)
-    }
-}
-
 extension View {
-    func veloFloatingMapCircle(
-        diameter: CGFloat,
-        fillColor: Color = VeloPalette.mapControlFill,
-        borderColor: Color = VeloPalette.mapControlHighlightBorder,
-        borderWidth: CGFloat = 0.5,
-        shadowColor: Color = VeloPalette.softShadow,
-        shadowRadius: CGFloat = 10,
-        shadowY: CGFloat = 3
-    ) -> some View {
-        frame(width: diameter, height: diameter)
-            .modifier(
-                VeloFloatingMapControlModifier(
-                    shape: Circle(),
-                    fillColor: fillColor,
-                    borderColor: borderColor,
-                    borderWidth: borderWidth,
-                    shadowColor: shadowColor,
-                    shadowRadius: shadowRadius,
-                    shadowY: shadowY
-                )
-            )
-    }
-
-    func veloFloatingMapCapsule(
-        fillColor: Color = VeloPalette.mapControlFill,
-        borderColor: Color = VeloPalette.mapControlHighlightBorder,
-        shadowColor: Color = VeloPalette.softShadow
-    ) -> some View {
-        modifier(
-            VeloFloatingMapControlModifier(
-                shape: Capsule(),
-                fillColor: fillColor,
-                borderColor: borderColor,
-                borderWidth: 0.5,
-                shadowColor: shadowColor,
-                shadowRadius: 10,
-                shadowY: 3
-            )
-        )
-    }
-
     /// 原生毛玻璃悬浮容器（供地图悬浮控件复用 Apple 原生通透玻璃质感）。
     func veloFloatingGlass<S: InsettableShape>(
         in shape: S,

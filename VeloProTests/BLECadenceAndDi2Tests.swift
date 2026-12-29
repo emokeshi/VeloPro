@@ -220,32 +220,6 @@ struct BLECadenceAndDi2Tests {
         await validCadStub.emitSample(CadenceTelemetrySample(timestamp: baseDate, connectionState: .connected, batteryLevel: 88, isProtocolVerified: true))
         #expect(await validVerifyTask.value == .verified(batteryLevel: 88))
 
-        // 外接设备入口摘要：已绑定外设时不吞掉心率状态，停用态与连接态准确反映
-        let summaryWithHRAndBoth = ExternalDevicesEntrySummary.resolve(
-            isHeartRateActive: false,
-            isHeartRateAuthorized: true,
-            pairedCadence: CadenceSensorBinding(peripheralUUID: "C1", name: "XOSS", isEnabled: true, lastBatteryLevel: 85),
-            cadenceBattery: 85,
-            cadenceState: .disconnected,
-            pairedDi2: Di2DeviceBinding(peripheralUUID: "D1", name: "RDR7150", isEnabled: true, lastBatteryLevel: 90),
-            di2Battery: 90,
-            di2State: .disconnected,
-            isRidingSessionActive: false
-        )
-        #expect(summaryWithHRAndBoth.isHighlighted && summaryWithHRAndBoth.subtitle.contains("心率"))
-        let summaryAllDisabled = ExternalDevicesEntrySummary.resolve(
-            isHeartRateActive: false,
-            isHeartRateAuthorized: false,
-            pairedCadence: CadenceSensorBinding(peripheralUUID: "C1", name: "XOSS", isEnabled: false),
-            cadenceBattery: nil,
-            cadenceState: .disconnected,
-            pairedDi2: nil,
-            di2Battery: nil,
-            di2State: .disconnected,
-            isRidingSessionActive: false
-        )
-        #expect(!summaryAllDisabled.isHighlighted)
-
         // 2. CadenceBatteryLevelSmoother：抖动吸收、冷却节流、跨会话预热防单拍骤降、换新电池秒放行
         var smoother = CadenceBatteryLevelSmoother(persistenceCooldownSeconds: 60)
         #expect(smoother.ingest(-1, at: baseDate) == nil && smoother.ingest(101, at: baseDate) == nil)
