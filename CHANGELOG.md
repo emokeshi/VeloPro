@@ -8,6 +8,12 @@
 
 ## 中文
 
+### v3.9.3 (Build 48) — 2026-12-29
+- 修复历史骑行报告在健康数据恢复检查或并发刷新后，可能卡在「分析生成中」状态的问题。
+- 修复裁剪后的原生骑行在同步保护逻辑下被跳过上传的问题；完善上传取消时的清理流程、海报工坊错峰双指缩放与拖动时的手势跳变、SwiftData 损坏隔离顺序，以及语音播报结束后的音频会话退避去激活，确保背景音乐音量能正常恢复。
+- 降低数小时锁屏骑行时的耗电、发热和闪存写入开销：后台与暂停时动态调整 GPS 精度，后台灵动岛更新节流至 18 秒，断点保存改为 30 秒周期并复用编码器，蓝牙重连改用间歇扫描，电量写入去重，回到前台解锁时在 GCJ-02 坐标转换前先对积压轨迹点降采样，手动暂停时同步暂停气压计，并用同步 `Mutex` 更新健康同步游标。
+- 服务端、`/admin` 后台与构建整理：只读骑行详情改为快照读取，写入保护判断前移到临时文件落地之前，移除持锁 gzip 解压；预计算 Karvonen 心率区间边界，`/admin` 单条骑行变更改为按单用户增量拉取；移除 Widget 中未使用的 `224 KB` `Figtree` 字体副本，清理死代码，并补齐轻量化 GitHub Actions CI 检查。
+
 ### v3.9.2 (Build 47) — 2026-12-27
 - 修复重新签名或更换 Bundle ID 后，Apple 健康重复导入可能覆盖原生骑行记录的问题：iOS 端会跳过本应用自身写入的记录，且不把原生骑行误判为待修复；服务端同步写入时也会阻止健康导入记录覆盖原生记录。
 - 优化 iOS 详情页与 Web `/admin` 后台的心率曲线：改为均匀距离分桶与轻量高斯平滑，静止段不再出现密集竖线，并采用动态 Y 轴范围，峰谷走势更清晰、连续。
@@ -121,6 +127,12 @@
 <a id="english"></a>
 
 ## English
+
+### v3.9.3 (Build 48) — 2026-12-29
+- Fixed historical ride AI reports getting stuck on `"分析生成中"` after HealthKit recovery checks or concurrent reloads.
+- Fixed cropped native ride uploads being skipped by native-ride sync protection, hardened upload cancellation cleanup, fixed poster studio staggered pinch-and-drag gesture jumps, hardened SwiftData corruption quarantine ordering, and added audio session deactivation retry backoff so background music volume restores cleanly after voice cues.
+- Reduced battery, thermal, and storage overhead during multi-hour screen-locked rides: dynamic GPS accuracy in background/pause states, 18s background Live Activity throttling, 30s checkpoints with a reused encoder, duty-cycled BLE reconnect scans, battery write deduplication, foreground unlock map backlog downsampling before GCJ-02 conversion, manual-pause altimeter pause, and synchronous `Mutex` HealthKit anchor updates.
+- Backend, `/admin`, & build hygiene: switched read-only admin ride detail reads to snapshot queries, evaluated upsert guards before temp file staging and removed lock-held gzip decompression, precomputed Karvonen HR zone boundaries, switched single-ride admin refreshes to incremental single-user fetches, removed unused `224 KB` Widget `Figtree` font copies, cleaned dead code, and added lightweight GitHub Actions CI checks.
 
 ### v3.9.2 (Build 47) — 2026-12-27
 - Prevented Apple Health re-imports from overwriting native rides after re-signing or bundle ID changes: the iOS app skips workouts written by its own base bundle identifier and avoids flagging native rides for repair, and the server blocks imported records from replacing native rides during sync.
