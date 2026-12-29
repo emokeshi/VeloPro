@@ -644,7 +644,14 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             throw RideAnalysisError.networkError(error.localizedDescription)
         }
 

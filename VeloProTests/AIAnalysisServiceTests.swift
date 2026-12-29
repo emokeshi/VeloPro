@@ -315,4 +315,371 @@ struct AIAnalysisServiceTests {
             }
         }
     }
+
+    // MARK: - 4. RideAIReportLoadController 状态机回归测试（RC-1 / RC-2 / 取消安全 / 展示阶段断言）
+
+    private nonisolated final class GatedAnalysisService: RideAnalysisServiceProtocol, Sendable {
+        typealias CacheHandler = @MainActor @Sendable (RideRecord) async -> RideAnalysisReport?
+        typealias FetchHandler = @MainActor @Sendable (RideRecord, Bool) async throws -> RideAnalysisReport
+
+        private struct State: Sendable {
+            var userID: String
+            var cacheCallCount = 0
+            var fetchCallCount = 0
+            var cachedByRideID: [UUID: RideAnalysisReport] = [:]
+            var cacheHandler: CacheHandler?
+            var fetchHandler: FetchHandler?
+        }
+
+        private let state: Mutex<State>
+
+        init(
+            userID: String = "u_statemachine01",
+            cacheHandler: CacheHandler? = nil,
+            fetchHandler: FetchHandler? = nil
+        ) {
+            self.state = Mutex(State(userID: userID, cacheHandler: cacheHandler, fetchHandler: fetchHandler))
+        }
+
+        var cacheCallCount: Int { state.withLock { $0.cacheCallCount } }
+        var fetchCallCount: Int { state.withLock { $0.fetchCallCount } }
+
+        func setCachedReport(_ report: RideAnalysisReport?, for rideID: UUID) {
+            state.withLock { $0.cachedByRideID[rideID] = report }
+        }
+
+        func currentUserID() -> String { state.withLock { $0.userID } }
+        func loadCachedReport(for rideID: UUID) async -> RideAnalysisReport? {
+            state.withLock { $0.cachedByRideID[rideID] }
+        }
+        func deleteCachedReport(for rideID: UUID) async {
+            state.withLock { _ = $0.cachedByRideID.removeValue(forKey: rideID) }
+        }
+        func clearCachedReports(forUserID userID: String) async {
+            state.withLock { $0.cachedByRideID.removeAll() }
+        }
+        func cleanupLegacyFlatCache() async {}
+
+        @MainActor
+        func loadCachedReport(
+            for ride: RideRecord,
+            settings: RideSettings,
+            postWorkoutRecovery: PostWorkoutHeartRateRecovery?,
+            gearUsageSummary: RideGearUsageSummary?
+        ) async -> RideAnalysisReport? {
+            let handler = state.withLock { state -> CacheHandler? in
+                state.cacheCallCount += 1
+                return state.cacheHandler
+            }
+            if let handler {
+                return await handler(ride)
+            }
+            return state.withLock { $0.cachedByRideID[ride.id] }
+        }
+
+        @MainActor
+        func fetchAnalysis(
+            for ride: RideRecord,
+            settings: RideSettings,
+            forceRefresh: Bool,
+            postWorkoutRecovery: PostWorkoutHeartRateRecovery?,
+            gearUsageSummary: RideGearUsageSummary?
+        ) async throws -> RideAnalysisReport {
+            let handler = state.withLock { state -> FetchHandler? in
+                state.fetchCallCount += 1
+                return state.fetchHandler
+            }
+            guard let handler else {
+                throw RideAnalysisError.rideNotFound
+            }
+            return try await handler(ride, forceRefresh)
+        }
+
+        @MainActor
+        func prefetchRecentReports(for rides: [RideRecord], settings: RideSettings) async {}
+    }
+
+    private func makeReport(
+        rideID: UUID,
+        userID: String = "u_statemachine01",
+        rideUpdatedAt: Date,
+        tag: String = "有氧耐力",
+        fingerprint: String? = nil
+    ) -> RideAnalysisReport {
+        RideAnalysisReport(
+            rideID: rideID,
+            userID: userID,
+            schemaVersion: RideAnalysisReport.currentSchemaVersion,
+            tag: tag,
+            tagTone: .green,
+            summary: "summary",
+            highlights: ["h1"],
+            advice: "advice",
+            visual: RideAnalysisVisual(),
+            rideUpdatedAt: rideUpdatedAt,
+            generatedAt: rideUpdatedAt.addingTimeInterval(10),
+            model: "glm-4.7-flash",
+            contextFingerprint: fingerprint
+        )
+    }
+
+    @Test("RC-1: hasResolvedPostWorkoutRecovery false->true 无缓存过渡绝不自锁，必定触发单次远端拉取")
+    @MainActor
+    func loadControllerRecoveryFalseToTrueDoesNotDeadlock() async {
+        let updatedAt = Date(timeIntervalSince1970: 1_796_200_000)
+        let ride = TestSupport.makeRideRecord(startDate: updatedAt.addingTimeInterval(-3600), duration: 3600, updatedAt: updatedAt)
+        let expectedFP = RideAnalysisContextFingerprint(settings: baseSettings).rawValue
+        let expectedReport = makeReport(rideID: ride.id, rideUpdatedAt: updatedAt, tag: "首载成功", fingerprint: expectedFP)
+
+        let service = GatedAnalysisService(
+            fetchHandler: { _, _ in expectedReport }
+        )
+        let controller = RideAIReportLoadController()
+
+        // Run #1: 恢复心率尚未就绪，缓存未命中 -> 仅等待前置上下文，绝不设置 activeLoadToken
+        await controller.load(
+            ride: ride,
+            settings: baseSettings,
+            analysisService: service,
+            postWorkoutRecovery: nil,
+            hasResolvedPostWorkoutRecovery: false,
+            gearUsageSummary: nil,
+            forceRefresh: false
+        )
+        #expect(controller.activeLoadToken == nil)
+        #expect(controller.isLoadingInitial == false)
+        #expect(controller.report == nil)
+        #expect(service.fetchCallCount == 0)
+        #expect(controller.displayPhase(hasResolvedPostWorkoutRecovery: false) == .waitingForContext)
+
+        // Run #2: 恢复心率就绪 -> 立刻发起一次远端拉取并交付报告
+        await controller.load(
+            ride: ride,
+            settings: baseSettings,
+            analysisService: service,
+            postWorkoutRecovery: nil,
+            hasResolvedPostWorkoutRecovery: true,
+            gearUsageSummary: nil,
+            forceRefresh: false
+        )
+        #expect(service.fetchCallCount == 1)
+        #expect(controller.activeLoadToken == nil)
+        #expect(controller.isLoadingInitial == false)
+        #expect(controller.report == expectedReport)
+        #expect(controller.displayPhase(hasResolvedPostWorkoutRecovery: true) == .content(expectedReport))
+    }
+
+    @Test("RC-2: .task(id:) 重入接管在途请求时不被旧任务挡回，且旧任务滞后 defer 绝不清空新任务令牌")
+    @MainActor
+    func loadControllerMidFlightSupersessionProtectsNewToken() async {
+        let updatedAt = Date(timeIntervalSince1970: 1_796_210_000)
+        let ride = TestSupport.makeRideRecord(startDate: updatedAt.addingTimeInterval(-3600), duration: 3600, updatedAt: updatedAt)
+        let reportA = makeReport(rideID: ride.id, rideUpdatedAt: updatedAt, tag: "旧请求A")
+        let reportB = makeReport(rideID: ride.id, rideUpdatedAt: updatedAt, tag: "新请求B")
+
+        let continuations = Mutex<[CheckedContinuation<RideAnalysisReport, any Error>]>([])
+        let startedCount = Mutex<Int>(0)
+        let service = GatedAnalysisService(
+            fetchHandler: { _, _ in
+                try await withCheckedThrowingContinuation { continuation in
+                    continuations.withLock { $0.append(continuation) }
+                    startedCount.withLock { $0 += 1 }
+                }
+            }
+        )
+        let controller = RideAIReportLoadController()
+
+        // 启动任务 A 并等待其挂起在 fetchAnalysis 内（defer 尚未执行）
+        let taskA = Task { @MainActor in
+            await controller.load(
+                ride: ride,
+                settings: baseSettings,
+                analysisService: service,
+                postWorkoutRecovery: nil,
+                hasResolvedPostWorkoutRecovery: true,
+                gearUsageSummary: nil,
+                forceRefresh: false
+            )
+        }
+        while startedCount.withLock({ $0 }) < 1 {
+            await Task.yield()
+        }
+        let tokenA = controller.activeLoadToken
+        #expect(tokenA != nil && controller.isLoadingInitial == true)
+
+        // 模拟 .task(id:) 在旧任务 A 尚未 unwind defer 时立即启动新任务 B
+        let taskB = Task { @MainActor in
+            await controller.load(
+                ride: ride,
+                settings: baseSettings,
+                analysisService: service,
+                postWorkoutRecovery: nil,
+                hasResolvedPostWorkoutRecovery: true,
+                gearUsageSummary: nil,
+                forceRefresh: false
+            )
+        }
+        while startedCount.withLock({ $0 }) < 2 {
+            await Task.yield()
+        }
+        let tokenB = controller.activeLoadToken
+        #expect(tokenB != nil && tokenB != tokenA)
+        #expect(controller.isLoadingInitial == true)
+        #expect(service.fetchCallCount == 2)
+
+        // 取消并释放旧任务 A（即使返回旧报告或触发 defer，都绝不能覆写或清除新任务 B 的令牌）
+        taskA.cancel()
+        let contA = continuations.withLock { $0.removeFirst() }
+        contA.resume(returning: reportA)
+        await taskA.value
+
+        #expect(controller.activeLoadToken == tokenB)
+        #expect(controller.isLoadingInitial == true)
+        #expect(controller.report == nil)
+
+        // 释放新任务 B -> 正常落盘展示报告 B 并归零令牌
+        let contB = continuations.withLock { $0.removeFirst() }
+        contB.resume(returning: reportB)
+        await taskB.value
+
+        #expect(controller.activeLoadToken == nil)
+        #expect(controller.isLoadingInitial == false)
+        #expect(controller.report == reportB)
+        #expect(controller.displayPhase(hasResolvedPostWorkoutRecovery: true) == .content(reportB))
+    }
+
+    @Test("缓存查询阶段取消不污染状态，且新任务优先命中被取消旧任务已落盘的缓存")
+    @MainActor
+    func loadControllerCancellationSafetyAndLatePersistedCachePickup() async {
+        let updatedAt = Date(timeIntervalSince1970: 1_796_220_000)
+        let ride = TestSupport.makeRideRecord(startDate: updatedAt.addingTimeInterval(-3600), duration: 3600, updatedAt: updatedAt)
+        let expectedFP = RideAnalysisContextFingerprint(settings: baseSettings).rawValue
+        let persistedReport = makeReport(rideID: ride.id, rideUpdatedAt: updatedAt, tag: "已落盘缓存", fingerprint: expectedFP)
+
+        // 1. loadCachedReport 返回 nil 前被取消 -> 不写入 activeLoadToken，后续加载不受阻
+        let cacheGate = Mutex<CheckedContinuation<RideAnalysisReport?, Never>?>(nil)
+        let fetchGate = Mutex<CheckedContinuation<RideAnalysisReport, any Error>?>(nil)
+        let fetchStarted = Mutex<Bool>(false)
+        let cacheAttempts = Mutex<Int>(0)
+        let persistedCache = Mutex<[UUID: RideAnalysisReport]>([:])
+
+        let service = GatedAnalysisService(
+            cacheHandler: { r in
+                if let existing = persistedCache.withLock({ $0[r.id] }) {
+                    return existing
+                }
+                let attempt = cacheAttempts.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    return await withCheckedContinuation { cont in
+                        cacheGate.withLock { $0 = cont }
+                    }
+                }
+                return nil
+            },
+            fetchHandler: { r, _ in
+                let result = try await withCheckedThrowingContinuation { cont in
+                    fetchGate.withLock { $0 = cont }
+                    fetchStarted.withLock { $0 = true }
+                }
+                persistedCache.withLock { $0[r.id] = result }
+                return result
+            }
+        )
+        let controller = RideAIReportLoadController()
+
+        let cancelledCacheTask = Task { @MainActor in
+            await controller.load(
+                ride: ride,
+                settings: baseSettings,
+                analysisService: service,
+                postWorkoutRecovery: nil,
+                hasResolvedPostWorkoutRecovery: false,
+                gearUsageSummary: nil,
+                forceRefresh: false
+            )
+        }
+        while cacheGate.withLock({ $0 == nil }) {
+            await Task.yield()
+        }
+        cancelledCacheTask.cancel()
+        cacheGate.withLock { $0.take() }?.resume(returning: nil)
+        await cancelledCacheTask.value
+
+        #expect(controller.activeLoadToken == nil)
+        #expect(controller.isLoadingInitial == false)
+        #expect(controller.errorMessage == nil)
+
+        // 2. 任务 A 拉取成功并在晚取消前持久化至缓存；任务 B 接管后直接命中本地缓存（0 额外远端请求）
+        let taskA = Task { @MainActor in
+            await controller.load(
+                ride: ride,
+                settings: baseSettings,
+                analysisService: service,
+                postWorkoutRecovery: nil,
+                hasResolvedPostWorkoutRecovery: true,
+                gearUsageSummary: nil,
+                forceRefresh: false
+            )
+        }
+        while !fetchStarted.withLock({ $0 }) {
+            await Task.yield()
+        }
+        taskA.cancel()
+        fetchGate.withLock { $0.take() }?.resume(returning: persistedReport)
+        await taskA.value
+        #expect(controller.report == nil && controller.activeLoadToken == nil)
+
+        await controller.load(
+            ride: ride,
+            settings: baseSettings,
+            analysisService: service,
+            postWorkoutRecovery: nil,
+            hasResolvedPostWorkoutRecovery: true,
+            gearUsageSummary: nil,
+            forceRefresh: false
+        )
+        #expect(service.fetchCallCount == 1)
+        #expect(controller.report == persistedReport)
+        #expect(controller.activeLoadToken == nil)
+    }
+
+    @Test("展示阶段真值断言：无报告且前置已就绪但无在途令牌时绝不展示加载骨架")
+    @MainActor
+    func loadControllerDisplayPhaseNeverShowsGhostSpinnerWhenIdle() async {
+        let controller = RideAIReportLoadController()
+        #expect(controller.activeLoadToken == nil)
+        #expect(controller.report == nil)
+        #expect(controller.errorMessage == nil)
+
+        // 前置未就绪 -> 等待上下文
+        #expect(controller.displayPhase(hasResolvedPostWorkoutRecovery: false) == .waitingForContext)
+        // 前置已就绪且无在途请求、无错误 -> 必须进入可恢复重试态而非 loadingInitial
+        #expect(controller.displayPhase(hasResolvedPostWorkoutRecovery: true) == .idleNeedsRetry)
+
+        // 显式失败态 -> .failed，并保持非加载态
+        let updatedAt = Date(timeIntervalSince1970: 1_796_230_000)
+        let ride = TestSupport.makeRideRecord(startDate: updatedAt.addingTimeInterval(-1800), duration: 1800, updatedAt: updatedAt)
+        let failingService = GatedAnalysisService(fetchHandler: { _, _ in
+            throw RideAnalysisError.upstreamFailure
+        })
+        await controller.load(
+            ride: ride,
+            settings: baseSettings,
+            analysisService: failingService,
+            postWorkoutRecovery: nil,
+            hasResolvedPostWorkoutRecovery: true,
+            gearUsageSummary: nil,
+            forceRefresh: false
+        )
+        #expect(controller.activeLoadToken == nil)
+        #expect(controller.isLoadingInitial == false)
+        if case .failed = controller.displayPhase(hasResolvedPostWorkoutRecovery: true) {
+            #expect(true)
+        } else {
+            Issue.record("Expected .failed phase after RideAnalysisError.upstreamFailure")
+        }
+    }
 }
