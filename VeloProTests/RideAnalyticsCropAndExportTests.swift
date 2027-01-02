@@ -763,6 +763,128 @@ struct RideAnalyticsCropAndExportTests {
         let fetchedDates = queriedEndDates.withLock { $0 }
         #expect(fetchedDates == [rideB.endDate])
     }
+
+    @Test("海拔平滑局部坡度抗气压计抖动、安全限幅至 ±25% 及图表预计算坡度插值")
+    func smoothedElevationGradeResistsJitterClampsAndFeedsPreparedChart() throws {
+        // 1. 平路叠加 ±1.5m 高频气压计交替抖动：平滑局部坡度应稳定在 ±1.0% 以内且无误判爬坡
+        let flatJitterPoints: [TrackPoint] = (0...100).map { idx in
+            let dist = Double(idx) * 10.0
+            let jitter = idx.isMultiple(of: 2) ? 1.5 : -1.5
+            return makePoint(second: Double(idx), distanceMeters: dist, altitude: 50.0 + jitter, speed: 10.0)
+        }
+        let flatGrades = RideElevationGradeAnalyzer.smoothedGrades(for: flatJitterPoints)
+        #expect(flatGrades.count == flatJitterPoints.count)
+        #expect(flatGrades.allSatisfy { abs($0) < 1.0 })
+        #expect(RideElevationGradeAnalyzer.detectClimbs(from: flatJitterPoints).isEmpty)
+
+        // 2. 恒定 5.0% 缓坡：对称平滑零畸变，精确输出 5.0%
+        let steadyRampPoints: [TrackPoint] = (0...80).map { idx in
+            let dist = Double(idx) * 10.0
+            return makePoint(second: Double(idx), distanceMeters: dist, altitude: 100.0 + dist * 0.05, speed: 6.0)
+        }
+        let rampGrades = RideElevationGradeAnalyzer.smoothedGrades(for: steadyRampPoints)
+        #expect(abs(rampGrades[40] - 5.0) < 0.05)
+
+        // 3. 极端阶跃/陡崖（+40m / 40m = 100% 理论坡度）严格钳位至 [-25.0, +25.0]%
+        let cliffPoints: [TrackPoint] = (0...30).map { idx in
+            let dist = Double(idx) * 20.0
+            let alt: Double
+            if idx < 10 {
+                alt = 100.0
+            } else if idx <= 14 {
+                alt = 100.0 + Double(idx - 10) * 12.0 // +60% 理论爬升
+            } else if idx <= 20 {
+                alt = 148.0
+            } else if idx <= 24 {
+                alt = 148.0 - Double(idx - 20) * 12.0 // -60% 理论下坡
+            } else {
+                alt = 100.0
+            }
+            return makePoint(second: Double(idx * 2), distanceMeters: dist, altitude: alt, speed: 8.0)
+        }
+        let cliffGrades = RideElevationGradeAnalyzer.smoothedGrades(for: cliffPoints)
+        #expect(cliffGrades.allSatisfy { $0 >= -25.0 && $0 <= 25.0 })
+        #expect((cliffGrades.max() ?? 0) > 20.0)
+        #expect((cliffGrades.min() ?? 0) < -20.0)
+
+        // 4. RideAnalyticsSnapshot 预计算海拔模型携带坡度停靠点与 O(log N) 插值坡度
+        let snapshot = RideAnalyticsSnapshot.build(from: steadyRampPoints)
+        let altChart = try #require(snapshot.preparedChart(for: .altitude))
+        #expect(!altChart.gradeColorStops.isEmpty)
+        let midGrade = try #require(altChart.interpolatedGradePercent(atDistanceKm: 0.4))
+        #expect(abs(midGrade - 5.0) < 0.15)
+    }
+
+    @Test("自动爬坡检测：合并 <=150m/<=5m 短平缓或微下坡、过滤噪点小起伏并准确输出多爬坡统计与分级")
+    func autoClimbDetectionMergesBriefDipsFiltersNoiseAndComputesMetrics() {
+        // 构造合成多段地形（每 10m 一个点）：
+        // 0...500m: 平路 (alt=100)
+        // 500...700m: 小噪点起伏 (+12m / 200m，不满足标准/短陡门槛，必须滤除)
+        // 700...1000m: 回落至 100m
+        // 1000...2000m: 爬坡 1 前半 (+60m, 6.0%)
+        // 2000...2120m: 短暂微下坡打断 (120m 水平 <= 150m, -3m 下降 <= 5m) -> 必须合并
+        // 2120...3120m: 爬坡 1 后半 (+60m, 6.0%，合并总长 ~2120m, 净爬升 ~117m, 均坡 ~5.5%, score ~11660 -> 4级)
+        // 3120...3600m: 下坡至 150m (480m 间隔 > 150m 且下降 67m -> 独立分隔)
+        // 3600...3900m: 爬坡 2 短陡坡 (+21m / 300m, 7.0%，满足 punchy >=250m & >=15m & >=5.0%, score ~2100 -> nil)
+        // 3900...4300m: 平路结束
+        var pts: [TrackPoint] = []
+        var sec = 0.0
+        for step in 0...430 {
+            let d = Double(step) * 10.0
+            let alt: Double
+            switch d {
+            case 0..<500:
+                alt = 100.0
+            case 500..<700:
+                alt = 100.0 + (d - 500.0) * 0.06 // +12m
+            case 700..<1000:
+                alt = 112.0 - (d - 700.0) * (12.0 / 300.0)
+            case 1000..<2000:
+                alt = 100.0 + (d - 1000.0) * 0.06 // -> 160m
+            case 2000..<2120:
+                alt = 160.0 - (d - 2000.0) * (3.0 / 120.0) // -> 157m (-3m over 120m)
+            case 2120..<3120:
+                alt = 157.0 + (d - 2120.0) * 0.06 // -> 217m
+            case 3120..<3600:
+                alt = 217.0 - (d - 3120.0) * (67.0 / 480.0) // -> 150m
+            case 3600..<3900:
+                alt = 150.0 + (d - 3600.0) * 0.07 // -> 171m (+21m over 300m, 7.0%)
+            default:
+                alt = 171.0
+            }
+            pts.append(makePoint(second: sec, distanceMeters: d, altitude: alt, speed: 6.0))
+            sec += 1.5
+        }
+
+        let climbs = RideElevationGradeAnalyzer.detectClimbs(from: pts)
+        #expect(climbs.count == 2)
+        #expect(climbs[0].index == 1 && climbs[1].index == 2)
+        #expect(climbs[0].startDistanceKm < climbs[1].startDistanceKm)
+
+        // 爬坡 1：合并微下坡后成为完整单一爬坡，长度约 2.12 km，爬升约 117 m，均坡约 5.5%，最高 100m 坡约 6.0%，评级 4级
+        let c1 = climbs[0]
+        #expect(c1.lengthMeters >= 2_050 && c1.lengthMeters <= 2_200)
+        #expect(c1.elevationGainMeters >= 112 && c1.elevationGainMeters <= 120)
+        #expect(c1.averageGradePercent >= 5.2 && c1.averageGradePercent <= 5.8)
+        #expect(c1.maxGradePercent >= 5.8 && c1.maxGradePercent <= 6.5)
+        #expect(c1.category == .cat4)
+
+        // 爬坡 2：短陡坡 300m / +21m / 7.0%，分数 < 8000 无分级标签
+        let c2 = climbs[1]
+        #expect(c2.lengthMeters >= 280 && c2.lengthMeters <= 340)
+        #expect(c2.elevationGainMeters >= 19 && c2.elevationGainMeters <= 22)
+        #expect(c2.averageGradePercent >= 6.0 && c2.averageGradePercent <= 7.3)
+        #expect(c2.maxGradePercent >= c2.averageGradePercent)
+        #expect(c2.category == nil)
+
+        // 分类阶梯边界校验
+        #expect(RideClimbCategory.from(lengthMeters: 1_000, averageGradePercent: 7.9) == nil)
+        #expect(RideClimbCategory.from(lengthMeters: 1_000, averageGradePercent: 8.0) == .cat4)
+        #expect(RideClimbCategory.from(lengthMeters: 4_000, averageGradePercent: 4.5) == .cat3)
+        #expect(RideClimbCategory.from(lengthMeters: 6_000, averageGradePercent: 6.0) == .cat2)
+        #expect(RideClimbCategory.from(lengthMeters: 10_000, averageGradePercent: 6.5) == .cat1)
+        #expect(RideClimbCategory.from(lengthMeters: 12_000, averageGradePercent: 7.0) == .hc)
+    }
 }
 
 // MARK: - 轻量 GPX XML 校验器

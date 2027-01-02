@@ -1190,4 +1190,70 @@ struct HeartRateAndHealthKitTests {
         #expect(sanitizedRecovery.samples.first?.timestamp == date(at: -1))
         #expect(sanitizedRecovery.samples.contains(where: { abs($0.offsetSeconds - 5.0) < 1e-6 }))
     }
+
+    @Test("HeartRateAccessCheckState 待命态权限与侧载缺失 entitlement 状态映射")
+    func standbyHeartRateAccessCheckStateMapping() async {
+        // 1. 纯状态映射：不可用 / 已授权 / 未请求 / 显式拒绝 / 侧载缺 entitlement
+        let unavailable = HeartRateAccessCheckState.resolve(
+            isHealthDataAvailable: false,
+            requestStatusResult: .success(.unnecessary),
+            workoutAuthorizationStatus: .sharingAuthorized
+        )
+        #expect(unavailable == .unavailable && unavailable.shouldShowStandbyPill && !unavailable.prefersDirectAuthorizationRequest && unavailable.standbyPillText != nil)
+
+        let authorized = HeartRateAccessCheckState.resolve(
+            isHealthDataAvailable: true,
+            requestStatusResult: .success(.unnecessary),
+            workoutAuthorizationStatus: .sharingAuthorized
+        )
+        #expect(authorized == .authorized && !authorized.shouldShowStandbyPill && authorized.standbyPillText == nil)
+
+        let requestable = HeartRateAccessCheckState.resolve(
+            isHealthDataAvailable: true,
+            requestStatusResult: .success(.shouldRequest),
+            workoutAuthorizationStatus: .notDetermined
+        )
+        #expect(requestable == .needsAuthorizationRequest && requestable.shouldShowStandbyPill && requestable.prefersDirectAuthorizationRequest && requestable.standbyPillText != nil)
+
+        let denied = HeartRateAccessCheckState.resolve(
+            isHealthDataAvailable: true,
+            requestStatusResult: .success(.unnecessary),
+            workoutAuthorizationStatus: .sharingDenied
+        )
+        #expect(denied == .denied && denied.shouldShowStandbyPill && !denied.prefersDirectAuthorizationRequest && denied.standbyPillText != nil)
+
+        let entitlementError = NSError(
+            domain: "com.apple.healthkit",
+            code: 4,
+            userInfo: [NSLocalizedDescriptionKey: "Missing com.apple.developer.healthkit entitlement."]
+        )
+        let missingEntitlement = HeartRateAccessCheckState.resolve(
+            isHealthDataAvailable: true,
+            requestStatusResult: .failure(entitlementError),
+            workoutAuthorizationStatus: .notDetermined
+        )
+        #expect(missingEntitlement == .missingEntitlement && missingEntitlement.shouldShowStandbyPill && !missingEntitlement.prefersDirectAuthorizationRequest && missingEntitlement.standbyPillText != nil)
+
+        // 2. Actor 服务注入集成验证（支持无真机 HealthKit 环境的确定性测试）
+        let serviceEntitlementStripped = HealthKitWorkoutService(
+            availabilityCheck: { true },
+            authorizationStatusOverride: { _ in .notDetermined },
+            requestStatusCheckOverride: { throw entitlementError }
+        )
+        #expect(await serviceEntitlementStripped.checkHeartRateAccessState() == .missingEntitlement)
+
+        let serviceAuthorized = HealthKitWorkoutService(
+            availabilityCheck: { true },
+            authorizationStatusOverride: { _ in .sharingAuthorized },
+            requestStatusCheckOverride: { .unnecessary }
+        )
+        #expect(await serviceAuthorized.checkHeartRateAccessState() == .authorized)
+
+        let serviceShouldRequest = HealthKitWorkoutService(
+            availabilityCheck: { true },
+            authorizationStatusOverride: { _ in .notDetermined },
+            requestStatusCheckOverride: { .shouldRequest }
+        )
+        #expect(await serviceShouldRequest.checkHeartRateAccessState() == .needsAuthorizationRequest)
+    }
 }

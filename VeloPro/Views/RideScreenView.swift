@@ -22,6 +22,7 @@ struct RideScreenView: View {
     @Environment(CyclingSessionManager.self) private var sessionManager
     @Environment(RideSettingsStore.self) private var settingsStore
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
 
     let pendingCheckpoint: RideCheckpoint?
     let onTapRecoveryBanner: @MainActor () -> Void
@@ -40,6 +41,8 @@ struct RideScreenView: View {
     @State private var isSettingsSheetPresented = false
     @State private var isExternalDevicesSheetPresented = false
     @State private var isHealthHeartRateAuthorized = false
+    @State private var heartRateAccessState: HeartRateAccessCheckState = .authorized
+    @State private var isRequestingHeartRateAccess = false
     @State private var isQuickPanelExpanded = false
     @State private var bottomPanelHeight: CGFloat = 220
     @State private var headingTracker = CompassHeadingTracker()
@@ -99,6 +102,9 @@ struct RideScreenView: View {
                     displayMode = .map
                 }
                 isQuickPanelExpanded = false
+                Task { @MainActor in
+                    await refreshStandbyHeartRateAccessState()
+                }
             } else if oldState == .idle, newState == .riding, settingsStore.settings.isScreenLockEnabled {
                 isScreenLocked = true
             }
@@ -122,18 +128,30 @@ struct RideScreenView: View {
             }
         }
         .task {
-            isHealthHeartRateAuthorized = await HealthKitWorkoutService.shared.isWorkoutAuthorized()
+            await refreshStandbyHeartRateAccessState()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            guard newPhase == .active, !liveState.state.isActiveSession else { return }
+            Task { @MainActor in
+                await refreshStandbyHeartRateAccessState()
+            }
         }
         .onChange(of: isQuickPanelExpanded) { _, expanded in
             guard expanded else { return }
             Task { @MainActor in
-                isHealthHeartRateAuthorized = await HealthKitWorkoutService.shared.isWorkoutAuthorized()
+                await refreshStandbyHeartRateAccessState()
+            }
+        }
+        .onChange(of: isSettingsSheetPresented) { _, presented in
+            guard !presented, !liveState.state.isActiveSession else { return }
+            Task { @MainActor in
+                await refreshStandbyHeartRateAccessState()
             }
         }
         .onChange(of: isExternalDevicesSheetPresented) { _, presented in
             guard !presented else { return }
             Task { @MainActor in
-                isHealthHeartRateAuthorized = await HealthKitWorkoutService.shared.isWorkoutAuthorized()
+                await refreshStandbyHeartRateAccessState()
             }
         }
         .sheet(isPresented: $isFinishSheetPresented) {
@@ -208,10 +226,18 @@ struct RideScreenView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 } else {
-                    idleUnifiedFloatingCard
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 12)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    VStack(spacing: 10) {
+                        if heartRateAccessState.shouldShowStandbyPill {
+                            standbyHeartRatePermissionPill(state: heartRateAccessState)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+
+                        idleUnifiedFloatingCard
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                    .animation(.easeInOut(duration: 0.22), value: heartRateAccessState)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .onGeometryChange(for: CGFloat.self) { proxy in
@@ -256,6 +282,60 @@ struct RideScreenView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+    }
+
+    // MARK: - 待命态静默心率权限自检胶囊（仅缺失/拒绝/缺能力且非骑行态显示）
+
+    private func standbyHeartRatePermissionPill(state: HeartRateAccessCheckState) -> some View {
+        let text = state.standbyPillText ?? ""
+
+        return Button {
+            handleStandbyHeartRatePermissionTap(state: state)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "heart.slash")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(VeloPalette.semanticHeartRate)
+
+                Text(text)
+                    .font(.system(size: 12.5, weight: .medium, design: .default))
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(VeloPalette.secondaryText)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8)
+            .veloFloatingGlassCapsule()
+        }
+        .buttonStyle(.veloTactilePress)
+        .disabled(isRequestingHeartRateAccess)
+        .accessibilityLabel(text)
+    }
+
+    private func refreshStandbyHeartRateAccessState() async {
+        let accessState = await HealthKitWorkoutService.shared.checkHeartRateAccessState()
+        let workoutAuthorized = await HealthKitWorkoutService.shared.isWorkoutAuthorized()
+        heartRateAccessState = accessState
+        isHealthHeartRateAuthorized = workoutAuthorized && !accessState.shouldShowStandbyPill
+    }
+
+    private func handleStandbyHeartRatePermissionTap(state: HeartRateAccessCheckState) {
+        HapticFeedback.light()
+        if state.prefersDirectAuthorizationRequest {
+            guard !isRequestingHeartRateAccess else { return }
+            isRequestingHeartRateAccess = true
+            Task { @MainActor in
+                defer { isRequestingHeartRateAccess = false }
+                _ = await HealthKitWorkoutService.shared.requestAuthorizationOutcome()
+                await refreshStandbyHeartRateAccessState()
+            }
+        } else if let url = URL(string: UIApplication.openSettingsURLString) {
+            openURL(url)
+        }
     }
 
     // MARK: - 顶部悬浮错误提示条

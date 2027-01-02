@@ -2181,6 +2181,471 @@ nonisolated struct RideDisplayMetrics: Sendable, Equatable {
     let maxCadence: Int?
 }
 
+// MARK: - 海拔平滑局部坡度与自动爬坡识别引擎（纯逻辑 SSOT）
+
+/// 海拔图与爬坡列表共用的坡度语义分级（<3% 缓坡/平路 / 3–6% 中等坡 / >=6% 陡坡）。
+nonisolated enum RideElevationGradeTier: Sendable, Hashable {
+    case gentle
+    case moderate
+    case steep
+
+    static func classify(gradePercent: Double) -> RideElevationGradeTier {
+        guard gradePercent.isFinite else { return .gentle }
+        if gradePercent >= 6.0 {
+            return .steep
+        }
+        if gradePercent >= 3.0 {
+            return .moderate
+        }
+        return .gentle
+    }
+}
+
+/// 标准骑行爬坡难度分级（基于 `lengthMeters * averageGradePercent` 阈值）。
+nonisolated enum RideClimbCategory: String, Sendable, Hashable, CaseIterable {
+    case hc
+    case cat1
+    case cat2
+    case cat3
+    case cat4
+
+    var displayLabel: String {
+        switch self {
+        case .hc: "HC"
+        case .cat1: "1级"
+        case .cat2: "2级"
+        case .cat3: "3级"
+        case .cat4: "4级"
+        }
+    }
+
+    static func from(lengthMeters: Double, averageGradePercent: Double) -> RideClimbCategory? {
+        guard lengthMeters.isFinite, averageGradePercent.isFinite, lengthMeters > 0, averageGradePercent > 0 else {
+            return nil
+        }
+        let score = lengthMeters * averageGradePercent
+        if score >= 80_000.0 { return .hc }
+        if score >= 64_000.0 { return .cat1 }
+        if score >= 32_000.0 { return .cat2 }
+        if score >= 16_000.0 { return .cat3 }
+        if score >= 8_000.0 { return .cat4 }
+        return nil
+    }
+}
+
+/// 自动识别的显著爬坡路段。
+nonisolated struct DetectedRideClimb: Sendable, Hashable, Identifiable {
+    let index: Int
+    let startDistanceKm: Double
+    let endDistanceKm: Double
+    let lengthMeters: Double
+    let elevationGainMeters: Double
+    let averageGradePercent: Double
+    let maxGradePercent: Double
+    let category: RideClimbCategory?
+
+    var id: Int { index }
+
+    var gradeTier: RideElevationGradeTier {
+        RideElevationGradeTier.classify(gradePercent: averageGradePercent)
+    }
+}
+
+/// 距离域平滑坡度剖面（供海拔图表着色、120Hz 搓擦读数与自动爬坡识别共享单一数据源）。
+nonisolated struct RideElevationGradeProfile: Sendable {
+    static let empty = RideElevationGradeProfile(
+        gridDistances: [],
+        smoothedAltitudes: [],
+        smoothedGrades: [],
+        detectedClimbs: []
+    )
+
+    let gridDistances: [Double]
+    let smoothedAltitudes: [Double]
+    let smoothedGrades: [Double]
+    let detectedClimbs: [DetectedRideClimb]
+
+    /// O(log N) 查询任意距离（米）处的平滑局部坡度（%）。
+    func gradePercent(atDistanceMeters targetMeters: Double) -> Double {
+        guard !gridDistances.isEmpty, gridDistances.count == smoothedGrades.count, targetMeters.isFinite else {
+            return 0.0
+        }
+        if gridDistances.count == 1 {
+            return smoothedGrades[0]
+        }
+        if targetMeters <= gridDistances[0] {
+            return smoothedGrades[0]
+        }
+        let lastIndex = gridDistances.count - 1
+        if targetMeters >= gridDistances[lastIndex] {
+            return smoothedGrades[lastIndex]
+        }
+
+        var low = 0
+        var high = lastIndex
+        while low < high {
+            let mid = low + (high - low) / 2
+            if gridDistances[mid] < targetMeters {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        guard low > 0 else { return smoothedGrades[0] }
+        let d0 = gridDistances[low - 1]
+        let d1 = gridDistances[low]
+        let span = d1 - d0
+        guard span > 1e-9 else { return smoothedGrades[low] }
+        let fraction = min(1.0, max(0.0, (targetMeters - d0) / span))
+        return smoothedGrades[low - 1] + (smoothedGrades[low] - smoothedGrades[low - 1]) * fraction
+    }
+}
+
+/// 确定性距离域海拔平滑坡度与自动爬坡识别纯逻辑引擎（SSOT）。
+nonisolated enum RideElevationGradeAnalyzer: Sendable {
+    /// 距离域坡度居中滑动窗口（米，抗气压计/GPS 抖动且零相位滞后）。
+    static let gradeWindowMeters: Double = 100.0
+    static let minEffectiveWindowMeters: Double = 15.0
+    static let maxAbsGradePercent: Double = 25.0
+
+    /// 均匀重采样距离步长（米）与最大网格点数上限。
+    static let baseGridStepMeters: Double = 10.0
+    static let maxGridPointCount: Int = 25_000
+
+    /// 爬坡合并与判定阈值（SSOT）。
+    static let maxMergeGapHorizontalMeters: Double = 150.0
+    static let maxMergeGapDescentMeters: Double = 5.0
+    static let standardClimbMinLengthMeters: Double = 400.0
+    static let standardClimbMinGainMeters: Double = 25.0
+    static let standardClimbMinAverageGradePercent: Double = 2.5
+    static let punchyClimbMinLengthMeters: Double = 250.0
+    static let punchyClimbMinGainMeters: Double = 15.0
+    static let punchyClimbMinAverageGradePercent: Double = 5.0
+
+    private static let elementaryAscendingStepGradePercent: Double = 0.8
+    private static let boundaryTrimStepGradePercent: Double = 1.0
+    private static let duplicateDistanceEpsilonMeters: Double = 0.5
+    private static let gaussian5Tap: [Double] = [0.06, 0.24, 0.40, 0.24, 0.06]
+
+    /// 一次性构建平滑局部坡度剖面与自动识别爬坡列表。
+    static func analyze(
+        points: [TrackPoint],
+        alreadyDespiked: Bool = false
+    ) -> RideElevationGradeProfile {
+        guard points.count >= 2 else { return .empty }
+
+        let workingPoints = alreadyDespiked
+            ? points
+            : RideChartSeriesBuilder.despikeAltitudePoints(points)
+
+        // 1. 提取严格单调距离序列并合并 <0.5m 的原地静止粘连点
+        var collapsed: [(distance: Double, altitude: Double)] = []
+        collapsed.reserveCapacity(workingPoints.count)
+
+        var idx = 0
+        while idx < workingPoints.count {
+            let pt = workingPoints[idx]
+            guard pt.distanceFromStart.isFinite, pt.altitude.isFinite else {
+                idx += 1
+                continue
+            }
+            let anchorDist = max(0.0, pt.distanceFromStart)
+            if let last = collapsed.last, anchorDist < last.distance {
+                idx += 1
+                continue
+            }
+
+            var sumAlt = pt.altitude
+            var count = 1.0
+            var end = idx
+            while end + 1 < workingPoints.count {
+                let nextPt = workingPoints[end + 1]
+                guard nextPt.distanceFromStart.isFinite, nextPt.altitude.isFinite else {
+                    end += 1
+                    continue
+                }
+                let nextDist = max(0.0, nextPt.distanceFromStart)
+                if nextDist - anchorDist < duplicateDistanceEpsilonMeters {
+                    sumAlt += nextPt.altitude
+                    count += 1.0
+                    end += 1
+                } else {
+                    break
+                }
+            }
+            collapsed.append((distance: anchorDist, altitude: sumAlt / count))
+            idx = end + 1
+        }
+
+        guard collapsed.count >= 2,
+              let first = collapsed.first,
+              let last = collapsed.last else {
+            return .empty
+        }
+
+        let startDist = first.distance
+        let endDist = last.distance
+        let totalSpan = endDist - startDist
+        guard totalSpan >= minEffectiveWindowMeters else {
+            return RideElevationGradeProfile(
+                gridDistances: [startDist, endDist],
+                smoothedAltitudes: [first.altitude, last.altitude],
+                smoothedGrades: [0.0, 0.0],
+                detectedClimbs: []
+            )
+        }
+
+        // 2. 重采样到均匀距离网格（~10m 步长，长途自动封顶点数），O(N + M) 单遍线性插值
+        let desiredStep = max(baseGridStepMeters, totalSpan / Double(maxGridPointCount))
+        let stepCount = max(2, Int((totalSpan / desiredStep).rounded()))
+        let actualStep = totalSpan / Double(stepCount)
+
+        var gridDistances: [Double] = []
+        var rawGridAltitudes: [Double] = []
+        gridDistances.reserveCapacity(stepCount + 1)
+        rawGridAltitudes.reserveCapacity(stepCount + 1)
+
+        var cursor = 0
+        let lastCollapsedIndex = collapsed.count - 1
+        for k in 0...stepCount {
+            let d = (k == stepCount) ? endDist : (startDist + Double(k) * actualStep)
+            while cursor + 1 < lastCollapsedIndex && collapsed[cursor + 1].distance < d {
+                cursor += 1
+            }
+            let alt: Double
+            if d <= collapsed[0].distance {
+                alt = collapsed[0].altitude
+            } else if d >= collapsed[lastCollapsedIndex].distance {
+                alt = collapsed[lastCollapsedIndex].altitude
+            } else {
+                let p0 = collapsed[cursor]
+                let p1 = collapsed[min(cursor + 1, lastCollapsedIndex)]
+                let span = p1.distance - p0.distance
+                if span > 1e-9 {
+                    let frac = min(1.0, max(0.0, (d - p0.distance) / span))
+                    alt = p0.altitude + (p1.altitude - p0.altitude) * frac
+                } else {
+                    alt = p0.altitude
+                }
+            }
+            gridDistances.append(d)
+            rawGridAltitudes.append(alt)
+        }
+
+        // 3. 对称 5 点高斯平滑（保线性斜坡不变，同时强力抑制气压计高频抖动）
+        let m = rawGridAltitudes.count
+        var smoothedAltitudes = rawGridAltitudes
+        if m >= 3 {
+            for i in 1..<(m - 1) {
+                if i == 1 || i == m - 2 || m < 5 {
+                    smoothedAltitudes[i] = 0.25 * rawGridAltitudes[i - 1]
+                        + 0.50 * rawGridAltitudes[i]
+                        + 0.25 * rawGridAltitudes[i + 1]
+                } else {
+                    var sum = 0.0
+                    for offset in -2...2 {
+                        sum += rawGridAltitudes[i + offset] * gaussian5Tap[offset + 2]
+                    }
+                    smoothedAltitudes[i] = sum
+                }
+            }
+        }
+
+        // 4. 居中 ~100m 距离窗口坡度计算，安全限幅至 -25.0...25.0%
+        let effectiveWindow = min(totalSpan, gradeWindowMeters)
+        let halfWindow = effectiveWindow * 0.5
+
+        func interpolatedGridAltitude(at targetDist: Double) -> Double {
+            if targetDist <= startDist { return smoothedAltitudes[0] }
+            if targetDist >= endDist { return smoothedAltitudes[m - 1] }
+            let pos = (targetDist - startDist) / actualStep
+            let loIdx = min(m - 1, max(0, Int(floor(pos))))
+            let hiIdx = min(m - 1, loIdx + 1)
+            if loIdx == hiIdx { return smoothedAltitudes[loIdx] }
+            let frac = min(1.0, max(0.0, pos - Double(loIdx)))
+            return smoothedAltitudes[loIdx] + (smoothedAltitudes[hiIdx] - smoothedAltitudes[loIdx]) * frac
+        }
+
+        var smoothedGrades: [Double] = []
+        smoothedGrades.reserveCapacity(m)
+        for i in 0..<m {
+            let d = gridDistances[i]
+            var lo = d - halfWindow
+            var hi = d + halfWindow
+            if lo < startDist {
+                lo = startDist
+                hi = min(endDist, startDist + effectiveWindow)
+            }
+            if hi > endDist {
+                hi = endDist
+                lo = max(startDist, endDist - effectiveWindow)
+            }
+            let span = hi - lo
+            let rawGrade: Double
+            if span >= minEffectiveWindowMeters {
+                let altLo = interpolatedGridAltitude(at: lo)
+                let altHi = interpolatedGridAltitude(at: hi)
+                rawGrade = ((altHi - altLo) / span) * 100.0
+            } else {
+                rawGrade = 0.0
+            }
+            let safeGrade = rawGrade.isFinite
+                ? min(maxAbsGradePercent, max(-maxAbsGradePercent, rawGrade))
+                : 0.0
+            smoothedGrades.append(safeGrade)
+        }
+
+        // 5. 自动爬坡分段、短平缓/微下坡合并与严格过滤
+        let detectedClimbs = detectClimbsOnGrid(
+            distances: gridDistances,
+            altitudes: smoothedAltitudes,
+            smoothedGrades: smoothedGrades,
+            stepMeters: actualStep
+        )
+
+        return RideElevationGradeProfile(
+            gridDistances: gridDistances,
+            smoothedAltitudes: smoothedAltitudes,
+            smoothedGrades: smoothedGrades,
+            detectedClimbs: detectedClimbs
+        )
+    }
+
+    /// 返回与每个输入轨迹点一一对应的平滑局部坡度数组（%）。
+    static func smoothedGrades(for points: [TrackPoint]) -> [Double] {
+        guard !points.isEmpty else { return [] }
+        let profile = analyze(points: points, alreadyDespiked: false)
+        return points.map { point in
+            let dist = point.distanceFromStart.isFinite ? max(0.0, point.distanceFromStart) : 0.0
+            return profile.gradePercent(atDistanceMeters: dist)
+        }
+    }
+
+    /// 直接从轨迹点序列检测显著爬坡路段（按路线先后顺序排列）。
+    static func detectClimbs(from points: [TrackPoint]) -> [DetectedRideClimb] {
+        analyze(points: points, alreadyDespiked: false).detectedClimbs
+    }
+
+    private static func detectClimbsOnGrid(
+        distances: [Double],
+        altitudes: [Double],
+        smoothedGrades: [Double],
+        stepMeters: Double
+    ) -> [DetectedRideClimb] {
+        let m = distances.count
+        guard m >= 2, stepMeters > 1e-6 else { return [] }
+
+        func stepGradePercent(at index: Int) -> Double {
+            guard index >= 0 && index + 1 < m else { return 0.0 }
+            let ds = distances[index + 1] - distances[index]
+            guard ds > 1e-6 else { return 0.0 }
+            return ((altitudes[index + 1] - altitudes[index]) / ds) * 100.0
+        }
+
+        // Step A: 提取初级连续上升区间
+        var elementaryRuns: [(start: Int, end: Int)] = []
+        var runStart: Int? = nil
+        for i in 0..<(m - 1) {
+            let g = stepGradePercent(at: i)
+            if g >= elementaryAscendingStepGradePercent {
+                if runStart == nil {
+                    runStart = i
+                }
+            } else if let s = runStart {
+                elementaryRuns.append((start: s, end: i))
+                runStart = nil
+            }
+        }
+        if let s = runStart {
+            elementaryRuns.append((start: s, end: m - 1))
+        }
+
+        guard !elementaryRuns.isEmpty else { return [] }
+
+        // Step B: 合并中间被短平路或微下坡打断的爬坡（水平 <= 150m 且下降 <= 5m）
+        var mergedRuns: [(start: Int, end: Int)] = []
+        var current = elementaryRuns[0]
+        for next in elementaryRuns.dropFirst() {
+            let gapHorizontal = distances[next.start] - distances[current.end]
+            var minGapAlt = altitudes[current.end]
+            if next.start > current.end {
+                for k in current.end...next.start {
+                    if altitudes[k] < minGapAlt {
+                        minGapAlt = altitudes[k]
+                    }
+                }
+            }
+            let gapDescent = max(0.0, altitudes[current.end] - minGapAlt)
+
+            if gapHorizontal <= maxMergeGapHorizontalMeters + 1e-6
+                && gapDescent <= maxMergeGapDescentMeters + 1e-6 {
+                current.end = next.end
+            } else {
+                mergedRuns.append(current)
+                current = next
+            }
+        }
+        mergedRuns.append(current)
+
+        // Step C: 修剪首尾低坡度过渡裙边并按标准/短陡门槛严格过滤
+        var climbs: [DetectedRideClimb] = []
+        for rawRun in mergedRuns {
+            var s = rawRun.start
+            var e = rawRun.end
+
+            while s < e && stepGradePercent(at: s) < boundaryTrimStepGradePercent {
+                s += 1
+            }
+            while e > s && stepGradePercent(at: e - 1) < boundaryTrimStepGradePercent {
+                e -= 1
+            }
+            guard e > s else { continue }
+
+            let startDist = distances[s]
+            let endDist = distances[e]
+            let lengthMeters = endDist - startDist
+            let gainMeters = altitudes[e] - altitudes[s]
+            guard lengthMeters > 0, gainMeters > 0 else { continue }
+
+            let avgGrade = (gainMeters / lengthMeters) * 100.0
+            let isStandardClimb = lengthMeters >= standardClimbMinLengthMeters
+                && gainMeters >= standardClimbMinGainMeters
+                && avgGrade >= standardClimbMinAverageGradePercent
+            let isPunchyClimb = lengthMeters >= punchyClimbMinLengthMeters
+                && gainMeters >= punchyClimbMinGainMeters
+                && avgGrade >= punchyClimbMinAverageGradePercent
+            guard isStandardClimb || isPunchyClimb else { continue }
+
+            var peak100mGrade = avgGrade
+            for k in s...e {
+                if smoothedGrades[k] > peak100mGrade {
+                    peak100mGrade = smoothedGrades[k]
+                }
+            }
+            let clampedMaxGrade = min(maxAbsGradePercent, max(avgGrade, peak100mGrade))
+            let category = RideClimbCategory.from(
+                lengthMeters: lengthMeters,
+                averageGradePercent: avgGrade
+            )
+
+            climbs.append(
+                DetectedRideClimb(
+                    index: climbs.count + 1,
+                    startDistanceKm: startDist / 1000.0,
+                    endDistanceKm: endDist / 1000.0,
+                    lengthMeters: lengthMeters,
+                    elevationGainMeters: gainMeters,
+                    averageGradePercent: avgGrade,
+                    maxGradePercent: clampedMaxGrade,
+                    category: category
+                )
+            )
+        }
+
+        return climbs
+    }
+}
+
 // MARK: - 预计算实心面积图模型（随快照在后台线程一次性构建，彻底脱离 @MainActor init 热路径）
 
 nonisolated struct PreparedMetricSample: Sendable {
@@ -2188,12 +2653,20 @@ nonisolated struct PreparedMetricSample: Sendable {
     let distanceKm: Double
     let value: Double
     let segmentID: Int
+    let gradePercent: Double?
 
-    init(offset: Int, distanceKm: Double, value: Double, segmentID: Int = 0) {
+    init(
+        offset: Int,
+        distanceKm: Double,
+        value: Double,
+        segmentID: Int = 0,
+        gradePercent: Double? = nil
+    ) {
         self.offset = offset
         self.distanceKm = distanceKm
         self.value = value
         self.segmentID = segmentID
+        self.gradePercent = gradePercent
     }
 }
 
@@ -2201,6 +2674,12 @@ nonisolated struct PreparedElevationSample: Sendable {
     let offset: Int
     let distanceKm: Double
     let mappedAlt: Double
+}
+
+/// 海拔面积图横向坡度渐变色带停靠点（后台预计算，供 SwiftUI 零开销渲染）。
+nonisolated struct PreparedGradeColorStop: Sendable, Equatable {
+    let location: Double
+    let tier: RideElevationGradeTier
 }
 
 nonisolated struct PreparedSolidAreaChartModel: Sendable {
@@ -2212,6 +2691,7 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
     let allYTicks: [Double]
     let validMetricSeries: [PreparedMetricSample]
     let elevationSilhouetteSeries: [PreparedElevationSample]
+    let gradeColorStops: [PreparedGradeColorStop]
     let scrubSourcePoints: [TrackPoint]
 
     static func empty(for metric: RideChartMetric) -> PreparedSolidAreaChartModel {
@@ -2228,7 +2708,8 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
         chartPoints: [TrackPoint],
         fullTrackPoints: [TrackPoint],
         showElevationSilhouette: Bool,
-        heartRateDisplaySeries: [HeartRateDisplaySample]? = nil
+        heartRateDisplaySeries: [HeartRateDisplaySample]? = nil,
+        elevationGradeProfile: RideElevationGradeProfile? = nil
     ) -> PreparedSolidAreaChartModel {
         let chartMaxMeters = chartPoints.reduce(0.0) { partial, point in
             let d = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart) : 0
@@ -2264,11 +2745,16 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
             validMetricSeries = buildStrictMonotonicMetricSeries(
                 points: chartPoints,
                 metric: metric,
-                domain: domain
+                domain: domain,
+                elevationGradeProfile: metric == .altitude ? elevationGradeProfile : nil
             )
         }
         let elevationSilhouetteSeries = (showElevationSilhouette && scale.hasMeaningfulElevation)
             ? buildStrictMonotonicElevationSeries(points: chartPoints, scale: scale, domain: domain)
+            : []
+
+        let gradeColorStops: [PreparedGradeColorStop] = (metric == .altitude)
+            ? buildGradeColorStops(from: validMetricSeries, maxDistanceKm: maxKm)
             : []
 
         let base = chartPoints.count >= 2 ? chartPoints : (fullTrackPoints.isEmpty ? chartPoints : fullTrackPoints)
@@ -2295,6 +2781,7 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
             allYTicks: allYTicks,
             validMetricSeries: validMetricSeries,
             elevationSilhouetteSeries: elevationSilhouetteSeries,
+            gradeColorStops: gradeColorStops,
             scrubSourcePoints: scrubSourcePoints
         )
     }
@@ -2325,6 +2812,76 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
         guard span > 1e-9 else { return upper.value }
         let fraction = min(1.0, max(0.0, (targetKm - lower.distanceKm) / span))
         return lower.value + (upper.value - lower.value) * fraction
+    }
+
+    /// O(log N) 线性插值查询指定距离（km）处的平滑坡度（%），供海拔图 120Hz 搓擦浮标零分配读取。
+    func interpolatedGradePercent(atDistanceKm targetKm: Double) -> Double? {
+        guard !validMetricSeries.isEmpty, targetKm.isFinite else { return nil }
+        guard validMetricSeries[0].gradePercent != nil else { return nil }
+        if validMetricSeries.count == 1 { return validMetricSeries[0].gradePercent }
+        if targetKm <= validMetricSeries[0].distanceKm { return validMetricSeries[0].gradePercent }
+        if targetKm >= validMetricSeries[validMetricSeries.count - 1].distanceKm {
+            return validMetricSeries[validMetricSeries.count - 1].gradePercent
+        }
+
+        var low = 0
+        var high = validMetricSeries.count - 1
+        while low < high {
+            let mid = low + (high - low) / 2
+            if validMetricSeries[mid].distanceKm < targetKm {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let upper = validMetricSeries[low]
+        guard low > 0 else { return upper.gradePercent }
+        let lower = validMetricSeries[low - 1]
+        guard let g0 = lower.gradePercent, let g1 = upper.gradePercent else {
+            return upper.gradePercent ?? lower.gradePercent
+        }
+        let span = upper.distanceKm - lower.distanceKm
+        guard span > 1e-9 else { return g1 }
+        let fraction = min(1.0, max(0.0, (targetKm - lower.distanceKm) / span))
+        return g0 + (g1 - g0) * fraction
+    }
+
+    private static func buildGradeColorStops(
+        from series: [PreparedMetricSample],
+        maxDistanceKm: Double
+    ) -> [PreparedGradeColorStop] {
+        guard series.count >= 2, maxDistanceKm > 1e-6 else { return [] }
+        let sampleTiers: [(loc: Double, tier: RideElevationGradeTier)] = series.compactMap { sample in
+            guard let grade = sample.gradePercent else { return nil }
+            let loc = min(1.0, max(0.0, sample.distanceKm / maxDistanceKm))
+            return (loc, RideElevationGradeTier.classify(gradePercent: grade))
+        }
+        guard !sampleTiers.isEmpty else { return [] }
+
+        var stops: [PreparedGradeColorStop] = [
+            PreparedGradeColorStop(location: 0.0, tier: sampleTiers[0].tier)
+        ]
+        var currentTier = sampleTiers[0].tier
+        var lastLoc = 0.0
+
+        for idx in 1..<sampleTiers.count {
+            let item = sampleTiers[idx]
+            if item.tier != currentTier {
+                let midpoint = (sampleTiers[idx - 1].loc + item.loc) * 0.5
+                let before = min(1.0, max(lastLoc, midpoint - 0.002))
+                let after = min(1.0, max(before, midpoint + 0.002))
+                if before > lastLoc + 1e-6 {
+                    stops.append(PreparedGradeColorStop(location: before, tier: currentTier))
+                }
+                stops.append(PreparedGradeColorStop(location: after, tier: item.tier))
+                currentTier = item.tier
+                lastLoc = after
+            }
+        }
+        if lastLoc < 1.0 - 1e-6 || stops.count == 1 {
+            stops.append(PreparedGradeColorStop(location: 1.0, tier: currentTier))
+        }
+        return stops
     }
 
     private static func buildStrictMonotonicHeartRateSeries(
@@ -2363,7 +2920,8 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
     private static func buildStrictMonotonicMetricSeries(
         points: [TrackPoint],
         metric: RideChartMetric,
-        domain: ClosedRange<Double>
+        domain: ClosedRange<Double>,
+        elevationGradeProfile: RideElevationGradeProfile? = nil
     ) -> [PreparedMetricSample] {
         var result: [PreparedMetricSample] = []
         result.reserveCapacity(points.count)
@@ -2371,20 +2929,30 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
             guard let rawValue = metric.value(from: point), rawValue.isFinite else {
                 continue
             }
-            let distanceKm = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart / 1000.0) : 0
+            let distanceMeters = point.distanceFromStart.isFinite ? max(0, point.distanceFromStart) : 0
+            let distanceKm = distanceMeters / 1000.0
             let clampedValue = min(max(rawValue, domain.lowerBound), domain.upperBound)
+            let sampleGrade = elevationGradeProfile?.gradePercent(atDistanceMeters: distanceMeters)
             if let last = result.last, distanceKm <= last.distanceKm + 1e-5 {
+                let mergedGrade: Double? = switch (last.gradePercent, sampleGrade) {
+                case let (a?, b?): (a + b) * 0.5
+                case let (a?, nil): a
+                case let (nil, b?): b
+                case (nil, nil): nil
+                }
                 result[result.count - 1] = PreparedMetricSample(
                     offset: last.offset,
                     distanceKm: last.distanceKm,
-                    value: (last.value + clampedValue) * 0.5
+                    value: (last.value + clampedValue) * 0.5,
+                    gradePercent: mergedGrade
                 )
             } else {
                 result.append(
                     PreparedMetricSample(
                         offset: index,
                         distanceKm: distanceKm,
-                        value: clampedValue
+                        value: clampedValue,
+                        gradePercent: sampleGrade
                     )
                 )
             }
@@ -2430,6 +2998,8 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
     let downsampledSeries: [RideChartMetric: [TrackPoint]]
     let preparedCharts: [RideChartMetric: PreparedSolidAreaChartModel]
     let splits: [RideSplit]
+    /// 自动识别的显著爬坡路段列表（平路为空数组，供详情页海拔卡片按需展示）。
+    let detectedClimbs: [DetectedRideClimb]
     /// 轨迹是否包含有效心率样本（构建时预存，杜绝 SwiftUI `body` 每次刷新全量扫轨迹）。
     let hasHeartRateData: Bool
     /// 轨迹是否包含有效功率样本（构建时预存，严格遵循 `cadence == 0 -> 0 W` 门控）。
@@ -2460,6 +3030,7 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
         downsampledSeries: [:],
         preparedCharts: [:],
         splits: [],
+        detectedClimbs: [],
         hasHeartRateData: false,
         hasPowerData: false,
         minAltitude: nil,
@@ -2818,7 +3389,27 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             ? RideChartSeriesBuilder.prepareHeartRateSeries(fromDespiked: despikedHRPoints)
             : []
         series[.cadence] = RideChartSeriesBuilder.prepareSeries(from: sanitizedPoints, metric: .cadence)
-        series[.altitude] = RideChartSeriesBuilder.prepareSeries(from: sanitizedPoints, metric: .altitude)
+        let despikedAltitudePoints = hasRawValidAltitude
+            ? RideChartSeriesBuilder.despikeAltitudePoints(sanitizedPoints)
+            : []
+        if hasRawValidAltitude {
+            let altitudeDownsampled = ChartDownsampler.downsample(
+                despikedAltitudePoints,
+                metric: .altitude,
+                maxPoints: ChartDownsampler.defaultMaxPoints
+            )
+            series[.altitude] = RideChartSeriesBuilder.collapseDuplicateDistances(
+                altitudeDownsampled,
+                preferMovingSpeed: false,
+                preserveAltitudeExtrema: true
+            )
+        } else {
+            series[.altitude] = []
+        }
+
+        let elevationGradeProfile: RideElevationGradeProfile = hasRawValidAltitude
+            ? RideElevationGradeAnalyzer.analyze(points: despikedAltitudePoints, alreadyDespiked: true)
+            : .empty
 
         let splits = RideSplitCalculator.calculateSplits(from: sanitizedPoints)
 
@@ -2899,7 +3490,8 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
                 metric: .altitude,
                 chartPoints: altitudeChartPoints,
                 fullTrackPoints: sanitizedPoints,
-                showElevationSilhouette: false
+                showElevationSilhouette: false,
+                elevationGradeProfile: elevationGradeProfile
             )
         }
 
@@ -2908,6 +3500,7 @@ nonisolated struct RideAnalyticsSnapshot: Sendable {
             downsampledSeries: series,
             preparedCharts: preparedCharts,
             splits: splits,
+            detectedClimbs: elevationGradeProfile.detectedClimbs,
             hasHeartRateData: hasHeartRateData,
             hasPowerData: hasPowerData,
             minAltitude: minAltitude,

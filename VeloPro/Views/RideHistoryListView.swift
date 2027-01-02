@@ -12,6 +12,203 @@ import Foundation
 import SwiftData
 import SwiftUI
 
+/// 历史列表周期汇总维度（本周自周一起算 / 本月 / 今年）。
+nonisolated enum RideHistoryPeriod: String, CaseIterable, Identifiable, Sendable {
+    case week
+    case month
+    case year
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .week: "本周"
+        case .month: "本月"
+        case .year: "今年"
+        }
+    }
+}
+
+/// 供周期汇总纯逻辑计算器使用的轻量骑行样本（与持久化层解耦，便于单元测试）。
+nonisolated struct RideHistoryPeriodSample: Equatable, Sendable {
+    let startDate: Date
+    let distanceMeters: Double
+    let elevationGainMeters: Double
+
+    init(
+        startDate: Date,
+        distanceMeters: Double,
+        elevationGainMeters: Double
+    ) {
+        self.startDate = startDate
+        self.distanceMeters = distanceMeters
+        self.elevationGainMeters = elevationGainMeters
+    }
+}
+
+/// 历史活动周期统计结果（次数 / 总里程 / 总爬升）。
+nonisolated struct RideHistoryPeriodSummary: Equatable, Sendable {
+    let period: RideHistoryPeriod
+    let rideCount: Int
+    let totalDistanceMeters: Double
+    let totalElevationGainMeters: Double
+
+    var totalDistanceKm: Double {
+        totalDistanceMeters / 1000.0
+    }
+
+    static func dateInterval(
+        for period: RideHistoryPeriod,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> DateInterval {
+        switch period {
+        case .week:
+            let todayStart = calendar.startOfDay(for: referenceDate)
+            // Gregorian weekday: Sunday = 1, Monday = 2, ..., Saturday = 7 -> Monday offset = (weekday + 5) % 7
+            let weekday = calendar.component(.weekday, from: todayStart)
+            let daysSinceMonday = (weekday + 5) % 7
+            let weekStart = calendar.date(byAdding: .day, value: -daysSinceMonday, to: todayStart) ?? todayStart
+            let weekEnd = calendar.date(byAdding: .day, value: 7, to: weekStart) ?? weekStart
+            return DateInterval(start: weekStart, end: weekEnd)
+
+        case .month:
+            let comps = calendar.dateComponents([.year, .month], from: referenceDate)
+            let monthStart = calendar.date(from: comps) ?? calendar.startOfDay(for: referenceDate)
+            let monthEnd = calendar.date(byAdding: .month, value: 1, to: monthStart) ?? monthStart
+            return DateInterval(start: monthStart, end: monthEnd)
+
+        case .year:
+            let comps = calendar.dateComponents([.year], from: referenceDate)
+            let yearStart = calendar.date(from: comps) ?? calendar.startOfDay(for: referenceDate)
+            let yearEnd = calendar.date(byAdding: .year, value: 1, to: yearStart) ?? yearStart
+            return DateInterval(start: yearStart, end: yearEnd)
+        }
+    }
+
+    static func calculate(
+        samples: [RideHistoryPeriodSample],
+        period: RideHistoryPeriod,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> RideHistoryPeriodSummary {
+        let interval = dateInterval(for: period, referenceDate: referenceDate, calendar: calendar)
+        var count = 0
+        var totalDistance = 0.0
+        var totalElevation = 0.0
+
+        for sample in samples {
+            guard sample.startDate >= interval.start && sample.startDate < interval.end else {
+                continue
+            }
+            count += 1
+            if sample.distanceMeters.isFinite, sample.distanceMeters > 0 {
+                totalDistance += sample.distanceMeters
+            }
+            if sample.elevationGainMeters.isFinite, sample.elevationGainMeters > 0 {
+                totalElevation += sample.elevationGainMeters
+            }
+        }
+
+        return RideHistoryPeriodSummary(
+            period: period,
+            rideCount: count,
+            totalDistanceMeters: totalDistance,
+            totalElevationGainMeters: totalElevation
+        )
+    }
+
+    @MainActor
+    static func calculate(
+        rides: [RideRecord],
+        period: RideHistoryPeriod,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> RideHistoryPeriodSummary {
+        let samples = rides.map { ride in
+            RideHistoryPeriodSample(
+                startDate: ride.startDate,
+                distanceMeters: ride.totalDistance,
+                elevationGainMeters: ride.totalElevationGain
+            )
+        }
+        return calculate(
+            samples: samples,
+            period: period,
+            referenceDate: referenceDate,
+            calendar: calendar
+        )
+    }
+}
+
+/// 历史活动原生搜索纯逻辑匹配器（支持标题、地名与多格式月份模式，精准防 `"2月"` 误匹配 `"12月"`）。
+nonisolated enum RideHistorySearchFilter: Sendable {
+    static func matches(
+        query: String,
+        title: String,
+        locationName: String?,
+        startDate: Date,
+        calendar: Calendar = .current
+    ) -> Bool {
+        let tokens = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        guard !tokens.isEmpty else { return true }
+
+        let cleanedLocation = RideMetricsFormatter.cleanedLocationName(locationName)
+        let comps = calendar.dateComponents([.year, .month], from: startDate)
+        let year = comps.year ?? 2026
+        let month = comps.month ?? 1
+        let paddedMonth = String(format: "%02d", month)
+
+        let exactDateTokens: Set<String> = [
+            "\(year)-\(paddedMonth)",
+            "\(year)-\(month)",
+            "\(year)/\(paddedMonth)",
+            "\(year)/\(month)",
+            "\(year)年\(month)月",
+            "\(year)年\(paddedMonth)月",
+            "\(month)月",
+            "\(paddedMonth)月",
+            "\(year)年",
+            "\(year)",
+        ]
+        let yearMonthPrefixes = [
+            "\(year)-\(paddedMonth)",
+            "\(year)-\(month)",
+            "\(year)/\(paddedMonth)",
+            "\(year)/\(month)",
+            "\(year)年\(month)月",
+            "\(year)年\(paddedMonth)月",
+        ]
+
+        for token in tokens {
+            if title.localizedCaseInsensitiveContains(token) {
+                continue
+            }
+            if let locationName, locationName.localizedCaseInsensitiveContains(token) {
+                continue
+            }
+            if let cleanedLocation, cleanedLocation.localizedCaseInsensitiveContains(token) {
+                continue
+            }
+            let normalizedToken = token.lowercased()
+            if exactDateTokens.contains(normalizedToken) {
+                continue
+            }
+            let isPartialYearMonth = normalizedToken.count >= 5
+                && normalizedToken.prefix(4).allSatisfy(\.isNumber)
+                && (normalizedToken.contains("-") || normalizedToken.contains("/") || normalizedToken.contains("年"))
+            if isPartialYearMonth && yearMonthPrefixes.contains(where: { $0.hasPrefix(normalizedToken) }) {
+                continue
+            }
+            return false
+        }
+        return true
+    }
+}
+
 private struct RideMonthSection: Identifiable {
     let id: String
     let title: String
@@ -23,14 +220,32 @@ private struct RideFeedFingerprintItem: Equatable {
     let id: UUID
     let startTimestamp: TimeInterval
     let totalDistance: Double
+    let totalElevationGain: Double
 }
 
-/// 活动页派生数据记忆化缓存（非 `@Observable`，避免滚动、导航推入或状态切换时反复重算节奏条与月度分组）。
+private struct HistoryPosterSheetItem: Identifiable {
+    let id = UUID()
+    let ride: RideRecord
+}
+
+private struct HistoryCropSheetItem: Identifiable {
+    let id = UUID()
+    let ride: RideRecord
+    let trackPoints: [TrackPoint]
+}
+
+private struct HistoryExportedGPXShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// 活动页派生数据记忆化缓存（非 `@Observable`，避免滚动、导航推入或状态切换时反复重算节奏条、周期汇总与月度分组）。
 @MainActor
 private final class RideHistoryDerivedCache {
     private var lastFingerprint: [RideFeedFingerprintItem] = []
     private var lastDayStart: Date?
     private var cachedRhythmSummary: RideRhythmSummary?
+    private var cachedPeriodSummaries: [RideHistoryPeriod: RideHistoryPeriodSummary] = [:]
     private var cachedMonthSections: [RideMonthSection] = []
 
     /// 非观察型已解析/无效坐标集合，避免每行 `.task` 插入时触发整页 `List` 重绘；离线或失败仅记短冷却，允许回网后重试。
@@ -38,7 +253,13 @@ private final class RideHistoryDerivedCache {
     var inFlightLocationRideIDs: Set<UUID> = []
     var locationRetryCooldownUntil: [UUID: Date] = [:]
 
-    func derivedData(for rides: [RideRecord]) -> (rhythmSummary: RideRhythmSummary, monthSections: [RideMonthSection]) {
+    func derivedData(
+        for rides: [RideRecord]
+    ) -> (
+        rhythmSummary: RideRhythmSummary,
+        periodSummaries: [RideHistoryPeriod: RideHistoryPeriodSummary],
+        monthSections: [RideMonthSection]
+    ) {
         let calendar = Calendar.current
         let todayStart = calendar.startOfDay(for: Date())
         var fingerprint: [RideFeedFingerprintItem] = []
@@ -48,7 +269,8 @@ private final class RideHistoryDerivedCache {
                 RideFeedFingerprintItem(
                     id: ride.id,
                     startTimestamp: ride.startDate.timeIntervalSinceReferenceDate,
-                    totalDistance: ride.totalDistance
+                    totalDistance: ride.totalDistance,
+                    totalElevationGain: ride.totalElevationGain
                 )
             )
         }
@@ -56,7 +278,7 @@ private final class RideHistoryDerivedCache {
         if let cachedRhythmSummary,
            lastDayStart == todayStart,
            lastFingerprint == fingerprint {
-            return (cachedRhythmSummary, cachedMonthSections)
+            return (cachedRhythmSummary, cachedPeriodSummaries, cachedMonthSections)
         }
 
         let summary = RideRhythmCalculator.summarize(
@@ -64,18 +286,35 @@ private final class RideHistoryDerivedCache {
             referenceDate: todayStart,
             calendar: calendar
         )
-        let sections = buildMonthSections(for: rides, calendar: calendar)
+        let samples = rides.map { ride in
+            RideHistoryPeriodSample(
+                startDate: ride.startDate,
+                distanceMeters: ride.totalDistance,
+                elevationGainMeters: ride.totalElevationGain
+            )
+        }
+        var periodSummaries: [RideHistoryPeriod: RideHistoryPeriodSummary] = [:]
+        for period in RideHistoryPeriod.allCases {
+            periodSummaries[period] = RideHistoryPeriodSummary.calculate(
+                samples: samples,
+                period: period,
+                referenceDate: todayStart,
+                calendar: calendar
+            )
+        }
+        let sections = Self.buildMonthSections(for: rides, calendar: calendar)
 
         lastFingerprint = fingerprint
         lastDayStart = todayStart
         cachedRhythmSummary = summary
+        cachedPeriodSummaries = periodSummaries
         cachedMonthSections = sections
-        return (summary, sections)
+        return (summary, periodSummaries, sections)
     }
 
-    private func buildMonthSections(
+    static func buildMonthSections(
         for rides: [RideRecord],
-        calendar: Calendar
+        calendar: Calendar = .current
     ) -> [RideMonthSection] {
         var order: [String] = []
         var grouped: [String: (title: String, distance: Double, rides: [RideRecord])] = [:]
@@ -183,13 +422,22 @@ struct RideHistoryListView: View {
     @Binding var navigationPath: [UUID]
     let onGoToRide: @MainActor () -> Void
     let trackStore: any TrackFileStoreProtocol
+    let gpxExporter: any GPXExportServiceProtocol
     let syncService: any RideSyncServiceProtocol
     let locationResolver: any RideLocationResolving
     let analysisService: any RideAnalysisServiceProtocol
 
     @State private var syncBannerMessage: String?
+    @State private var selectedPeriod: RideHistoryPeriod = .week
+    @State private var searchText = ""
     @State private var isSettingsSheetPresented = false
     @State private var pendingDeleteRide: RideRecord?
+    @State private var posterSheetItem: HistoryPosterSheetItem?
+    @State private var cropSheetItem: HistoryCropSheetItem?
+    @State private var exportedGPXItem: HistoryExportedGPXShareItem?
+    @State private var pendingCleanupGPXFileURL: URL?
+    @State private var isRunningContextTrackAction = false
+    @State private var contextActionErrorMessage: String?
     @State private var derivedCache = RideHistoryDerivedCache()
     @State private var snapshotRetryToken = 0
 
@@ -197,6 +445,7 @@ struct RideHistoryListView: View {
         navigationPath: Binding<[UUID]> = .constant([]),
         onGoToRide: @escaping @MainActor () -> Void = {},
         trackStore: any TrackFileStoreProtocol = RideTrackFileStore.shared,
+        gpxExporter: any GPXExportServiceProtocol = GPXExporter(),
         syncService: any RideSyncServiceProtocol = RideSyncService.shared,
         locationResolver: any RideLocationResolving = RideLocationResolver.shared,
         analysisService: any RideAnalysisServiceProtocol = RideAnalysisService.shared
@@ -204,6 +453,7 @@ struct RideHistoryListView: View {
         self._navigationPath = navigationPath
         self.onGoToRide = onGoToRide
         self.trackStore = trackStore
+        self.gpxExporter = gpxExporter
         self.syncService = syncService
         self.locationResolver = locationResolver
         self.analysisService = analysisService
@@ -262,6 +512,49 @@ struct RideHistoryListView: View {
         .sheet(isPresented: $isSettingsSheetPresented) {
             SettingsView(syncService: syncService)
                 .presentationBackground(VeloPalette.canvasBackground)
+        }
+        .fullScreenCover(item: $posterSheetItem) { item in
+            RideShareStudioView(
+                ride: item.ride,
+                fallbackDrivetrain: settingsStore.settings.di2DrivetrainConfig,
+                trackStore: trackStore,
+                syncService: syncService
+            )
+        }
+        .sheet(item: $cropSheetItem) { item in
+            RideCropView(
+                ride: item.ride,
+                trackPoints: item.trackPoints,
+                trackStore: trackStore,
+                syncService: syncService
+            ) {
+                snapshotRetryToken += 1
+            }
+        }
+        .sheet(item: $exportedGPXItem, onDismiss: {
+            if let urlToClean = pendingCleanupGPXFileURL {
+                pendingCleanupGPXFileURL = nil
+                GPXExporter.cleanupTemporaryExportedFile(at: urlToClean)
+            }
+        }) { item in
+            ActivityShareSheet(fileURL: item.url)
+        }
+        .alert(
+            "操作提示",
+            isPresented: Binding(
+                get: { contextActionErrorMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        contextActionErrorMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button("确定", role: .cancel) {
+                contextActionErrorMessage = nil
+            }
+        } message: {
+            Text(contextActionErrorMessage ?? "")
         }
         .confirmationDialog(
             "删除活动？",
@@ -329,7 +622,31 @@ struct RideHistoryListView: View {
     private var rideFeedList: some View {
         let derived = derivedCache.derivedData(for: rides)
         let summary = derived.rhythmSummary
-        let sections = derived.monthSections
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSearching = !trimmedQuery.isEmpty
+        let activePeriodSummary = derived.periodSummaries[selectedPeriod]
+            ?? RideHistoryPeriodSummary(
+                period: selectedPeriod,
+                rideCount: 0,
+                totalDistanceMeters: 0,
+                totalElevationGainMeters: 0
+            )
+        let sections: [RideMonthSection]
+        if isSearching {
+            let calendar = Calendar.current
+            let matched = rides.filter { ride in
+                RideHistorySearchFilter.matches(
+                    query: trimmedQuery,
+                    title: ride.title,
+                    locationName: ride.locationName,
+                    startDate: ride.startDate,
+                    calendar: calendar
+                )
+            }
+            sections = RideHistoryDerivedCache.buildMonthSections(for: matched, calendar: calendar)
+        } else {
+            sections = derived.monthSections
+        }
 
         return List {
             if let syncBannerMessage {
@@ -343,51 +660,77 @@ struct RideHistoryListView: View {
                     .listRowSeparator(.hidden)
             }
 
-            RideRhythmHeaderCard(summary: summary)
+            if !isSearching {
+                RideHistoryPeriodSummaryHeader(
+                    selectedPeriod: $selectedPeriod,
+                    summary: activePeriodSummary
+                )
                 .padding(.horizontal, 20)
                 .padding(.top, 6)
-                .padding(.bottom, 10)
+                .padding(.bottom, 4)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(VeloPalette.canvasBackground)
                 .listRowSeparator(.hidden)
 
-            ForEach(Array(sections.enumerated()), id: \.element.id) { sectionIndex, section in
-                monthSectionHeader(section)
+                RideRhythmHeaderCard(summary: summary)
                     .padding(.horizontal, 20)
-                    .padding(.top, sectionIndex == 0 ? 12 : 20)
-                    .padding(.bottom, 4)
+                    .padding(.top, 6)
+                    .padding(.bottom, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(VeloPalette.canvasBackground)
                     .listRowSeparator(.hidden)
+            }
 
-                ForEach(Array(section.rides.enumerated()), id: \.element.id) { rideIndex, ride in
-                    let isLastInSection = rideIndex == section.rides.count - 1
-                    let isLastOverall = sectionIndex == sections.count - 1 && isLastInSection
-
-                    Button {
-                        guard navigationPath.isEmpty else { return }
-                        navigationPath.append(ride.id)
-                    } label: {
-                        rideFeedCard(ride)
-                            .padding(.horizontal, 20)
-                            .padding(.top, 7)
-                            .padding(.bottom, isLastOverall ? 22 : 7)
-                    }
-                    .buttonStyle(.plain)
+            if isSearching && sections.isEmpty {
+                ContentUnavailableView.search(text: trimmedQuery)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 48)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(VeloPalette.canvasBackground)
                     .listRowSeparator(.hidden)
-                    .task(id: ride.id) {
-                        await resolveLocationIfNeeded(for: ride)
-                    }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button(role: .destructive) {
-                            HapticFeedback.light()
-                            pendingDeleteRide = ride
+            } else {
+                ForEach(Array(sections.enumerated()), id: \.element.id) { sectionIndex, section in
+                    monthSectionHeader(section)
+                        .padding(.horizontal, 20)
+                        .padding(.top, sectionIndex == 0 ? 12 : 20)
+                        .padding(.bottom, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(VeloPalette.canvasBackground)
+                        .listRowSeparator(.hidden)
+
+                    ForEach(Array(section.rides.enumerated()), id: \.element.id) { rideIndex, ride in
+                        let isLastInSection = rideIndex == section.rides.count - 1
+                        let isLastOverall = sectionIndex == sections.count - 1 && isLastInSection
+
+                        Button {
+                            guard navigationPath.isEmpty else { return }
+                            navigationPath.append(ride.id)
                         } label: {
-                            Label("删除", systemImage: "trash")
+                            rideFeedCard(ride)
+                                .padding(.horizontal, 20)
+                                .padding(.top, 7)
+                                .padding(.bottom, isLastOverall ? 22 : 7)
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(VeloPalette.canvasBackground)
+                        .listRowSeparator(.hidden)
+                        .task(id: ride.id) {
+                            await resolveLocationIfNeeded(for: ride)
+                        }
+                        .contextMenu {
+                            rideRowContextMenu(for: ride)
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                HapticFeedback.light()
+                                pendingDeleteRide = ride
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
                         }
                     }
                 }
@@ -396,8 +739,54 @@ struct RideHistoryListView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(VeloPalette.canvasBackground)
+        .searchable(
+            text: $searchText,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: "搜索路线、地点或月份"
+        )
         .refreshable {
             await performPullToRefreshSync()
+        }
+    }
+
+    @ViewBuilder
+    private func rideRowContextMenu(for ride: RideRecord) -> some View {
+        Button {
+            HapticFeedback.light()
+            posterSheetItem = HistoryPosterSheetItem(ride: ride)
+        } label: {
+            Label("生成海报", systemImage: "photo")
+        }
+
+        if ride.trackPointCount >= 4 {
+            Button {
+                HapticFeedback.light()
+                Task {
+                    await openCropSheet(for: ride)
+                }
+            } label: {
+                Label("裁剪轨迹", systemImage: "scissors")
+            }
+            .disabled(isRunningContextTrackAction)
+        }
+
+        Button {
+            HapticFeedback.light()
+            Task {
+                await exportGPX(for: ride)
+            }
+        } label: {
+            Label("导出 GPX", systemImage: "square.and.arrow.up")
+        }
+        .disabled(isRunningContextTrackAction)
+
+        Divider()
+
+        Button(role: .destructive) {
+            HapticFeedback.light()
+            pendingDeleteRide = ride
+        } label: {
+            Label("删除", systemImage: "trash")
         }
     }
 
@@ -804,6 +1193,83 @@ struct RideHistoryListView: View {
         return false
     }
 
+    // MARK: - 列表行长按菜单安全异步轨迹加载 / 裁剪 / GPX 导出
+
+    private func loadTrackPointsForContextAction(for ride: RideRecord) async -> [TrackPoint] {
+        let relativePath = ride.trackFileRelativePath
+        let canonicalPath = trackStore.relativePath(for: ride.id)
+        let expectedCount = ride.trackPointCount
+        let store = trackStore
+        let settings = settingsStore.settings
+
+        let localPoints = await Task.detached(priority: .userInitiated) { () -> [TrackPoint]? in
+            if !relativePath.isEmpty,
+               let points = try? await store.loadTrackPoints(relativePath: relativePath),
+               (!points.isEmpty || expectedCount == 0) {
+                return points
+            }
+            if canonicalPath != relativePath,
+               let points = try? await store.loadTrackPoints(relativePath: canonicalPath),
+               (!points.isEmpty || expectedCount == 0) {
+                return points
+            }
+            return nil
+        }.value
+
+        if let localPoints, !localPoints.isEmpty {
+            return localPoints
+        }
+        if settings.hasConfiguredServer,
+           let remotePoints = try? await syncService.fetchTracksIfNeeded(for: ride, settings: settings) {
+            return remotePoints
+        }
+        return localPoints ?? []
+    }
+
+    private func openCropSheet(for ride: RideRecord) async {
+        guard !isRunningContextTrackAction else { return }
+        isRunningContextTrackAction = true
+        defer { isRunningContextTrackAction = false }
+
+        let points = await loadTrackPointsForContextAction(for: ride)
+        guard !Task.isCancelled else { return }
+        guard points.count >= 4 else {
+            contextActionErrorMessage = "暂无可裁剪的有效轨迹。"
+            return
+        }
+        cropSheetItem = HistoryCropSheetItem(ride: ride, trackPoints: points)
+    }
+
+    private func exportGPX(for ride: RideRecord) async {
+        guard !isRunningContextTrackAction else { return }
+        isRunningContextTrackAction = true
+        defer { isRunningContextTrackAction = false }
+
+        let points = await loadTrackPointsForContextAction(for: ride)
+        guard !Task.isCancelled else { return }
+        guard !points.isEmpty else {
+            contextActionErrorMessage = "暂无有效轨迹，无法导出。"
+            return
+        }
+
+        let payload = ride.makeUploadPayload(trackPoints: points)
+        let exporter = gpxExporter
+        do {
+            let fileURL = try await Task.detached(priority: .userInitiated) {
+                try await exporter.exportGPXFile(for: payload)
+            }.value
+            guard !Task.isCancelled else {
+                GPXExporter.cleanupTemporaryExportedFile(at: fileURL)
+                return
+            }
+            pendingCleanupGPXFileURL = fileURL
+            exportedGPXItem = HistoryExportedGPXShareItem(url: fileURL)
+        } catch {
+            guard !Task.isCancelled else { return }
+            contextActionErrorMessage = "导出失败，请重试。"
+        }
+    }
+
     private func deleteRide(_ ride: RideRecord) {
         let rideID = ride.id
         navigationPath.removeAll { $0 == rideID }
@@ -815,6 +1281,79 @@ struct RideHistoryListView: View {
             syncService: syncService,
             analysisService: analysisService
         )
+    }
+}
+
+// MARK: - 紧凑周期汇总头栏（本周 / 本月 / 今年）
+
+private struct RideHistoryPeriodSummaryHeader: View {
+    @Binding var selectedPeriod: RideHistoryPeriod
+    let summary: RideHistoryPeriodSummary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Picker("统计周期", selection: $selectedPeriod) {
+                ForEach(RideHistoryPeriod.allCases) { period in
+                    Text(period.title).tag(period)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            HStack(alignment: .top, spacing: 12) {
+                summaryColumn(label: "次数") {
+                    VeloMetricValueText(
+                        value: "\(summary.rideCount)",
+                        unit: "次",
+                        valueFontSize: 22,
+                        unitFontSize: 13,
+                        unitColor: VeloPalette.secondaryText,
+                        unitSpacing: 2
+                    )
+                }
+
+                summaryColumn(label: "里程") {
+                    VeloMetricValueText(
+                        value: RideMetricsFormatter.summaryDistanceKm(summary.totalDistanceMeters),
+                        unit: "km",
+                        valueFontSize: 22,
+                        unitFontSize: 13,
+                        unitColor: VeloPalette.secondaryText,
+                        unitSpacing: 2
+                    )
+                }
+
+                summaryColumn(label: "爬升") {
+                    VeloMetricValueText(
+                        value: RideMetricsFormatter.elevationMeters(summary.totalElevationGainMeters),
+                        unit: "m",
+                        valueFontSize: 22,
+                        unitFontSize: 13,
+                        unitColor: VeloPalette.secondaryText,
+                        unitSpacing: 2
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 15)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .veloCardChrome(cornerRadius: 16)
+    }
+
+    private func summaryColumn<ValueContent: View>(
+        label: String,
+        @ViewBuilder value: () -> ValueContent
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(VeloTypography.metricLabel(size: 12.5, weight: .regular))
+                .foregroundStyle(VeloPalette.secondaryText)
+                .lineLimit(1)
+
+            value()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

@@ -885,4 +885,66 @@ struct MapRouteAndDetailUITests {
             #expect(tabular.fontName == weight.figtreePostScriptName)
         }
     }
+
+    @Test("RideHistoryPeriodSummary 周一起算跨年/跨月/午夜分桶、搜索过滤及海拔坡度浮标格式")
+    @MainActor
+    func historyPeriodSummarySearchFilterAndAltitudeGradeScrubCallout() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        // 设定 Sunday 2026-01-04 20:00:00 CST 为参考日 -> 本周为 2025-12-29 00:00 (周一) ... 2026-01-05 00:00 (下周一)
+        func date(_ y: Int, _ m: Int, _ d: Int, _ h: Int = 8, _ min: Int = 0, _ s: Int = 0) -> Date {
+            calendar.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min, second: s))!
+        }
+
+        let reference = date(2026, 1, 4, 20, 0, 0)
+        let samples = [
+            // 上周日 23:59:59 -> 不属本周、本月、今年
+            RideHistoryPeriodSample(startDate: date(2025, 12, 28, 23, 59, 59), distanceMeters: 50_000, elevationGainMeters: 600),
+            // 本周一 00:00:00 (跨年但在本周内！不属 2026 本月/今年)
+            RideHistoryPeriodSample(startDate: date(2025, 12, 29, 0, 0, 0), distanceMeters: 20_000, elevationGainMeters: 150),
+            // 本周四 2026-01-01 00:00:00 (属本周、本月、今年)
+            RideHistoryPeriodSample(startDate: date(2026, 1, 1, 0, 0, 0), distanceMeters: 30_000, elevationGainMeters: 240),
+            // 本周日 2026-01-04 23:59:59 (属本周、本月、今年)
+            RideHistoryPeriodSample(startDate: date(2026, 1, 4, 23, 59, 59), distanceMeters: 10_000, elevationGainMeters: 80),
+            // 下周一 2026-01-05 00:00:00 (不属本周，属 2026-01 本月与今年)
+            RideHistoryPeriodSample(startDate: date(2026, 1, 5, 0, 0, 0), distanceMeters: 40_000, elevationGainMeters: 310),
+            // 2026-03-10 (仅属今年)
+            RideHistoryPeriodSample(startDate: date(2026, 3, 10, 9, 0, 0), distanceMeters: 60_000, elevationGainMeters: 520),
+        ]
+
+        let week = RideHistoryPeriodSummary.calculate(samples: samples, period: .week, referenceDate: reference, calendar: calendar)
+        #expect(week.rideCount == 3)
+        #expect(abs(week.totalDistanceKm - 60.0) < 1e-6)
+        #expect(abs(week.totalElevationGainMeters - 470.0) < 1e-6)
+
+        let month = RideHistoryPeriodSummary.calculate(samples: samples, period: .month, referenceDate: reference, calendar: calendar)
+        #expect(month.rideCount == 3)
+        #expect(abs(month.totalDistanceKm - 80.0) < 1e-6)
+        #expect(abs(month.totalElevationGainMeters - 630.0) < 1e-6)
+
+        let year = RideHistoryPeriodSummary.calculate(samples: samples, period: .year, referenceDate: reference, calendar: calendar)
+        #expect(year.rideCount == 4)
+        #expect(abs(year.totalDistanceKm - 140.0) < 1e-6)
+        #expect(abs(year.totalElevationGainMeters - 1_150.0) < 1e-6)
+
+        // 搜索过滤：标题、地名、多格式月份匹配，并防止 "2月" 误命中 12 月记录
+        let decDate = date(2026, 12, 18, 7, 30, 0)
+        #expect(RideHistorySearchFilter.matches(query: "   ", title: "太湖环线", locationName: "滨湖区, 中国", startDate: decDate, calendar: calendar))
+        #expect(RideHistorySearchFilter.matches(query: "太湖", title: "太湖环线", locationName: "滨湖区, 中国", startDate: decDate, calendar: calendar))
+        #expect(RideHistorySearchFilter.matches(query: "滨湖区", title: "太湖环线", locationName: "滨湖区, 中国", startDate: decDate, calendar: calendar))
+        #expect(RideHistorySearchFilter.matches(query: "2026-12", title: "太湖环线", locationName: nil, startDate: decDate, calendar: calendar))
+        #expect(RideHistorySearchFilter.matches(query: "12月", title: "太湖环线", locationName: nil, startDate: decDate, calendar: calendar))
+        #expect(RideHistorySearchFilter.matches(query: "2026年12月", title: "太湖环线", locationName: nil, startDate: decDate, calendar: calendar))
+        #expect(RideHistorySearchFilter.matches(query: "太湖 12月", title: "太湖环线", locationName: "滨湖区", startDate: decDate, calendar: calendar))
+        #expect(!RideHistorySearchFilter.matches(query: "2月", title: "太湖环线", locationName: "滨湖区", startDate: decDate, calendar: calendar))
+        #expect(!RideHistorySearchFilter.matches(query: "2026-02", title: "太湖环线", locationName: "滨湖区", startDate: decDate, calendar: calendar))
+
+        // 海拔搓擦浮标坡度格式化
+        let altPoint = TestSupport.makeTrackPoint(timestamp: decDate, altitude: 142.4, speed: 6.0)
+        #expect(ChartScrubCalloutLayout.formatSignedGradePercent(5.94) == "+5.9%")
+        #expect(ChartScrubCalloutLayout.formatSignedGradePercent(-3.21) == "-3.2%")
+        #expect(ChartScrubCalloutLayout.formatSignedGradePercent(0.02) == "0.0%")
+        #expect(ChartScrubCalloutLayout.formatScrubValue(for: altPoint, metric: .altitude, gradePercent: 5.9) == "142 m · +5.9%")
+        #expect(ChartScrubCalloutLayout.formatScrubValue(for: altPoint, metric: .altitude) == "142 m")
+    }
 }

@@ -188,6 +188,80 @@ nonisolated struct HealthKitBodyProfile: Sendable, Equatable {
     }
 }
 
+/// 待命态心率 HealthKit 权限与签名能力自检状态（纯逻辑可单测）：
+/// 结合 `isHealthDataAvailable`、`statusForAuthorizationRequest(toShare:read:)`（捕获未授权与侧载剥离 HealthKit entitlement）
+/// 及 `authorizationStatus(for: workoutType()) == .sharingDenied` 做真实可用性判定，不依赖无法反映读权限的 `authorizationStatus(for: heartRateType)`。
+nonisolated enum HeartRateAccessCheckState: Sendable, Equatable {
+    case authorized
+    case needsAuthorizationRequest
+    case denied
+    case missingEntitlement
+    case unavailable
+
+    /// 仅在权限缺失、被拒绝或签名缺能力时于待命态展示；健康/已授权时完全隐藏。
+    var shouldShowStandbyPill: Bool {
+        self != .authorized
+    }
+
+    /// 是否可直接唤起系统健康授权弹窗（否则跳转 iOS 应用设置页）。
+    var prefersDirectAuthorizationRequest: Bool {
+        self == .needsAuthorizationRequest
+    }
+
+    /// 待命态极简单行提示文案（已授权返回 `nil`）。
+    var standbyPillText: String? {
+        switch self {
+        case .authorized:
+            return nil
+        case .needsAuthorizationRequest:
+            return "未获取心率权限 · 点此开启"
+        case .denied, .missingEntitlement, .unavailable:
+            return "心率权限不可用 · 查看设置"
+        }
+    }
+
+    /// 纯逻辑状态映射函数（供 `HealthKitWorkoutService` 与单元测试共用唯一数据源）。
+    static func resolve(
+        isHealthDataAvailable: Bool,
+        requestStatusResult: Result<HKAuthorizationRequestStatus, Error>,
+        workoutAuthorizationStatus: HKAuthorizationStatus
+    ) -> HeartRateAccessCheckState {
+        guard isHealthDataAvailable else {
+            return .unavailable
+        }
+
+        switch requestStatusResult {
+        case .failure(let error):
+            if HealthKitAuthorizationOutcome.isMissingEntitlementError(error) {
+                return .missingEntitlement
+            }
+            if let hkError = error as? HKError, hkError.code == .errorHealthDataUnavailable {
+                return .unavailable
+            }
+            return workoutAuthorizationStatus == .sharingDenied ? .denied : .unavailable
+
+        case .success(let requestStatus):
+            if workoutAuthorizationStatus == .sharingDenied {
+                return .denied
+            }
+            switch requestStatus {
+            case .shouldRequest:
+                return .needsAuthorizationRequest
+            case .unnecessary:
+                return .authorized
+            case .unknown:
+                return workoutAuthorizationStatus == .sharingAuthorized
+                    ? .authorized
+                    : .needsAuthorizationRequest
+            @unknown default:
+                return workoutAuthorizationStatus == .sharingAuthorized
+                    ? .authorized
+                    : .needsAuthorizationRequest
+            }
+        }
+    }
+}
+
 /// HealthKit 授权请求结果分类（区分已授权、签名缺能力、用户已拒绝需去设置、设备不支持与系统失败）。
 nonisolated enum HealthKitAuthorizationOutcome: Sendable, Equatable {
     case authorized
@@ -770,6 +844,7 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
 
     private let availabilityCheck: @Sendable () -> Bool
     private let authorizationStatusOverride: (@Sendable (HKObjectType) -> HKAuthorizationStatus)?
+    private let requestStatusCheckOverride: (@Sendable () async throws -> HKAuthorizationRequestStatus)?
     private let includeBodyMassRead: Bool
     private let routeConfiguration: WorkoutRouteBatchConfiguration
     private let startupRetryDelay: Duration
@@ -805,12 +880,14 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         routeConfiguration: WorkoutRouteBatchConfiguration = .default,
         availabilityCheck: @escaping @Sendable () -> Bool = { HKHealthStore.isHealthDataAvailable() },
         authorizationStatusOverride: (@Sendable (HKObjectType) -> HKAuthorizationStatus)? = nil,
+        requestStatusCheckOverride: (@Sendable () async throws -> HKAuthorizationRequestStatus)? = nil,
         startupRetryDelay: Duration = .seconds(1)
     ) {
         self.includeBodyMassRead = includeBodyMassRead
         self.routeConfiguration = routeConfiguration
         self.availabilityCheck = availabilityCheck
         self.authorizationStatusOverride = authorizationStatusOverride
+        self.requestStatusCheckOverride = requestStatusCheckOverride
         self.startupRetryDelay = startupRetryDelay
     }
 
@@ -818,6 +895,61 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
     func isWorkoutAuthorized() -> Bool {
         guard isHealthDataAvailable else { return false }
         return currentAuthorizationStatus(for: HKWorkoutType.workoutType()) == .sharingAuthorized
+    }
+
+    /// 待命态静默自检心率 HealthKit 授权与签名能力（同时检测未授权、显式拒绝与侧载缺失 entitlement）。
+    func checkHeartRateAccessState() async -> HeartRateAccessCheckState {
+        guard isHealthDataAvailable else {
+            return .unavailable
+        }
+
+        let workoutType = HKWorkoutType.workoutType()
+        let workoutStatus = currentAuthorizationStatus(for: workoutType)
+
+        if let requestStatusCheckOverride {
+            let result: Result<HKAuthorizationRequestStatus, Error>
+            do {
+                result = .success(try await requestStatusCheckOverride())
+            } catch {
+                result = .failure(error)
+            }
+            return HeartRateAccessCheckState.resolve(
+                isHealthDataAvailable: true,
+                requestStatusResult: result,
+                workoutAuthorizationStatus: workoutStatus
+            )
+        }
+
+        if authorizationStatusOverride != nil {
+            let syntheticRequestStatus: HKAuthorizationRequestStatus = workoutStatus == .notDetermined
+                ? .shouldRequest
+                : .unnecessary
+            return HeartRateAccessCheckState.resolve(
+                isHealthDataAvailable: true,
+                requestStatusResult: .success(syntheticRequestStatus),
+                workoutAuthorizationStatus: workoutStatus
+            )
+        }
+
+        guard let store = ensureHealthStore() else {
+            return .unavailable
+        }
+
+        let shareSet: Set<HKSampleType> = [workoutType]
+        let readSet: Set<HKObjectType> = [workoutType, HKQuantityType(.heartRate)]
+        let requestResult: Result<HKAuthorizationRequestStatus, Error>
+        do {
+            let status = try await store.statusForAuthorizationRequest(toShare: shareSet, read: readSet)
+            requestResult = .success(status)
+        } catch {
+            requestResult = .failure(error)
+        }
+
+        return HeartRateAccessCheckState.resolve(
+            isHealthDataAvailable: true,
+            requestStatusResult: requestResult,
+            workoutAuthorizationStatus: workoutStatus
+        )
     }
 
     /// 返回当前可观测的心率体能会话连接状态。
