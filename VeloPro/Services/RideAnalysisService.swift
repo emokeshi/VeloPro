@@ -181,6 +181,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
     private let syncService: any RideSyncServiceProtocol
     private let identityStore: any RideUserIdentityStoreProtocol
     private let postWorkoutHeartRateFetcher: any PostWorkoutHeartRateFetching
+    private let importStateStore: HealthKitImportStateStore
     private let nowProvider: @Sendable () -> Date
     private let memoryCache = Mutex<[String: RideAnalysisReport]>([:])
     private let inflightPrefetchKeys = Mutex<Set<String>>([])
@@ -204,6 +205,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         syncService: any RideSyncServiceProtocol = RideSyncService.shared,
         identityStore: any RideUserIdentityStoreProtocol = RideUserIdentityStore.shared,
         postWorkoutHeartRateFetcher: any PostWorkoutHeartRateFetching = HealthKitWorkoutService.shared,
+        importStateStore: HealthKitImportStateStore = .shared,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.session = session
@@ -212,6 +214,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
         self.syncService = syncService
         self.identityStore = identityStore
         self.postWorkoutHeartRateFetcher = postWorkoutHeartRateFetcher
+        self.importStateStore = importStateStore
         self.nowProvider = nowProvider
     }
 
@@ -518,10 +521,18 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
             guard !Task.isCancelled else { return }
             guard identityStore.currentUserID() == userID else { return }
 
-            // 预热前先查询该条骑行的真实训练后 3 分钟恢复心率，避免以 nil 预热造成详情页指纹失配与二次计费
-            let recovery = await postWorkoutHeartRateFetcher.fetchPostWorkoutHeartRateRecovery(
-                endDate: snapshot.endDate
-            )
+            // 预热前先查询该条骑行的真实训练后 3 分钟恢复心率（尾段已裁剪记录严格跳过，杜绝误查被裁活跃尾段）
+            let rawRecovery: PostWorkoutHeartRateRecovery? = if importStateStore.isTailCropped(
+                rideID: snapshot.rideID,
+                userID: userID
+            ) {
+                nil
+            } else {
+                await postWorkoutHeartRateFetcher.fetchPostWorkoutHeartRateRecovery(
+                    endDate: snapshot.endDate
+                )
+            }
+            let recovery = (rawRecovery?.isDisplayValid == true) ? rawRecovery : nil
             guard !Task.isCancelled else { return }
             guard identityStore.currentUserID() == userID else { return }
 

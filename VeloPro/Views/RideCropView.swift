@@ -1003,6 +1003,12 @@ struct RideCropView: View {
                 healthKitWorkoutUUID: ride.healthKitWorkoutUUID,
                 userID: pinnedUserID
             )
+            if result.didTrimTail {
+                HealthKitImportStateStore.shared.markRideTailCropped(
+                    rideID: rideID,
+                    userID: pinnedUserID
+                )
+            }
             await RideRouteSnapshotStore.shared.removeSnapshots(for: rideID)
             await RideAnalysisService.shared.deleteCachedReport(for: rideID)
 

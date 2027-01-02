@@ -50,6 +50,10 @@ nonisolated final class HealthKitImportStateStore: Sendable {
             "VeloPro.HealthKitImport.CroppedWorkoutUUIDs.\(userID)"
         }
 
+        static func tailCroppedRideIDs(for userID: String) -> String {
+            "VeloPro.HealthKitImport.TailCroppedRideIDs.\(userID)"
+        }
+
         static func repairAttemptFingerprints(for userID: String) -> String {
             "VeloPro.HealthKitImport.RepairAttemptFingerprints.\(userID)"
         }
@@ -58,6 +62,7 @@ nonisolated final class HealthKitImportStateStore: Sendable {
     private struct UserState: Sendable {
         var croppedRideIDs: Set<String>
         var croppedWorkoutUUIDs: Set<String>
+        var tailCroppedRideIDs: Set<String>
         var repairAttemptFingerprints: [String: String]
     }
 
@@ -88,10 +93,12 @@ nonisolated final class HealthKitImportStateStore: Sendable {
         }
         let rideIDs = Set(userDefaults.stringArray(forKey: StorageKey.croppedRideIDs(for: userID)) ?? [])
         let workoutUUIDs = Set(userDefaults.stringArray(forKey: StorageKey.croppedWorkoutUUIDs(for: userID)) ?? [])
+        let tailCroppedIDs = Set(userDefaults.stringArray(forKey: StorageKey.tailCroppedRideIDs(for: userID)) ?? [])
         let fingerprints = (userDefaults.dictionary(forKey: StorageKey.repairAttemptFingerprints(for: userID)) as? [String: String]) ?? [:]
         let loaded = UserState(
             croppedRideIDs: rideIDs,
             croppedWorkoutUUIDs: workoutUUIDs,
+            tailCroppedRideIDs: tailCroppedIDs,
             repairAttemptFingerprints: fingerprints
         )
         cache[userID] = loaded
@@ -131,6 +138,30 @@ nonisolated final class HealthKitImportStateStore: Sendable {
         return state.withLock { cache in
             let current = loadUserStateLocked(for: userID, cache: &cache)
             return current.croppedRideIDs.contains(rideKey) || current.croppedWorkoutUUIDs.contains(workoutKey)
+        }
+    }
+
+    /// 标记指定骑行曾裁掉尾段（`endDate` 向内收缩），用于屏蔽对该记录的训练后 3 分钟心率恢复 HealthKit 查询。
+    func markRideTailCropped(rideID: UUID, userID explicitUserID: String? = nil) {
+        let userID = activeUserID(explicitUserID)
+        let rideKey = rideID.uuidString.uppercased()
+        state.withLock { cache in
+            var current = loadUserStateLocked(for: userID, cache: &cache)
+            guard current.tailCroppedRideIDs.insert(rideKey).inserted else { return }
+            cache[userID] = current
+            userDefaults.set(
+                current.tailCroppedRideIDs.sorted(),
+                forKey: StorageKey.tailCroppedRideIDs(for: userID)
+            )
+        }
+    }
+
+    /// 查询指定骑行是否曾裁掉尾段（为 `true` 时禁止查询训练后心率恢复，防止读取被裁掉的活跃骑行心率）。
+    func isTailCropped(rideID: UUID, userID explicitUserID: String? = nil) -> Bool {
+        let userID = activeUserID(explicitUserID)
+        let rideKey = rideID.uuidString.uppercased()
+        return state.withLock { cache in
+            loadUserStateLocked(for: userID, cache: &cache).tailCroppedRideIDs.contains(rideKey)
         }
     }
 

@@ -170,7 +170,7 @@ struct RideAnalysisChartView: View {
                 heartRateSection
             }
 
-            if let postWorkoutRecovery {
+            if let postWorkoutRecovery, postWorkoutRecovery.isDisplayValid {
                 PostWorkoutHeartRateCardView(recovery: postWorkoutRecovery)
             }
 

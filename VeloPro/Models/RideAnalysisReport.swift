@@ -615,11 +615,11 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
         )
     }
 
-    /// 与后端 `_sanitize_post_workout_recovery` 完全一致的恢复心率有效值裁剪口径。
+    /// 与后端 `_sanitize_post_workout_recovery` 完全一致的恢复心率有效值裁剪口径（仅放行满足展示有效性的真实恢复快照）。
     static func canonicalRecoveryValues(
         from recovery: PostWorkoutHeartRateRecovery?
     ) -> (drop1m: Int?, startHR: Int?, endHR: Int?)? {
-        guard let recovery else { return nil }
+        guard let recovery, recovery.isDisplayValid else { return nil }
         let cleanDrop = recovery.oneMinuteDropBpm.flatMap { validRecoveryDropRange.contains($0) ? $0 : nil }
         let cleanStart = validRecoveryHeartRateRange.contains(recovery.startHeartRate) ? recovery.startHeartRate : nil
         let cleanEnd = validRecoveryHeartRateRange.contains(recovery.endHeartRate) ? recovery.endHeartRate : nil

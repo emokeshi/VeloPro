@@ -144,6 +144,13 @@ struct RideScreenView: View {
             .presentationDragIndicator(.visible)
             .presentationBackground(VeloPalette.canvas)
         }
+        .onChange(of: isFinishSheetPresented) { _, presented in
+            if !presented,
+               sessionManager.liveState.state.isActiveSession,
+               !sessionManager.hasPendingFinalizedRide {
+                sessionManager.clearFinishSheetStopAnchor()
+            }
+        }
         .sheet(isPresented: $isSettingsSheetPresented) {
             SettingsView()
                 .presentationBackground(VeloPalette.canvas)

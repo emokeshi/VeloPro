@@ -49,68 +49,117 @@ nonisolated enum AutoPauseTransition: Sendable, Equatable {
 nonisolated struct AutoPauseConfiguration: Sendable, Equatable {
     /// 是否启用自动启停。
     var isEnabled: Bool
-    /// 触发自动暂停的速度阈值（m/s）。
+    /// 触发自动暂停的速度阈值（m/s，默认 3.2 km/h ≈ 0.889 m/s）。
     var pauseSpeedThresholdMetersPerSecond: Double
-    /// 触发自动恢复的速度阈值（m/s，高于暂停阈值以构成滞回区间）。
+    /// 已连接踏频传感器且上报 `0 RPM` 时的快速自动暂停速度阈值（m/s，默认 3.5 km/h ≈ 0.972 m/s）。
+    var zeroCadencePauseSpeedThresholdMetersPerSecond: Double
+    /// 触发自动恢复的速度阈值（m/s，高于暂停阈值以构成非对称施密特滞回区间，默认 7.8 km/h ≈ 2.167 m/s）。
     var resumeSpeedThresholdMetersPerSecond: Double
-    /// 低于暂停阈值后的连续防抖时长（秒，默认 3 秒）。
+    /// 已连接踏频传感器且持续上报 `0 RPM`（推车步行防误启动 / 下坡滑行放行）时的严格 GPS 恢复速度阈值（m/s，默认 9.5 km/h ≈ 2.639 m/s）。
+    var zeroCadenceResumeSpeedThresholdMetersPerSecond: Double
+    /// 低于暂停阈值后的连续防抖时长（秒，默认 3.0 秒）。
     var pauseDelaySeconds: TimeInterval
-    /// 高于恢复阈值后的连续防抖时长（秒，默认 2 秒）。
+    /// 高于恢复阈值后的连续防抖时长（秒，默认 2.0 秒）。
     var resumeDelaySeconds: TimeInterval
-    /// 自动恢复需离开停车锚点的最小水平位移（米）。
+    /// GPS 自动恢复所需的连续有效达标定位点数量（默认 2 个）。
+    var resumeConfirmationCount: Int
+    /// 自动恢复需离开停车锚点的最小水平位移（米，默认 18.0 m）。
     var resumeDistanceMeters: Double
-    /// 踏频辅助唤醒及防误停的最低有效踩踏阈值（RPM，默认 30 RPM）。
+    /// 已连接踏频传感器且上报 `0 RPM` 时离开停车锚点的最小水平位移（米，默认 20.0 m）。
+    var zeroCadenceResumeDistanceMeters: Double
+    /// 踏频辅助唤醒及陡坡防误停的最低有效踩踏阈值（RPM，默认 25 RPM）。
     var cadenceResumeThresholdRPM: Int
-    /// 踏频辅助唤醒所需的连续有效踩踏时长（秒，默认 2.0 秒）。
+    /// 踏频辅助唤醒所需的连续有效踩踏时长（秒，默认 1.5 秒，过滤单次无意碰曲柄）。
     var cadenceResumeDelaySeconds: TimeInterval
+    /// 踏频辅助唤醒所需的连续有效踩踏采样数（默认 2 次）。
+    var cadenceResumeConfirmationCount: Int
 
+    static let defaultZeroCadencePauseSpeedMetersPerSecond: Double =
+        RideMotionThresholds.autoPauseZeroCadenceSpeedThresholdKmh / 3.6
+    static let defaultZeroCadenceResumeSpeedMetersPerSecond: Double =
+        RideMotionThresholds.autoResumeZeroCadenceSpeedThresholdKmh / 3.6
+    static let defaultZeroCadenceResumeDistanceMeters: Double =
+        RideMotionThresholds.autoResumeZeroCadenceDistanceMeters
+    static let defaultResumeDelaySeconds: TimeInterval = RideMotionThresholds.autoResumeDelaySeconds
+    static let defaultResumeConfirmationCount: Int = RideMotionThresholds.autoResumeConfirmationCount
     static let defaultCadenceResumeThresholdRPM: Int = PhysiologyBounds.activePedalingCadenceThresholdRPM
-    static let defaultCadenceResumeDelaySeconds: TimeInterval = 2.0
+    static let defaultCadenceResumeDelaySeconds: TimeInterval = RideMotionThresholds.autoResumeCadenceDelaySeconds
+    static let defaultCadenceResumeConfirmationCount: Int = RideMotionThresholds.autoResumeCadenceConfirmationCount
     static let `default` = AutoPauseConfiguration(settings: .default)
 
     init(
         isEnabled: Bool = true,
         pauseSpeedThresholdMetersPerSecond: Double = RideSettings.default.autoPauseSpeedMetersPerSecond,
+        zeroCadencePauseSpeedThresholdMetersPerSecond: Double = AutoPauseConfiguration.defaultZeroCadencePauseSpeedMetersPerSecond,
         resumeSpeedThresholdMetersPerSecond: Double = RideSettings.default.autoResumeSpeedMetersPerSecond,
+        zeroCadenceResumeSpeedThresholdMetersPerSecond: Double = AutoPauseConfiguration.defaultZeroCadenceResumeSpeedMetersPerSecond,
         pauseDelaySeconds: TimeInterval = RideSettings.default.autoPauseDelaySeconds,
-        resumeDelaySeconds: TimeInterval = 2.0,
+        resumeDelaySeconds: TimeInterval = AutoPauseConfiguration.defaultResumeDelaySeconds,
+        resumeConfirmationCount: Int = AutoPauseConfiguration.defaultResumeConfirmationCount,
         resumeDistanceMeters: Double = RideSettings.default.autoResumeDistanceMeters,
+        zeroCadenceResumeDistanceMeters: Double = AutoPauseConfiguration.defaultZeroCadenceResumeDistanceMeters,
         cadenceResumeThresholdRPM: Int = AutoPauseConfiguration.defaultCadenceResumeThresholdRPM,
-        cadenceResumeDelaySeconds: TimeInterval = AutoPauseConfiguration.defaultCadenceResumeDelaySeconds
+        cadenceResumeDelaySeconds: TimeInterval = AutoPauseConfiguration.defaultCadenceResumeDelaySeconds,
+        cadenceResumeConfirmationCount: Int = AutoPauseConfiguration.defaultCadenceResumeConfirmationCount
     ) {
         self.isEnabled = isEnabled
         let safePauseSpeed = max(0, pauseSpeedThresholdMetersPerSecond)
         self.pauseSpeedThresholdMetersPerSecond = safePauseSpeed
-        self.resumeSpeedThresholdMetersPerSecond = max(safePauseSpeed, resumeSpeedThresholdMetersPerSecond)
+        self.zeroCadencePauseSpeedThresholdMetersPerSecond = max(safePauseSpeed, zeroCadencePauseSpeedThresholdMetersPerSecond)
+        let safeResumeSpeed = max(safePauseSpeed, resumeSpeedThresholdMetersPerSecond)
+        self.resumeSpeedThresholdMetersPerSecond = safeResumeSpeed
+        self.zeroCadenceResumeSpeedThresholdMetersPerSecond = max(safeResumeSpeed, zeroCadenceResumeSpeedThresholdMetersPerSecond)
         self.pauseDelaySeconds = max(0, pauseDelaySeconds)
         self.resumeDelaySeconds = max(0, resumeDelaySeconds)
-        self.resumeDistanceMeters = max(0, resumeDistanceMeters)
+        self.resumeConfirmationCount = max(1, resumeConfirmationCount)
+        let safeResumeDistance = max(0, resumeDistanceMeters)
+        self.resumeDistanceMeters = safeResumeDistance
+        self.zeroCadenceResumeDistanceMeters = max(safeResumeDistance, zeroCadenceResumeDistanceMeters)
         self.cadenceResumeThresholdRPM = max(1, cadenceResumeThresholdRPM)
         self.cadenceResumeDelaySeconds = max(0, cadenceResumeDelaySeconds)
+        self.cadenceResumeConfirmationCount = max(1, cadenceResumeConfirmationCount)
     }
 
     init(
         settings: RideSettings,
-        resumeDelaySeconds: TimeInterval = 2.0,
+        resumeDelaySeconds: TimeInterval = AutoPauseConfiguration.defaultResumeDelaySeconds,
+        resumeConfirmationCount: Int = AutoPauseConfiguration.defaultResumeConfirmationCount,
         cadenceResumeThresholdRPM: Int = AutoPauseConfiguration.defaultCadenceResumeThresholdRPM,
-        cadenceResumeDelaySeconds: TimeInterval = AutoPauseConfiguration.defaultCadenceResumeDelaySeconds
+        cadenceResumeDelaySeconds: TimeInterval = AutoPauseConfiguration.defaultCadenceResumeDelaySeconds,
+        cadenceResumeConfirmationCount: Int = AutoPauseConfiguration.defaultCadenceResumeConfirmationCount
     ) {
         self.init(
             isEnabled: settings.isAutoPauseEnabled,
             pauseSpeedThresholdMetersPerSecond: settings.autoPauseSpeedMetersPerSecond,
+            zeroCadencePauseSpeedThresholdMetersPerSecond: max(
+                settings.autoPauseSpeedMetersPerSecond,
+                Self.defaultZeroCadencePauseSpeedMetersPerSecond
+            ),
             resumeSpeedThresholdMetersPerSecond: settings.autoResumeSpeedMetersPerSecond,
+            zeroCadenceResumeSpeedThresholdMetersPerSecond: max(
+                settings.autoResumeSpeedMetersPerSecond,
+                Self.defaultZeroCadenceResumeSpeedMetersPerSecond
+            ),
             pauseDelaySeconds: settings.autoPauseDelaySeconds,
             resumeDelaySeconds: resumeDelaySeconds,
+            resumeConfirmationCount: resumeConfirmationCount,
             resumeDistanceMeters: settings.autoResumeDistanceMeters,
+            zeroCadenceResumeDistanceMeters: max(
+                settings.autoResumeDistanceMeters,
+                Self.defaultZeroCadenceResumeDistanceMeters
+            ),
             cadenceResumeThresholdRPM: cadenceResumeThresholdRPM,
-            cadenceResumeDelaySeconds: cadenceResumeDelaySeconds
+            cadenceResumeDelaySeconds: cadenceResumeDelaySeconds,
+            cadenceResumeConfirmationCount: cadenceResumeConfirmationCount
         )
     }
 }
 
-/// 纯逻辑自动启停滞回防抖控制器。
-/// - `riding -> autoPaused`：平滑速度连续 `pauseDelaySeconds`（默认 3 秒）低于暂停阈值时触发自动暂停，并记录当前坐标作为停车锚点；
-/// - `autoPaused -> riding`：需同时满足“速度连续 `resumeDelaySeconds`（默认 2 秒）高于恢复阈值”且“距停车锚点距离 >= `resumeDistanceMeters`”；
+/// 纯逻辑自动启停滞回防抖控制器（非对称施密特触发器 + 停车锚点位移门控 + BLE 踏频快速通道）。
+/// - `riding -> autoPaused`：平滑速度连续 `pauseDelaySeconds`（默认 3 秒）低于暂停阈值（默认 3.2 km/h，踏频 0 RPM 时 3.5 km/h）触发自动暂停并记录停车锚点；持续有效踩踏 `>= 25 RPM` 时绝不误暂停；
+/// - `autoPaused -> riding`：
+///   1. 纯 GPS 通道需同时满足：离开停车锚点 `>= 18m`（0 RPM 推车保护升级至 `>= 20m`）且连续有效定位（`>= 2` 点 / `>= 2.0s`）速度达标 `>= 7.8 km/h`（0 RPM 升级至 `>= 9.5 km/h`）；
+///   2. BLE 踏频快通通道：持续有效踩踏 `>= 25 RPM` 满 `1.5s`（`>= 2` 拍，过滤单次无意碰曲柄）立即唤醒；
 /// - `manualPaused` 优先级最高，绝不触发自动恢复。
 nonisolated struct AutoPauseController: Sendable {
     private(set) var configuration: AutoPauseConfiguration
@@ -118,7 +167,10 @@ nonisolated struct AutoPauseController: Sendable {
 
     private var lowSpeedStartTimestamp: Date?
     private var resumeSpeedStartTimestamp: Date?
+    private var resumeFixConfirmationCount: Int = 0
+    private var lastResumeFixTimestamp: Date?
     private var activeCadenceStartTimestamp: Date?
+    private var activeCadenceConfirmationCount: Int = 0
     private var lastEvaluatedTimestamp: Date?
 
     init(configuration: AutoPauseConfiguration = .default) {
@@ -127,7 +179,7 @@ nonisolated struct AutoPauseController: Sendable {
 
     init(
         settings: RideSettings,
-        resumeDelaySeconds: TimeInterval = 2.0
+        resumeDelaySeconds: TimeInterval = AutoPauseConfiguration.defaultResumeDelaySeconds
     ) {
         self.configuration = AutoPauseConfiguration(
             settings: settings,
@@ -140,7 +192,10 @@ nonisolated struct AutoPauseController: Sendable {
         pauseAnchor = nil
         lowSpeedStartTimestamp = nil
         resumeSpeedStartTimestamp = nil
+        resumeFixConfirmationCount = 0
+        lastResumeFixTimestamp = nil
         activeCadenceStartTimestamp = nil
+        activeCadenceConfirmationCount = 0
         lastEvaluatedTimestamp = nil
     }
 
@@ -152,21 +207,23 @@ nonisolated struct AutoPauseController: Sendable {
         configuration = AutoPauseConfiguration(
             settings: settings,
             resumeDelaySeconds: resumeDelaySeconds ?? configuration.resumeDelaySeconds,
+            resumeConfirmationCount: configuration.resumeConfirmationCount,
             cadenceResumeThresholdRPM: configuration.cadenceResumeThresholdRPM,
-            cadenceResumeDelaySeconds: configuration.cadenceResumeDelaySeconds
+            cadenceResumeDelaySeconds: configuration.cadenceResumeDelaySeconds,
+            cadenceResumeConfirmationCount: configuration.cadenceResumeConfirmationCount
         )
     }
 
-    /// 根据当前骑行状态、平滑速度、当前坐标、可选实时踏频（RPM）与时间戳评估是否应当触发自动暂停或自动恢复。
-    /// - 当已连接踏频传感器且有效踩踏达到 `cadenceResumeThresholdRPM`（默认 30 RPM）时：
-    ///   - `.riding` 态下（如长隧道 GPS 丢星速度归零但持续踩踏）不被误锁死进入 `.autoPaused`；
-    ///   - `.autoPaused` 态下连续有效踩踏达到 `cadenceResumeDelaySeconds`（默认 2 秒）时允许作为辅助条件触发 `.autoResume`。
+    /// 根据当前骑行状态、平滑速度、当前坐标、可选定位时间戳、可选实时踏频（RPM）与评估时间戳判定是否触发自动暂停或自动恢复。
+    /// - Parameters:
+    ///   - locationTimestamp: 当前坐标对应的原始有效定位时间戳；传入 `nil` 时默认以 `timestamp` 作为独立定位点时间戳（兼容直接单测调用）。
     mutating func evaluate(
         currentState: RideState,
         smoothedSpeed: Double,
         coordinate: GeoCoordinate?,
         timestamp: Date,
-        cadenceRPM: Int? = nil
+        cadenceRPM: Int? = nil,
+        locationTimestamp: Date? = nil
     ) -> AutoPauseTransition {
         guard configuration.isEnabled else {
             clearDebounceTimers()
@@ -189,20 +246,24 @@ nonisolated struct AutoPauseController: Sendable {
             guard let rpm = cadenceRPM else { return false }
             return rpm >= configuration.cadenceResumeThresholdRPM
         }()
+        let isConnectedZeroCadence = (cadenceRPM == 0)
 
         switch currentState {
         case .riding:
-            resumeSpeedStartTimestamp = nil
-            activeCadenceStartTimestamp = nil
+            resetResumeTrackers()
             pauseAnchor = nil
 
             if isActivelyPedaling {
-                // 隧道丢星但持续有效踩踏期间保持 .riding，避免被误锁死在 .autoPaused
+                // 陡坡慢爬或隧道丢星但持续有效踩踏 (>= 25 RPM) 期间保持 .riding，绝不误暂停
                 lowSpeedStartTimestamp = nil
                 return .none
             }
 
-            if smoothedSpeed < configuration.pauseSpeedThresholdMetersPerSecond {
+            let effectivePauseThreshold = isConnectedZeroCadence
+                ? configuration.zeroCadencePauseSpeedThresholdMetersPerSecond
+                : configuration.pauseSpeedThresholdMetersPerSecond
+
+            if smoothedSpeed < effectivePauseThreshold {
                 if lowSpeedStartTimestamp == nil {
                     lowSpeedStartTimestamp = timestamp
                 }
@@ -223,33 +284,57 @@ nonisolated struct AutoPauseController: Sendable {
                 pauseAnchor = coordinate
             }
 
-            // 1. 常规 GPS 速度 + 离开停车锚点位移恢复条件
-            if smoothedSpeed >= configuration.resumeSpeedThresholdMetersPerSecond {
+            let effectiveResumeSpeedThreshold = isConnectedZeroCadence
+                ? configuration.zeroCadenceResumeSpeedThresholdMetersPerSecond
+                : configuration.resumeSpeedThresholdMetersPerSecond
+            let effectiveResumeDistance = isConnectedZeroCadence
+                ? configuration.zeroCadenceResumeDistanceMeters
+                : configuration.resumeDistanceMeters
+
+            // 1. 常规 GPS 速度 + 连续有效定位确认 + 离开停车锚点净位移门控
+            let fixTimestamp = locationTimestamp ?? timestamp
+            if coordinate != nil, smoothedSpeed >= effectiveResumeSpeedThreshold {
                 if resumeSpeedStartTimestamp == nil {
                     resumeSpeedStartTimestamp = timestamp
+                    resumeFixConfirmationCount = 1
+                    lastResumeFixTimestamp = fixTimestamp
+                } else if let prevFix = lastResumeFixTimestamp, fixTimestamp > prevFix {
+                    resumeFixConfirmationCount += 1
+                    lastResumeFixTimestamp = fixTimestamp
                 }
                 if let start = resumeSpeedStartTimestamp,
+                   resumeFixConfirmationCount >= configuration.resumeConfirmationCount,
                    timestamp.timeIntervalSince(start) >= configuration.resumeDelaySeconds,
-                   hasMovedPastResumeAnchor(currentCoordinate: coordinate) {
+                   hasMovedPastResumeAnchor(
+                       currentCoordinate: coordinate,
+                       requiredDistanceMeters: effectiveResumeDistance
+                   ) {
                     clearDebounceTimers()
                     return .autoResume
                 }
             } else {
                 resumeSpeedStartTimestamp = nil
+                resumeFixConfirmationCount = 0
+                lastResumeFixTimestamp = nil
             }
 
-            // 2. 踏频辅助唤醒条件：已连接踏频器且连续 2–3 秒收到 >= 30 RPM 有效踩踏
+            // 2. BLE 踏频快速唤醒通道：已连接踏频器且连续 >= 1.5s (>= 2 拍) 持续有效踩踏 >= 25 RPM，屏蔽单次误碰曲柄
             if isActivelyPedaling {
                 if activeCadenceStartTimestamp == nil {
                     activeCadenceStartTimestamp = timestamp
+                    activeCadenceConfirmationCount = 1
+                } else {
+                    activeCadenceConfirmationCount += 1
                 }
                 if let start = activeCadenceStartTimestamp,
+                   activeCadenceConfirmationCount >= configuration.cadenceResumeConfirmationCount,
                    timestamp.timeIntervalSince(start) >= configuration.cadenceResumeDelaySeconds {
                     clearDebounceTimers()
                     return .autoResume
                 }
             } else {
                 activeCadenceStartTimestamp = nil
+                activeCadenceConfirmationCount = 0
             }
 
             return .none
@@ -263,21 +348,31 @@ nonisolated struct AutoPauseController: Sendable {
 
     // MARK: - 内部辅助方法
 
+    private mutating func resetResumeTrackers() {
+        resumeSpeedStartTimestamp = nil
+        resumeFixConfirmationCount = 0
+        lastResumeFixTimestamp = nil
+        activeCadenceStartTimestamp = nil
+        activeCadenceConfirmationCount = 0
+    }
+
     private mutating func clearDebounceTimers() {
         lowSpeedStartTimestamp = nil
-        resumeSpeedStartTimestamp = nil
-        activeCadenceStartTimestamp = nil
+        resetResumeTrackers()
         pauseAnchor = nil
     }
 
-    private func hasMovedPastResumeAnchor(currentCoordinate: GeoCoordinate?) -> Bool {
+    private func hasMovedPastResumeAnchor(
+        currentCoordinate: GeoCoordinate?,
+        requiredDistanceMeters: Double
+    ) -> Bool {
         guard let anchor = pauseAnchor else {
-            // 若暂停瞬间无可用定位，则仅依赖速度条件恢复
+            // 若暂停瞬间无可用定位，则仅依赖速度与连续有效定位条件恢复
             return true
         }
         guard let currentCoordinate else {
             return false
         }
-        return anchor.distance(to: currentCoordinate) >= configuration.resumeDistanceMeters
+        return anchor.distance(to: currentCoordinate) >= requiredDistanceMeters
     }
 }

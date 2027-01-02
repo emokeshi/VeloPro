@@ -373,6 +373,7 @@ struct RideFinishSheetView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("返回") {
                         isTitleFocused = false
+                        sessionManager.clearFinishSheetStopAnchor()
                         dismiss()
                     }
                     .foregroundStyle(VeloPalette.secondaryText)

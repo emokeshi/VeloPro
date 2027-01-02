@@ -13,6 +13,7 @@
 
 import CoreGraphics
 import Foundation
+import Synchronization
 import Testing
 @testable import VeloPro
 
@@ -696,6 +697,71 @@ struct RideAnalyticsCropAndExportTests {
         #expect(abs((sparseValues.max() ?? 0) - 172.0) < 1e-6)
         #expect(abs((sparseValues.min() ?? 0) - 104.0) < 1e-6)
         #expect(sparseSnap.robustMaxHeartRate == 172)
+    }
+
+    @Test("路线尾段裁剪标记 didTrimTail 并屏蔽 HealthKit 训练后 3 分钟恢复心率查询（仅裁头段不屏蔽）")
+    @MainActor
+    func tailCroppedRideSuppressesPostWorkoutHeartRateRecoveryQuery() async throws {
+        let pts = (0..<20).map { sec in
+            makePoint(second: Double(sec * 5), distanceMeters: Double(sec * 40), speed: 8.0, heartRate: 150)
+        }
+
+        let headOnlyCrop = try RideCropProcessor.crop(trackPoints: pts, startIndex: 3, endIndex: pts.count - 1, settings: .default)
+        #expect(headOnlyCrop.didTrimTail == false)
+
+        let tailCrop = try RideCropProcessor.crop(trackPoints: pts, startIndex: 0, endIndex: pts.count - 4, settings: .default)
+        #expect(tailCrop.didTrimTail == true)
+
+        // 持久化标记按用户严格隔离，并阻断预热阶段的训练后恢复心率 HealthKit 查询
+        let (defaults, suite) = TestSupport.makeIsolatedUserDefaults(prefix: "TailCropHRGuard")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let identity = StubUserIdentityStore(userID: "u_tailcrop01")
+        let importStateStore = HealthKitImportStateStore(userDefaults: defaults, identityStore: identity)
+
+        let rideA = TestSupport.makeRideRecord(
+            startDate: baseDate.addingTimeInterval(-3600),
+            duration: 1800,
+            updatedAt: baseDate.addingTimeInterval(-600)
+        )
+        let rideB = TestSupport.makeRideRecord(
+            startDate: baseDate.addingTimeInterval(-7200),
+            duration: 1800,
+            updatedAt: baseDate.addingTimeInterval(-4200)
+        )
+
+        #expect(!importStateStore.isTailCropped(rideID: rideA.id))
+        importStateStore.markRideTailCropped(rideID: rideA.id)
+        #expect(importStateStore.isTailCropped(rideID: rideA.id))
+        #expect(!importStateStore.isTailCropped(rideID: rideB.id))
+
+        let queriedEndDates = Mutex<[Date]>([])
+        let hrFetcher = StubPostWorkoutHeartRateFetcher { endDate in
+            queriedEndDates.withLock { $0.append(endDate) }
+            return nil
+        }
+        let tempDir = try TestSupport.makeTempDirectory(prefix: "TailCropPrefetch")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let mock = MockURLProtocol.makeSession()
+        defer { mock.invalidate() }
+        mock.setHandler { req, _ in MockURLProtocol.jsonResponse(url: req.url!, statusCode: 404) }
+
+        let analysisService = RideAnalysisService(
+            session: mock.session,
+            cacheStore: RideAnalysisCacheStore(baseDirectoryURL: tempDir),
+            trackStore: StubTrackFileStore(),
+            syncService: StubSyncService(),
+            identityStore: identity,
+            postWorkoutHeartRateFetcher: hrFetcher,
+            importStateStore: importStateStore,
+            nowProvider: { baseDate }
+        )
+        var settings = RideSettings.default
+        settings.serverBaseURL = "http://127.0.0.1:8765"
+        settings.serverAPIKey = "test-key"
+
+        await analysisService.prefetchRecentReports(for: [rideA, rideB], settings: settings)
+        let fetchedDates = queriedEndDates.withLock { $0 }
+        #expect(fetchedDates == [rideB.endDate])
     }
 }
 

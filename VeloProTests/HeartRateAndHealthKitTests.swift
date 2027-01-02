@@ -527,11 +527,11 @@ struct HeartRateAndHealthKitTests {
         )
         #expect(fallbackNormal?.isOfficialOneMinuteMetric == false && fallbackNormal?.oneMinuteDropBpm == 24 && fallbackNormal?.recoveryStatus == .normal)
 
-        let fallbackSlow = PostWorkoutHeartRateRecovery.build(
+        let fallbackRising = PostWorkoutHeartRateRecovery.build(
             endDate: baseDate,
             rawSamples: [(date(at: 10), 120), (date(at: 60), 124), (date(at: 150), 115)]
         )
-        #expect(fallbackSlow?.oneMinuteDropBpm == 0 && fallbackSlow?.recoveryStatus == .slow)
+        #expect(fallbackRising?.oneMinuteDropBpm == -4 && fallbackRising?.isOneMinuteRising == true && fallbackRising?.recoveryStatus == .slow)
 
         let officialOnly = PostWorkoutHeartRateRecovery.build(
             endDate: baseDate,
@@ -875,12 +875,25 @@ struct HeartRateAndHealthKitTests {
         #expect(PostWorkoutHeartRateRecovery.isIncompleteStub(stubRecovery))
         #expect(PostWorkoutHeartRateRecovery.isIncompleteStub(nil))
 
-        let postEndRecovery = PostWorkoutHeartRateRecovery.build(
+        let shortPostEndRecovery = PostWorkoutHeartRateRecovery.build(
             endDate: t0,
             rawSamples: [(t0.addingTimeInterval(-1), 145.0), (t0.addingTimeInterval(20), 132.0)],
             officialOneMinuteDropBpm: nil
         )
-        #expect(!PostWorkoutHeartRateRecovery.isIncompleteStub(postEndRecovery))
+        #expect(shortPostEndRecovery?.isDisplayValid == false)
+        #expect(PostWorkoutHeartRateRecovery.isIncompleteStub(shortPostEndRecovery))
+
+        let fullThreeMinuteRecovery = PostWorkoutHeartRateRecovery.build(
+            endDate: t0,
+            rawSamples: [
+                (t0.addingTimeInterval(2), 148.0),
+                (t0.addingTimeInterval(62), 124.0),
+                (t0.addingTimeInterval(155), 112.0),
+            ],
+            officialOneMinuteDropBpm: nil
+        )
+        #expect(fullThreeMinuteRecovery?.isDisplayValid == true)
+        #expect(!PostWorkoutHeartRateRecovery.isIncompleteStub(fullThreeMinuteRecovery))
 
         let officialDropRecovery = PostWorkoutHeartRateRecovery.build(
             endDate: t0,
@@ -1100,5 +1113,81 @@ struct HeartRateAndHealthKitTests {
         #expect(repairedCount == 0)
         #expect(nativeRecord.importAlgorithmVersion == nil && nativeRecord.totalDistance == 26_300 && nativeRecord.averageCadence == 90)
         #expect(beltRecord.importAlgorithmVersion == nil && beltRecord.totalDistance == 34_200 && beltRecord.averageCadence == 88)
+    }
+
+    @Test("3 分钟恢复心率取证修复：杜绝单点 152->152、严格 45–75s 回落窗、心率上升诚实展示、HealthKit 清洗去毛刺与完整重试门控")
+    func postWorkoutRecoveryForensicFixesDisplayValidityWindowHonestyAndHygiene() throws {
+        // 1. 杜绝单点 (+2s / 0s) 与短跨度 (< 45s) 渲染假卡片 "152 -> 152" 且不提前短路重试
+        let singleAtZero = PostWorkoutHeartRateRecovery.build(endDate: baseDate, rawSamples: [(date(at: 0), 152)])
+        #expect(singleAtZero != nil && singleAtZero?.isDisplayValid == false && PostWorkoutHeartRateRecovery.isIncompleteStub(singleAtZero))
+
+        let singleAtPlus2 = PostWorkoutHeartRateRecovery.build(endDate: baseDate, rawSamples: [(date(at: 2), 152)])
+        #expect(singleAtPlus2 != nil && singleAtPlus2?.isDisplayValid == false && PostWorkoutHeartRateRecovery.isIncompleteStub(singleAtPlus2))
+
+        let short8sStub = PostWorkoutHeartRateRecovery.build(endDate: baseDate, rawSamples: [(date(at: 0), 152), (date(at: 8), 152)])
+        #expect(short8sStub != nil && short8sStub?.isDisplayValid == false && PostWorkoutHeartRateRecovery.isIncompleteStub(short8sStub))
+        #expect(RideAnalysisContextFingerprint.canonicalRecoveryValues(from: short8sStub) == nil)
+
+        // 达到 >= 45s 跨度且含结束后续样本 -> 可展示；但 < 150s 且无官方指标时仍保持 isIncompleteStub == true 以跑完 3 分钟延迟复查
+        let oneMinOnly = PostWorkoutHeartRateRecovery.build(endDate: baseDate, rawSamples: [(date(at: 5), 150), (date(at: 62), 125)])
+        #expect(oneMinOnly?.isDisplayValid == true && oneMinOnly?.oneMinuteDropBpm == 25)
+        #expect(PostWorkoutHeartRateRecovery.isIncompleteStub(oneMinOnly))
+
+        // 2. 严格 [0...15s] 中位基线 -> [50...70s] 且实测跨度 45...75s：拒绝 34s->51s (17s)、1s->85s (84s)、15s->55s (40s)
+        let bogus17s = PostWorkoutHeartRateRecovery.build(endDate: baseDate, rawSamples: [(date(at: 34), 150), (date(at: 51), 130)])
+        #expect(bogus17s?.oneMinuteDropBpm == nil && bogus17s?.isDisplayValid == false)
+
+        let bogus84s = PostWorkoutHeartRateRecovery.build(endDate: baseDate, rawSamples: [(date(at: 1), 150), (date(at: 85), 120)])
+        #expect(bogus84s?.oneMinuteDropBpm == nil && bogus84s?.isDisplayValid == true)
+
+        let bogus40s = PostWorkoutHeartRateRecovery.build(endDate: baseDate, rawSamples: [(date(at: 15), 150), (date(at: 55), 130)])
+        #expect(bogus40s?.oneMinuteDropBpm == nil && bogus40s?.isDisplayValid == false)
+
+        // 多点 [0...15s] 基线取稳健中位数（148 / 150 / 160 -> 中位数 150，中位偏移 5s）-> 60s (122) 准确得 28 bpm
+        let medianBaseline = PostWorkoutHeartRateRecovery.build(
+            endDate: baseDate,
+            rawSamples: [(date(at: 0), 148), (date(at: 5), 150), (date(at: 12), 160), (date(at: 60), 122), (date(at: 160), 110)]
+        )
+        #expect(medianBaseline?.oneMinuteDropBpm == 28 && !PostWorkoutHeartRateRecovery.isIncompleteStub(medianBaseline))
+
+        // 3. 心率上升诚实展示（绝不误报 "回落 0 bpm" 或 VoiceOver "回落至"）
+        let risingOneMin = try #require(PostWorkoutHeartRateRecovery.build(
+            endDate: baseDate,
+            rawSamples: [(date(at: 5), 128), (date(at: 60), 135), (date(at: 160), 132)]
+        ))
+        #expect(risingOneMin.oneMinuteDropBpm == -7 && risingOneMin.isOneMinuteRising)
+        let risingDisplay = try #require(PostWorkoutHeartRateCardView.oneMinuteSummaryDisplay(for: risingOneMin))
+        #expect(risingDisplay.valueText == "+7 bpm")
+        let risingVoiceOver = PostWorkoutHeartRateCardView.accessibilitySummary(for: risingOneMin)
+        #expect(!risingVoiceOver.contains("回落至") && risingVoiceOver.contains("7 bpm"))
+
+        let risingThreeMin = try #require(PostWorkoutHeartRateRecovery.build(
+            endDate: baseDate,
+            rawSamples: [(date(at: 5), 124), (date(at: 100), 130), (date(at: 165), 134)]
+        ))
+        #expect(risingThreeMin.oneMinuteDropBpm == nil && risingThreeMin.isDisplayValid)
+        let rising3mVoiceOver = PostWorkoutHeartRateCardView.accessibilitySummary(for: risingThreeMin)
+        #expect(!rising3mVoiceOver.contains("回落至") && rising3mVoiceOver.contains("124") && rising3mVoiceOver.contains("134"))
+
+        // 4. HealthKit 清洗卫生：过滤手动录入、UUID 去重、去光学毛刺，以及多条预结束样本不畸变 baseDate
+        let dupID = UUID()
+        let cleaned = PostWorkoutHeartRateRecovery.sanitizeHealthKitSamples([
+            PostWorkoutRawHeartRateInput(uuid: dupID, timestamp: date(at: -4), bpm: 146),
+            PostWorkoutRawHeartRateInput(uuid: dupID, timestamp: date(at: -4), bpm: 199), // 重复 UUID 丢弃
+            PostWorkoutRawHeartRateInput(timestamp: date(at: -1), bpm: 150),
+            PostWorkoutRawHeartRateInput(timestamp: date(at: 5), bpm: 148),
+            PostWorkoutRawHeartRateInput(timestamp: date(at: 10), bpm: 215), // 孤立光学毛刺 -> 插值清洗
+            PostWorkoutRawHeartRateInput(timestamp: date(at: 15), bpm: 144),
+            PostWorkoutRawHeartRateInput(timestamp: date(at: 30), bpm: 185, wasUserEntered: true), // 手动录入丢弃
+            PostWorkoutRawHeartRateInput(timestamp: date(at: 60), bpm: 122),
+            PostWorkoutRawHeartRateInput(timestamp: date(at: 160), bpm: 110),
+        ])
+        #expect(!cleaned.contains(where: { $0.bpm > 170 }))
+        let sanitizedRecovery = try #require(PostWorkoutHeartRateRecovery.build(endDate: baseDate, rawSamples: cleaned))
+        #expect(sanitizedRecovery.peakHeartRate <= 155)
+        // 多条 [-4s, -1s] 预结束样本合并为单一 offset 0.0 且保留最接近 endDate 的 -1s，不吞并 +5s 样本
+        #expect(sanitizedRecovery.samples.first?.offsetSeconds == 0.0)
+        #expect(sanitizedRecovery.samples.first?.timestamp == date(at: -1))
+        #expect(sanitizedRecovery.samples.contains(where: { abs($0.offsetSeconds - 5.0) < 1e-6 }))
     }
 }

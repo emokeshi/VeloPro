@@ -536,6 +536,7 @@ actor StubWorkoutService: HeartRateWorkoutServiceProtocol {
     private(set) var refreshCount = 0
     private(set) var fetchBackfillCount = 0
     private(set) var savedRouteLocations: [CLLocation] = []
+    private(set) var finishedEndDates: [Date] = []
     private(set) var recoveredSaveCalls: [RecoveredSaveCall] = []
 
     var returnedWorkoutUUID: UUID?
@@ -570,6 +571,7 @@ actor StubWorkoutService: HeartRateWorkoutServiceProtocol {
 
     func finishWorkout(endDate: Date, routeLocations: [CLLocation]) async throws -> UUID? {
         finishCount += 1
+        finishedEndDates.append(endDate)
         savedRouteLocations = routeLocations
         continuation?.finish()
         continuation = nil

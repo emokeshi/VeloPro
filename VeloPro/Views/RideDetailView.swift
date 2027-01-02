@@ -603,6 +603,13 @@ struct RideDetailView: View {
         return selectedColorMode
     }
 
+    private var displayablePostWorkoutRecovery: PostWorkoutHeartRateRecovery? {
+        guard let postWorkoutRecovery, postWorkoutRecovery.isDisplayValid else {
+            return nil
+        }
+        return postWorkoutRecovery
+    }
+
     var body: some View {
         Color.clear
             .onGeometryChange(for: EdgeInsets.self) { proxy in
@@ -734,7 +741,7 @@ struct RideDetailView: View {
                                 gearUsageSummary: resolvedGearUsageSummary,
                                 heartRateZoneSeconds: resolvedHeartRateZoneSeconds,
                                 settings: settingsStore.settings,
-                                postWorkoutRecovery: postWorkoutRecovery,
+                                postWorkoutRecovery: displayablePostWorkoutRecovery,
                                 hasResolvedPostWorkoutRecovery: hasResolvedPostWorkoutRecovery,
                                 shouldShowRideAnalysisSection: shouldShowRideAnalysisSection,
                                 isLoadingTrack: isLoadingTrack,
@@ -949,12 +956,17 @@ struct RideDetailView: View {
         resolvedGearUsageSummary = updated.1
     }
 
-    /// 异步读取骑行结束后 0~3 分钟的 HealthKit 心率恢复数据（无数据或未授权时静默为 `nil`）。
-    /// 若骑行刚结束不久（4 分钟内）且初次未查到样本或仅命中 `[endDate - 5s, endDate]` 边界单点桩样本，
-    /// 不提前短路，在 4 分钟窗口内自动延迟复查直到拿到 1 分钟回落或真实结束后续样本。
+    /// 异步读取骑行结束后 0~3 分钟的 HealthKit 心率恢复数据（无数据、尾段已裁剪或未授权时静默为 `nil`）。
+    /// 若骑行刚结束不久（4 分钟内）且初次未查到样本、命中不足 45s 的不完整桩或尚未覆盖完整 3 分钟恢复期（`< 150s` 且无官方 1 分钟指标），
+    /// 不提前短路，在 4 分钟窗口内自动延迟复查直到拿到官方 1 分钟回落或完整 3 分钟恢复数据。
     private func loadPostWorkoutHeartRateRecovery() async {
         hasResolvedPostWorkoutRecovery = false
         postWorkoutRecovery = nil
+
+        guard !HealthKitImportStateStore.shared.isTailCropped(rideID: ride.id) else {
+            hasResolvedPostWorkoutRecovery = true
+            return
+        }
 
         let rideEndDate = ride.endDate
         let fetched = await postWorkoutHeartRateFetcher.fetchPostWorkoutHeartRateRecovery(
@@ -997,9 +1009,14 @@ struct RideDetailView: View {
 
     /// 供骑行分析“重试”或手动刷新在 `postWorkoutRecovery == nil` 或仅命中不完整桩样本时重新查询一次 HealthKit 训练后恢复心率。
     private func refreshPostWorkoutHeartRateRecoveryIfMissing() async -> PostWorkoutHeartRateRecovery? {
+        guard !HealthKitImportStateStore.shared.isTailCropped(rideID: ride.id) else {
+            postWorkoutRecovery = nil
+            hasResolvedPostWorkoutRecovery = true
+            return nil
+        }
         if let existing = postWorkoutRecovery,
            !PostWorkoutHeartRateRecovery.isIncompleteStub(existing) {
-            return existing
+            return existing.isDisplayValid ? existing : nil
         }
         let fetched = await postWorkoutHeartRateFetcher.fetchPostWorkoutHeartRateRecovery(
             endDate: ride.endDate
@@ -1009,7 +1026,8 @@ struct RideDetailView: View {
             postWorkoutRecovery = fetched
         }
         hasResolvedPostWorkoutRecovery = true
-        return fetched ?? postWorkoutRecovery
+        let resolved = fetched ?? postWorkoutRecovery
+        return (resolved?.isDisplayValid == true) ? resolved : nil
     }
 
     /// 当 `ride.locationName` 尚未缓存时，按骑行起点原始 WGS-84 坐标异步后台逆地理编码并静默回写保存。

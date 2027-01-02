@@ -928,7 +928,7 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         )
         let hrDescriptor = HKSampleQueryDescriptor(
             predicates: [.quantitySample(type: HKQuantityType(.heartRate), predicate: hrPredicate)],
-            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
+            sortDescriptors: [SortDescriptor(\.endDate, order: .forward)]
         )
         let recoveryPredicate = HKQuery.predicateForSamples(
             withStart: endDate.addingTimeInterval(-30.0),
@@ -945,21 +945,30 @@ actor HealthKitWorkoutService: HeartRateWorkoutServiceProtocol, PostWorkoutHeart
         async let recoverySamplesResult = try? recoveryDescriptor.result(for: store)
 
         let hrSamples = await hrSamplesResult ?? []
-        let rawSamples: [(timestamp: Date, bpm: Double)] = hrSamples.map { sample in
-            (
-                timestamp: sample.startDate,
-                bpm: sample.quantity.doubleValue(for: bpmUnit)
+        let rawInputs: [PostWorkoutRawHeartRateInput] = hrSamples.map { sample in
+            PostWorkoutRawHeartRateInput(
+                uuid: sample.uuid,
+                timestamp: sample.endDate,
+                bpm: sample.quantity.doubleValue(for: bpmUnit),
+                wasUserEntered: (sample.metadata?[HKMetadataKeyWasUserEntered] as? Bool) == true
             )
         }
+        let rawSamples = PostWorkoutHeartRateRecovery.sanitizeHealthKitSamples(rawInputs)
 
         var officialDropBpm: Double?
-        if let recoverySamples = await recoverySamplesResult,
-           let nearest = recoverySamples.min(by: {
-               abs($0.startDate.timeIntervalSince(endDate)) < abs($1.startDate.timeIntervalSince(endDate))
-           }) {
-            let value = nearest.quantity.doubleValue(for: bpmUnit)
-            if value.isFinite, value >= 0 {
-                officialDropBpm = value
+        if let recoverySamples = await recoverySamplesResult {
+            var seenRecoveryUUIDs: Set<UUID> = []
+            let cleanRecoverySamples = recoverySamples.filter { sample in
+                guard seenRecoveryUUIDs.insert(sample.uuid).inserted else { return false }
+                return (sample.metadata?[HKMetadataKeyWasUserEntered] as? Bool) != true
+            }
+            if let nearest = cleanRecoverySamples.min(by: {
+                abs($0.startDate.timeIntervalSince(endDate)) < abs($1.startDate.timeIntervalSince(endDate))
+            }) {
+                let value = nearest.quantity.doubleValue(for: bpmUnit)
+                if value.isFinite, value >= 0 {
+                    officialDropBpm = value
+                }
             }
         }
 

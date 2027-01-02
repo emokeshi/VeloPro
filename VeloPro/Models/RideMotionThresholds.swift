@@ -23,6 +23,41 @@ nonisolated enum RideMotionThresholds: Sendable {
     /// 与 `liveStationarySpeedMetersPerSecond` 对齐，判定静止冻结后 UI 显示速度干净归零为 `0.0`，杜绝 `0.8–1.4 km/h` 拖尾抖动。
     static let liveStationaryZeroSnapMetersPerSecond: Double = 0.5
 
+    // MARK: - 1B. 自动启停非对称施密特滞回与短停语音防抖（Auto-Pause）
+
+    /// 自动暂停默认速度阈值（3.2 km/h ≈ 0.889 m/s），缩短红灯刹停确认滞后且不误停慢速爬坡。
+    static let autoPauseSpeedThresholdKmh: Double = 3.2
+    /// 已连接踏频传感器且上报 `0 RPM`（停脚滑行/刹停）时的加速自动暂停速度阈值（3.5 km/h ≈ 0.972 m/s）。
+    static let autoPauseZeroCadenceSpeedThresholdKmh: Double = 3.5
+    /// 自动暂停连续低速防抖确认时长（3.0 秒）。
+    static let autoPauseDelaySeconds: TimeInterval = 3.0
+
+    /// 纯 GPS 自动恢复默认速度阈值（7.8 km/h ≈ 2.167 m/s，显著高于 4.0–5.5 km/h 步行速度，彻底杜绝下车走路误启动）。
+    static let autoResumeSpeedThresholdKmh: Double = 7.8
+    /// 纯 GPS 自动恢复离开停车锚点的最小净位移（18.0 米，过滤室内/咖啡馆 GPS 漂移与小范围步行折返）。
+    static let autoResumeDistanceMeters: Double = 18.0
+    /// 已连接踏频传感器且持续上报 `0 RPM`（推车步行 / 零踩踏下坡滑行）时的严格 GPS 自动恢复速度阈值（9.5 km/h ≈ 2.639 m/s）。
+    static let autoResumeZeroCadenceSpeedThresholdKmh: Double = 9.5
+    /// 已连接踏频传感器且持续上报 `0 RPM` 时的严格离开停车锚点净位移（20.0 米）。
+    static let autoResumeZeroCadenceDistanceMeters: Double = 20.0
+    /// GPS 自动恢复所需的连续达标时长（2.0 秒）。
+    static let autoResumeDelaySeconds: TimeInterval = 2.0
+    /// GPS 自动恢复所需的连续有效达标定位点数（至少 2 个独立有效定位点，屏蔽单点跳变）。
+    static let autoResumeConfirmationCount: Int = 2
+
+    /// BLE 踏频辅助快速唤醒所需的连续有效踩踏确认时长（1.5 秒，过滤单次无意碰曲柄）。
+    static let autoResumeCadenceDelaySeconds: TimeInterval = 1.5
+    /// BLE 踏频辅助快速唤醒所需的连续有效踩踏采样数（至少 2 次）。
+    static let autoResumeCadenceConfirmationCount: Int = 2
+
+    /// 红灯短停语音防抖延迟（20.0 秒）：持续 `.autoPaused` 满 20 秒才播报自动暂停；恢复播报仅在暂停已播报时对称触发。
+    static let autoPauseVoiceCueDelaySeconds: TimeInterval = 20.0
+
+    /// 旧版自动启停内置默认元组（用于无感迁移历史 `UserDefaults` 配置，绝不覆盖显式自定义值）。
+    static let legacyAutoPauseSpeedThresholdKmh: Double = 3.0
+    static let legacyAutoResumeSpeedThresholdKmh: Double = 5.0
+    static let legacyAutoResumeDistanceMeters: Double = 12.0
+
     // MARK: - 2. 离线移动时间与停顿判定（Offline / Post-processing）
 
     /// 离线移动速度门槛（0.7 m/s ≈ 2.5 km/h）：
@@ -92,8 +127,8 @@ nonisolated enum PhysiologyBounds: Sendable {
     /// 合法踏频上限（`220 RPM`，允许 `0` 表示滑行）。
     static let maxValidCadenceRPM: Int = 220
 
-    /// 有效踩踏启动/恢复门槛（`30 RPM`，统一用于起步破冰加速与自动恢复踩踏判定）。
-    static let activePedalingCadenceThresholdRPM: Int = 30
+    /// 有效踩踏启动/恢复及陡坡防误停门槛（`25 RPM`，统一用于起步破冰加速、慢速陡坡防误停与踏频快速唤醒）。
+    static let activePedalingCadenceThresholdRPM: Int = 25
 
     // MARK: - 明确命名的断档间隙常量
 

@@ -120,6 +120,12 @@ final class CyclingSessionManager {
     private var autoPauseCadenceMonitor = CadenceMetricsProcessor()
     private var autoPauseDirectCadence: Int?
     private var hasAutoPauseRawCrankPacket: Bool = false
+    /// 红灯短停对称语音防抖状态：记录连续 `.autoPaused` 起点及当前暂停段是否已实际播报自动暂停。
+    @ObservationIgnored private var autoPauseEpisodeStartDate: Date?
+    @ObservationIgnored private var hasAnnouncedAutoPauseForCurrentEpisode: Bool = false
+    /// 进入结束结算弹窗时锁存的真实停骑时间戳与耗时快照，防止用户在结算页停留 20–90s 将 `ride.endDate` 推入心率恢复窗口。
+    @ObservationIgnored private var pendingFinishSheetStopDate: Date?
+    @ObservationIgnored private var pendingFinishSheetElapsedTime: TimeInterval?
     /// `finishRide` 结算但尚未成功落盘的快照缓存，支持落盘异常后幂等重试而绝不报错 `.sessionNotActive`。
     @ObservationIgnored private var pendingFinalizedRide: PendingFinalizedRide?
     /// `finishFromCheckpoint` 结算但尚未成功落盘的快照缓存（含已写入的 `healthKitWorkoutUUID`），防止失败重试向 Apple 健康重复写入多条锻炼。
@@ -286,6 +292,7 @@ final class CyclingSessionManager {
         latestFilteredSpeedForAutoPause = 0
         wasGpsSignalStale = false
         autoPauseController.reset()
+        resetAutoPauseVoiceDebounce()
         applyPauseTransition(targetState: .manualPaused, voiceCue: .manualPaused, at: pauseDate)
     }
 
@@ -313,8 +320,30 @@ final class CyclingSessionManager {
         }
     }
 
-    /// 打开结束结算弹窗时静默将 `.autoPaused` 冻结为 `.manualPaused`，防止弹窗后方定位波动意外触发自动恢复。
+    /// 打开结束结算弹窗时锁存真实停骑时间戳，并静默将 `.autoPaused` 冻结为 `.manualPaused`，
+    /// 既防止弹窗后方定位波动意外触发自动恢复，也避免用户在结算页停留 20–90s 将 `ride.endDate` 推移进训练后心率恢复期。
     func freezeAutoPauseForFinishSheet() {
+        guard liveState.state.isActiveSession else { return }
+        let stopDate = nowProvider()
+        if pendingFinishSheetStopDate == nil {
+            if let lastTick = lastTickDate {
+                let trailingDt = max(0, stopDate.timeIntervalSince(lastTick))
+                if trailingDt > 0 {
+                    liveState.elapsedTime += trailingDt
+                    if liveState.state == .riding {
+                        liveState.movingTime += trailingDt
+                        liveState.averageMovingSpeed = liveState.movingTime > 0
+                            ? (liveState.totalDistance / liveState.movingTime)
+                            : 0
+                    }
+                }
+            }
+            lastTickDate = stopDate
+            pendingFinishSheetStopDate = stopDate
+            pendingFinishSheetElapsedTime = liveState.elapsedTime
+        }
+        resetAutoPauseVoiceDebounce()
+
         guard liveState.state == .autoPaused else { return }
         liveState.state = .manualPaused
         liveState.currentSpeed = 0
@@ -328,7 +357,13 @@ final class CyclingSessionManager {
             await locationService.setTrackingPaused(true)
         }
         pauseAltimeterForManualPause()
-        enqueueLiveActivityUpdate(at: nowProvider(), force: true)
+        enqueueLiveActivityUpdate(at: stopDate, force: true)
+    }
+
+    /// 用户取消结束结算弹窗准备继续骑行时，清空已锁存的停骑锚点，恢复正常时间轴推进。
+    func clearFinishSheetStopAnchor() {
+        pendingFinishSheetStopDate = nil
+        pendingFinishSheetElapsedTime = nil
     }
 
     /// 手动恢复骑行。
@@ -337,6 +372,8 @@ final class CyclingSessionManager {
         guard liveState.state == .manualPaused || liveState.state == .autoPaused else { return }
 
         let resumeDate = nowProvider()
+        clearFinishSheetStopAnchor()
+        resetAutoPauseVoiceDebounce()
         if let lastTick = lastTickDate {
             let pausedElapsedDelta = max(0, resumeDate.timeIntervalSince(lastTick))
             if pausedElapsedDelta > 0 {
@@ -465,8 +502,19 @@ final class CyclingSessionManager {
     }
 
     private func finalizeActiveSessionForPersistence() async -> PendingFinalizedRide {
-        let endDate = nowProvider()
-        let startDate = liveState.startDate ?? endDate
+        let rawNow = nowProvider()
+        let startDate = liveState.startDate ?? rawNow
+        let capturedFinishStopDate = pendingFinishSheetStopDate
+        let capturedFinishElapsedTime = pendingFinishSheetElapsedTime
+        clearFinishSheetStopAnchor()
+        resetAutoPauseVoiceDebounce()
+
+        let segmentStartDate = currentWorkoutSegmentStartDate ?? startDate
+        var endDate = capturedFinishStopDate ?? rawNow
+        if let lastTrackTimestamp = liveState.trackPoints.last?.timestamp {
+            endDate = max(endDate, lastTrackTimestamp)
+        }
+        endDate = max(endDate, max(startDate, segmentStartDate))
 
         stopStreamAndTickerTasks()
         // 第一时间强制物理断开踏频与 Di2 蓝牙连接，保障传感器与电变正常进入低功耗休眠
@@ -490,8 +538,11 @@ final class CyclingSessionManager {
         await locationService.stopTracking()
         await altimeterService.stopUpdates()
 
-        // 纯计算结算末段未进入整秒心跳的时间与功率，严禁在收尾阶段触发自动暂停/看门狗/语音/灵动岛/断点写盘等副作用
-        if let lastTick = lastTickDate {
+        // 若由结束结算页冻结停骑锚点，保持 `elapsedTime` 与锚定 `endDate` 严格一致，杜绝结算页停留时间污染总耗时；
+        // 否则纯计算结算末段未进入整秒心跳的时间与功率，严禁在收尾阶段触发自动暂停/看门狗/语音/灵动岛/断点写盘等副作用。
+        if let capturedFinishElapsedTime, capturedFinishStopDate != nil {
+            liveState.elapsedTime = max(liveState.movingTime, capturedFinishElapsedTime)
+        } else if let lastTick = lastTickDate {
             let remainingDt = max(0, endDate.timeIntervalSince(lastTick))
             if remainingDt > 0 {
                 settleTrailingTimeAndPowerForFinalization(at: endDate, dt: remainingDt)
@@ -530,7 +581,6 @@ final class CyclingSessionManager {
         // 极短误触记录（< 50m && < 15s）直接丢弃 HealthKit 锻炼，绝不向 Apple 健康写入 0 km / 0 kcal 垃圾锻炼
         // 崩溃热恢复续骑场景仅将恢复后时段 `[currentWorkoutSegmentStartDate, endDate]` 的路线与踏频写入当次 HKWorkoutSession，
         // 避免将崩溃前整段里程压缩到恢复后短时长内导致 Apple 健康速度翻倍。
-        let segmentStartDate = currentWorkoutSegmentStartDate ?? startDate
         let healthKitTrackPoints: [TrackPoint] = if segmentStartDate > startDate {
             audited.trackPoints.filter { $0.timestamp >= segmentStartDate }
         } else {
@@ -1761,6 +1811,7 @@ final class CyclingSessionManager {
                 ? liveState.currentSpeed
                 : latestFilteredSpeedForAutoPause
             let coordinate = isGpsSignalStale ? nil : latestAcceptedLocationSample.map(GeoCoordinate.init)
+            let locationTimestamp = isGpsSignalStale ? nil : latestAcceptedLocationSample?.timestamp
             let cadenceForAutoPause: Int?
             if isCadenceMonitoringActive && liveState.cadenceConnectionState == .connected {
                 if liveState.state == .riding {
@@ -1779,7 +1830,8 @@ final class CyclingSessionManager {
                 smoothedSpeed: speedForAutoPause,
                 coordinate: coordinate,
                 timestamp: tickDate,
-                cadenceRPM: cadenceForAutoPause
+                cadenceRPM: cadenceForAutoPause,
+                locationTimestamp: locationTimestamp
             )
             switch transition {
             case .autoPause:
@@ -1792,6 +1844,15 @@ final class CyclingSessionManager {
                 )
             case .none:
                 break
+            }
+
+            // 对称红灯短停语音防抖：仅在连续 `.autoPaused` 满 20 秒后播报自动暂停，屏蔽短暂红灯停顿噪音
+            if liveState.state == .autoPaused,
+               !hasAnnouncedAutoPauseForCurrentEpisode,
+               let pausedAt = autoPauseEpisodeStartDate,
+               tickDate.timeIntervalSince(pausedAt) >= RideMotionThresholds.autoPauseVoiceCueDelaySeconds {
+                hasAnnouncedAutoPauseForCurrentEpisode = true
+                enqueueVoiceCue(.autoPaused)
             }
         }
 
@@ -1888,7 +1949,7 @@ final class CyclingSessionManager {
 
     private func applyPauseTransition(
         targetState: RideState,
-        voiceCue: VoiceCue,
+        voiceCue: VoiceCue?,
         at date: Date
     ) {
         liveState.state = targetState
@@ -1913,19 +1974,26 @@ final class CyclingSessionManager {
         enqueueWorkoutEffect { [workoutService] in
             try? await workoutService.pauseWorkout()
         }
-        enqueueVoiceCue(voiceCue)
+        if let voiceCue {
+            enqueueVoiceCue(voiceCue)
+        }
         enqueueLiveActivityUpdate(at: date, force: true)
         enqueueCheckpointSave(at: date)
     }
 
     private func transitionToAutoPaused(at date: Date) {
-        applyPauseTransition(targetState: .autoPaused, voiceCue: .autoPaused, at: date)
+        autoPauseEpisodeStartDate = date
+        hasAnnouncedAutoPauseForCurrentEpisode = false
+        // 红灯短停静默进入自动暂停；仅当持续停顿满 20s 时再由 1Hz 循环补发 `.autoPaused` 语音
+        applyPauseTransition(targetState: .autoPaused, voiceCue: nil, at: date)
     }
 
     private func transitionFromAutoPausedToRiding(
         at date: Date,
         isGpsFresh: Bool = true
     ) {
+        let shouldAnnounceResume = hasAnnouncedAutoPauseForCurrentEpisode
+        resetAutoPauseVoiceDebounce()
         liveState.state = .riding
         let resumedSpeed = isGpsFresh ? latestFilteredSpeedForAutoPause : 0
         liveState.currentSpeed = resumedSpeed
@@ -1969,9 +2037,16 @@ final class CyclingSessionManager {
         enqueueWorkoutEffect { [workoutService] in
             try? await workoutService.resumeWorkout()
         }
-        enqueueVoiceCue(.autoResumed)
+        if shouldAnnounceResume {
+            enqueueVoiceCue(.autoResumed)
+        }
         enqueueLiveActivityUpdate(at: date, force: true)
         enqueueCheckpointSave(at: date)
+    }
+
+    private func resetAutoPauseVoiceDebounce() {
+        autoPauseEpisodeStartDate = nil
+        hasAnnouncedAutoPauseForCurrentEpisode = false
     }
 
     private func resetAutoPauseCadenceMonitor() {
@@ -2211,6 +2286,8 @@ final class CyclingSessionManager {
         lastDi2MetricsAnnouncementDate = nil
         pendingFinalizedRide = nil
         hasPendingFinalizedRide = false
+        clearFinishSheetStopAnchor()
+        resetAutoPauseVoiceDebounce()
         resetAutoPauseCadenceMonitor()
     }
 

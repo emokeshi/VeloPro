@@ -1204,10 +1204,10 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         isRestingHeartRateLockedManually: Bool = false,
         isScreenLockEnabled: Bool = false,
         isAutoPauseEnabled: Bool = true,
-        autoPauseSpeedThresholdKmh: Double = 3.0,
-        autoResumeSpeedThresholdKmh: Double = 5.0,
-        autoPauseDelaySeconds: TimeInterval = 3.0,
-        autoResumeDistanceMeters: Double = 12.0,
+        autoPauseSpeedThresholdKmh: Double = RideMotionThresholds.autoPauseSpeedThresholdKmh,
+        autoResumeSpeedThresholdKmh: Double = RideMotionThresholds.autoResumeSpeedThresholdKmh,
+        autoPauseDelaySeconds: TimeInterval = RideMotionThresholds.autoPauseDelaySeconds,
+        autoResumeDistanceMeters: Double = RideMotionThresholds.autoResumeDistanceMeters,
         audioCueMode: AudioCueMode = .soundEffect,
         voiceCueSpeakerStyle: VoiceCueSpeakerStyle = .female,
         serverBaseURL: String = BuiltInServerConfig.baseURL,
@@ -1348,14 +1348,29 @@ nonisolated struct RideSettings: Codable, Sendable, Equatable {
         }
         self.isScreenLockEnabled = try container.decodeIfPresent(Bool.self, forKey: .isScreenLockEnabled) ?? defaults.isScreenLockEnabled
         self.isAutoPauseEnabled = try container.decodeIfPresent(Bool.self, forKey: .isAutoPauseEnabled) ?? defaults.isAutoPauseEnabled
-        self.autoPauseSpeedThresholdKmh = try container.decodeIfPresent(Double.self, forKey: .autoPauseSpeedThresholdKmh)
-            ?? defaults.autoPauseSpeedThresholdKmh
-        self.autoResumeSpeedThresholdKmh = try container.decodeIfPresent(Double.self, forKey: .autoResumeSpeedThresholdKmh)
-            ?? defaults.autoResumeSpeedThresholdKmh
-        self.autoPauseDelaySeconds = try container.decodeIfPresent(TimeInterval.self, forKey: .autoPauseDelaySeconds)
-            ?? defaults.autoPauseDelaySeconds
-        self.autoResumeDistanceMeters = try container.decodeIfPresent(Double.self, forKey: .autoResumeDistanceMeters)
-            ?? defaults.autoResumeDistanceMeters
+        let decodedPauseKmh = try container.decodeIfPresent(Double.self, forKey: .autoPauseSpeedThresholdKmh)
+        let decodedResumeKmh = try container.decodeIfPresent(Double.self, forKey: .autoResumeSpeedThresholdKmh)
+        let decodedPauseDelay = try container.decodeIfPresent(TimeInterval.self, forKey: .autoPauseDelaySeconds)
+        let decodedResumeDistance = try container.decodeIfPresent(Double.self, forKey: .autoResumeDistanceMeters)
+        let matchesLegacyAutoPauseDefaults: Bool = {
+            guard let p = decodedPauseKmh, let r = decodedResumeKmh, let d = decodedResumeDistance else {
+                return false
+            }
+            return abs(p - RideMotionThresholds.legacyAutoPauseSpeedThresholdKmh) < 1e-4
+                && abs(r - RideMotionThresholds.legacyAutoResumeSpeedThresholdKmh) < 1e-4
+                && abs(d - RideMotionThresholds.legacyAutoResumeDistanceMeters) < 1e-4
+        }()
+        if matchesLegacyAutoPauseDefaults {
+            self.autoPauseSpeedThresholdKmh = defaults.autoPauseSpeedThresholdKmh
+            self.autoResumeSpeedThresholdKmh = defaults.autoResumeSpeedThresholdKmh
+            self.autoPauseDelaySeconds = decodedPauseDelay ?? defaults.autoPauseDelaySeconds
+            self.autoResumeDistanceMeters = defaults.autoResumeDistanceMeters
+        } else {
+            self.autoPauseSpeedThresholdKmh = decodedPauseKmh ?? defaults.autoPauseSpeedThresholdKmh
+            self.autoResumeSpeedThresholdKmh = decodedResumeKmh ?? defaults.autoResumeSpeedThresholdKmh
+            self.autoPauseDelaySeconds = decodedPauseDelay ?? defaults.autoPauseDelaySeconds
+            self.autoResumeDistanceMeters = decodedResumeDistance ?? defaults.autoResumeDistanceMeters
+        }
 
         if let decodedMode = try container.decodeIfPresent(AudioCueMode.self, forKey: .audioCueMode) {
             self.audioCueMode = decodedMode

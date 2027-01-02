@@ -216,8 +216,9 @@ struct CyclingSessionAndAudioLiveTests {
         }
         await manager.flushPendingEffects()
         let pauseCount = await workout.pauseCount
-        let lastPauseCue = await voice.recordedCues.last?.cue
-        #expect(manager.liveState.state == .autoPaused && pauseCount == 1 && lastPauseCue == .autoPaused)
+        let immediatePauseCue = await voice.recordedCues.last?.cue
+        // 红灯短停语音防抖：刚进入 .autoPaused 不立即播报暂停音，保持静默
+        #expect(manager.liveState.state == .autoPaused && pauseCount == 1 && immediatePauseCue == .rideStarted)
         let movingWhilePaused = manager.liveState.movingTime
         let calsBeforePause = manager.liveState.activeCalories
 
@@ -227,7 +228,9 @@ struct CyclingSessionAndAudioLiveTests {
             await drainMainActor()
             manager.stepTick(at: t)
         }
-        #expect(manager.liveState.state == .autoPaused && manager.liveState.movingTime == movingWhilePaused)
+        await manager.flushPendingEffects()
+        let longPauseCue = await voice.recordedCues.last?.cue
+        #expect(manager.liveState.state == .autoPaused && manager.liveState.movingTime == movingWhilePaused && longPauseCue == .autoPaused)
 
         var pos = 164.0
         for _ in 1...8 {
@@ -962,5 +965,143 @@ struct CyclingSessionAndAudioLiveTests {
         #expect(abs(manager.liveState.totalElevationGain - 18.0) < 0.2)
 
         await manager.discardRide()
+    }
+
+    @Test("对称红灯短停语音防抖（<20s 双向静默 / >=20s 对称播报）与结算页停留防 endDate 漂移锚定")
+    @MainActor
+    func symmetricRedLightVoiceDebounceAndFinishSheetEndDateAnchor() async throws {
+        let t0 = Date(timeIntervalSince1970: 1_769_000_000)
+        let clock = MutableTestClock(t0)
+        let location = StubLocationService()
+        let workout = StubWorkoutService()
+        let voice = StubVoiceService()
+        let manager = CyclingSessionManager(
+            locationService: location,
+            altimeterService: StubAltimeterService(),
+            workoutService: workout,
+            voiceService: voice,
+            trackStore: StubTrackFileStore(),
+            checkpointStore: StubCheckpointStore(),
+            syncService: StubSyncService(),
+            nowProvider: { clock.now },
+            autoStartTickLoop: false
+        )
+
+        var settings = RideSettings.default
+        settings.enableAutoSync = false
+        settings.isAutoPauseEnabled = true
+        settings.audioCueMode = .voice
+
+        await manager.startRide(settings: settings)
+        await manager.flushPendingEffects()
+        #expect(await voice.recordedCues.map(\.cue) == [.rideStarted])
+
+        // 骑行 8 秒破冰并累计 > 60m
+        var pos = 0.0
+        await location.emit(TestSupport.makeNorthLocation(at: t0, northMeters: 0, dopplerSpeed: 8.0))
+        await drainMainActor()
+        for _ in 1...8 {
+            let t = clock.advance(by: 1.0)
+            pos += 8.0
+            await location.emit(TestSupport.makeNorthLocation(at: t, northMeters: pos, dopplerSpeed: 8.0))
+            await drainMainActor()
+            manager.stepTick(at: t)
+        }
+
+        // 1. 短红灯停顿（仅 10s < 20s）：自动暂停与恢复全程零语音打扰
+        for _ in 1...6 {
+            let t = clock.advance(by: 1.0)
+            await location.emit(TestSupport.makeNorthLocation(at: t, northMeters: pos, dopplerSpeed: 0.0))
+            await drainMainActor()
+            manager.stepTick(at: t)
+            if manager.liveState.state == .autoPaused { break }
+        }
+        #expect(manager.liveState.state == .autoPaused)
+        for _ in 1...8 {
+            let t = clock.advance(by: 1.0)
+            await location.emit(TestSupport.makeNorthLocation(at: t, northMeters: pos, dopplerSpeed: 0.0))
+            await drainMainActor()
+            manager.stepTick(at: t)
+        }
+        // 在 12s 时加速离开 > 18m 恢复
+        for _ in 1...4 {
+            let t = clock.advance(by: 1.0)
+            pos += 8.0
+            await location.emit(TestSupport.makeNorthLocation(at: t, northMeters: pos, dopplerSpeed: 8.0))
+            await drainMainActor()
+            manager.stepTick(at: t)
+            if manager.liveState.state == .riding { break }
+        }
+        await manager.flushPendingEffects()
+        #expect(manager.liveState.state == .riding)
+        #expect(await voice.recordedCues.map(\.cue) == [.rideStarted])
+
+        // 2. 长停顿（>= 20s）：满 20s 播报 .autoPaused，恢复时对称播报 .autoResumed
+        for _ in 1...6 {
+            let t = clock.advance(by: 1.0)
+            await location.emit(TestSupport.makeNorthLocation(at: t, northMeters: pos, dopplerSpeed: 0.0))
+            await drainMainActor()
+            manager.stepTick(at: t)
+            if manager.liveState.state == .autoPaused { break }
+        }
+        #expect(manager.liveState.state == .autoPaused)
+        for _ in 1...21 {
+            let t = clock.advance(by: 1.0)
+            await location.emit(TestSupport.makeNorthLocation(at: t, northMeters: pos, dopplerSpeed: 0.0))
+            await drainMainActor()
+            manager.stepTick(at: t)
+        }
+        await manager.flushPendingEffects()
+        #expect(await voice.recordedCues.map(\.cue) == [.rideStarted, .autoPaused])
+
+        for _ in 1...4 {
+            let t = clock.advance(by: 1.0)
+            pos += 8.0
+            await location.emit(TestSupport.makeNorthLocation(at: t, northMeters: pos, dopplerSpeed: 8.0))
+            await drainMainActor()
+            manager.stepTick(at: t)
+            if manager.liveState.state == .riding { break }
+        }
+        await manager.flushPendingEffects()
+        #expect(manager.liveState.state == .riding)
+        #expect(await voice.recordedCues.map(\.cue) == [.rideStarted, .autoPaused, .autoResumed])
+
+        // 3. 结算页停骑锚点：先验证取消结算页并继续骑行能清空锚点，再验证停留 60s 后保存 endDate 锚定于进入结算页时刻
+        manager.manualPause()
+        await manager.flushPendingEffects()
+        #expect(await voice.recordedCues.last?.cue == .manualPaused)
+
+        manager.freezeAutoPauseForFinishSheet()
+        _ = clock.advance(by: 15.0)
+        manager.clearFinishSheetStopAnchor()
+        manager.manualResume()
+        await manager.flushPendingEffects()
+        #expect(await voice.recordedCues.last?.cue == .autoResumed)
+
+        let postResumeTick = clock.advance(by: 2.0)
+        pos += 16.0
+        await location.emit(TestSupport.makeNorthLocation(at: postResumeTick, northMeters: pos, dopplerSpeed: 8.0))
+        await drainMainActor()
+        manager.stepTick(at: postResumeTick)
+
+        manager.manualPause()
+        let trueStopDate = clock.now
+        manager.freezeAutoPauseForFinishSheet()
+
+        // 模拟用户在结算页休息/命名停留 60 秒且期间心跳照常运转
+        for _ in 1...60 {
+            let lingerTick = clock.advance(by: 1.0)
+            manager.stepTick(at: lingerTick)
+        }
+        #expect(clock.now == trueStopDate.addingTimeInterval(60.0))
+
+        let context = try TestSupport.makeInMemoryModelContext()
+        let savedRecord = try await manager.finishRide(modelContext: context)
+        let exportedHKDate = await workout.finishedEndDates.last
+
+        #expect(savedRecord.endDate == trueStopDate)
+        #expect(exportedHKDate == trueStopDate)
+        #expect(savedRecord.elapsedTime >= savedRecord.movingTime)
+        #expect(abs(savedRecord.elapsedTime - trueStopDate.timeIntervalSince(t0)) < 1e-6)
     }
 }

@@ -560,7 +560,7 @@ struct TelemetryPhysicsEngineTests {
         }
         #expect(paused)
 
-        #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(12), cadenceRPM: 25) == .none)
+        #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(12), cadenceRPM: 20) == .none)
         #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(13), cadenceRPM: 78) == .none)
         #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(14), cadenceRPM: 82) == .none)
         #expect(controller.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(15), cadenceRPM: 84) == .autoResume)
@@ -862,5 +862,77 @@ struct TelemetryPhysicsEngineTests {
         let postPause = alt.processAltimeterSample(AltimeterSample(timestamp: t0.addingTimeInterval(600), relativeAltitude: 18.5, pressureKPa: 100))
         #expect(abs(postPause.currentAltitude - 242.5) < 1e-6)
         #expect(abs(postPause.totalElevationGain - 122.5) < 1e-6)
+    }
+
+    @Test("商用级自动启停滞回：防步行误启动、3s 快速暂停、陡坡 >=25 RPM 防误停、1.5s 踏频快唤醒与 0 RPM 推车护栏")
+    func commercialAutoPauseAntiWalkSlowClimbCadenceFastResumeAndMigration() throws {
+        // 1. 默认商业阈值与历史 UserDefaults 无感迁移校验
+        #expect(RideMotionThresholds.autoPauseSpeedThresholdKmh == 3.2)
+        #expect(RideMotionThresholds.autoPauseZeroCadenceSpeedThresholdKmh == 3.5)
+        #expect(RideMotionThresholds.autoResumeSpeedThresholdKmh == 7.8)
+        #expect(RideMotionThresholds.autoResumeDistanceMeters == 18.0)
+        #expect(RideMotionThresholds.autoResumeZeroCadenceSpeedThresholdKmh == 9.5)
+        #expect(RideMotionThresholds.autoResumeZeroCadenceDistanceMeters == 20.0)
+        #expect(PhysiologyBounds.activePedalingCadenceThresholdRPM == 25)
+        #expect(RideMotionThresholds.autoResumeCadenceDelaySeconds == 1.5)
+        #expect(RideMotionThresholds.autoPauseVoiceCueDelaySeconds == 20.0)
+
+        let legacySettingsData = Data(#"{"autoPauseSpeedThresholdKmh":3.0,"autoResumeSpeedThresholdKmh":5.0,"autoPauseDelaySeconds":3.0,"autoResumeDistanceMeters":12.0}"#.utf8)
+        let migrated = try JSONDecoder().decode(RideSettings.self, from: legacySettingsData)
+        #expect(migrated.autoPauseSpeedThresholdKmh == 3.2)
+        #expect(migrated.autoResumeSpeedThresholdKmh == 7.8)
+        #expect(migrated.autoResumeDistanceMeters == 18.0)
+
+        // 2. 低于 3.2 km/h (0.85 m/s ≈ 3.06 km/h) 在 3.0s 内快速暂停
+        var gpsController = AutoPauseController(settings: .default)
+        let stopAnchor = coord(northMeters: 200)
+        #expect(gpsController.evaluate(currentState: .riding, smoothedSpeed: 0.85, coordinate: stopAnchor, timestamp: baseDate.addingTimeInterval(0)) == .none)
+        #expect(gpsController.evaluate(currentState: .riding, smoothedSpeed: 0.85, coordinate: stopAnchor, timestamp: baseDate.addingTimeInterval(2)) == .none)
+        #expect(gpsController.evaluate(currentState: .riding, smoothedSpeed: 0.85, coordinate: stopAnchor, timestamp: baseDate.addingTimeInterval(3)) == .autoPause(anchor: stopAnchor))
+
+        // 3. 下车步行 5.0 km/h (1.39 m/s) 即使走 30m 绝不误恢复；仅漂移 15m 即使超速也不误恢复；单点重复定位时间戳不误恢复
+        let walkSpeed = 5.0 / 3.6
+        for sec in 4...12 {
+            let walkPos = coord(northMeters: 200 + Double(sec) * 3.0)
+            #expect(gpsController.evaluate(currentState: .autoPaused, smoothedSpeed: walkSpeed, coordinate: walkPos, timestamp: baseDate.addingTimeInterval(Double(sec))) == .none)
+        }
+        for sec in 13...16 {
+            let nearPos = coord(northMeters: 215)
+            #expect(gpsController.evaluate(currentState: .autoPaused, smoothedSpeed: 8.5 / 3.6, coordinate: nearPos, timestamp: baseDate.addingTimeInterval(Double(sec))) == .none)
+        }
+        let staleFixTime = baseDate.addingTimeInterval(17)
+        let farPos = coord(northMeters: 220)
+        for sec in 17...20 {
+            #expect(gpsController.evaluate(currentState: .autoPaused, smoothedSpeed: 8.2 / 3.6, coordinate: farPos, timestamp: baseDate.addingTimeInterval(Double(sec)), locationTimestamp: staleFixTime) == .none)
+        }
+
+        // 4. 连续 >= 2 个独立有效定位、持续 >= 2s、速度 >= 7.8 km/h 且位移 >= 18m -> 自动恢复
+        #expect(gpsController.evaluate(currentState: .autoPaused, smoothedSpeed: 7.9 / 3.6, coordinate: farPos, timestamp: baseDate.addingTimeInterval(21), locationTimestamp: baseDate.addingTimeInterval(21)) == .none)
+        #expect(gpsController.evaluate(currentState: .autoPaused, smoothedSpeed: 8.0 / 3.6, coordinate: coord(northMeters: 224), timestamp: baseDate.addingTimeInterval(23), locationTimestamp: baseDate.addingTimeInterval(23)) == .autoResume)
+
+        // 5. 陡坡慢爬（2.0 km/h）只要踏频 >= 25 RPM 绝不误暂停；停脚 0 RPM 且 < 3.5 km/h (3.4 km/h) 在 3s 内快停
+        var cadController = AutoPauseController(settings: .default)
+        for sec in 0...6 {
+            #expect(cadController.evaluate(currentState: .riding, smoothedSpeed: 2.0 / 3.6, coordinate: stopAnchor, timestamp: baseDate.addingTimeInterval(Double(sec)), cadenceRPM: 25) == .none)
+        }
+        #expect(cadController.evaluate(currentState: .riding, smoothedSpeed: 3.4 / 3.6, coordinate: stopAnchor, timestamp: baseDate.addingTimeInterval(7), cadenceRPM: 0) == .none)
+        #expect(cadController.evaluate(currentState: .riding, smoothedSpeed: 3.4 / 3.6, coordinate: stopAnchor, timestamp: baseDate.addingTimeInterval(10), cadenceRPM: 0) == .autoPause(anchor: stopAnchor))
+
+        // 6. 0 RPM 推车护栏：8.5 km/h + 19m 拦截；下坡滑行 >= 9.5 km/h + >= 20m 放行
+        for sec in 11...14 {
+            #expect(cadController.evaluate(currentState: .autoPaused, smoothedSpeed: 8.5 / 3.6, coordinate: coord(northMeters: 219), timestamp: baseDate.addingTimeInterval(Double(sec)), cadenceRPM: 0) == .none)
+        }
+        #expect(cadController.evaluate(currentState: .autoPaused, smoothedSpeed: 9.6 / 3.6, coordinate: coord(northMeters: 221), timestamp: baseDate.addingTimeInterval(15), cadenceRPM: 0) == .none)
+        #expect(cadController.evaluate(currentState: .autoPaused, smoothedSpeed: 9.6 / 3.6, coordinate: coord(northMeters: 224), timestamp: baseDate.addingTimeInterval(17), cadenceRPM: 0) == .autoResume)
+
+        // 7. BLE 踏频快速唤醒：单次误碰曲柄被拒，持续 >= 25 RPM 满 1.5s 立即唤醒（无 GPS 也可唤醒）
+        #expect(cadController.evaluate(currentState: .riding, smoothedSpeed: 0.0, coordinate: stopAnchor, timestamp: baseDate.addingTimeInterval(20), cadenceRPM: 0) == .none)
+        #expect(cadController.evaluate(currentState: .riding, smoothedSpeed: 0.0, coordinate: stopAnchor, timestamp: baseDate.addingTimeInterval(23), cadenceRPM: 0) == .autoPause(anchor: stopAnchor))
+        // 单次误碰曲柄（35 RPM 后回到 0 RPM）不唤醒
+        #expect(cadController.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(24), cadenceRPM: 35) == .none)
+        #expect(cadController.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(25), cadenceRPM: 0) == .none)
+        // 持续 >= 25 RPM 满 1.5s 立即唤醒
+        #expect(cadController.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(26.0), cadenceRPM: 25) == .none)
+        #expect(cadController.evaluate(currentState: .autoPaused, smoothedSpeed: 0.0, coordinate: nil, timestamp: baseDate.addingTimeInterval(27.5), cadenceRPM: 28) == .autoResume)
     }
 }

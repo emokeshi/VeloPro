@@ -189,23 +189,86 @@ struct PostWorkoutHeartRateCardView: View {
         .accessibilityLabel(accessibilityChartSummary)
     }
 
+    /// 1 分钟恢复汇总行纯逻辑文案规格（诚实处理回落、持平与心率继续上升，支持单元测试）。
+    nonisolated struct OneMinuteSummaryDisplay: Sendable, Equatable {
+        let title: String
+        let valueText: String
+        let badgeText: String
+        let status: HeartRateRecoveryStatus
+    }
+
+    nonisolated static func oneMinuteSummaryDisplay(
+        for recovery: PostWorkoutHeartRateRecovery
+    ) -> OneMinuteSummaryDisplay? {
+        guard let drop = recovery.oneMinuteDropBpm,
+              let status = recovery.recoveryStatus else {
+            return nil
+        }
+        if drop > 0 {
+            return OneMinuteSummaryDisplay(
+                title: "1 分钟心率回落",
+                valueText: "-\(drop) bpm",
+                badgeText: status.displayName,
+                status: status
+            )
+        }
+        if drop == 0 {
+            return OneMinuteSummaryDisplay(
+                title: "1 分钟心率回落",
+                valueText: "0 bpm",
+                badgeText: status.displayName,
+                status: status
+            )
+        }
+        return OneMinuteSummaryDisplay(
+            title: "1 分钟心率变化",
+            valueText: "+\(-drop) bpm",
+            badgeText: "未回落",
+            status: .slow
+        )
+    }
+
+    nonisolated static func accessibilitySummary(
+        for recovery: PostWorkoutHeartRateRecovery
+    ) -> String {
+        if let drop = recovery.oneMinuteDropBpm, let status = recovery.recoveryStatus {
+            let prefix = recovery.peakHeartRate > 0
+                ? "体能训练后心率峰值 \(recovery.peakHeartRate) bpm，"
+                : "体能训练后 "
+            if drop > 0 {
+                return "\(prefix)1 分钟心率回落 \(drop) bpm，\(status.displayName)"
+            }
+            if drop == 0 {
+                return "\(prefix)1 分钟心率持平（0 bpm），\(status.displayName)"
+            }
+            return "\(prefix)1 分钟心率上升 \(-drop) bpm，未回落"
+        }
+        if recovery.endHeartRate < recovery.startHeartRate {
+            return "体能训练后心率从 \(recovery.startHeartRate) 回落至 \(recovery.endHeartRate) bpm"
+        }
+        if recovery.endHeartRate > recovery.startHeartRate {
+            return "体能训练后心率从 \(recovery.startHeartRate) 上升至 \(recovery.endHeartRate) bpm"
+        }
+        return "体能训练后心率维持在 \(recovery.startHeartRate) bpm"
+    }
+
     @ViewBuilder
     private var summaryFooterRow: some View {
-        if let drop = recovery.oneMinuteDropBpm, let status = recovery.recoveryStatus {
-            let badgeTextColor = statusTextColor(for: status)
-            let badgeFillColor = statusFillColor(for: status)
+        if let summary = Self.oneMinuteSummaryDisplay(for: recovery) {
+            let badgeTextColor = statusTextColor(for: summary.status)
+            let badgeFillColor = statusFillColor(for: summary.status)
             HStack(alignment: .center, spacing: 10) {
-                Text("1 分钟心率回落")
+                Text(summary.title)
                     .font(VeloTypography.body(size: 14, weight: .regular))
                     .foregroundStyle(.secondary)
 
                 Spacer(minLength: 8)
 
-                Text(drop > 0 ? "-\(drop) bpm" : "\(drop) bpm")
+                Text(summary.valueText)
                     .font(VeloTypography.custom(size: 16, weight: .semibold))
                     .foregroundStyle(VeloPalette.semanticHeartRate)
 
-                Text(status.displayName)
+                Text(summary.badgeText)
                     .font(VeloTypography.caption(size: 12, weight: .semibold))
                     .foregroundStyle(badgeTextColor)
                     .padding(.horizontal, 8)
@@ -273,12 +336,6 @@ struct PostWorkoutHeartRateCardView: View {
     }
 
     private var accessibilityChartSummary: String {
-        if let drop = recovery.oneMinuteDropBpm, let status = recovery.recoveryStatus {
-            if recovery.peakHeartRate > 0 {
-                return "体能训练后心率峰值 \(recovery.peakHeartRate) bpm，1 分钟心率回落 \(drop) bpm，\(status.displayName)"
-            }
-            return "体能训练后 1 分钟心率回落 \(drop) bpm，\(status.displayName)"
-        }
-        return "体能训练后心率从 \(recovery.startHeartRate) 回落至 \(recovery.endHeartRate) bpm"
+        Self.accessibilitySummary(for: recovery)
     }
 }

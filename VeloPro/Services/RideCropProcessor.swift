@@ -78,6 +78,8 @@ nonisolated struct RideCropResult: Sendable, Equatable {
     let activeCalories: Double
     let averageCadence: Int?
     let maxCadence: Int?
+    /// 是否向内裁掉了原骑行轨迹尾段（`endIndex < trackPoints.count - 1`）；为 `true` 时应屏蔽训练后 3 分钟恢复心率查询，避免把被裁掉的活跃骑行心率误当成恢复期。
+    let didTrimTail: Bool
 }
 
 /// 纯逻辑骑行路线裁剪与全指标重算处理器。
@@ -197,7 +199,8 @@ nonisolated enum RideCropProcessor: Sendable {
             normalizedPowerWatts: powerMetrics.normalizedPowerWatts,
             activeCalories: powerMetrics.activeCalories,
             averageCadence: cadenceSummary.averageCadence,
-            maxCadence: cadenceSummary.maxCadence
+            maxCadence: cadenceSummary.maxCadence,
+            didTrimTail: endIndex < trackPoints.count - 1
         )
     }
 
