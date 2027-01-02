@@ -807,10 +807,9 @@ struct RideAnalyticsCropAndExportTests {
         #expect((cliffGrades.max() ?? 0) > 20.0)
         #expect((cliffGrades.min() ?? 0) < -20.0)
 
-        // 4. RideAnalyticsSnapshot 预计算海拔模型携带坡度停靠点与 O(log N) 插值坡度
+        // 4. RideAnalyticsSnapshot 预计算海拔模型提供 O(log N) 插值坡度（供 120Hz 搓擦读数使用）
         let snapshot = RideAnalyticsSnapshot.build(from: steadyRampPoints)
         let altChart = try #require(snapshot.preparedChart(for: .altitude))
-        #expect(!altChart.gradeColorStops.isEmpty)
         let midGrade = try #require(altChart.interpolatedGradePercent(atDistanceKm: 0.4))
         #expect(abs(midGrade - 5.0) < 0.15)
     }

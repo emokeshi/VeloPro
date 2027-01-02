@@ -333,6 +333,49 @@ nonisolated struct RideAnalysisNextRideTarget: Codable, Sendable, Equatable, Has
     }
 }
 
+/// 后端可选下发的单次骑行天气/风况精简事实摘要（向后兼容 v5，旧缓存缺省解码为 nil）。
+nonisolated struct RideAnalysisWeatherWind: Codable, Sendable, Equatable, Hashable {
+    let displayLine: String?
+    let isCalm: Bool
+    let windSpeedKmh: Double?
+    let cardinalZh: String?
+    let temperatureC: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case displayLine = "display_line"
+        case isCalm = "is_calm"
+        case windSpeedKmh = "wind_speed_kmh"
+        case cardinalZh = "cardinal_zh"
+        case temperatureC = "temperature_c"
+    }
+
+    init(
+        displayLine: String? = nil,
+        isCalm: Bool = false,
+        windSpeedKmh: Double? = nil,
+        cardinalZh: String? = nil,
+        temperatureC: Double? = nil
+    ) {
+        let trimmed = displayLine?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.displayLine = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.isCalm = isCalm
+        self.windSpeedKmh = windSpeedKmh
+        self.cardinalZh = cardinalZh
+        self.temperatureC = temperatureC
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawLine = try container.decodeIfPresent(String.self, forKey: .displayLine)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.displayLine = (rawLine?.isEmpty == false) ? rawLine : nil
+        self.isCalm = try container.decodeIfPresent(Bool.self, forKey: .isCalm) ?? false
+        self.windSpeedKmh = try container.decodeIfPresent(Double.self, forKey: .windSpeedKmh)
+        self.cardinalZh = try container.decodeIfPresent(String.self, forKey: .cardinalZh)
+        self.temperatureC = try container.decodeIfPresent(Double.self, forKey: .temperatureC)
+    }
+}
+
 /// 后端确定性计算返回的微可视化绘图载荷。
 nonisolated struct RideAnalysisVisual: Codable, Sendable, Equatable {
     let intensityBreakdown: RideAnalysisIntensityBreakdown?
@@ -340,6 +383,7 @@ nonisolated struct RideAnalysisVisual: Codable, Sendable, Equatable {
     let quickStats: [RideAnalysisQuickStat]
     let baselineDeltas: [RideAnalysisBaselineDelta]
     let cadenceVisual: RideAnalysisCadenceVisual?
+    let weatherWind: RideAnalysisWeatherWind?
 
     private enum CodingKeys: String, CodingKey {
         case intensityBreakdown = "intensity_breakdown"
@@ -347,6 +391,7 @@ nonisolated struct RideAnalysisVisual: Codable, Sendable, Equatable {
         case quickStats = "quick_stats"
         case baselineDeltas = "baseline_deltas"
         case cadenceVisual = "cadence_visual"
+        case weatherWind = "weather_wind"
     }
 
     init(
@@ -354,13 +399,15 @@ nonisolated struct RideAnalysisVisual: Codable, Sendable, Equatable {
         paceComparison: RideAnalysisPaceComparison? = nil,
         quickStats: [RideAnalysisQuickStat] = [],
         baselineDeltas: [RideAnalysisBaselineDelta] = [],
-        cadenceVisual: RideAnalysisCadenceVisual? = nil
+        cadenceVisual: RideAnalysisCadenceVisual? = nil,
+        weatherWind: RideAnalysisWeatherWind? = nil
     ) {
         self.intensityBreakdown = intensityBreakdown
         self.paceComparison = paceComparison
         self.quickStats = quickStats
         self.baselineDeltas = baselineDeltas
         self.cadenceVisual = cadenceVisual
+        self.weatherWind = weatherWind
     }
 
     init(from decoder: any Decoder) throws {
@@ -370,6 +417,7 @@ nonisolated struct RideAnalysisVisual: Codable, Sendable, Equatable {
         self.quickStats = try container.decodeIfPresent([RideAnalysisQuickStat].self, forKey: .quickStats) ?? []
         self.baselineDeltas = try container.decodeIfPresent([RideAnalysisBaselineDelta].self, forKey: .baselineDeltas) ?? []
         self.cadenceVisual = try container.decodeIfPresent(RideAnalysisCadenceVisual.self, forKey: .cadenceVisual)
+        self.weatherWind = try container.decodeIfPresent(RideAnalysisWeatherWind.self, forKey: .weatherWind)
     }
 }
 
@@ -944,6 +992,11 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
     /// 校验当前缓存报告是否与本地骑行记录的 `updatedAt` 版本匹配（按 UTC 整秒对齐，避免 SwiftData 亚秒误差）。
     func matches(rideUpdatedAt targetDate: Date) -> Bool {
         Self.canonicalSecondStamp(rideUpdatedAt) == Self.canonicalSecondStamp(targetDate)
+    }
+
+    /// 可选天气/风况单行事实摘要（缺省或为空字符串时返回 `nil`）。
+    var weatherWindDisplayLine: String? {
+        visual.weatherWind?.displayLine
     }
 
     /// 将 `highlights` 解析为带可选小标题与正文的展示结构。

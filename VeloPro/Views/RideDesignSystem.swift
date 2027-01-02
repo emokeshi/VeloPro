@@ -105,13 +105,6 @@ enum VeloPalette {
     static let chartCadenceFill = adaptiveRGB(light: (0, 168, 181, 1), dark: (64, 203, 224, 1))
     static let chartElevationFill = adaptiveRGB(light: (110, 127, 145, 1), dark: (142, 159, 173, 1))
 
-    /// 海拔坡度克制语义 3 色阶（<3% 静谧灰绿 / 3–6% 可读琥珀 / >=6% 珊瑚红橙）。
-    static let elevationGradeGentle = adaptiveRGB(light: (92, 140, 118, 1), dark: (110, 170, 142, 1))
-    static let elevationGradeModerate = adaptiveRGB(light: (217, 130, 11, 1), dark: (255, 168, 24, 1))
-    static let elevationGradeSteep = adaptiveRGB(light: (224, 68, 62, 1), dark: (255, 79, 88, 1))
-    /// 爬坡列表坡度文字专用 WCAG AA 对比度色阶。
-    static let elevationGradeGentleText = adaptiveRGB(light: (56, 118, 90, 1), dark: (116, 186, 148, 1))
-
     /// 生理强度 4 色阶（恢复冰蓝 / 有氧运动绿 / 节奏琥珀 / 无氧阈值珊瑚红）。
     static let intensityRecovery = adaptiveRGB(light: (90, 200, 250, 1), dark: (100, 210, 255, 1))
     static let intensityAerobic = athleticGreen

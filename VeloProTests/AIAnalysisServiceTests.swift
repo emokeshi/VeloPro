@@ -34,7 +34,8 @@ struct AIAnalysisServiceTests {
         schemaVersion: Int = RideAnalysisReport.currentSchemaVersion,
         tag: String = "有氧耐力",
         contextFingerprint: String? = nil,
-        includeCadenceVisual: Bool = false
+        includeCadenceVisual: Bool = false,
+        weatherWind: [String: Any]? = nil
     ) throws -> Data {
         let updatedISO = RideAnalysisReport.canonicalSecondStamp(rideUpdatedAt)
         let generatedISO = RideAnalysisReport.canonicalSecondStamp(rideUpdatedAt.addingTimeInterval(30))
@@ -58,6 +59,9 @@ struct AIAnalysisServiceTests {
                 "avg_rpm": 84, "max_rpm": 102, "coasting_pct": 11.5,
                 "low_heavy_pct": 14.0, "efficient_pct": 74.0, "high_pct": 12.0
             ]
+        }
+        if let weatherWind {
+            visual["weather_wind"] = weatherWind
         }
         var payload: [String: Any] = [
             "rideId": rideID.uuidString,
@@ -95,6 +99,38 @@ struct AIAnalysisServiceTests {
         #expect(decoded.visual.intensityBreakdown?.aerobicMinutes == 29.1)
         #expect(decoded.visual.paceComparison?.speedDiffPct == 2.9)
         #expect(decoded.visual.cadenceVisual?.avgRpm == 84)
+        // 旧版 v5 缓存缺失 weather_wind 时向后兼容解码为 nil
+        #expect(decoded.visual.weatherWind == nil && decoded.weatherWindDisplayLine == nil)
+
+        // 新版 v5 携带可选 weather_wind 时完整解码 displayLine / isCalm 等字段，空白 display_line 归一化为 nil
+        let windData = try makeReportV4JSON(
+            rideID: rideID,
+            userID: "u_v4decode0001",
+            rideUpdatedAt: updatedAt,
+            weatherWind: [
+                "display_line": "14°C · 东北风 16 km/h · 去程逆风，返程顺风",
+                "is_calm": false,
+                "wind_speed_kmh": 16.0,
+                "cardinal_zh": "东北风",
+                "temperature_c": 14.0
+            ]
+        )
+        let decodedWithWind = try RideAnalysisDateCoding.makeDecoder().decode(RideAnalysisReport.self, from: windData)
+        #expect(decodedWithWind.weatherWindDisplayLine == "14°C · 东北风 16 km/h · 去程逆风，返程顺风")
+        #expect(decodedWithWind.visual.weatherWind?.isCalm == false)
+        #expect(decodedWithWind.visual.weatherWind?.windSpeedKmh == 16.0)
+        #expect(decodedWithWind.visual.weatherWind?.cardinalZh == "东北风")
+        #expect(decodedWithWind.visual.weatherWind?.temperatureC == 14.0)
+
+        let blankWindData = try makeReportV4JSON(
+            rideID: rideID,
+            userID: "u_v4decode0001",
+            rideUpdatedAt: updatedAt,
+            weatherWind: ["display_line": "   ", "is_calm": true]
+        )
+        let decodedBlankWind = try RideAnalysisDateCoding.makeDecoder().decode(RideAnalysisReport.self, from: blankWindData)
+        #expect(decodedBlankWind.visual.weatherWind?.isCalm == true)
+        #expect(decodedBlankWind.weatherWindDisplayLine == nil)
 
         let stamped = decoded.stamped(userID: "u_v4stamped002", contextFingerprint: "mhr=190|rhr=55|rec=none")
         let rebound = stamped.withRideUpdatedAt(updatedAt.addingTimeInterval(90))

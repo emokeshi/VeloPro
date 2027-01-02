@@ -2676,12 +2676,6 @@ nonisolated struct PreparedElevationSample: Sendable {
     let mappedAlt: Double
 }
 
-/// 海拔面积图横向坡度渐变色带停靠点（后台预计算，供 SwiftUI 零开销渲染）。
-nonisolated struct PreparedGradeColorStop: Sendable, Equatable {
-    let location: Double
-    let tier: RideElevationGradeTier
-}
-
 nonisolated struct PreparedSolidAreaChartModel: Sendable {
     let maxDistanceKm: Double
     let domain: ClosedRange<Double>
@@ -2691,7 +2685,6 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
     let allYTicks: [Double]
     let validMetricSeries: [PreparedMetricSample]
     let elevationSilhouetteSeries: [PreparedElevationSample]
-    let gradeColorStops: [PreparedGradeColorStop]
     let scrubSourcePoints: [TrackPoint]
 
     static func empty(for metric: RideChartMetric) -> PreparedSolidAreaChartModel {
@@ -2753,10 +2746,6 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
             ? buildStrictMonotonicElevationSeries(points: chartPoints, scale: scale, domain: domain)
             : []
 
-        let gradeColorStops: [PreparedGradeColorStop] = (metric == .altitude)
-            ? buildGradeColorStops(from: validMetricSeries, maxDistanceKm: maxKm)
-            : []
-
         let base = chartPoints.count >= 2 ? chartPoints : (fullTrackPoints.isEmpty ? chartPoints : fullTrackPoints)
         let scrubSourcePoints: [TrackPoint]
         if metric == .heartRate {
@@ -2781,7 +2770,6 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
             allYTicks: allYTicks,
             validMetricSeries: validMetricSeries,
             elevationSilhouetteSeries: elevationSilhouetteSeries,
-            gradeColorStops: gradeColorStops,
             scrubSourcePoints: scrubSourcePoints
         )
     }
@@ -2844,44 +2832,6 @@ nonisolated struct PreparedSolidAreaChartModel: Sendable {
         guard span > 1e-9 else { return g1 }
         let fraction = min(1.0, max(0.0, (targetKm - lower.distanceKm) / span))
         return g0 + (g1 - g0) * fraction
-    }
-
-    private static func buildGradeColorStops(
-        from series: [PreparedMetricSample],
-        maxDistanceKm: Double
-    ) -> [PreparedGradeColorStop] {
-        guard series.count >= 2, maxDistanceKm > 1e-6 else { return [] }
-        let sampleTiers: [(loc: Double, tier: RideElevationGradeTier)] = series.compactMap { sample in
-            guard let grade = sample.gradePercent else { return nil }
-            let loc = min(1.0, max(0.0, sample.distanceKm / maxDistanceKm))
-            return (loc, RideElevationGradeTier.classify(gradePercent: grade))
-        }
-        guard !sampleTiers.isEmpty else { return [] }
-
-        var stops: [PreparedGradeColorStop] = [
-            PreparedGradeColorStop(location: 0.0, tier: sampleTiers[0].tier)
-        ]
-        var currentTier = sampleTiers[0].tier
-        var lastLoc = 0.0
-
-        for idx in 1..<sampleTiers.count {
-            let item = sampleTiers[idx]
-            if item.tier != currentTier {
-                let midpoint = (sampleTiers[idx - 1].loc + item.loc) * 0.5
-                let before = min(1.0, max(lastLoc, midpoint - 0.002))
-                let after = min(1.0, max(before, midpoint + 0.002))
-                if before > lastLoc + 1e-6 {
-                    stops.append(PreparedGradeColorStop(location: before, tier: currentTier))
-                }
-                stops.append(PreparedGradeColorStop(location: after, tier: item.tier))
-                currentTier = item.tier
-                lastLoc = after
-            }
-        }
-        if lastLoc < 1.0 - 1e-6 || stops.count == 1 {
-            stops.append(PreparedGradeColorStop(location: 1.0, tier: currentTier))
-        }
-        return stops
     }
 
     private static func buildStrictMonotonicHeartRateSeries(

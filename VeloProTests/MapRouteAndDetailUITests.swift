@@ -939,12 +939,23 @@ struct MapRouteAndDetailUITests {
         #expect(!RideHistorySearchFilter.matches(query: "2月", title: "太湖环线", locationName: "滨湖区", startDate: decDate, calendar: calendar))
         #expect(!RideHistorySearchFilter.matches(query: "2026-02", title: "太湖环线", locationName: "滨湖区", startDate: decDate, calendar: calendar))
 
-        // 海拔搓擦浮标坡度格式化
-        let altPoint = TestSupport.makeTrackPoint(timestamp: decDate, altitude: 142.4, speed: 6.0)
-        #expect(ChartScrubCalloutLayout.formatSignedGradePercent(5.94) == "+5.9%")
-        #expect(ChartScrubCalloutLayout.formatSignedGradePercent(-3.21) == "-3.2%")
-        #expect(ChartScrubCalloutLayout.formatSignedGradePercent(0.02) == "0.0%")
-        #expect(ChartScrubCalloutLayout.formatScrubValue(for: altPoint, metric: .altitude, gradePercent: 5.9) == "142 m · +5.9%")
-        #expect(ChartScrubCalloutLayout.formatScrubValue(for: altPoint, metric: .altitude) == "142 m")
+        // 海拔搓擦浮标坡度格式化：1.0% 静音死区 + 中文“上坡/下坡”清晰读数
+        let flatPoint = TestSupport.makeTrackPoint(timestamp: decDate, altitude: 42.1, speed: 6.0)
+        let climbPoint = TestSupport.makeTrackPoint(timestamp: decDate, altitude: 128.2, speed: 6.0)
+        let descentPoint = TestSupport.makeTrackPoint(timestamp: decDate, altitude: 95.0, speed: 6.0)
+        #expect(ChartScrubCalloutLayout.formatScrubGradeLabel(0.0) == nil)
+        #expect(ChartScrubCalloutLayout.formatScrubGradeLabel(0.1) == nil)
+        #expect(ChartScrubCalloutLayout.formatScrubGradeLabel(-0.7) == nil)
+        #expect(ChartScrubCalloutLayout.formatScrubGradeLabel(0.99) == nil)
+        #expect(ChartScrubCalloutLayout.formatScrubGradeLabel(.nan) == nil)
+        #expect(ChartScrubCalloutLayout.formatScrubGradeLabel(1.0) == "上坡 1.0%")
+        #expect(ChartScrubCalloutLayout.formatScrubGradeLabel(3.24) == "上坡 3.2%")
+        #expect(ChartScrubCalloutLayout.formatScrubGradeLabel(-2.41) == "下坡 2.4%")
+        #expect(ChartScrubCalloutLayout.formatScrubGradeLabel(-30.0) == "下坡 25.0%")
+        #expect(ChartScrubCalloutLayout.formatScrubValue(for: flatPoint, metric: .altitude, gradePercent: 0.1) == "42 m")
+        #expect(ChartScrubCalloutLayout.formatScrubValue(for: flatPoint, metric: .altitude, gradePercent: -0.7) == "42 m")
+        #expect(ChartScrubCalloutLayout.formatScrubValue(for: climbPoint, metric: .altitude, gradePercent: 3.2) == "128 m · 上坡 3.2%")
+        #expect(ChartScrubCalloutLayout.formatScrubValue(for: descentPoint, metric: .altitude, gradePercent: -2.4) == "95 m · 下坡 2.4%")
+        #expect(ChartScrubCalloutLayout.formatScrubValue(for: climbPoint, metric: .altitude) == "128 m")
     }
 }

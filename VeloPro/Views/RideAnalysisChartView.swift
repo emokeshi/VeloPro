@@ -273,7 +273,7 @@ struct RideAnalysisChartView: View {
         }
     }
 
-    // MARK: - 海拔专属卡片（语义坡度着色 + 120Hz 坡度搓擦 + 按需自动爬坡列表）
+    // MARK: - 海拔专属卡片（纯净单色海拔图 + 120Hz 坡度搓擦 + 按需自动爬坡列表）
 
     private var elevationChartCardSection: some View {
         let showsChart = isLoading || analytics.chartPoints(for: .altitude).count >= 2
@@ -327,66 +327,51 @@ struct RideAnalysisChartView: View {
             ? String(format: "%.1f km", climb.lengthMeters / 1000.0)
             : "\(Int(climb.lengthMeters.rounded())) m"
         let rangeText = String(format: "%.1f–%.1f km", climb.startDistanceKm, climb.endDistanceKm)
-        let gainText = "↑\(RideMetricsFormatter.elevationMeters(climb.elevationGainMeters)) m"
-        let gradeText = String(format: "均 %.1f%%", climb.averageGradePercent)
-        let gradeColor = Self.gradeTextColor(for: climb.gradeTier)
+        let gainText = "爬升 \(RideMetricsFormatter.elevationMeters(climb.elevationGainMeters)) m"
+        let gradeText = String(format: "均坡 %.1f%%", climb.averageGradePercent)
+        let gradeColor = Self.climbGradeTextColor(for: climb.gradeTier)
 
-        return HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .center, spacing: 6) {
-                    Text("爬坡 \(climb.index)")
-                        .font(VeloTypography.body(size: 14.5, weight: .semibold))
-                        .foregroundStyle(VeloPalette.primaryText)
-                        .lineLimit(1)
-
-                    if let category = climb.category {
-                        Text(category.displayLabel)
-                            .font(VeloTypography.caption(size: 10.5, weight: .semibold))
-                            .foregroundStyle(gradeColor)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(gradeColor.opacity(0.45), lineWidth: 0.75)
-                            )
-                            .lineLimit(1)
-                    }
-                }
-
-                Text(rangeText)
-                    .font(VeloTypography.caption(size: 12, weight: .regular))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 8)
-
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text("\(lengthText) · \(gainText) ·")
-                    .font(VeloTypography.custom(size: 13.5, weight: .medium))
+        return HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text("爬坡 \(climb.index) · \(rangeText)")
+                    .font(VeloTypography.body(size: 13.5, weight: .semibold))
                     .foregroundStyle(VeloPalette.primaryText)
 
-                Text(gradeText)
-                    .font(VeloTypography.custom(size: 13.5, weight: .semibold))
-                    .foregroundStyle(gradeColor)
+                if let category = climb.category {
+                    Text(category.displayLabel)
+                        .font(VeloTypography.caption(size: 10.5, weight: .semibold))
+                        .foregroundStyle(gradeColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(gradeColor.opacity(0.45), lineWidth: 0.75)
+                        )
+                }
             }
             .lineLimit(1)
             .minimumScaleFactor(0.82)
+
+            Spacer(minLength: 6)
+
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text("长 \(lengthText) · \(gainText) ·")
+                    .font(VeloTypography.custom(size: 12.5, weight: .medium))
+                    .foregroundStyle(VeloPalette.secondaryText)
+
+                Text(gradeText)
+                    .font(VeloTypography.custom(size: 12.5, weight: .semibold))
+                    .foregroundStyle(gradeColor)
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
         }
         .accessibilityElement(children: .combine)
     }
 
-    static func gradeStrokeColor(for tier: RideElevationGradeTier) -> Color {
+    static func climbGradeTextColor(for tier: RideElevationGradeTier) -> Color {
         switch tier {
-        case .gentle: VeloPalette.elevationGradeGentle
-        case .moderate: VeloPalette.elevationGradeModerate
-        case .steep: VeloPalette.elevationGradeSteep
-        }
-    }
-
-    static func gradeTextColor(for tier: RideElevationGradeTier) -> Color {
-        switch tier {
-        case .gentle: VeloPalette.elevationGradeGentleText
+        case .gentle: VeloPalette.primaryText
         case .moderate: VeloPalette.amberText
         case .steep: VeloPalette.semanticHeartRate
         }
@@ -556,17 +541,23 @@ nonisolated enum ChartScrubCalloutLayout {
         }
     }
 
-    /// 格式化海拔图实时搓擦坡度读数（如 `+5.9%` / `-3.2%` / `0.0%`）。
-    static func formatSignedGradePercent(_ gradePercent: Double) -> String {
-        guard gradePercent.isFinite else { return "0.0%" }
+    /// 海拔图搓擦坡度静音死区阈值（`|grade| < 1.0%` 视为平缓，不展示噪点坡度）。
+    static let scrubGradeDeadzonePercent: Double = 1.0
+
+    /// 格式化海拔图实时搓擦坡度读数：`|grade| < 1.0%` 返回 `nil`（仅显海拔）；`>= 1.0%` 返回 `"上坡 X.X%"`；`<= -1.0%` 返回 `"下坡 X.X%"`。
+    static func formatScrubGradeLabel(_ gradePercent: Double) -> String? {
+        guard gradePercent.isFinite else { return nil }
         let clamped = min(
             RideElevationGradeAnalyzer.maxAbsGradePercent,
             max(-RideElevationGradeAnalyzer.maxAbsGradePercent, gradePercent)
         )
-        if abs(clamped) < 0.05 {
-            return "0.0%"
+        guard abs(clamped) >= scrubGradeDeadzonePercent else {
+            return nil
         }
-        return String(format: "%+.1f%%", clamped)
+        if clamped > 0 {
+            return String(format: "上坡 %.1f%%", clamped)
+        }
+        return String(format: "下坡 %.1f%%", abs(clamped))
     }
 
     /// 格式化图表悬浮气泡读数。
@@ -594,8 +585,8 @@ nonisolated enum ChartScrubCalloutLayout {
             return "--"
         case .altitude:
             let altText = "\(RideMetricsFormatter.altitudeMeters(point.altitude)) m"
-            if let gradePercent, gradePercent.isFinite {
-                return "\(altText) · \(formatSignedGradePercent(gradePercent))"
+            if let gradePercent, let gradeLabel = formatScrubGradeLabel(gradePercent) {
+                return "\(altText) · \(gradeLabel)"
             }
             return altText
         }
@@ -664,16 +655,6 @@ private struct StravaSolidAreaChart: View {
             startPoint: .top,
             endPoint: .bottom
         )
-        let elevationGradeLineGradient: LinearGradient? = {
-            guard metric == .altitude, !model.gradeColorStops.isEmpty else { return nil }
-            let stops = model.gradeColorStops.map { stop in
-                Gradient.Stop(
-                    color: RideAnalysisChartView.gradeStrokeColor(for: stop.tier),
-                    location: stop.location
-                )
-            }
-            return LinearGradient(stops: stops, startPoint: .leading, endPoint: .trailing)
-        }()
 
         VStack(alignment: .leading, spacing: 4) {
             ChartScrubHeaderPillView(
@@ -724,11 +705,8 @@ private struct StravaSolidAreaChart: View {
                             y: .value(metric.title, item.value),
                             series: .value("图层", "\(metric.rawValue)_line_\(item.segmentID)")
                         )
-                        .foregroundStyle(
-                            elevationGradeLineGradient
-                                ?? LinearGradient(colors: [fillColor], startPoint: .leading, endPoint: .trailing)
-                        )
-                        .lineStyle(StrokeStyle(lineWidth: metric == .altitude ? 2.2 : 2.0, lineCap: .round, lineJoin: .round))
+                        .foregroundStyle(fillColor)
+                        .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
                         .interpolationMethod(.monotone)
                     }
                 }
@@ -918,21 +896,12 @@ private struct ChartScrubOverlayView: View {
                            rawVal.isFinite,
                            let yInPlot = proxy.position(forY: min(max(rawVal, domain.lowerBound), domain.upperBound)) {
                             let dotY = plotFrame.minY + yInPlot
-                            let dotFillColor: Color = {
-                                if metric == .altitude,
-                                   let grade = preparedModel.interpolatedGradePercent(atDistanceKm: clampedActiveKm) {
-                                    return RideAnalysisChartView.gradeStrokeColor(
-                                        for: RideElevationGradeTier.classify(gradePercent: grade)
-                                    )
-                                }
-                                return fillColor
-                            }()
                             Circle()
                                 .fill(VeloPalette.cardSurface)
                                 .frame(width: 10, height: 10)
                                 .overlay {
                                     Circle()
-                                        .fill(dotFillColor)
+                                        .fill(fillColor)
                                         .frame(width: 6.0, height: 6.0)
                                 }
                                 .position(x: anchorX, y: dotY)

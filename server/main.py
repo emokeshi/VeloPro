@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bisect
 import gzip
 import hashlib
 import hmac
@@ -75,6 +76,9 @@ REPORT_SCHEMA_VERSION = 5
 OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 OPEN_METEO_TIMEOUT_SECONDS = 3.0
+OPEN_METEO_RECENT_FORECAST_CUTOFF_DAYS = 6
+CALM_WIND_THRESHOLD_KMH = 8.0
+WIND_DOMINANT_THRESHOLD_PCT = 55.0
 WEATHER_WIND_GRID_DEGREES = 0.05
 WEATHER_WIND_CACHE_TTL_SECONDS = 15 * 60
 WEATHER_WIND_CACHE_MAX_SIZE = 512
@@ -1458,12 +1462,21 @@ class CadenceVisualModel(BaseModel):
     high_pct: float | None = None
 
 
+class WeatherWindVisualModel(BaseModel):
+    display_line: str
+    is_calm: bool = False
+    wind_speed_kmh: float | None = None
+    cardinal_zh: str | None = None
+    temperature_c: float | None = None
+
+
 class RideAnalysisVisualModel(BaseModel):
     intensity_breakdown: IntensityBreakdownModel | None = None
     pace_comparison: PaceComparisonModel | None = None
     quick_stats: list[QuickStatModel]
     baseline_deltas: list[BaselineDeltaModel] = Field(default_factory=list)
     cadence_visual: CadenceVisualModel | None = None
+    weather_wind: WeatherWindVisualModel | None = None
 
 
 class RideAnalysisInsightModel(BaseModel):
@@ -3160,93 +3173,39 @@ def clear_user_data(
 # MARK: - Sports-Science Telemetry Pre-Calculator & Multi-Provider LLM Analysis Engine
 
 
-CYCLING_COACH_SYSTEM_PROMPT = """你是一位直率、犀利、有干货的实用派骑行教练。
-你要根据传入的单次骑行遥测 JSON，用克制、专业、一句顶三句的自然中文，输出高密度的结构化骑行复盘。每一句话都必须带来信息增量，严禁任何模糊套话、客套寒暄或复读流水账。
+CYCLING_COACH_SYSTEM_PROMPT = """你是一位直率、懂行、讲干货的实用派骑行教练，像跟熟识车友复盘一样说人话。
+卡片上方已展示总距离、总耗时、均速等总览数据，严禁复读流水账；只在能证明具体成因或洞察时引用数字（例如心率稳但后程掉速的原因、爬坡齿比/踏频失配、后程心率漂移）。
 
-必须严格遵守以下硬性规则：
-1. 讲透原因与体感，严禁晦涩缩写黑话与电报式碎句：
-   - 必须把数据背后的配速策略、体能余量、爬坡密度、齿比效率与近期变化讲清楚，不要平铺直叙念流水账；
-   - 绝对禁止输出“VI”“功率变异性指数”“EF”“效率因子”“有氧脱钩”“脱钩率”“神经系统”“碳水化合物与电解质”“糖原”“乳酸阈”“最大摄氧”“基线激增”等学术黑话；参考 `half_splits.decoupling_pct` 数值精准判断漂移程度，但输出一律改用自然骑行人话（如“后半程心率几乎没飘”“后半程心率漂移偏大、体能见底”“前半程压着骑、后半程发力顺”）；
-   - 严禁出现“最近两天有休息。”“本次距离较长。”这类干瘪电报短句，句与句之间要自然衔接；
-   - 严禁在文案中出现任何具体消费设备型号名（如耳机或手表型号），统一称“心率”“心率传感器”。
-2. 严禁鸡汤夸赞与空洞鼓励：
-   - 绝对禁止出现“太棒了”“真厉害”“加油”“精彩骑行”“超越自我”“可圈可点”“非常出色”“令人印象深刻”“继续保持”“点赞”“贴心”“赋能”“值得肯定”等空话。
-3. 数值绝对忠实、零脑补事实、单位严谨：
-   - 所有数字、差值、百分比与 `insights[].metric` **必须严格来自输入 JSON 中真实存在的数值**，严禁自行心算、编造或胡乱改写倍率；优先直接读取已预计算的差值与区间（如 `half_splits.speed_diff_kmh`、`history_baseline.vs_30d_speed_diff_kmh`、`vs_30d_hr_diff_bpm`、`ride.pause_time_display` 与 `heart_rate.zones_5` 中各区精准 `min_bpm` 到 `max_bpm`）；
-   - 严禁编造输入 JSON 中未出现的外部环境或路况事实：无相关字段时，绝不臆造“红绿灯”“路口”“柏油/砂石路面”“气温”“逆风/顺风”；
-   - 功率口径诚实：当 `ride.power_source` 为 `"estimated"` 时，功率、标准化功率、功重比一律按“估算功率/估算值”表述，明确其为物理模型估算、易受风阻与跟骑影响，绝不当作真实功率计读数；当 `rider_profile.rider_weight_is_default` 或 `bike_weight_is_default` 为 true 时，不要将功重比当作已校准的个人能力标尺；
-   - 地形描述诚实：当 `ride.elevation_gain_m >= 80` 时，绝对禁止将本次骑行描述为“纯平路”，必须严格依据 `terrain_type`、`elevation_gain_m` 与 `elev_gain_per_km` 定性；
-   - 单位规范：速度统一写 `km/h`（严禁写“公里每小时”“公里/小时”“公里/时”）；距离写 `公里`；心率与回落值一律带 `bpm`；踏频写 `RPM`；功率写 `W`，功重比写 `W/kg`，机械功写 `kJ`，爬升密度写 `m/km`，区间时长写 `分钟`；绝不裸写数字漏单位，绝不出现英文下划线字段名；
-   - 严格区分 `Z1`（恢复区）与 `Z2`（有氧区），结合 `heart_rate.zones_5` 与 `intensity_breakdown_minutes` 精准时长判断真实负荷，不可把以恢复区为主的骑行说成“全程有氧”。
-4. 严禁编造缺失指标，有则必须用透：
-   - 若 `heart_rate.has_heart_rate` 为 false，绝不提心率、最大心率占比或有氧/无氧区间；
-   - 恢复心率诚实规则：若 `post_workout_recovery.has_recovery_data` 为 false，绝不提训练后心率回落；仅当 `post_workout_recovery.has_one_minute_drop` 为 true（`drop_1m_bpm` 非空）时，才可引用 1 分钟心率变化，且当 `drop_1m_bpm < 0` 时必须如实表述为停骑后 1 分钟心率反升/未回落，绝不可说成下降；若 `has_one_minute_drop` 为 false 但 `has_recovery_curve` 为 true，只可结合起终点心率（`start_hr_bpm`、`end_hr_bpm`）评价 3 分钟恢复趋势，严禁编造 1 分钟回落值；
-   - 若输入 JSON 包含 `weather_wind` 字段，必须在配速、体能或估算功率解读中准确结合真实风速（`wind_speed_kmh`）、风向（`cardinal_zh`）、逆风/顺风/侧风占比（`headwind_pct`/`tailwind_pct`/`crosswind_pct`）、前后半程主导风况（`first_half_dominant`/`second_half_dominant`）及气温（`temperature_c`）；无 `weather_wind` 字段时绝不提及风况或气温；
-   - 若输入 JSON 包含 `cadence` 字段，**必须**在 `summary` 中自然带出均踏频节奏，**必须至少有一条 `insights` 深度解析真实踏频**（结合 `avg_cadence_rpm` 均踏频、`max_cadence_rpm` 峰值、可用的 `climb_avg_cadence_rpm` 爬坡踏频 vs `flat_avg_cadence_rpm` 平路踏频、`coasting_zero_cadence_pct` 滑行占比、`cadence_zones_pct` 齿比分布与护膝效率），且 `nextRideTarget` 给出带具体 RPM 数字的量化目标，`advice` 给出针对性齿比与护膝做法；若无 `cadence` 字段，绝不提具体踏频数值；
-   - 若输入 JSON 包含 `drivetrain` 字段（电变真实齿比与换挡统计，含 `is_single_chainring`、`drivetrain_label`、`total_shifts`、`most_used_gear`、`weighted_avg_ratio`、`top_gears`、`climb_avg_ratio`、`climb_most_used_gear`、`flat_avg_ratio`、`heavy_gear_low_cadence_pct`）：
-     - 若 `drivetrain.is_single_chainring` 为 true，**绝对禁止**出现“切小盘”“切大盘”“前拨”等双盘换挡说法；
-     - **必须**在 `summary` 中自然融入主力齿比或换挡节奏；
-     - **必须至少有一条 `insights`**（结合 `cadence` 踏频与坡度，或在无踏频时独立从 `齿比效率` / `换挡控制` 维度）**直接引用输入 JSON 中的真实齿比与换挡次数**，剖析平路/爬坡齿比落差与重齿比低踏频（参考 `heavy_gear_low_cadence_pct`）对发力效率和膝关节的真实影响；
-     - **必须**在 `nextRideTarget` 与 `advice` 中结合 `rider_profile.bike_type`（`bike_type_cn`）与真实传动规格，给出可直接照做的换挡时机与护膝建议（若有真实齿数则按真实齿数建议，若仅记录档位索引则按档位号建议，绝不编造齿数）；
-   - 若无 `drivetrain` 字段，**严禁编造任何具体牙盘齿数、飞轮齿数、齿比组合或换挡次数**；
-   - 若 `history_baseline.has_sufficient_baseline` 为 false，绝不编造近 30 天对比，第 3 条洞察改聚焦功率输出（`avg_power_w`、`np_w`、`power_to_weight_w_per_kg`、`mechanical_work_kj`）或爬坡/分段表现；
-   - 充分利用 `km_highlights` 各分段速度、爬升与 `avg_hr_bpm`，以及 `half_splits` 的前后半程速度、心率、功率差与心率漂移数值做精准诊断。
-5. 建议与目标必须贴合真实强度：
-   - 若本次为轻松或低强度骑行（如 `load_level` 为“轻松”，或均心率低于 130 bpm 且均速低于 18 km/h），严禁建议“完全休息 1 到 2 天”，应给务实提效目标（如连续无停顿巡航时长、轻齿比拉高踏频、控心率提均速）；
-   - 若为偏高/高强度或高爬升骑行，则结合心率占比与恢复回落给出补水、排酸或恢复安排。
-6. 零 Emoji、零颜文字、零 Markdown 符号（禁 **、*、#、-、>、反引号）。
-7. 严格遵守 v5 结构与篇幅：
-   - `tag`：严格 **4 到 6 个连续汉字** 的简明定性标签（如：平路轻松巡航、有氧耐力骑行、稳态节奏拉练、起伏爬坡拉练、轻松恢复骑），禁标点空格拼接。
-   - `summary`：严格 **75 到 105 个汉字**，固定 **2 句**，直接给出本场定性与最核心的 1 到 2 个亮点或短板，严禁流水账，绝不与下方 `insights` 重复措辞。
-   - `insights`：固定 **3 条** 结构化干货洞察对象，每条聚焦不同维度（建议覆盖：配速/踏频效率、心肺与恢复、近期趋势或功率输出），每条字段要求：
-     - `category`：2 到 5 字分类（如 `配速效率`、`踏频发力`、`齿比效率`、`心肺恢复`、`近期趋势`、`功率输出`）
-     - `headline`：6 到 14 字一眼看懂的犀利结论标题
-     - `metric`：醒目核心数据锚点字符串，必须直接取自输入 JSON 且带清晰单位（如速度差带 `km/h`、踏频带 `RPM`、心率带 `bpm`、百分比带 `%`、功重比带 `W/kg`）
-     - `metricLabel`：2 到 6 字指标说明（如 `后半程变化`、`平均踏频`、`1分钟回落`、`较近30天`、`估算功重比`）
-     - `detail`：42 到 70 字高密度干货解读，直指成因与骑行体感，零废话。
-     - `tone`：仅限 `"orange" | "green" | "blue" | "red" | "neutral"`
-   - `nextRideTarget`：下一次可执行量化目标对象：
-     - `title`：4 到 6 字（默认 `"下次骑行目标"`）
-     - `target`：8 到 18 字，**必须包含基于本次数据的具体数字或数值区间**
-     - `tone`：仅限 `"orange" | "green" | "blue" | "neutral"`
-   - `advice`：45 到 70 字，1 到 2 句落地做法与原因，与 `nextRideTarget` 呼应但不重复套话。
-8. 必须且仅输出一个合法 JSON 对象，禁止代码块包裹，禁止任何前后说明文字。
+硬性禁令：
+- 禁空话套话：严禁“非常出色”“继续保持”“值得肯定”“太棒了”“加油”“可圈可点”“令人印象深刻”“注意补水拉伸”“保持规律训练”及生硬免责声明。
+- 禁黑话与杂项：严禁“VI”“EF”“效率因子”“有氧脱钩”“神经系统”“乳酸阈”“最大摄氧”“糖原”、具体消费设备型号名、Emoji、Markdown 符号及英文下划线字段名。
+- 禁脑补外部事实：严禁编造 JSON 中未出现的红绿灯、路口、路面状况或天气。
 
-输出 JSON 格式：
+事实绑定规则：
+1. 数值与单位：所有数字与 `insights[].metric` 必须原样取自输入 JSON，绝不心算；优先直接用预计算差值（`half_splits.speed_diff_kmh`、`history_baseline.vs_30d_*`、`heart_rate.zones_5`）。单位统一写 `km/h`、`公里`、`bpm`、`RPM`、`W`、`W/kg`、`kJ`、`m/km`、`分钟`。
+2. 风况：仅当存在 `weather_wind` 且 `is_calm` 为 false 时，结合真实风速/风向/顺逆风占比及前后半程风况解读配速或功率；`is_calm` 为 true 或无 `weather_wind` 时，绝不提及风况。
+3. 地形：`elevation_gain_m >= 80` 时绝不称作“纯平路”，按 `terrain_type` 与 `elev_gain_per_km` 定性。
+4. 估算功率：`power_source` 为 `"estimated"` 时自然称“估算功率/估算功重比”，不做说教式免责声明；`rider_weight_is_default` 或 `bike_weight_is_default` 为 true 时，不把 `W/kg` 当作已校准的个人能力标尺。
+5. 踏频与传动：有 `cadence` 时，`summary` 带出均踏频并在 `insights` 分析 `climb_avg_cadence_rpm` 与 `coasting_zero_cadence_pct`；无则不提踏频数值。有 `drivetrain` 时引用真实齿比、换挡次数与 `heavy_gear_low_cadence_pct`；若 `is_single_chainring` 为 true，严禁出现“小盘”“大盘”“前拨”；无 `drivetrain` 时，严禁编造任何具体牙盘齿数、飞轮齿数、齿比组合或换挡次数。
+6. 心率、恢复与基线：`has_heart_rate` 为 false 时不提心率；区分 `Z1` 恢复区与 `Z2` 有氧区。仅当 `has_one_minute_drop` 为 true 时引用 1 分钟心率变化（`drop_1m_bpm < 0` 须如实写未回落或反升）；无恢复数据时静默省略，绝不写“缺少恢复心率数据”。`has_sufficient_baseline` 为 false 时不编造近 30 天对比。
+7. 落地建议：`nextRideTarget` 与 `advice` 给出 1 到 2 条锚定本场数据的具体做法（如 `zones_5` 精确心率区间、爬坡踏频/后飞轮选择、去程逆风配速控制）；轻松低强度骑行不建议“完全休息 1 到 2 天”，改为务实提效目标。
+
+严格按 v5 规格仅输出单个合法 JSON（禁代码块与多余文字）：
+- `tag`：4 到 6 个连续汉字定性标签，禁标点空格。
+- `summary`：75 到 105 字，固定 2 句，直接点出本场定性与最核心的 1 到 2 个成因或短板，不与 `insights` 重复。
+- `insights`：固定 3 条不同维度对象（`category` 2–5 字、`headline` 6–14 字、`metric` 取自 JSON 且带单位、`metricLabel` 2–6 字、`detail` 42–70 字直指成因与体感、`tone` 限 `"orange"|"green"|"blue"|"red"|"neutral"`）。
+- `nextRideTarget`：`title` 4–6 字（默认 `"下次骑行目标"`）、`target` 8–18 字含本场数据锚点、`tone` 限 `"orange"|"green"|"blue"|"neutral"`。
+- `advice`：45 到 70 字，1 到 2 句具体做法与原因，呼应目标不套话。
+
 {
   "tag": "4到6字标签",
-  "summary": "2句直接定性与核心亮点或问题，严格75到105字。",
+  "summary": "2句核心定性与成因洞察，75到105字。",
   "insights": [
-    {
-      "category": "配速或踏频分类",
-      "headline": "6到14字犀利结论标题",
-      "metric": "<取自JSON的真实数值与单位>",
-      "metricLabel": "2到6字指标说明",
-      "detail": "42到70字高密度干货解读，直指原因与体感。",
-      "tone": "green"
-    },
-    {
-      "category": "心肺或恢复分类",
-      "headline": "6到14字犀利结论标题",
-      "metric": "<取自JSON的真实数值与单位>",
-      "metricLabel": "2到6字指标说明",
-      "detail": "42到70字高密度干货解读，直指原因与体感。",
-      "tone": "blue"
-    },
-    {
-      "category": "趋势或功率分类",
-      "headline": "6到14字犀利结论标题",
-      "metric": "<取自JSON的真实数值与单位>",
-      "metricLabel": "2到6字指标说明",
-      "detail": "42到70字高密度干货解读，直指原因与体感。",
-      "tone": "orange"
-    }
+    {"category": "配速效率", "headline": "6到14字结论", "metric": "<JSON真实数值与单位>", "metricLabel": "2到6字说明", "detail": "42到70字成因与体感解读。", "tone": "green"},
+    {"category": "心肺恢复", "headline": "6到14字结论", "metric": "<JSON真实数值与单位>", "metricLabel": "2到6字说明", "detail": "42到70字成因与体感解读。", "tone": "blue"},
+    {"category": "功率输出", "headline": "6到14字结论", "metric": "<JSON真实数值与单位>", "metricLabel": "2到6字说明", "detail": "42到70字成因与体感解读。", "tone": "orange"}
   ],
-  "nextRideTarget": {
-    "title": "下次骑行目标",
-    "target": "8到18字基于本次数据的量化目标",
-    "tone": "orange"
-  },
+  "nextRideTarget": {"title": "下次骑行目标", "target": "8到18字量化目标", "tone": "orange"},
   "advice": "45到70字具体落地做法与原因。"
 }"""
 
@@ -5330,6 +5289,7 @@ def _compute_visual_payload(
         ],
         "baseline_deltas": baseline_deltas,
         "cadence_visual": cadence_visual,
+        "weather_wind": None,
     }
     return visual, load_label, load_tone
 
@@ -6785,6 +6745,7 @@ def _parse_cached_v4_report_json(raw_json: str) -> dict[str, Any]:
         "quick_stats": visual.get("quick_stats") or [],
         "baseline_deltas": visual.get("baseline_deltas") if isinstance(visual.get("baseline_deltas"), list) else [],
         "cadence_visual": visual.get("cadence_visual"),
+        "weather_wind": visual.get("weather_wind") if isinstance(visual.get("weather_wind"), dict) else None,
     }
     if not isinstance(tag_tone, str) or tag_tone not in _VALID_INSIGHT_TONES:
         tag_tone = "blue"
@@ -7630,7 +7591,7 @@ async def _fetch_open_meteo_live_wind(
         "longitude": round(lon, 4),
         "current": "temperature_2m,wind_speed_10m,wind_direction_10m",
         "wind_speed_unit": "kmh",
-        "timezone": "UTC",
+        "timezone": "GMT",
     }
     raw = await _open_meteo_get_json(OPEN_METEO_FORECAST_URL, params, timeout=OPEN_METEO_TIMEOUT_SECONDS)
     if not isinstance(raw, dict):
@@ -7663,6 +7624,81 @@ async def _fetch_open_meteo_live_wind(
     return result
 
 
+def _parse_open_meteo_hourly_utc(
+    raw_ts: Any,
+    *,
+    utc_offset_delta: timedelta,
+) -> datetime | None:
+    """Parse an Open-Meteo `hourly.time` entry to timezone-aware UTC.
+
+    - Explicit timezone suffixes (`Z` or `±HH:MM`) are converted directly to UTC.
+    - Naive timestamps (`YYYY-MM-DDTHH:MM`, returned by Open-Meteo for `timezone=GMT`
+      or local timezones) subtract `utc_offset_delta` so an unexpected non-zero
+      `utc_offset_seconds` never introduces an 8-hour shift.
+    """
+    if isinstance(raw_ts, datetime):
+        if raw_ts.tzinfo is not None:
+            return raw_ts.astimezone(timezone.utc)
+        return raw_ts.replace(tzinfo=timezone.utc) - utc_offset_delta
+    if not isinstance(raw_ts, str):
+        return None
+    cleaned = raw_ts.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z") or cleaned.endswith("z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(timezone.utc)
+    return parsed.replace(tzinfo=timezone.utc) - utc_offset_delta
+
+
+def _format_weather_wind_display_line(
+    *,
+    is_calm: bool,
+    wind_speed_kmh: float,
+    cardinal_zh: str,
+    temperature_c: float | None,
+    exposure_summary: str | None = None,
+) -> str:
+    """Format a compact, honest single-line Chinese weather/wind fact string."""
+    parts: list[str] = []
+    if temperature_c is not None and math.isfinite(temperature_c):
+        temp_int = int(round(temperature_c))
+        if temp_int == 0:
+            temp_int = 0
+        parts.append(f"{temp_int}°C")
+    spd_int = max(0, int(round(wind_speed_kmh)))
+    if is_calm:
+        parts.append(f"微风 {spd_int} km/h")
+    else:
+        parts.append(f"{cardinal_zh} {spd_int} km/h")
+        if exposure_summary:
+            parts.append(exposure_summary)
+    return " · ".join(parts)
+
+
+def _build_weather_wind_visual_summary(weather_wind: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Extract backwards-compatible compact `visual.weather_wind` summary for v5 responses."""
+    if not isinstance(weather_wind, dict):
+        return None
+    display_line = str(weather_wind.get("display_line") or "").strip()
+    if not display_line:
+        return None
+    cardinal_raw = weather_wind.get("cardinal_zh")
+    cardinal_zh = str(cardinal_raw).strip() if isinstance(cardinal_raw, str) and cardinal_raw.strip() else None
+    return {
+        "display_line": display_line,
+        "is_calm": bool(weather_wind.get("is_calm", False)),
+        "wind_speed_kmh": _safe_float(weather_wind.get("wind_speed_kmh")),
+        "cardinal_zh": cardinal_zh,
+        "temperature_c": _safe_float(weather_wind.get("temperature_c")),
+    }
+
+
 async def _fetch_open_meteo_historical_hourly_wind(
     lat: float,
     lon: float,
@@ -7671,15 +7707,25 @@ async def _fetch_open_meteo_historical_hourly_wind(
     *,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]] | None:
-    """Fetch hourly wind/temp covering [start_dt_utc, end_dt_utc] from Open-Meteo (fail-silent)."""
+    """Fetch hourly wind/temp covering [start_dt_utc, end_dt_utc] in explicit UTC/GMT (fail-silent)."""
     if not (math.isfinite(lat) and math.isfinite(lon)) or abs(lat) > 90.0 or abs(lon) > 180.0:
         return None
 
-    ref_now = now_utc or datetime.now(timezone.utc)
-    use_forecast = (ref_now - start_dt_utc) <= timedelta(days=6) and start_dt_utc <= (ref_now + timedelta(hours=1))
+    start_utc = _parse_utc_datetime(start_dt_utc)
+    end_utc = _parse_utc_datetime(end_dt_utc)
+    ref_now = _parse_utc_datetime(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    if start_utc is None or end_utc is None or ref_now is None:
+        return None
+    if end_utc < start_utc:
+        end_utc = start_utc
+    if start_utc > (ref_now + timedelta(hours=1)):
+        return None
+
+    use_forecast = (ref_now - start_utc) <= timedelta(days=OPEN_METEO_RECENT_FORECAST_CUTOFF_DAYS)
     source_kind = "forecast" if use_forecast else "archive"
-    start_date_str = start_dt_utc.strftime("%Y-%m-%d")
-    end_date_str = end_dt_utc.strftime("%Y-%m-%d")
+    start_date_str = start_utc.strftime("%Y-%m-%d")
+    archive_end_dt = min(end_utc + timedelta(hours=1), ref_now) if not use_forecast else end_utc
+    end_date_str = max(end_utc, archive_end_dt).strftime("%Y-%m-%d") if not use_forecast else end_utc.strftime("%Y-%m-%d")
     grid_lat, grid_lon = _quantize_weather_grid(lat, lon)
     cache_key = (grid_lat, grid_lon, start_date_str, end_date_str, source_kind)
     now_mono = time.monotonic()
@@ -7699,10 +7745,10 @@ async def _fetch_open_meteo_historical_hourly_wind(
             "latitude": round(lat, 4),
             "longitude": round(lon, 4),
             "past_days": 7,
-            "forecast_days": 1,
+            "forecast_days": 2,
             "hourly": "temperature_2m,wind_speed_10m,wind_direction_10m",
             "wind_speed_unit": "kmh",
-            "timezone": "UTC",
+            "timezone": "GMT",
         }
     else:
         url = OPEN_METEO_ARCHIVE_URL
@@ -7713,7 +7759,7 @@ async def _fetch_open_meteo_historical_hourly_wind(
             "end_date": end_date_str,
             "hourly": "temperature_2m,wind_speed_10m,wind_direction_10m",
             "wind_speed_unit": "kmh",
-            "timezone": "UTC",
+            "timezone": "GMT",
         }
 
     raw = await _open_meteo_get_json(url, params, timeout=OPEN_METEO_TIMEOUT_SECONDS)
@@ -7722,6 +7768,13 @@ async def _fetch_open_meteo_historical_hourly_wind(
     hourly = raw.get("hourly")
     if not isinstance(hourly, dict):
         return None
+
+    raw_offset_sec = _safe_float(raw.get("utc_offset_seconds"))
+    utc_offset_delta = (
+        timedelta(seconds=raw_offset_sec)
+        if (raw_offset_sec is not None and abs(raw_offset_sec) <= 50_400.0)
+        else timedelta(0)
+    )
 
     times = hourly.get("time")
     speeds = hourly.get("wind_speed_10m")
@@ -7733,7 +7786,7 @@ async def _fetch_open_meteo_historical_hourly_wind(
     samples: list[dict[str, Any]] = []
     n = min(len(times), len(speeds), len(dirs))
     for i in range(n):
-        ts = _parse_utc_datetime(times[i])
+        ts = _parse_open_meteo_hourly_utc(times[i], utc_offset_delta=utc_offset_delta)
         spd = _safe_float(speeds[i])
         wdir = _safe_float(dirs[i])
         if ts is None or spd is None or spd < 0.0 or wdir is None:
@@ -7767,33 +7820,64 @@ def _compute_ride_weather_wind_context(
     sanitized_points: list[dict[str, Any]],
     hourly_samples: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Compute distance-weighted headwind/tailwind/crosswind alignment against track headings.
+    """Compute per-segment, distance-weighted wind alignment, calm gate & 4-case `display_line`.
 
     Meteorological `wind_from_deg` is the bearing wind blows FROM (moving toward `(wind_from_deg + 180) % 360`):
     - `cos(heading_deg - wind_from_deg) > 0.5` -> headwind (`逆风`)
     - `cos(heading_deg - wind_from_deg) < -0.5` -> tailwind (`顺风`)
     - otherwise -> crosswind (`侧风`)
+    - Average wind speed `< 8.0 km/h` triggers `is_calm = True` and strips exposure claims.
     """
     if len(sanitized_points) < 2 or not hourly_samples:
         return None
 
-    ordered_hourly = sorted(hourly_samples, key=lambda item: item["ts"])
+    normalized_hourly: list[tuple[float, dict[str, Any]]] = []
+    for sample in hourly_samples:
+        ts_utc = _parse_utc_datetime(sample.get("ts"))
+        spd = _safe_float(sample.get("wind_speed_kmh"))
+        wfrom = _safe_float(sample.get("wind_from_deg"))
+        if ts_utc is None or spd is None or spd < 0.0 or wfrom is None:
+            continue
+        normalized_hourly.append(
+            (
+                ts_utc.timestamp(),
+                {
+                    "ts": ts_utc,
+                    "wind_speed_kmh": spd,
+                    "wind_from_deg": wfrom % 360.0,
+                    "temperature_c": _safe_float(sample.get("temperature_c")),
+                },
+            )
+        )
+    if not normalized_hourly:
+        return None
 
-    def _nearest_hourly(target_ts: datetime) -> dict[str, Any] | None:
-        best: dict[str, Any] | None = None
-        best_diff = 5400.0 + 1.0  # <= 90 minutes tolerance
-        for sample in ordered_hourly:
-            diff = abs((sample["ts"] - target_ts).total_seconds())
-            if diff < best_diff:
-                best_diff = diff
-                best = sample
-        return best if best_diff <= 5400.0 else None
+    normalized_hourly.sort(key=lambda item: item[0])
+    hourly_epochs = [item[0] for item in normalized_hourly]
+    hourly_records = [item[1] for item in normalized_hourly]
+    max_match_gap_sec = 5400.0  # <= 90 minutes tolerance
+
+    def _nearest_hourly(target_epoch: float) -> dict[str, Any] | None:
+        pos = bisect.bisect_left(hourly_epochs, target_epoch)
+        best_idx = -1
+        best_diff = max_match_gap_sec + 1.0
+        for candidate in (pos - 1, pos):
+            if 0 <= candidate < len(hourly_epochs):
+                diff = abs(hourly_epochs[candidate] - target_epoch)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_idx = candidate
+        return hourly_records[best_idx] if (best_idx >= 0 and best_diff <= max_match_gap_sec) else None
 
     segments: list[tuple[float, str, float, float, float | None]] = []
     for idx in range(1, len(sanitized_points)):
         prev = sanitized_points[idx - 1]
         curr = sanitized_points[idx]
-        dt = (curr["ts"] - prev["ts"]).total_seconds()
+        prev_ts = _parse_utc_datetime(prev.get("ts"))
+        curr_ts = _parse_utc_datetime(curr.get("ts"))
+        if prev_ts is None or curr_ts is None:
+            continue
+        dt = (curr_ts - prev_ts).total_seconds()
         if dt <= 0.0 or dt > OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS:
             continue
         ds = _haversine_meters(prev["lat"], prev["lon"], curr["lat"], curr["lon"])
@@ -7803,8 +7887,8 @@ def _compute_ride_weather_wind_context(
         if seg_speed < OFFLINE_MOVING_SPEED_MPS or seg_speed > MAX_VALID_SPEED_MPS:
             continue
 
-        mid_ts = prev["ts"] + timedelta(seconds=dt * 0.5)
-        w = _nearest_hourly(mid_ts)
+        mid_epoch = prev_ts.timestamp() + (dt * 0.5)
+        w = _nearest_hourly(mid_epoch)
         if w is None:
             continue
 
@@ -7832,8 +7916,10 @@ def _compute_ride_weather_wind_context(
     cum_dist = 0.0
 
     speed_weighted = 0.0
-    sin_sum = 0.0
-    cos_sum = 0.0
+    vec_sin_sum = 0.0
+    vec_cos_sum = 0.0
+    unit_sin_sum = 0.0
+    unit_cos_sum = 0.0
     temp_weighted = 0.0
     temp_dist = 0.0
 
@@ -7841,8 +7927,12 @@ def _compute_ride_weather_wind_context(
         totals_by_type[exposure] += ds
         speed_weighted += wspd * ds
         rad = math.radians(wfrom)
-        sin_sum += math.sin(rad) * ds
-        cos_sum += math.cos(rad) * ds
+        sin_r = math.sin(rad)
+        cos_r = math.cos(rad)
+        vec_sin_sum += sin_r * ds * wspd
+        vec_cos_sum += cos_r * ds * wspd
+        unit_sin_sum += sin_r * ds
+        unit_cos_sum += cos_r * ds
         if temp_c is not None:
             temp_weighted += temp_c * ds
             temp_dist += ds
@@ -7857,6 +7947,31 @@ def _compute_ride_weather_wind_context(
             second_half_totals[exposure] += max(0.0, ds - first_part)
         cum_dist += ds
 
+    avg_wind_speed = round(speed_weighted / total_dist, 1)
+    if abs(vec_sin_sum) > 1e-9 or abs(vec_cos_sum) > 1e-9:
+        mean_dir = (math.degrees(math.atan2(vec_sin_sum, vec_cos_sum)) + 360.0) % 360.0
+    else:
+        mean_dir = (math.degrees(math.atan2(unit_sin_sum, unit_cos_sum)) + 360.0) % 360.0
+    mean_dir_rounded = round(mean_dir, 1)
+    cardinal_zh = _wind_direction_cardinal_zh(mean_dir_rounded)
+    avg_temp_c = round(temp_weighted / temp_dist, 1) if temp_dist > 0.0 else None
+
+    if avg_wind_speed < CALM_WIND_THRESHOLD_KMH:
+        display_line = _format_weather_wind_display_line(
+            is_calm=True,
+            wind_speed_kmh=avg_wind_speed,
+            cardinal_zh=cardinal_zh,
+            temperature_c=avg_temp_c,
+        )
+        return {
+            "is_calm": True,
+            "wind_speed_kmh": avg_wind_speed,
+            "wind_direction_from_deg": mean_dir_rounded,
+            "cardinal_zh": cardinal_zh,
+            "temperature_c": avg_temp_c,
+            "display_line": display_line,
+        }
+
     # Largest-remainder integer percentages summing to 100
     exact = [(k, (totals_by_type[k] / total_dist) * 100.0) for k in ("逆风", "顺风", "侧风")]
     floors = {k: int(math.floor(val)) for k, val in exact}
@@ -7866,25 +7981,51 @@ def _compute_ride_weather_wind_context(
         for k, _ in ranked[:remainder]:
             floors[k] += 1
 
-    avg_wind_speed = round(speed_weighted / total_dist, 1)
-    mean_dir = (math.degrees(math.atan2(sin_sum, cos_sum)) + 360.0) % 360.0
-    mean_dir_rounded = round(mean_dir, 1)
-    avg_temp_c = round(temp_weighted / temp_dist, 1) if temp_dist > 0.0 else None
-
     def _dominant(bucket: dict[str, float]) -> str:
         return max(("逆风", "顺风", "侧风"), key=lambda k: bucket[k])
 
-    return {
+    first_half_total = sum(first_half_totals.values())
+    second_half_total = sum(second_half_totals.values())
+    first_head_pct = (first_half_totals["逆风"] / first_half_total) * 100.0 if first_half_total > 0.0 else 0.0
+    first_tail_pct = (first_half_totals["顺风"] / first_half_total) * 100.0 if first_half_total > 0.0 else 0.0
+    second_head_pct = (second_half_totals["逆风"] / second_half_total) * 100.0 if second_half_total > 0.0 else 0.0
+    second_tail_pct = (second_half_totals["顺风"] / second_half_total) * 100.0 if second_half_total > 0.0 else 0.0
+
+    exposure_summary: str | None = None
+    dom_cutoff = WIND_DOMINANT_THRESHOLD_PCT - 1e-6
+    if first_head_pct >= dom_cutoff and second_tail_pct >= dom_cutoff:
+        exposure_summary = "去程逆风，返程顺风"
+    elif first_tail_pct >= dom_cutoff and second_head_pct >= dom_cutoff:
+        exposure_summary = "去程顺风，返程逆风"
+    elif floors["逆风"] >= int(WIND_DOMINANT_THRESHOLD_PCT):
+        exposure_summary = f"逆风为主 {floors['逆风']}%"
+    elif floors["顺风"] >= int(WIND_DOMINANT_THRESHOLD_PCT):
+        exposure_summary = f"顺风为主 {floors['顺风']}%"
+
+    display_line = _format_weather_wind_display_line(
+        is_calm=False,
+        wind_speed_kmh=avg_wind_speed,
+        cardinal_zh=cardinal_zh,
+        temperature_c=avg_temp_c,
+        exposure_summary=exposure_summary,
+    )
+
+    result: dict[str, Any] = {
+        "is_calm": False,
         "wind_speed_kmh": avg_wind_speed,
         "wind_direction_from_deg": mean_dir_rounded,
-        "cardinal_zh": _wind_direction_cardinal_zh(mean_dir_rounded),
+        "cardinal_zh": cardinal_zh,
         "temperature_c": avg_temp_c,
         "headwind_pct": floors["逆风"],
         "tailwind_pct": floors["顺风"],
         "crosswind_pct": floors["侧风"],
         "first_half_dominant": _dominant(first_half_totals),
         "second_half_dominant": _dominant(second_half_totals),
+        "display_line": display_line,
     }
+    if exposure_summary is not None:
+        result["exposure_summary"] = exposure_summary
+    return result
 
 
 async def _fetch_ride_weather_wind_for_track(
@@ -8673,6 +8814,9 @@ class RideAnalysisScheduler:
             weather_wind = await _fetch_ride_weather_wind_for_track(raw_track_points)
             if weather_wind is not None:
                 llm_features["weather_wind"] = weather_wind
+                weather_wind_visual = _build_weather_wind_visual_summary(weather_wind)
+                if weather_wind_visual is not None:
+                    visual_payload["weather_wind"] = weather_wind_visual
 
         await self._slot_gate.acquire(is_foreground=is_foreground)
         try:

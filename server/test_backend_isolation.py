@@ -6897,6 +6897,304 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             )
             self.assertEqual(r_recovered.status_code, 200)
 
+    # 82. Open-Meteo UTC Alignment, Archive Cutoff, Multi-Hour Matching, Calm Gate, 4-Case display_line & v5 Visual Compat
+    def test_82_open_meteo_utc_multihour_calm_gate_4case_display_line_and_v5_visual_compat(self) -> None:
+        # 1. Forecast vs archive routing + explicit GMT timezone + UTC date normalization (no +8h date shift)
+        captured_calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def _capture_meteo(url: str, params: dict[str, Any], *, timeout: float = 3.0) -> dict[str, Any] | None:
+            captured_calls.append((url, dict(params)))
+            return {
+                "utc_offset_seconds": 0,
+                "hourly": {
+                    "time": ["2026-12-15T00:00", "2026-12-15T01:00"],
+                    "wind_speed_10m": [15.0, 16.0],
+                    "wind_direction_10m": [45.0, 45.0],
+                    "temperature_2m": [14.0, 14.2],
+                },
+            }
+
+        now_utc = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+        # Recent ride (3 days ago, given in UTC+8 local tz -> 2026-12-15T00:00Z) must hit forecast past_days=7 & GMT
+        recent_cst = datetime(2026, 12, 15, 8, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+        server_main._clear_weather_wind_caches()
+        with mock.patch.object(server_main, "_open_meteo_get_json", side_effect=_capture_meteo):
+            recent_samples = asyncio.run(
+                server_main._fetch_open_meteo_historical_hourly_wind(
+                    31.23, 121.47, recent_cst, recent_cst + timedelta(hours=1), now_utc=now_utc
+                )
+            )
+        self.assertIsNotNone(recent_samples)
+        self.assertEqual(len(captured_calls), 1)
+        self.assertEqual(captured_calls[0][0], server_main.OPEN_METEO_FORECAST_URL)
+        self.assertEqual(captured_calls[0][1]["past_days"], 7)
+        self.assertEqual(captured_calls[0][1]["timezone"], "GMT")
+        self.assertEqual(recent_samples[0]["ts"], datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc))
+
+        # Older ride (> 6 days ago, e.g. 10 days ago at 00:30+08 -> previous UTC date 2026-12-07) must hit archive with UTC date
+        captured_calls.clear()
+        old_cst = datetime(2026, 12, 8, 0, 30, 0, tzinfo=timezone(timedelta(hours=8)))
+        server_main._clear_weather_wind_caches()
+        with mock.patch.object(server_main, "_open_meteo_get_json", side_effect=_capture_meteo):
+            _ = asyncio.run(
+                server_main._fetch_open_meteo_historical_hourly_wind(
+                    31.23, 121.47, old_cst, old_cst + timedelta(hours=1), now_utc=now_utc
+                )
+            )
+        self.assertEqual(captured_calls[0][0], server_main.OPEN_METEO_ARCHIVE_URL)
+        self.assertEqual(captured_calls[0][1]["start_date"], "2026-12-07")
+        self.assertEqual(captured_calls[0][1]["end_date"], "2026-12-07")
+        self.assertEqual(captured_calls[0][1]["timezone"], "GMT")
+
+        # Defensive UTC offset recovery: if naive hourly.time carries non-zero utc_offset_seconds (+28800), shift to true UTC
+        async def _local_offset_meteo(url: str, params: dict[str, Any], *, timeout: float = 3.0) -> dict[str, Any] | None:
+            return {
+                "utc_offset_seconds": 28800,
+                "hourly": {
+                    "time": ["2026-12-15T16:00"],
+                    "wind_speed_10m": [16.0],
+                    "wind_direction_10m": [45.0],
+                    "temperature_2m": [14.0],
+                },
+            }
+
+        server_main._clear_weather_wind_caches()
+        with mock.patch.object(server_main, "_open_meteo_get_json", side_effect=_local_offset_meteo):
+            shifted = asyncio.run(
+                server_main._fetch_open_meteo_historical_hourly_wind(
+                    31.23,
+                    121.47,
+                    datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc),
+                    datetime(2026, 12, 15, 9, 0, tzinfo=timezone.utc),
+                    now_utc=now_utc,
+                )
+            )
+        self.assertIsNotNone(shifted)
+        self.assertEqual(shifted[0]["ts"], datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc))
+
+        # 2. Multi-hour per-segment matching (4-hour straight North ride: hours 0-1 North wind, hours 2-3 South wind)
+        base_dt = datetime(2026, 12, 15, 6, 0, 0, tzinfo=timezone.utc)
+        multi_raw: list[dict[str, Any]] = []
+        lat, lon, dist = 31.0, 121.47, 0.0
+        for h in range(4):
+            seg_base = base_dt + timedelta(hours=h, minutes=10)
+            for step in range(10):
+                if h > 0 or step > 0:
+                    prev_lat = lat
+                    lat += 0.0005  # ~55.6m per 10s = 5.56 m/s heading North (0°)
+                    dist += server_main._haversine_meters(prev_lat, lon, lat, lon)
+                multi_raw.append(
+                    {
+                        "timestamp": _iso(seg_base + timedelta(seconds=step * 10)),
+                        "latitude": lat,
+                        "longitude": lon,
+                        "altitude": 10.0,
+                        "speed": 6.0,
+                        "distanceFromStart": dist,
+                    }
+                )
+        multi_hourly = [
+            {"ts": base_dt + timedelta(hours=0), "wind_speed_kmh": 16.0, "wind_from_deg": 0.0, "temperature_c": 14.0},
+            {"ts": base_dt + timedelta(hours=1), "wind_speed_kmh": 16.0, "wind_from_deg": 0.0, "temperature_c": 14.0},
+            {"ts": base_dt + timedelta(hours=2), "wind_speed_kmh": 16.0, "wind_from_deg": 180.0, "temperature_c": 14.0},
+            {"ts": base_dt + timedelta(hours=3), "wind_speed_kmh": 16.0, "wind_from_deg": 180.0, "temperature_c": 14.0},
+        ]
+        w_multi = server_main._compute_ride_weather_wind_context(
+            server_main._sanitize_track_points(multi_raw), multi_hourly
+        )
+        self.assertIsNotNone(w_multi)
+        self.assertFalse(w_multi["is_calm"])
+        self.assertEqual(w_multi["headwind_pct"], 50)
+        self.assertEqual(w_multi["tailwind_pct"], 50)
+        self.assertEqual(w_multi["first_half_dominant"], "逆风")
+        self.assertEqual(w_multi["second_half_dominant"], "顺风")
+        self.assertEqual(w_multi["exposure_summary"], "去程逆风，返程顺风")
+
+        # Helper to build directional tracks at base_dt
+        def _make_track(legs: list[tuple[float, float, int]]) -> list[dict[str, Any]]:
+            raw_pts: list[dict[str, Any]] = []
+            c_lat, c_lon, c_dist, sec = 31.23, 121.47, 0.0, 0
+            raw_pts.append(
+                {
+                    "timestamp": _iso(base_dt),
+                    "latitude": c_lat,
+                    "longitude": c_lon,
+                    "altitude": 10.0,
+                    "horizontalAccuracy": 4.0,
+                    "speed": 8.0,
+                    "distanceFromStart": 0.0,
+                }
+            )
+            for dlat, dlon, steps in legs:
+                for _ in range(steps):
+                    sec += 5
+                    p_lat, p_lon = c_lat, c_lon
+                    c_lat += dlat
+                    c_lon += dlon
+                    c_dist += server_main._haversine_meters(p_lat, p_lon, c_lat, c_lon)
+                    raw_pts.append(
+                        {
+                            "timestamp": _iso(base_dt + timedelta(seconds=sec)),
+                            "latitude": c_lat,
+                            "longitude": c_lon,
+                            "altitude": 10.0,
+                            "horizontalAccuracy": 4.0,
+                            "speed": 8.0,
+                            "distanceFromStart": c_dist,
+                        }
+                    )
+            return raw_pts
+
+        # 3. Case 1: Calm gate (< 8.0 km/h) strips exposure claims & formats clean "微风 X km/h"
+        north_pts = server_main._sanitize_track_points(_make_track([(0.0004, 0.0, 20)]))
+        w_calm = server_main._compute_ride_weather_wind_context(
+            north_pts,
+            [{"ts": base_dt, "wind_speed_kmh": 4.2, "wind_from_deg": 45.0, "temperature_c": 14.1}],
+        )
+        self.assertIsNotNone(w_calm)
+        self.assertTrue(w_calm["is_calm"])
+        self.assertEqual(w_calm["display_line"], "14°C · 微风 4 km/h")
+        for omitted_key in ("headwind_pct", "tailwind_pct", "crosswind_pct", "first_half_dominant", "second_half_dominant", "exposure_summary"):
+            self.assertNotIn(omitted_key, w_calm)
+
+        w_calm_no_temp = server_main._compute_ride_weather_wind_context(
+            north_pts,
+            [{"ts": base_dt, "wind_speed_kmh": 7.9, "wind_from_deg": 45.0, "temperature_c": None}],
+        )
+        self.assertIsNotNone(w_calm_no_temp)
+        self.assertTrue(w_calm_no_temp["is_calm"])
+        self.assertEqual(w_calm_no_temp["display_line"], "微风 8 km/h")
+
+        # 4. Case 2: Outbound/return reversal (both directions) with NE 16 km/h wind (45°)
+        ne_hourly = [{"ts": base_dt, "wind_speed_kmh": 16.0, "wind_from_deg": 45.0, "temperature_c": 14.0}]
+        # NE outbound (heading ~45°, headwind) -> SW return (heading ~225°, tailwind)
+        ob_head_tail = server_main._sanitize_track_points(_make_track([(0.0003, 0.00035, 20), (-0.0003, -0.00035, 20)]))
+        w_rev1 = server_main._compute_ride_weather_wind_context(ob_head_tail, ne_hourly)
+        self.assertIsNotNone(w_rev1)
+        self.assertFalse(w_rev1["is_calm"])
+        self.assertEqual(w_rev1["display_line"], "14°C · 东北风 16 km/h · 去程逆风，返程顺风")
+
+        # SW outbound (tailwind) -> NE return (headwind)
+        ob_tail_head = server_main._sanitize_track_points(_make_track([(-0.0003, -0.00035, 20), (0.0003, 0.00035, 20)]))
+        w_rev2 = server_main._compute_ride_weather_wind_context(ob_tail_head, ne_hourly)
+        self.assertIsNotNone(w_rev2)
+        self.assertEqual(w_rev2["display_line"], "14°C · 东北风 16 km/h · 去程顺风，返程逆风")
+
+        # 5. Case 3: Single dominant direction (>= 55% overall headwind or tailwind)
+        # 17 NE steps (headwind ~68%) + 8 NW steps (crosswind ~32%) -> ~68% headwind
+        dom_head = server_main._sanitize_track_points(_make_track([(0.0003, 0.00035, 17), (0.0003, -0.00035, 8)]))
+        w_dom_head = server_main._compute_ride_weather_wind_context(dom_head, ne_hourly)
+        self.assertIsNotNone(w_dom_head)
+        self.assertEqual(w_dom_head["headwind_pct"], 68)
+        self.assertEqual(w_dom_head["display_line"], "14°C · 东北风 16 km/h · 逆风为主 68%")
+
+        dom_tail = server_main._sanitize_track_points(_make_track([(-0.0003, -0.00035, 17), (0.0003, -0.00035, 8)]))
+        w_dom_tail = server_main._compute_ride_weather_wind_context(dom_tail, ne_hourly)
+        self.assertIsNotNone(w_dom_tail)
+        self.assertEqual(w_dom_tail["tailwind_pct"], 68)
+        self.assertEqual(w_dom_tail["display_line"], "14°C · 东北风 16 km/h · 顺风为主 68%")
+
+        # 6. Case 4: Balanced square loop (25% headwind, 25% tailwind, 50% crosswind) -> clean no-suffix display_line
+        loop_pts = server_main._sanitize_track_points(
+            _make_track(
+                [
+                    (0.0003, 0.00035, 10),   # NE headwind
+                    (0.0003, -0.00035, 10),  # NW crosswind
+                    (-0.0003, -0.00035, 10), # SW tailwind
+                    (-0.0003, 0.00035, 10),  # SE crosswind
+                ]
+            )
+        )
+        w_loop = server_main._compute_ride_weather_wind_context(loop_pts, ne_hourly)
+        self.assertIsNotNone(w_loop)
+        self.assertFalse(w_loop["is_calm"])
+        self.assertNotIn("exposure_summary", w_loop)
+        self.assertEqual(w_loop["display_line"], "14°C · 东北风 16 km/h")
+
+        # 7. End-to-end v5 visual.weather_wind persistence + backwards-compatible legacy v5 cache decoding
+        ride_id = self._upload_ride(
+            self.USER_A,
+            _make_ride_payload(
+                title="风况可视化兼容测试",
+                start_dt=base_dt,
+                track_points=_make_track([(0.0003, 0.00035, 20), (-0.0003, -0.00035, 20)]),
+            ),
+        )
+        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+
+        async def _stub_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            return _make_v4_llm_report(), "glm-4.7-flash"
+
+        async def _ok_ne_meteo(url: str, params: dict[str, Any], *, timeout: float = 3.0) -> dict[str, Any] | None:
+            return {
+                "utc_offset_seconds": 0,
+                "hourly": {
+                    "time": ["2026-12-15T06:00"],
+                    "wind_speed_10m": [16.0],
+                    "wind_direction_10m": [45.0],
+                    "temperature_2m": [14.0],
+                },
+            }
+
+        server_main._clear_weather_wind_caches()
+        with (
+            mock.patch.object(server_main, "generate_ride_analysis_with_llm", side_effect=_stub_llm),
+            mock.patch.object(server_main, "_open_meteo_get_json", side_effect=_ok_ne_meteo),
+        ):
+            r_fresh = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={"force": "true"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_fresh.status_code, 200, r_fresh.text)
+            b_fresh = r_fresh.json()
+            self.assertEqual(b_fresh["schemaVersion"], 5)
+            self.assertEqual(
+                b_fresh["visual"]["weather_wind"],
+                {
+                    "display_line": "14°C · 东北风 16 km/h · 去程逆风，返程顺风",
+                    "is_calm": False,
+                    "wind_speed_kmh": 16.0,
+                    "cardinal_zh": "东北风",
+                    "temperature_c": 14.0,
+                },
+            )
+
+            # Cached hit preserves visual.weather_wind identically
+            r_cached = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_cached.status_code, 200)
+            self.assertTrue(r_cached.json()["cached"])
+            self.assertEqual(r_cached.json()["visual"]["weather_wind"], b_fresh["visual"]["weather_wind"])
+
+        # Legacy cached v5 SQLite row without visual.weather_wind still decodes cleanly as None
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        with server_main.get_user_db(paths) as conn:
+            row = conn.execute("SELECT report_json FROM ride_ai_reports WHERE ride_id = ?;", (ride_id,)).fetchone()
+            legacy_obj = json.loads(str(row["report_json"]))
+            legacy_obj["visual"].pop("weather_wind", None)
+            conn.execute(
+                "UPDATE ride_ai_reports SET report_json = ? WHERE ride_id = ?;",
+                (json.dumps(legacy_obj, ensure_ascii=False), ride_id),
+            )
+            conn.commit()
+        r_legacy_v5 = self.client.get(
+            f"/api/rides/{ride_id}/analysis",
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(r_legacy_v5.status_code, 200, r_legacy_v5.text)
+        self.assertTrue(r_legacy_v5.json()["cached"])
+        self.assertEqual(r_legacy_v5.json()["schemaVersion"], 5)
+        self.assertIsNone(r_legacy_v5.json()["visual"]["weather_wind"])
+
+        # 8. Sharpened CYCLING_COACH_SYSTEM_PROMPT invariants
+        prompt = server_main.CYCLING_COACH_SYSTEM_PROMPT
+        self.assertLess(len(prompt), 2700)
+        self.assertIn("is_calm", prompt)
+        self.assertIn("elevation_gain_m >= 80", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

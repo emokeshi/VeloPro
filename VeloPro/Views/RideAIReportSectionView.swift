@@ -421,6 +421,7 @@ struct RideAIReportSectionView: View {
 
     private func reportContent(_ report: RideAnalysisReport) -> some View {
         let headline = normalizedHeadline(from: report.tag)
+        let weatherLine = report.weatherWindDisplayLine
         let quickStats = Array(report.visual.quickStats.prefix(3))
         let hasExpandableContent = hasExpandableDetails(report)
 
@@ -437,7 +438,24 @@ struct RideAIReportSectionView: View {
                         .foregroundStyle(VeloPalette.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(.bottom, weatherLine != nil ? 6 : (quickStats.isEmpty ? 10 : 12))
+            }
+
+            // 1b. 可选天气/风况单行事实元信息（无底框、无 Emoji，缺失时完全隐藏）
+            if let weatherLine {
+                HStack(alignment: .center, spacing: 5) {
+                    Image(systemName: "wind")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+
+                    Text(weatherLine)
+                        .font(VeloTypography.caption(size: 12.5, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
                 .padding(.bottom, quickStats.isEmpty ? 10 : 12)
+                .accessibilityElement(children: .combine)
             }
 
             // 2. 3 列无框等宽速览条（0.5pt 竖线分隔）
