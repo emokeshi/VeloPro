@@ -3,10 +3,10 @@
 //  VeloPro
 //
 //  外接设备管理中心：
-//  - 一级总览页：心率系统通道状态行 + 已配对「我的传感器」列表 + 未配对传感器直接添加入口；
+//  - 一级总览页：心率（「Apple 健康」单行状态/授权）+ 统一「传感器」分组（已配对详情入口 + 未配对原生添加操作）；
 //  - 统一扫描配对弹窗：广播名 + UUID 末 4 位短 ID + 信号格 + 15s 自动停扫 + 实连协议握手验证防误绑；
-//  - 统一传感器详情页：共享 `ExternalSensorDetailSessionController` 消除双份状态机，完整呈现主/次级电池、
-//    原生列表连接/断开/刷新操作、别名/启停管理，以及同页内嵌不断连的「握把按键」全通道实时检测配置。
+//  - 统一传感器详情页：共享 `ExternalSensorDetailSessionController` 消除双份状态机，原生键值行呈现状态/实时遥测/主次电池，
+//    并拆分独立 Di2「握把按键」二级配置页（跨页不断连实按检测）。
 //
 
 import Foundation
@@ -204,7 +204,6 @@ final class ExternalSensorDetailSessionController {
 
     var verificationConnectionState: ExternalSensorConnectionState = .disconnected
     var isAwaitingWakeup = false
-    var isRefreshingTelemetry = false
     var userDidDisconnectManually = false
     var verificationCadence: Int?
     var verificationBatteryLevel: Int?
@@ -213,6 +212,8 @@ final class ExternalSensorDetailSessionController {
     var highlightedButtonEvent: Di2ButtonEvent?
 
     @ObservationIgnored private var activeVerificationToken: UUID?
+    @ObservationIgnored private var activeSubscriberCount = 0
+    @ObservationIgnored private var pendingTeardownTask: Task<Void, Never>?
     @ObservationIgnored private var didDisconnectForBackground = false
     @ObservationIgnored private var cadenceProcessor = CadenceMetricsProcessor()
     @ObservationIgnored private var hasReceivedCrankPacket = false
@@ -234,6 +235,44 @@ final class ExternalSensorDetailSessionController {
 
     var hasActiveVerification: Bool {
         activeVerificationToken != nil
+    }
+
+    func retainVerificationScope(
+        for kind: ExternalSensorKind,
+        settingsStore: RideSettingsStore,
+        isRidingSessionActive: Bool,
+        isSceneActive: Bool
+    ) {
+        pendingTeardownTask?.cancel()
+        pendingTeardownTask = nil
+        activeSubscriberCount += 1
+        if isSceneActive {
+            startVerificationIfEligible(
+                for: kind,
+                settingsStore: settingsStore,
+                isRidingSessionActive: isRidingSessionActive
+            )
+        }
+    }
+
+    func releaseVerificationScope(
+        for kind: ExternalSensorKind,
+        isRidingSessionActive: Bool
+    ) {
+        activeSubscriberCount = max(0, activeSubscriberCount - 1)
+        guard activeSubscriberCount == 0 else { return }
+        pendingTeardownTask?.cancel()
+        pendingTeardownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !Task.isCancelled, self.activeSubscriberCount == 0 else { return }
+            self.teardown(
+                for: kind,
+                awaitingWakeup: false,
+                stopScan: true,
+                respectRideSession: true,
+                isRidingSessionActive: isRidingSessionActive
+            )
+        }
     }
 
     func startVerificationIfEligible(
@@ -258,7 +297,6 @@ final class ExternalSensorDetailSessionController {
         didDisconnectForBackground = false
         verificationConnectionState = .connecting
         isAwaitingWakeup = false
-        isRefreshingTelemetry = false
         verificationCadence = nil
         verificationBatteryLevel = nil
         verificationSecondaryBatteryLevels = []
@@ -305,48 +343,6 @@ final class ExternalSensorDetailSessionController {
         )
     }
 
-    func refreshLiveReadings(
-        for kind: ExternalSensorKind,
-        settingsStore: RideSettingsStore,
-        isRidingSessionActive: Bool
-    ) {
-        guard !isRefreshingTelemetry else { return }
-        isRefreshingTelemetry = true
-        let cadenceSvc = cadenceService
-        let di2Svc = di2Service
-        Task { @MainActor [weak self] in
-            defer { self?.isRefreshingTelemetry = false }
-            let now = Date()
-            switch kind {
-            case .cadence:
-                if let level = await cadenceSvc.readBatteryLevel(), (0...100).contains(level) {
-                    self?.verificationBatteryLevel = level
-                    if var current = settingsStore.settings.pairedCadenceSensor {
-                        current.lastBatteryLevel = level
-                        current.lastBatteryUpdatedAt = now
-                        settingsStore.settings.pairedCadenceSensor = current
-                    }
-                }
-            case .electronicShifting:
-                if let level = await di2Svc.readBatteryLevel(), (0...100).contains(level) {
-                    self?.verificationBatteryLevel = level
-                    if var current = settingsStore.settings.pairedDi2Device {
-                        current.lastBatteryLevel = level
-                        current.lastBatteryUpdatedAt = now
-                        settingsStore.settings.pairedDi2Device = current
-                    }
-                }
-                let secondary = await di2Svc.currentSecondaryBatteryLevels()
-                if !secondary.isEmpty {
-                    self?.verificationSecondaryBatteryLevels = secondary
-                }
-            }
-            if isRidingSessionActive {
-                // 骑行态由 CyclingSessionManager 主流更新，此处仅做按需读电补充
-            }
-        }
-    }
-
     func handleScenePhaseChange(
         to newPhase: ScenePhase,
         kind: ExternalSensorKind,
@@ -387,12 +383,13 @@ final class ExternalSensorDetailSessionController {
         respectRideSession: Bool,
         isRidingSessionActive: Bool
     ) {
+        pendingTeardownTask?.cancel()
+        pendingTeardownTask = nil
         let tokenToDisconnect = activeVerificationToken
         activeVerificationToken = nil
         stopTasks()
         verificationConnectionState = .disconnected
         isAwaitingWakeup = awaitingWakeup
-        isRefreshingTelemetry = false
         verificationCadence = nil
         verificationGearState = nil
         verificationSecondaryBatteryLevels = []
@@ -691,46 +688,14 @@ struct ExternalDevicesSettingsView: View {
 
     var body: some View {
         List {
-            heartRateChannelSection
-
-            if !pairedKinds.isEmpty {
-                mySensorsSection
-            }
-
-            if !unconfiguredKinds.isEmpty {
-                addSensorsSection
-            }
+            heartRateSection
+            sensorsSection
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(VeloPalette.canvasBackground.ignoresSafeArea())
         .navigationTitle("外接设备")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if !pairedKinds.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        ForEach(pairedKinds) { kind in
-                            Button {
-                                HapticFeedback.light()
-                                activeScanner = ScannerPresentation(kind: kind, isReplacing: true)
-                            } label: {
-                                Label(
-                                    kind.replaceActionTitle,
-                                    systemImage: kind.systemImage
-                                )
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.primaryText)
-                    }
-                    .accessibilityLabel("更换已配对传感器")
-                    .disabled(isRidingSessionActive)
-                }
-            }
-        }
         .task {
             isHeartRateAuthorized = await healthKitService.isWorkoutAuthorized()
         }
@@ -787,53 +752,46 @@ struct ExternalDevicesSettingsView: View {
         }
     }
 
-    // MARK: - 1. 心率系统通道
+    // MARK: - 1. 心率
 
-    private var heartRateChannelSection: some View {
+    private var heartRateSection: some View {
         let isActive = sessionManager.liveState.heartRateSignalStatus == .active
         let liveBpm = isActive ? sessionManager.liveState.currentHeartRate : nil
-        let style: DeviceBadgeStyle = {
-            if isActive {
-                return .init(label: "已连接", showsSpinner: false, dotColor: VeloPalette.statusGreen, textColor: VeloPalette.statusGreen)
-            }
+        let statusText: String = {
             if isHeartRateAuthorized {
-                return .init(label: "已就绪", showsSpinner: false, dotColor: VeloPalette.statusGreen, textColor: VeloPalette.primaryText)
+                if let liveBpm {
+                    return "\(liveBpm) bpm"
+                }
+                return "已开启"
             }
-            return .init(label: "未授权", showsSpinner: false, dotColor: VeloPalette.secondaryText.opacity(0.45), textColor: VeloPalette.secondaryText)
+            return "未开启"
         }()
 
-        return Section("心率通道") {
-            HStack(spacing: 12) {
-                Image(systemName: isActive ? "heart.fill" : "heart")
-                    .font(.system(size: 17, weight: .regular))
-                    .foregroundStyle(isActive ? VeloPalette.semanticHeartRate : VeloPalette.primaryText)
-                    .frame(width: 24)
-
-                VStack(alignment: .leading, spacing: 2) {
+        return Section("心率") {
+            if isHeartRateAuthorized {
+                HStack(spacing: 8) {
                     Text("Apple 健康")
                         .font(.body)
                         .foregroundStyle(VeloPalette.primaryText)
-                    if let liveBpm {
-                        Text("实时心率 \(liveBpm) bpm")
-                            .font(.subheadline)
-                            .foregroundStyle(VeloPalette.secondaryText)
-                    }
+                    Spacer(minLength: 8)
+                    Text(statusText)
+                        .font(.body)
+                        .foregroundStyle(VeloPalette.secondaryText)
                 }
-
-                Spacer(minLength: 8)
-                DeviceStatusBadgeView(style: style)
-            }
-            .listRowBackground(VeloPalette.cardSurface)
-
-            if !isHeartRateAuthorized {
+                .listRowBackground(VeloPalette.cardSurface)
+            } else {
                 Button(action: requestHealthAuthorization) {
-                    HStack {
-                        Text("授权访问")
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(VeloPalette.athleticBlue)
-                        Spacer()
+                    HStack(spacing: 8) {
+                        Text("Apple 健康")
+                            .font(.body)
+                            .foregroundStyle(VeloPalette.primaryText)
+                        Spacer(minLength: 8)
                         if isRequestingHealthAuth {
                             ProgressView()
+                        } else {
+                            Text(statusText)
+                                .font(.body)
+                                .foregroundStyle(VeloPalette.secondaryText)
                         }
                     }
                     .contentShape(Rectangle())
@@ -845,9 +803,9 @@ struct ExternalDevicesSettingsView: View {
         }
     }
 
-    // MARK: - 2. 我的传感器列表
+    // MARK: - 2. 传感器（已配对 + 添加入口合并为单一分组）
 
-    private var mySensorsSection: some View {
+    private var sensorsSection: some View {
         Section {
             ForEach(pairedKinds) { kind in
                 let info = sensorOverviewInfo(for: kind)
@@ -859,64 +817,40 @@ struct ExternalDevicesSettingsView: View {
                         voiceService: voiceService
                     )
                 } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: kind.systemImage)
-                            .font(.system(size: 17, weight: .regular))
-                            .foregroundStyle(info.isEnabled ? VeloPalette.primaryText : VeloPalette.secondaryText.opacity(0.6))
-                            .frame(width: 24)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(info.displayName)
-                                .font(.body)
-                                .foregroundStyle(info.isEnabled ? VeloPalette.primaryText : VeloPalette.secondaryText)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Text(info.subtitle)
-                                .font(.subheadline)
-                                .foregroundStyle(VeloPalette.secondaryText)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
+                    HStack(spacing: 8) {
+                        Text(info.displayName)
+                            .font(.body)
+                            .foregroundStyle(info.isEnabled ? VeloPalette.primaryText : VeloPalette.secondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
 
                         Spacer(minLength: 8)
-                        DeviceStatusBadgeView(style: DeviceBadgeStyle.unified(info.badge))
+
+                        if let trailingText = info.trailingText {
+                            Text(trailingText)
+                                .font(.body)
+                                .foregroundStyle(VeloPalette.secondaryText)
+                                .lineLimit(1)
+                        }
                     }
                 }
                 .listRowBackground(VeloPalette.cardSurface)
             }
-        } header: {
-            Text("我的传感器")
-        } footer: {
-            if isRidingSessionActive && unconfiguredKinds.isEmpty {
-                Text("骑行结束后可添加或移除设备")
-                    .font(.footnote)
-                    .foregroundStyle(VeloPalette.secondaryText)
-            }
-        }
-    }
 
-    // MARK: - 3. 添加传感器入口
-
-    private var addSensorsSection: some View {
-        Section {
             ForEach(unconfiguredKinds) { kind in
-                let tint = isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.athleticBlue
                 Button {
                     HapticFeedback.light()
                     activeScanner = ScannerPresentation(kind: kind, isReplacing: false)
                 } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: kind.systemImage)
-                            .font(.system(size: 17, weight: .regular))
-                            .foregroundStyle(isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.primaryText)
-                            .frame(width: 24)
+                    HStack {
                         Text(kind.addActionTitle)
                             .font(.body)
-                            .foregroundStyle(isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.primaryText)
+                            .foregroundStyle(
+                                isRidingSessionActive
+                                    ? VeloPalette.secondaryText.opacity(0.45)
+                                    : VeloPalette.athleticBlue
+                            )
                         Spacer()
-                        Image(systemName: "plus")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(tint)
                     }
                     .contentShape(Rectangle())
                 }
@@ -925,7 +859,7 @@ struct ExternalDevicesSettingsView: View {
                 .listRowBackground(VeloPalette.cardSurface)
             }
         } header: {
-            Text("添加传感器")
+            Text("传感器")
         } footer: {
             if isRidingSessionActive {
                 Text("骑行结束后可添加或移除设备")
@@ -939,78 +873,84 @@ struct ExternalDevicesSettingsView: View {
 
     private struct SensorOverviewInfo {
         let displayName: String
-        let subtitle: String
+        let trailingText: String?
         let isEnabled: Bool
-        let badge: ExternalSensorBadgeState
     }
 
     private func sensorOverviewInfo(for kind: ExternalSensorKind) -> SensorOverviewInfo {
         switch kind {
         case .cadence:
             guard let sensor = settingsStore.settings.pairedCadenceSensor else {
-                return SensorOverviewInfo(displayName: kind.displayName, subtitle: kind.shortName, isEnabled: false, badge: .disabled)
+                return SensorOverviewInfo(displayName: kind.displayName, trailingText: nil, isEnabled: false)
+            }
+            guard sensor.isEnabled else {
+                return SensorOverviewInfo(displayName: sensor.displayName, trailingText: "已停用", isEnabled: false)
             }
             let rawState: ExternalSensorConnectionState = isRidingSessionActive
                 ? sessionManager.liveState.cadenceConnectionState.unifiedState
                 : .disconnected
-            let badge = ExternalSensorBadgeState.resolve(
-                isEnabled: sensor.isEnabled,
-                connectionState: rawState,
-                isAwaitingWakeup: false,
-                isRidingSessionActive: isRidingSessionActive
-            )
             let battery = isRidingSessionActive
                 ? (sessionManager.liveState.cadenceBatteryLevel ?? sensor.lastBatteryLevel)
                 : sensor.lastBatteryLevel
-            var parts: [String] = [kind.shortName]
-            if sensor.isEnabled, isRidingSessionActive, rawState == .connected, let rpm = sessionManager.liveState.currentCadence {
-                parts.append("\(rpm) RPM")
-            }
-            if let battery {
-                parts.append("电量 \(battery)%")
-            }
+            let trailingText: String? = {
+                if isRidingSessionActive, rawState == .connected {
+                    if let rpm = sessionManager.liveState.currentCadence {
+                        return "\(rpm) RPM"
+                    }
+                    if let battery {
+                        return "电量 \(battery)%"
+                    }
+                    return "已连接"
+                }
+                if let battery {
+                    return "电量 \(battery)%"
+                }
+                return nil
+            }()
             return SensorOverviewInfo(
                 displayName: sensor.displayName,
-                subtitle: parts.joined(separator: " · "),
-                isEnabled: sensor.isEnabled,
-                badge: badge
+                trailingText: trailingText,
+                isEnabled: true
             )
 
         case .electronicShifting:
             guard let device = settingsStore.settings.pairedDi2Device else {
-                return SensorOverviewInfo(displayName: kind.displayName, subtitle: kind.shortName, isEnabled: false, badge: .disabled)
+                return SensorOverviewInfo(displayName: kind.displayName, trailingText: nil, isEnabled: false)
+            }
+            guard device.isEnabled else {
+                return SensorOverviewInfo(displayName: device.displayName, trailingText: "已停用", isEnabled: false)
             }
             let rawState: ExternalSensorConnectionState = isRidingSessionActive
                 ? sessionManager.liveState.di2ConnectionState.unifiedState
                 : .disconnected
-            let badge = ExternalSensorBadgeState.resolve(
-                isEnabled: device.isEnabled,
-                connectionState: rawState,
-                isAwaitingWakeup: false,
-                isRidingSessionActive: isRidingSessionActive
-            )
             let battery = isRidingSessionActive
                 ? (sessionManager.liveState.di2BatteryLevel ?? device.lastBatteryLevel)
                 : device.lastBatteryLevel
-            var parts: [String] = [kind.shortName]
-            if device.isEnabled, isRidingSessionActive, rawState == .connected, let gear = sessionManager.liveState.currentDi2Gear {
-                if let resolved = settingsStore.settings.di2DrivetrainConfig.resolveGear(
-                    frontIndex: gear.frontGearIndex,
-                    rearIndex: gear.rearGearIndex
-                ) {
-                    parts.append(resolved.combinationText)
-                } else {
-                    parts.append("\(gear.rearGearIndex)档")
+            let trailingText: String? = {
+                if isRidingSessionActive, rawState == .connected {
+                    if let gear = sessionManager.liveState.currentDi2Gear {
+                        if let resolved = settingsStore.settings.di2DrivetrainConfig.resolveGear(
+                            frontIndex: gear.frontGearIndex,
+                            rearIndex: gear.rearGearIndex
+                        ) {
+                            return resolved.combinationText
+                        }
+                        return "\(gear.rearGearIndex)档"
+                    }
+                    if let battery {
+                        return "电量 \(battery)%"
+                    }
+                    return "已连接"
                 }
-            }
-            if let battery {
-                parts.append("主电池 \(battery)%")
-            }
+                if let battery {
+                    return "电量 \(battery)%"
+                }
+                return nil
+            }()
             return SensorOverviewInfo(
                 displayName: device.displayName,
-                subtitle: parts.joined(separator: " · "),
-                isEnabled: device.isEnabled,
-                badge: badge
+                trailingText: trailingText,
+                isEnabled: true
             )
         }
     }
@@ -1078,7 +1018,6 @@ private struct ExternalSensorDetailView: View {
     private let voiceService: any VoiceAnnouncementServiceProtocol
 
     @State private var controller: ExternalSensorDetailSessionController
-    @State private var selectedDi2Channel: Di2Channel = .ch1
     @State private var isScannerPresented = false
     @State private var isAliasAlertPresented = false
     @State private var aliasDraft = ""
@@ -1112,18 +1051,16 @@ private struct ExternalSensorDetailView: View {
         hardwareName: String,
         alias: String?,
         displayName: String,
-        shortID: String,
         isEnabled: Bool,
-        lastBatteryLevel: Int?,
-        lastBatteryUpdatedAt: Date?
+        lastBatteryLevel: Int?
     )? {
         switch kind {
         case .cadence:
             guard let s = settingsStore.settings.pairedCadenceSensor else { return nil }
-            return (s.peripheralUUID, s.name, s.alias, s.displayName, s.shortIdentifier, s.isEnabled, s.lastBatteryLevel, s.lastBatteryUpdatedAt)
+            return (s.peripheralUUID, s.name, s.alias, s.displayName, s.isEnabled, s.lastBatteryLevel)
         case .electronicShifting:
             guard let d = settingsStore.settings.pairedDi2Device else { return nil }
-            return (d.peripheralUUID, d.name, d.alias, d.displayName, d.shortIdentifier, d.isEnabled, d.lastBatteryLevel, d.lastBatteryUpdatedAt)
+            return (d.peripheralUUID, d.name, d.alias, d.displayName, d.isEnabled, d.lastBatteryLevel)
         }
     }
 
@@ -1144,6 +1081,29 @@ private struct ExternalSensorDetailView: View {
             isAwaitingWakeup: controller.isAwaitingWakeup,
             isRidingSessionActive: isRidingSessionActive
         )
+    }
+
+    private var statusDisplayText: String {
+        switch badgeState {
+        case .connected: "已连接"
+        case .connecting, .scanning: "连接中…"
+        case .disabled: "已停用"
+        case .wrongModeSpeedOnly: "模式不符"
+        case .disconnected, .awaitingWakeup, .bluetoothUnavailable: "未连接"
+        }
+    }
+
+    private var statusFooterHint: String? {
+        switch badgeState {
+        case .wrongModeSpeedOnly:
+            return "请将传感器切换至踏频模式"
+        case .bluetoothUnavailable:
+            return "请开启系统蓝牙"
+        case .awaitingWakeup:
+            return "\(kind.wakeupGuidanceText)后点击连接"
+        case .connected, .connecting, .scanning, .disconnected, .disabled:
+            return nil
+        }
     }
 
     private var displayedCadence: Int? {
@@ -1173,28 +1133,28 @@ private struct ExternalSensorDetailView: View {
         return isRidingSessionActive ? sessionManager.liveState.currentDi2Gear : controller.verificationGearState
     }
 
-    private var displayedResolvedGear: Di2ResolvedGear? {
-        guard let gear = displayedGearState else { return nil }
-        return settingsStore.settings.di2DrivetrainConfig.resolveGear(
+    private var displayedGearText: String {
+        guard let gear = displayedGearState else { return "--" }
+        if let resolved = settingsStore.settings.di2DrivetrainConfig.resolveGear(
             frontIndex: gear.frontGearIndex,
             rearIndex: gear.rearGearIndex
-        )
+        ) {
+            return resolved.combinationText
+        }
+        return "\(gear.rearGearIndex)档"
     }
 
     var body: some View {
         List {
             if let info = currentSensorInfo {
-                telemetrySection(info: info)
-
-                if !isRidingSessionActive && info.isEnabled {
-                    connectionControlSection
-                }
+                overviewSection(info: info)
 
                 if kind == .electronicShifting {
-                    di2HoodButtonsEmbeddedSection
+                    di2HoodButtonsSection
                 }
 
-                managementSection(info: info)
+                controlsSection(info: info)
+                removeSection
             }
         }
         .listStyle(.insetGrouped)
@@ -1204,13 +1164,12 @@ private struct ExternalSensorDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             guard currentSensorInfo != nil else { dismiss(); return }
-            if scenePhase == .active {
-                controller.startVerificationIfEligible(
-                    for: kind,
-                    settingsStore: settingsStore,
-                    isRidingSessionActive: isRidingSessionActive
-                )
-            }
+            controller.retainVerificationScope(
+                for: kind,
+                settingsStore: settingsStore,
+                isRidingSessionActive: isRidingSessionActive,
+                isSceneActive: scenePhase == .active
+            )
         }
         .onChange(of: scenePhase) { _, newPhase in
             controller.handleScenePhaseChange(
@@ -1221,19 +1180,9 @@ private struct ExternalSensorDetailView: View {
                 dismissScanner: { isScannerPresented = false }
             )
         }
-        .onChange(of: controller.highlightedButtonEvent?.id) { _, _ in
-            if let event = controller.highlightedButtonEvent {
-                withAnimation(.easeOut(duration: 0.18)) {
-                    selectedDi2Channel = event.channel
-                }
-            }
-        }
         .onDisappear {
-            controller.teardown(
+            controller.releaseVerificationScope(
                 for: kind,
-                awaitingWakeup: false,
-                stopScan: true,
-                respectRideSession: true,
                 isRidingSessionActive: isRidingSessionActive
             )
         }
@@ -1252,8 +1201,8 @@ private struct ExternalSensorDetailView: View {
                 .presentationDragIndicator(.visible)
                 .presentationBackground(VeloPalette.canvasBackground)
         }
-        .alert("设备别名", isPresented: $isAliasAlertPresented) {
-            TextField("默认名称", text: $aliasDraft)
+        .alert("名称", isPresented: $isAliasAlertPresented) {
+            TextField(currentSensorInfo?.hardwareName ?? "默认名称", text: $aliasDraft)
                 .autocorrectionDisabled()
             Button("取消", role: .cancel) {}
             Button("保存") {
@@ -1268,401 +1217,32 @@ private struct ExternalSensorDetailView: View {
         }
     }
 
-    // MARK: - 1. 顶部遥测读数区
+    // MARK: - 1. 状态、遥测、电量与连接操作
 
     @ViewBuilder
-    private func telemetrySection(
+    private func overviewSection(
         info: (
             peripheralUUID: String,
             hardwareName: String,
             alias: String?,
             displayName: String,
-            shortID: String,
             isEnabled: Bool,
-            lastBatteryLevel: Int?,
-            lastBatteryUpdatedAt: Date?
+            lastBatteryLevel: Int?
         )
     ) -> some View {
         Section {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(info.displayName)
-                        .font(.headline)
-                        .foregroundStyle(VeloPalette.primaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text(
-                        info.alias != nil
-                            ? "\(info.hardwareName) · ID \(info.shortID)"
-                            : "ID \(info.shortID)"
-                    )
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(VeloPalette.secondaryText)
-                    .lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                DeviceStatusBadgeView(style: DeviceBadgeStyle.unified(badgeState))
-            }
-            .padding(.vertical, 2)
-            .listRowBackground(VeloPalette.cardSurface)
-
-            if badgeState == .wrongModeSpeedOnly {
-                DeviceInlineWarningRow(
-                    icon: "exclamationmark.triangle",
-                    message: "请切至踏频模式",
-                    tint: VeloPalette.statusAmber
-                )
-                .listRowBackground(VeloPalette.cardSurface)
-            } else if badgeState == .bluetoothUnavailable {
-                DeviceInlineWarningRow(
-                    icon: "exclamationmark.circle",
-                    message: "请开启蓝牙",
-                    tint: VeloPalette.secondaryText
-                )
-                .listRowBackground(VeloPalette.cardSurface)
-            } else if badgeState == .awaitingWakeup {
-                DeviceInlineWarningRow(
-                    icon: "hand.tap",
-                    message: "\(kind.wakeupGuidanceText)后点击连接",
-                    tint: VeloPalette.secondaryText
-                )
-                .listRowBackground(VeloPalette.cardSurface)
-            }
-
-            HStack(alignment: .top, spacing: 16) {
-                primaryTelemetryColumn
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                HairlineDivider(axis: .vertical)
-                    .padding(.vertical, 2)
-
-                DeviceBatteryMetricColumn(
-                    title: kind.primaryBatteryTitle,
-                    level: displayedBatteryLevel,
-                    updatedAt: info.lastBatteryUpdatedAt,
-                    lowThreshold: kind.lowBatteryWarningThreshold
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.vertical, 6)
-            .listRowBackground(VeloPalette.cardSurface)
-
-            if !displayedSecondaryBatteryLevels.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 16) {
-                        ForEach(Array(displayedSecondaryBatteryLevels.enumerated()), id: \.offset) { index, level in
-                            HStack(spacing: 6) {
-                                Text(displayedSecondaryBatteryLevels.count == 1 ? "手柄电池" : "手柄电池 \(index + 1)")
-                                    .font(.subheadline)
-                                    .foregroundStyle(VeloPalette.secondaryText)
-                                Text("\(level)%")
-                                    .font(VeloTypography.body(size: 14, weight: .semibold))
-                                    .foregroundStyle(batteryTint(for: level, threshold: kind.lowBatteryWarningThreshold))
-                            }
-                        }
-                    }
-                }
-                .listRowBackground(VeloPalette.cardSurface)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var primaryTelemetryColumn: some View {
-        switch kind {
-        case .cadence:
-            VStack(alignment: .leading, spacing: 6) {
-                Text("踏频")
-                    .font(.subheadline)
-                    .foregroundStyle(VeloPalette.secondaryText)
-                telemetryMetricValue(
-                    value: RideMetricsFormatter.cadence(displayedCadence),
-                    unit: "RPM",
-                    isPlaceholder: displayedCadence == nil
-                )
-            }
-        case .electronicShifting:
-            VStack(alignment: .leading, spacing: 6) {
-                Text("档位")
-                    .font(.subheadline)
-                    .foregroundStyle(VeloPalette.secondaryText)
-
-                if let gear = displayedGearState, let resolved = displayedResolvedGear {
-                    telemetryMetricValue(
-                        value: "\(resolved.frontTeeth)×\(resolved.rearTeeth)",
-                        unit: "T",
-                        isPlaceholder: false
-                    )
-                    Text(liveGearSubtitleText(gear: gear, resolved: resolved))
-                        .font(VeloTypography.caption(size: 12, weight: .regular))
-                        .foregroundStyle(VeloPalette.secondaryText)
-                        .lineLimit(1)
-                } else if let gear = displayedGearState {
-                    telemetryMetricValue(
-                        value: "\(gear.rearGearIndex)",
-                        unit: "档",
-                        isPlaceholder: false
-                    )
-                } else {
-                    telemetryMetricValue(
-                        value: "--",
-                        unit: nil,
-                        isPlaceholder: true
-                    )
-                }
-            }
-        }
-    }
-
-    private func telemetryMetricValue(
-        value: String,
-        unit: String?,
-        isPlaceholder: Bool
-    ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 3) {
-            Text(value)
-                .font(VeloTypography.heroMetric(size: 30))
-                .foregroundStyle(isPlaceholder ? VeloPalette.secondaryText.opacity(0.6) : VeloPalette.primaryText)
-
-            if let unit {
-                Text(unit)
-                    .font(VeloTypography.metricUnit(size: 14, weight: .medium))
-                    .foregroundStyle(VeloPalette.secondaryText)
-            }
-        }
-        .lineLimit(1)
-        .minimumScaleFactor(0.75)
-    }
-
-    // MARK: - 2. 连接控制区（连接 / 取消连接 / 刷新读数 + 断开连接）
-
-    private var connectionControlSection: some View {
-        Section {
-            switch badgeState {
-            case .connecting, .scanning:
-                actionButtonRow(
-                    title: "取消连接",
-                    color: VeloPalette.secondaryText
-                ) {
-                    HapticFeedback.light()
-                    controller.disconnectManually(for: kind, isRidingSessionActive: isRidingSessionActive)
-                }
-                .listRowBackground(VeloPalette.cardSurface)
-
-            case .connected:
-                Button {
-                    HapticFeedback.light()
-                    controller.refreshLiveReadings(
-                        for: kind,
-                        settingsStore: settingsStore,
-                        isRidingSessionActive: isRidingSessionActive
-                    )
-                } label: {
-                    HStack {
-                        Text("刷新读数")
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(VeloPalette.athleticBlue)
-                        Spacer()
-                        if controller.isRefreshingTelemetry {
-                            ProgressView()
-                                .tint(VeloPalette.athleticBlue)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(controller.isRefreshingTelemetry)
-                .listRowBackground(VeloPalette.cardSurface)
-
-                actionButtonRow(
-                    title: "断开连接",
-                    color: VeloPalette.primaryText
-                ) {
-                    HapticFeedback.light()
-                    controller.disconnectManually(for: kind, isRidingSessionActive: isRidingSessionActive)
-                }
-                .listRowBackground(VeloPalette.cardSurface)
-
-            case .disconnected, .awaitingWakeup, .wrongModeSpeedOnly, .bluetoothUnavailable, .disabled:
-                actionButtonRow(
-                    title: "连接",
-                    color: VeloPalette.athleticBlue,
-                    fontWeight: .medium
-                ) {
-                    HapticFeedback.light()
-                    controller.startVerificationIfEligible(
-                        for: kind,
-                        settingsStore: settingsStore,
-                        isRidingSessionActive: isRidingSessionActive,
-                        forceManualConnect: true
-                    )
-                }
-                .listRowBackground(VeloPalette.cardSurface)
-            }
-        }
-    }
-
-    // MARK: - 3. 同页内嵌「握把按键」模块
-
-    private var di2HoodButtonsEmbeddedSection: some View {
-        let actionMap = settingsStore.settings.di2ActionMap
-        let activeSlots = actionMap.activeSlots
-        let pressOrder: [Di2PressType] = [.single, .double, .long]
-
-        return Section {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(
-                        controller.highlightedButtonEvent != nil
-                            ? VeloPalette.primaryText
-                            : (badgeState == .connected ? VeloPalette.statusGreen : VeloPalette.secondaryText.opacity(0.4))
-                    )
-                    .frame(width: 7, height: 7)
-
-                if let triggered = controller.highlightedButtonEvent {
-                    Text("\(triggered.channel.displayName) · \(triggered.pressType.displayName)")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(VeloPalette.primaryText)
-                } else if badgeState == .connected {
-                    Text("按下手变检测通道")
-                        .font(.subheadline)
-                        .foregroundStyle(VeloPalette.secondaryText)
-                } else {
-                    Text("连接后可实按检测")
-                        .font(.subheadline)
-                        .foregroundStyle(VeloPalette.secondaryText)
-                }
-
-                Spacer(minLength: 0)
-            }
-            .listRowBackground(VeloPalette.cardSurface)
-
-            HStack(spacing: 8) {
-                ForEach(Di2Channel.allCases) { channel in
-                    let isSelected = selectedDi2Channel == channel
-                    let hasBinding = actionMap.hasActiveAction(on: channel)
-                    Button {
-                        guard selectedDi2Channel != channel else { return }
-                        HapticFeedback.selection()
-                        selectedDi2Channel = channel
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(channel.displayName)
-                                .font(VeloTypography.body(size: 14, weight: isSelected ? .semibold : .medium))
-                            if hasBinding {
-                                Circle()
-                                    .fill(isSelected ? Color.white : VeloPalette.athleticBlue)
-                                    .frame(width: 5, height: 5)
-                            }
-                        }
-                        .foregroundStyle(isSelected ? .white : VeloPalette.primaryText)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 34)
-                        .background(
-                            isSelected ? VeloPalette.athleticBlue : VeloPalette.secondarySurface,
-                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(hasBinding ? "\(channel.displayName)，已绑定动作" : channel.displayName)
-                }
-            }
-            .padding(.vertical, 2)
-            .listRowBackground(VeloPalette.cardSurface)
-
-            ForEach(pressOrder) { pressType in
-                let isHighlighted = controller.highlightedButtonEvent?.channel == selectedDi2Channel
-                    && controller.highlightedButtonEvent?.pressType == pressType
-                let isAnnounceEnabled = actionMap.action(for: selectedDi2Channel, pressType: pressType) == .announceRideMetrics
-
-                HStack(spacing: 12) {
-                    Text(pressType.displayName)
-                        .font(.body.weight(isHighlighted ? .semibold : .regular))
-                        .foregroundStyle(VeloPalette.primaryText)
-
-                    if isHighlighted {
-                        Text("已触发")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(VeloPalette.accentForeground)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(VeloPalette.brandAccent, in: Capsule())
-                    }
-
-                    Spacer(minLength: 8)
-
-                    Text("实时播报")
-                        .font(.subheadline)
-                        .foregroundStyle(isAnnounceEnabled ? VeloPalette.primaryText : VeloPalette.secondaryText)
-
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: {
-                                settingsStore.settings.di2ActionMap.action(
-                                    for: selectedDi2Channel,
-                                    pressType: pressType
-                                ) == .announceRideMetrics
-                            },
-                            set: { enabled in
-                                HapticFeedback.selection()
-                                settingsStore.settings.di2ActionMap.setAction(
-                                    enabled ? .announceRideMetrics : .none,
-                                    for: selectedDi2Channel,
-                                    pressType: pressType
-                                )
-                                sessionManager.syncPreferences(settingsStore.settings)
-                            }
-                        )
-                    )
-                    .labelsHidden()
-                    .accessibilityLabel("\(selectedDi2Channel.displayName) \(pressType.displayName) 实时播报")
-                }
-                .listRowBackground(
-                    isHighlighted ? VeloPalette.accent.opacity(0.08) : VeloPalette.cardSurface
-                )
-                .animation(.easeOut(duration: 0.2), value: isHighlighted)
-            }
-        } header: {
-            Text("握把按键")
-        } footer: {
-            Text(
-                activeSlots.isEmpty
-                    ? "未设置"
-                    : activeSlots.map(\.displayLabel).joined(separator: " · ")
-            )
-            .font(.footnote)
-            .foregroundStyle(VeloPalette.secondaryText)
-        }
-    }
-
-    // MARK: - 4. 设备管理区
-
-    private func managementSection(
-        info: (
-            peripheralUUID: String,
-            hardwareName: String,
-            alias: String?,
-            displayName: String,
-            shortID: String,
-            isEnabled: Bool,
-            lastBatteryLevel: Int?,
-            lastBatteryUpdatedAt: Date?
-        )
-    ) -> some View {
-        Section("设备管理") {
             Button {
                 HapticFeedback.light()
                 aliasDraft = info.alias ?? ""
                 isAliasAlertPresented = true
             } label: {
-                HStack(spacing: 12) {
-                    Text("设备别名")
+                HStack(spacing: 8) {
+                    Text("名称")
                         .font(.body)
                         .foregroundStyle(VeloPalette.primaryText)
                     Spacer(minLength: 8)
-                    Text(info.alias ?? "未设置")
-                        .font(.subheadline)
+                    Text(info.displayName)
+                        .font(.body)
                         .foregroundStyle(VeloPalette.secondaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -1675,8 +1255,117 @@ private struct ExternalSensorDetailView: View {
             .buttonStyle(.plain)
             .listRowBackground(VeloPalette.cardSurface)
 
+            keyValueRow(title: "状态", value: statusDisplayText)
+                .listRowBackground(VeloPalette.cardSurface)
+
+            if activeConnectionState == .connected {
+                switch kind {
+                case .cadence:
+                    keyValueRow(
+                        title: "实时踏频",
+                        value: "\(RideMetricsFormatter.cadence(displayedCadence)) RPM"
+                    )
+                    .listRowBackground(VeloPalette.cardSurface)
+                case .electronicShifting:
+                    keyValueRow(title: "当前档位", value: displayedGearText)
+                        .listRowBackground(VeloPalette.cardSurface)
+                }
+            }
+
+            keyValueRow(
+                title: kind == .electronicShifting ? "主电池" : "电量",
+                value: displayedBatteryLevel.map { "\($0)%" } ?? "--",
+                valueColor: batteryValueColor(for: displayedBatteryLevel)
+            )
+            .listRowBackground(VeloPalette.cardSurface)
+
+            ForEach(Array(displayedSecondaryBatteryLevels.enumerated()), id: \.offset) { index, level in
+                keyValueRow(
+                    title: displayedSecondaryBatteryLevels.count == 1 ? "手柄电池" : "手柄电池 \(index + 1)",
+                    value: "\(level)%",
+                    valueColor: batteryValueColor(for: level)
+                )
+                .listRowBackground(VeloPalette.cardSurface)
+            }
+
+            if !isRidingSessionActive && info.isEnabled {
+                connectionActionRow
+                    .listRowBackground(VeloPalette.cardSurface)
+            }
+        } footer: {
+            if let hint = statusFooterHint {
+                Text(hint)
+                    .font(.footnote)
+                    .foregroundStyle(VeloPalette.secondaryText)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var connectionActionRow: some View {
+        switch badgeState {
+        case .connecting, .scanning:
+            actionButtonRow(
+                title: "取消连接",
+                color: VeloPalette.athleticBlue
+            ) {
+                HapticFeedback.light()
+                controller.disconnectManually(for: kind, isRidingSessionActive: isRidingSessionActive)
+            }
+
+        case .connected:
+            actionButtonRow(
+                title: "断开连接",
+                color: VeloPalette.athleticBlue
+            ) {
+                HapticFeedback.light()
+                controller.disconnectManually(for: kind, isRidingSessionActive: isRidingSessionActive)
+            }
+
+        case .disconnected, .awaitingWakeup, .wrongModeSpeedOnly, .bluetoothUnavailable, .disabled:
+            actionButtonRow(
+                title: "连接",
+                color: VeloPalette.athleticBlue
+            ) {
+                HapticFeedback.light()
+                controller.startVerificationIfEligible(
+                    for: kind,
+                    settingsStore: settingsStore,
+                    isRidingSessionActive: isRidingSessionActive,
+                    forceManualConnect: true
+                )
+            }
+        }
+    }
+
+    // MARK: - 2. Di2 握把按键入口
+
+    private var di2HoodButtonsSection: some View {
+        Section {
+            NavigationLink("握把按键") {
+                Di2HoodButtonsSettingsView(controller: controller)
+            }
+            .font(.body)
+            .foregroundStyle(VeloPalette.primaryText)
+            .listRowBackground(VeloPalette.cardSurface)
+        }
+    }
+
+    // MARK: - 3. 启用与更换设备
+
+    private func controlsSection(
+        info: (
+            peripheralUUID: String,
+            hardwareName: String,
+            alias: String?,
+            displayName: String,
+            isEnabled: Bool,
+            lastBatteryLevel: Int?
+        )
+    ) -> some View {
+        Section {
             Toggle(
-                "启用传感器",
+                "启用",
                 isOn: Binding(
                     get: { info.isEnabled },
                     set: { newValue in
@@ -1689,24 +1378,29 @@ private struct ExternalSensorDetailView: View {
             .foregroundStyle(VeloPalette.primaryText)
             .listRowBackground(VeloPalette.cardSurface)
 
-            if !isRidingSessionActive {
-                actionButtonRow(
-                    title: "更换设备",
-                    color: VeloPalette.primaryText
-                ) {
-                    HapticFeedback.light()
-                    controller.teardown(
-                        for: kind,
-                        awaitingWakeup: false,
-                        stopScan: false,
-                        respectRideSession: false,
-                        isRidingSessionActive: false
-                    )
-                    isScannerPresented = true
-                }
-                .listRowBackground(VeloPalette.cardSurface)
+            actionButtonRow(
+                title: "更换设备",
+                color: isRidingSessionActive ? VeloPalette.secondaryText.opacity(0.45) : VeloPalette.athleticBlue,
+                disabled: isRidingSessionActive
+            ) {
+                HapticFeedback.light()
+                controller.teardown(
+                    for: kind,
+                    awaitingWakeup: false,
+                    stopScan: false,
+                    respectRideSession: false,
+                    isRidingSessionActive: false
+                )
+                isScannerPresented = true
             }
+            .listRowBackground(VeloPalette.cardSurface)
+        }
+    }
 
+    // MARK: - 4. 移除设备（独立底部危险区）
+
+    private var removeSection: some View {
+        Section {
             Button(role: .destructive) {
                 HapticFeedback.light()
                 isRemoveAlertPresented = true
@@ -1800,17 +1494,33 @@ private struct ExternalSensorDetailView: View {
         dismiss()
     }
 
+    private func keyValueRow(
+        title: String,
+        value: String,
+        valueColor: Color = VeloPalette.secondaryText
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.body)
+                .foregroundStyle(VeloPalette.primaryText)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.body)
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+        }
+    }
+
     private func actionButtonRow(
         title: String,
         color: Color,
-        fontWeight: Font.Weight = .regular,
         disabled: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack {
                 Text(title)
-                    .font(.body.weight(fontWeight))
+                    .font(.body)
                     .foregroundStyle(color)
                 Spacer()
             }
@@ -1820,18 +1530,147 @@ private struct ExternalSensorDetailView: View {
         .disabled(disabled)
     }
 
-    private func liveGearSubtitleText(gear: Di2GearState, resolved: Di2ResolvedGear) -> String {
-        let ratioText = String(format: "%.2f", resolved.ratio)
-        if let frontIndex = gear.frontGearIndex {
-            return "前\(frontIndex) · 后\(gear.rearGearIndex)档 · \(ratioText)"
-        }
-        return "\(gear.rearGearIndex)档 · \(ratioText)"
+    private func batteryValueColor(for level: Int?) -> Color {
+        guard let level else { return VeloPalette.secondaryText }
+        if level <= kind.lowBatteryWarningThreshold { return VeloPalette.destructiveRed }
+        return VeloPalette.secondaryText
+    }
+}
+
+// MARK: - 独立二级页：Di2「握把按键」配置页
+
+private struct Di2HoodButtonsSettingsView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(RideSettingsStore.self) private var settingsStore
+    @Environment(CyclingSessionManager.self) private var sessionManager
+
+    let controller: ExternalSensorDetailSessionController
+
+    @State private var selectedChannel: Di2Channel = .ch1
+
+    private var isRidingSessionActive: Bool {
+        sessionManager.liveState.state.isActiveSession
     }
 
-    private func batteryTint(for level: Int, threshold: Int) -> Color {
-        if level <= threshold { return VeloPalette.destructiveRed }
-        if level <= threshold + 10 { return VeloPalette.statusAmber }
-        return VeloPalette.primaryText
+    private var isConnected: Bool {
+        let state: ExternalSensorConnectionState = isRidingSessionActive
+            ? sessionManager.liveState.di2ConnectionState.unifiedState
+            : controller.verificationConnectionState
+        return state == .connected
+    }
+
+    var body: some View {
+        let actionMap = settingsStore.settings.di2ActionMap
+        let activeSlots = actionMap.activeSlots
+        let pressOrder: [Di2PressType] = [.single, .double, .long]
+
+        List {
+            Section {
+                Picker("通道", selection: $selectedChannel) {
+                    ForEach(Di2Channel.allCases) { channel in
+                        Text(channel.displayName).tag(channel)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+            } footer: {
+                if let triggered = controller.highlightedButtonEvent {
+                    Text("已检测到 \(triggered.channel.displayName) · \(triggered.pressType.displayName)")
+                        .font(.footnote)
+                        .foregroundStyle(VeloPalette.athleticBlue)
+                } else if isConnected {
+                    Text("按下手变按键可实时检测对应通道")
+                        .font(.footnote)
+                        .foregroundStyle(VeloPalette.secondaryText)
+                } else {
+                    Text("连接电子变速后可实按检测按键通道")
+                        .font(.footnote)
+                        .foregroundStyle(VeloPalette.secondaryText)
+                }
+            }
+
+            Section {
+                ForEach(pressOrder) { pressType in
+                    let isHighlighted = controller.highlightedButtonEvent?.channel == selectedChannel
+                        && controller.highlightedButtonEvent?.pressType == pressType
+
+                    Toggle(
+                        pressType.displayName,
+                        isOn: Binding(
+                            get: {
+                                settingsStore.settings.di2ActionMap.action(
+                                    for: selectedChannel,
+                                    pressType: pressType
+                                ) == .announceRideMetrics
+                            },
+                            set: { enabled in
+                                HapticFeedback.selection()
+                                settingsStore.settings.di2ActionMap.setAction(
+                                    enabled ? .announceRideMetrics : .none,
+                                    for: selectedChannel,
+                                    pressType: pressType
+                                )
+                                sessionManager.syncPreferences(settingsStore.settings)
+                            }
+                        )
+                    )
+                    .font(.body)
+                    .foregroundStyle(VeloPalette.primaryText)
+                    .accessibilityLabel("\(selectedChannel.displayName) \(pressType.displayName) 实时播报")
+                    .listRowBackground(
+                        isHighlighted ? VeloPalette.athleticBlue.opacity(0.08) : VeloPalette.cardSurface
+                    )
+                    .animation(.easeOut(duration: 0.2), value: isHighlighted)
+                }
+            } header: {
+                Text("实时播报")
+            } footer: {
+                if !activeSlots.isEmpty {
+                    Text("已开启：\(activeSlots.map(\.displayLabel).joined(separator: " · "))")
+                        .font(.footnote)
+                        .foregroundStyle(VeloPalette.secondaryText)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(VeloPalette.canvasBackground.ignoresSafeArea())
+        .navigationTitle("握把按键")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if let triggered = controller.highlightedButtonEvent {
+                selectedChannel = triggered.channel
+            }
+            controller.retainVerificationScope(
+                for: .electronicShifting,
+                settingsStore: settingsStore,
+                isRidingSessionActive: isRidingSessionActive,
+                isSceneActive: scenePhase == .active
+            )
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            controller.handleScenePhaseChange(
+                to: newPhase,
+                kind: .electronicShifting,
+                settingsStore: settingsStore,
+                isRidingSessionActive: isRidingSessionActive,
+                dismissScanner: {}
+            )
+        }
+        .onChange(of: controller.highlightedButtonEvent?.id) { _, _ in
+            if let event = controller.highlightedButtonEvent {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    selectedChannel = event.channel
+                }
+            }
+        }
+        .onDisappear {
+            controller.releaseVerificationScope(
+                for: .electronicShifting,
+                isRidingSessionActive: isRidingSessionActive
+            )
+        }
     }
 }
 
@@ -2188,123 +2027,7 @@ private struct BLEDeviceScannerSheet: View {
     }
 }
 
-// MARK: - 共享极简视觉组件
-
-private struct DeviceBadgeStyle {
-    let label: String
-    let showsSpinner: Bool
-    let dotColor: Color
-    let textColor: Color
-
-    static func unified(_ badge: ExternalSensorBadgeState) -> DeviceBadgeStyle {
-        switch badge {
-        case .connected:
-            .init(label: badge.label, showsSpinner: false, dotColor: VeloPalette.statusGreen, textColor: VeloPalette.statusGreen)
-        case .connecting, .scanning:
-            .init(label: badge.label, showsSpinner: true, dotColor: VeloPalette.primaryText, textColor: VeloPalette.primaryText)
-        case .wrongModeSpeedOnly, .bluetoothUnavailable:
-            .init(label: badge.label, showsSpinner: false, dotColor: VeloPalette.statusAmber, textColor: VeloPalette.statusAmber)
-        case .awaitingWakeup:
-            .init(label: badge.label, showsSpinner: false, dotColor: VeloPalette.statusAmber, textColor: VeloPalette.secondaryText)
-        case .disabled, .disconnected:
-            .init(label: badge.label, showsSpinner: false, dotColor: VeloPalette.secondaryText.opacity(0.45), textColor: VeloPalette.secondaryText)
-        }
-    }
-}
-
-private struct DeviceStatusBadgeView: View {
-    let style: DeviceBadgeStyle
-    var body: some View {
-        HStack(spacing: 6) {
-            if style.showsSpinner {
-                ProgressView().scaleEffect(0.76)
-            } else {
-                Circle().fill(style.dotColor).frame(width: 7, height: 7)
-            }
-            Text(style.label)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(style.textColor)
-                .lineLimit(1)
-        }
-    }
-}
-
-private struct DeviceInlineWarningRow: View {
-    let icon: String
-    let message: String
-    let tint: Color
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(tint == VeloPalette.statusAmber ? VeloPalette.statusAmber : VeloPalette.secondaryText)
-            Text(message)
-                .font(.subheadline)
-                .foregroundStyle(tint)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-private struct DeviceBatteryMetricColumn: View {
-    let title: String
-    let level: Int?
-    let updatedAt: Date?
-    let lowThreshold: Int
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.subheadline)
-                .foregroundStyle(VeloPalette.secondaryText)
-
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(level.map(String.init) ?? "--")
-                    .font(VeloTypography.heroMetric(size: 30))
-                    .foregroundStyle(valueColor)
-
-                if level != nil {
-                    Text("%")
-                        .font(VeloTypography.metricUnit(size: 14, weight: .medium))
-                        .foregroundStyle(VeloPalette.secondaryText)
-                }
-            }
-            .lineLimit(1)
-            .minimumScaleFactor(0.75)
-
-            if let syncLabel = Self.syncSubtitle(for: updatedAt) {
-                Text(syncLabel)
-                    .font(VeloTypography.caption(size: 12, weight: .regular))
-                    .foregroundStyle(VeloPalette.secondaryText)
-                    .lineLimit(1)
-            }
-        }
-    }
-
-    private var valueColor: Color {
-        guard let level else { return VeloPalette.secondaryText.opacity(0.6) }
-        if level <= lowThreshold { return VeloPalette.destructiveRed }
-        if level <= lowThreshold + 10 { return VeloPalette.statusAmber }
-        return VeloPalette.primaryText
-    }
-
-    private static func syncSubtitle(for updatedAt: Date?) -> String? {
-        guard let updatedAt else { return nil }
-        let calendar = Calendar.current
-        let c = calendar.dateComponents([.month, .day, .hour, .minute], from: updatedAt)
-        guard let hour = c.hour, let minute = c.minute else { return nil }
-        let timeText = String(format: "%02d:%02d", hour, minute)
-        if calendar.isDateInToday(updatedAt) {
-            return "上次同步 \(timeText)"
-        }
-        if let month = c.month, let day = c.day {
-            return "上次同步 \(month)月\(day)日 \(timeText)"
-        }
-        return "上次同步 \(timeText)"
-    }
-}
+// MARK: - 扫描信号强度指示器
 
 private struct DeviceSignalBarsIndicator: View {
     let normalizedRSSI: Int
