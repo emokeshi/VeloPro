@@ -8,6 +8,13 @@
 
 ## 中文
 
+### v3.9.4 (Build 49) — 2027-01-02
+- 重做「外接设备」与「身体与车辆」设置页为原生 iOS 设置分组样式，并将 Di2 握把按键配置拆分为独立子页。
+- 调优自动启停滞回与踏频联动（GPS 恢复抬高至 `7.8 km/h + 18 m`，`0 RPM` 时为 `9.5 km/h + 20 m`，`25 RPM` 持续 `1.5s` 快速恢复，红灯短停语音采用 `20s` 对称防抖），减少推车步行误恢复与停车响应拖沓。
+- 修复训练后 3 分钟恢复心率的多项边界问题：将结束时间戳锚定在弹出结算页之前，跳过尾段已裁剪骑行的恢复心率查询，收紧 1 分钟回落窗口并保留心率反升的有符号展示，隐藏单点或过短跨度数据，同时统一 Apple 健康心率毛刺过滤与去重逻辑。
+- 骑行分析升级至 `v5`：对齐界面去毛刺后的心率与最高速度口径，改用时间加权计算标准化功率与踏频分布，补齐完整的 5 区间 Karvonen 心率范围，改进爬坡与地形归类，明确区分估算功率与默认体重上下文；新增静默降级的 Open-Meteo 顺逆风分析与待命地图紧凑风况标签。
+- 骑行详情海拔卡片新增 100m 平滑坡度（`%`）搓擦读数与自动爬坡识别；活动列表新增 `本周` / `本月` / `今年` 周期汇总、原生搜索及长按菜单（`生成海报`、`裁剪轨迹`、`导出 GPX`、`删除`）；待命态新增静默心率权限检查提示条。
+
 ### v3.9.3 (Build 48) — 2026-12-29
 - 修复历史骑行报告在健康数据恢复检查或并发刷新后，可能卡在「分析生成中」状态的问题。
 - 修复裁剪后的原生骑行在同步保护逻辑下被跳过上传的问题；完善上传取消时的清理流程、海报工坊错峰双指缩放与拖动时的手势跳变、SwiftData 损坏隔离顺序，以及语音播报结束后的音频会话退避去激活，确保背景音乐音量能正常恢复。
@@ -127,6 +134,13 @@
 <a id="english"></a>
 
 ## English
+
+### v3.9.4 (Build 49) — 2027-01-02
+- Redesigned the External Devices (`外接设备`) and Body & Bike (`身体与车辆`) settings screens into native iOS Settings layouts, including a dedicated Di2 hood-buttons sub-page.
+- Tuned auto-pause hysteresis and cadence integration (`7.8 km/h + 18 m` GPS resume, `9.5 km/h + 20 m` at `0 RPM`, `25 RPM` for `1.5s` cadence fast-resume, and `20s` symmetric short-stop voice debounce) to reduce walking false-resumes and sluggish stops.
+- Fixed 3-minute post-workout heart-rate recovery edge cases: anchored the finish timestamp before finish-sheet delay, skipped recovery queries for tail-cropped rides, tightened the 1-minute drop window with signed display when heart rate rises, hid single-sample or short-span stubs, and aligned HealthKit despiking and deduplication.
+- Upgraded AI ride analysis to `v5`: aligned despiked heart rate and peak speed with the UI, switched to time-weighted NP and cadence distributions, included full 5-zone Karvonen BPM ranges, improved climb and terrain classification, added explicit estimated-power and default-weight context, integrated fail-silent Open-Meteo headwind/tailwind analysis, and added a compact standby map wind indicator.
+- Added smoothed elevation grade (`%`) scrubbing and automatic climb detection to ride detail, a history period summary (`本周` / `本月` / `今年`) with native search and long-press row actions (`生成海报`, `裁剪轨迹`, `导出 GPX`, `删除`), and a silent standby heart-rate permission reminder bar.
 
 ### v3.9.3 (Build 48) — 2026-12-29
 - Fixed historical ride AI reports getting stuck on `"分析生成中"` after HealthKit recovery checks or concurrent reloads.
