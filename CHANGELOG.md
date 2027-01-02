@@ -8,6 +8,11 @@
 
 ## 中文
 
+### v3.9.5 (Build 50) — 2027-01-02
+- 加固 Open-Meteo 风况查询：统一按 UTC/GMT 对齐时间戳，正确处理近期预报与历史归档接口的截止边界，改用 `O(N log H)` 二分逐段匹配每小时风场，并新增 `< 8 km/h` 微风门控，避免无风天显示误导性的顺逆风占比。
+- 骑行分析卡片顶部新增可选的单行天气/风况摘要（与现有 `v5` 报告结构向后兼容）；精简骑行分析系统提示词（缩短 `54%`），去掉重复罗列数据和空泛套话。
+- 详情页海拔图恢复单色填充，拖动搓擦时过滤 `< 1.0%` 的平路坡度噪声（仅在明显坡度上显示「上坡 X.X%」/「下坡 X.X%」），并让爬坡列表标签更清晰易读。
+
 ### v3.9.4 (Build 49) — 2027-01-02
 - 重做「外接设备」与「身体与车辆」设置页为原生 iOS 设置分组样式，并将 Di2 握把按键配置拆分为独立子页。
 - 调优自动启停滞回与踏频联动（GPS 恢复抬高至 `7.8 km/h + 18 m`，`0 RPM` 时为 `9.5 km/h + 20 m`，`25 RPM` 持续 `1.5s` 快速恢复，红灯短停语音采用 `20s` 对称防抖），减少推车步行误恢复与停车响应拖沓。
@@ -134,6 +139,11 @@
 <a id="english"></a>
 
 ## English
+
+### v3.9.5 (Build 50) — 2027-01-02
+- Hardened Open-Meteo wind lookups: normalized timestamps strictly to UTC/GMT, handled the boundary cutoff between recent forecast and archive endpoints, switched to `O(N log H)` per-segment hourly matching via binary search, and added a `< 8 km/h` calm-wind gate to avoid misleading headwind/tailwind percentages on calm days.
+- Added an optional single-line weather/wind summary at the top of the ride analysis card (backwards-compatible with `v5` reports), and tightened the ride analysis prompt (`54%` shorter) to cut repeated stats and generic filler.
+- Restored the single clean fill color on the elevation chart, filtered out sub-`1.0%` flat-road scrub grade noise (showing `"上坡 X.X%"` / `"下坡 X.X%"` only on meaningful grades), and made climb list labels clearer.
 
 ### v3.9.4 (Build 49) — 2027-01-02
 - Redesigned the External Devices (`外接设备`) and Body & Bike (`身体与车辆`) settings screens into native iOS Settings layouts, including a dedicated Di2 hood-buttons sub-page.
