@@ -1439,6 +1439,7 @@ struct LiveRideMapView: View {
     let isScreenLocked: Bool
     let isVisible: Bool
     let bottomInset: CGFloat
+    let windServerSettings: RideSettings?
     let onLockScreen: () -> Void
     let onLockedTap: () -> Void
     let onOpenSettings: () -> Void
@@ -1447,7 +1448,10 @@ struct LiveRideMapView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var standbyHorizontalAccuracy: Double?
+    @State private var standbyWgs84Coordinate: CLLocationCoordinate2D?
     @State private var standbyDisplayCoordinate: CLLocationCoordinate2D?
+    @State private var standbyWind: StandbyWindSnapshot?
+    @State private var windFetchTask: Task<Void, Never>?
     @State private var hasCenteredInitially: Bool
     @State private var routeBuffer = IncrementalDisplayRouteBuffer()
     @State private var routeRenderVersion: Int = 0
@@ -1474,6 +1478,7 @@ struct LiveRideMapView: View {
         isScreenLocked: Bool = false,
         isVisible: Bool = true,
         bottomInset: CGFloat = 0,
+        windServerSettings: RideSettings? = nil,
         onLockScreen: @escaping () -> Void = {},
         onLockedTap: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {}
@@ -1487,6 +1492,7 @@ struct LiveRideMapView: View {
         self.isScreenLocked = isScreenLocked
         self.isVisible = isVisible
         self.bottomInset = bottomInset
+        self.windServerSettings = windServerSettings
         self.onLockScreen = onLockScreen
         self.onLockedTap = onLockedTap
         self.onOpenSettings = onOpenSettings
@@ -1508,6 +1514,7 @@ struct LiveRideMapView: View {
                 cachedDisplayCoord
             }
 
+        self._standbyWgs84Coordinate = State(initialValue: cachedSnapshot?.coordinate)
         self._standbyDisplayCoordinate = State(initialValue: cachedDisplayCoord)
         self._standbyHorizontalAccuracy = State(initialValue: cachedSnapshot?.horizontalAccuracy)
         self._hasCenteredInitially = State(initialValue: initialDisplayCoord != nil && trackingMode.wrappedValue != .free)
@@ -1571,10 +1578,11 @@ struct LiveRideMapView: View {
             // 顶部状态栏防撞车极轻柔渐隐遮罩（约 64pt，不拦截交互）
             MapTopStatusBarScrim()
 
-            // 左上角极简浮层（独立子视图收敛 1Hz gpsHorizontalAccuracy 观测）
+            // 顶部极简浮层（左侧收敛 1Hz gpsHorizontalAccuracy 观测；待命态右上角展示极简风向风速胶囊）
             TopLeftLiveMapOverlayView(
                 liveState: liveState,
                 standbyHorizontalAccuracy: standbyHorizontalAccuracy,
+                standbyWind: standbyWind,
                 isScreenLocked: isScreenLocked,
                 onLockScreen: onLockScreen,
                 onLockedTap: onLockedTap,
@@ -1645,6 +1653,7 @@ struct LiveRideMapView: View {
             isSimulatorDragging = false
             #endif
             cancelSnapBackTask()
+            cancelStandbyWindFetch()
             snapBackStateMachine.cancelPendingTimer()
             headingTracker.stop()
             standbyTracker.stop()
@@ -1664,6 +1673,7 @@ struct LiveRideMapView: View {
             } else {
                 // 全屏码表覆盖隐藏地图期间暂停罗盘与前台待命定位，同步冻结高德 GPU 渲染并取消滞留吸回定时
                 cancelSnapBackTask()
+                cancelStandbyWindFetch()
                 snapBackStateMachine.cancelPendingTimer()
                 #if !canImport(MAMapKit)
                 isSimulatorDragging = false
@@ -1688,6 +1698,7 @@ struct LiveRideMapView: View {
             } else {
                 // 退后台或非活跃时立即停止指南针与前台待命定位，取消滞留定时，保证后台 0 耗电
                 cancelSnapBackTask()
+                cancelStandbyWindFetch()
                 snapBackStateMachine.cancelPendingTimer()
                 #if !canImport(MAMapKit)
                 isSimulatorDragging = false
@@ -1704,6 +1715,11 @@ struct LiveRideMapView: View {
             syncStandbyLocationTracking()
         }
         .onChange(of: liveState.state.isActiveSession) { _, isActive in
+            if isActive {
+                cancelStandbyWindFetch()
+            } else {
+                refreshStandbyWindIfEligible()
+            }
             if isActive, isVisible, trackingMode != .free {
                 recenterToCurrentLocation(animated: true, forceDefaultZoom: false)
             }
@@ -2159,10 +2175,50 @@ struct LiveRideMapView: View {
                 handleStandbyLocationSnapshot(cached, isInitialCache: true)
             }
             standbyTracker.start()
+            refreshStandbyWindIfEligible()
         } else {
             standbyTracker.stop()
+            cancelStandbyWindFetch()
             if liveState.state != .idle {
                 standbyHorizontalAccuracy = nil
+            }
+        }
+    }
+
+    private func cancelStandbyWindFetch() {
+        windFetchTask?.cancel()
+        windFetchTask = nil
+    }
+
+    private func refreshStandbyWindIfEligible() {
+        guard scenePhase == .active,
+              isVisible,
+              !liveState.state.isActiveSession,
+              let coord = standbyWgs84Coordinate,
+              CLLocationCoordinate2DIsValid(coord),
+              let settings = windServerSettings,
+              settings.hasConfiguredServer,
+              let baseURL = settings.resolvedServerBaseURL else {
+            return
+        }
+        let apiKey = settings.serverAPIKey
+        let lat = coord.latitude
+        let lon = coord.longitude
+
+        windFetchTask?.cancel()
+        windFetchTask = Task {
+            let result = await StandbyWindService.shared.fetchWindIfNeeded(
+                wgs84Latitude: lat,
+                wgs84Longitude: lon,
+                baseURL: baseURL,
+                apiKey: apiKey
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !liveState.state.isActiveSession, isVisible else { return }
+                if let result {
+                    standbyWind = result
+                }
             }
         }
     }
@@ -2174,8 +2230,10 @@ struct LiveRideMapView: View {
         guard liveState.state == .idle else { return }
 
         standbyHorizontalAccuracy = snapshot.horizontalAccuracy
+        standbyWgs84Coordinate = snapshot.coordinate
         let displayCoord = LiveMapCameraController.displayCoordinate(fromWgs84: snapshot.coordinate)
         standbyDisplayCoordinate = displayCoord
+        refreshStandbyWindIfEligible()
 
         guard scenePhase == .active, trackingMode != .free else { return }
         guard isInitialCache || ForegroundStandbyLocationPolicy.canFollowStandbyLocation(
@@ -2201,10 +2259,11 @@ struct LiveRideMapView: View {
     }
 }
 
-/// 左上角极简浮层子视图：骑行活跃态完全不读取 `liveState.gpsHorizontalAccuracy`，彻底消除 1Hz 精度抖动触发的 SwiftUI 视图失效。
+/// 顶部极简浮层子视图：骑行活跃态完全不读取 `liveState.gpsHorizontalAccuracy`，待命态右侧仅在有效风况时静默展示风向胶囊。
 private struct TopLeftLiveMapOverlayView: View {
     let liveState: LiveRideState
     let standbyHorizontalAccuracy: Double?
+    let standbyWind: StandbyWindSnapshot?
     let isScreenLocked: Bool
     let onLockScreen: () -> Void
     let onLockedTap: () -> Void
@@ -2219,16 +2278,22 @@ private struct TopLeftLiveMapOverlayView: View {
                         topLeftSettingsButton
                             .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
+                    Spacer()
                 } else {
                     StandbyGpsCapsuleView(
                         liveState: liveState,
                         standbyHorizontalAccuracy: standbyHorizontalAccuracy
                     )
+                    Spacer(minLength: 8)
+                    if let standbyWind {
+                        StandbyWindCapsuleView(wind: standbyWind)
+                            .transition(.opacity)
+                    }
                 }
-                Spacer()
             }
             .animation(.easeInOut(duration: 0.2), value: isScreenLocked)
-            .padding(.leading, 14)
+            .animation(.easeInOut(duration: 0.22), value: standbyWind)
+            .padding(.horizontal, 14)
             .padding(.top, 6)
 
             Spacer()
@@ -2303,6 +2368,32 @@ private struct StandbyGpsCapsuleView: View {
             }
         }
         .animation(.easeInOut(duration: 0.22), value: isGpsReady)
+    }
+}
+
+/// 待命态极简实时风向风速胶囊：仅在待命态且风况有效时挂载，骑行中或离线完全隐藏。
+private struct StandbyWindCapsuleView: View {
+    let wind: StandbyWindSnapshot
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "arrow.up")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(VeloPalette.athleticBlue)
+                .rotationEffect(.degrees(wind.arrowRotationDegrees))
+
+            Text(wind.compactPillText)
+                .font(.system(size: 12, weight: .semibold, design: .default).monospacedDigit())
+                .foregroundStyle(VeloPalette.primaryText)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .veloFloatingGlassCapsule()
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("当前风况 \(wind.compactPillText)")
     }
 }
 

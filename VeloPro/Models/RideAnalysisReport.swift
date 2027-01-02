@@ -2,7 +2,7 @@
 //  RideAnalysisReport.swift
 //  VeloPro
 //
-//  单次骑行分析报告 v4 数据模型（含多用户归属校验、结构化洞察、下次骑行目标、确定性微可视化载荷与纯几何比例计算）。
+//  单次骑行分析报告 v5 数据模型（含多用户归属校验、结构化洞察、下次骑行目标、确定性微可视化载荷与纯几何比例计算）。
 //
 
 import Foundation
@@ -555,7 +555,7 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
     static let fallbackRestingHeartRate: Int = PhysiologyBounds.fallbackRestingHeartRate
     static let validMaxHeartRateRange: ClosedRange<Int> = PhysiologyBounds.validMaxHeartRateRange
     static let validRestingHeartRateRange: ClosedRange<Int> = PhysiologyBounds.validRestingHeartRateRange
-    static let validRecoveryDropRange: ClosedRange<Int> = PhysiologyBounds.validRecoveryDropRange
+    static let validRecoveryDropRange: ClosedRange<Int> = PhysiologyBounds.validSignedRecoveryDropRange
     static let validRecoveryHeartRateRange: ClosedRange<Int> = PhysiologyBounds.validHeartRateSampleRange
     static let validCadenceRange: ClosedRange<Int> = 1...PhysiologyBounds.maxValidCadenceRPM
 
@@ -797,9 +797,9 @@ nonisolated struct RideAnalysisContextFingerprint: Sendable, Equatable, Hashable
     }
 }
 
-/// 后端生成的单次骑行分析报告 v4（用于网络解码与按用户分目录的本地 JSON 永久缓存）。
+/// 后端生成的单次骑行分析报告 v5（用于网络解码与按用户分目录的本地 JSON 永久缓存）。
 nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
-    static let currentSchemaVersion = 4
+    static let currentSchemaVersion = 5
 
     let rideID: UUID
     let userID: String
@@ -953,7 +953,7 @@ nonisolated struct RideAnalysisReport: Codable, Sendable, Equatable {
         }
     }
 
-    /// 完整校验本地缓存归属、Schema 版本（v4）、骑行更新时间新鲜度及可选生理上下文指纹。
+    /// 完整校验本地缓存归属、Schema 版本（v5）、骑行更新时间新鲜度及可选生理上下文指纹。
     func isValidCache(
         forUserID expectedUserID: String,
         rideUpdatedAt targetDate: Date,

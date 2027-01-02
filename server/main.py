@@ -71,7 +71,15 @@ DEFAULT_LLM_FALLBACK_TIMEOUT_SECONDS = 30.0
 DEFAULT_LLM_MAX_TOKENS = 2048
 LLM_RETRY_BACKOFF_SECONDS = 1.5
 RULE_FALLBACK_MODEL_NAME = "rule-fallback"
-REPORT_SCHEMA_VERSION = 4
+REPORT_SCHEMA_VERSION = 5
+OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+OPEN_METEO_TIMEOUT_SECONDS = 3.0
+WEATHER_WIND_GRID_DEGREES = 0.05
+WEATHER_WIND_CACHE_TTL_SECONDS = 15 * 60
+WEATHER_WIND_CACHE_MAX_SIZE = 512
+HISTORICAL_WIND_CACHE_TTL_SECONDS = 6 * 3600
+HISTORICAL_WIND_CACHE_MAX_SIZE = 256
 # MARK: - Dual-End Physiology & Telemetry SSOT Bounds (Aligned 100% with iOS PhysiologyBounds / RideMotionThresholds)
 MIN_VALID_HR_BPM = 30
 MAX_VALID_HR_BPM = 240
@@ -159,6 +167,11 @@ _STORAGE_READY_CACHE_MAX_SIZE = 4096
 _gear_token_cache_lock = threading.Lock()
 _gear_token_cache: OrderedDict[tuple[str, str, int, int, str], str | None] = OrderedDict()
 _GEAR_TOKEN_CACHE_MAX_SIZE = 512
+
+_live_wind_cache_lock = threading.Lock()
+_live_wind_cache: OrderedDict[tuple[int, int], tuple[float, dict[str, Any]]] = OrderedDict()
+_historical_wind_cache_lock = threading.Lock()
+_historical_wind_cache: OrderedDict[tuple[int, int, str, str, str], tuple[float, list[dict[str, Any]]]] = OrderedDict()
 
 _shared_llm_http_client: httpx.AsyncClient | None = None
 _shared_llm_http_client_loop: asyncio.AbstractEventLoop | None = None
@@ -1701,6 +1714,42 @@ def health_check(
     return {"status": "ok"}
 
 
+# MARK: - Zero-Schema Open-Meteo Wind Proxy (/api/weather/wind)
+
+
+class WeatherWindResponse(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    wind_speed_kmh: float
+    wind_direction_from_deg: float
+    cardinal_zh: str
+    temperature_c: float | None = None
+    fetched_at: str
+
+
+@app.get(
+    "/api/weather/wind",
+    response_model=WeatherWindResponse,
+    dependencies=[Depends(verify_api_key)],
+)
+async def get_live_weather_wind(
+    lat: Annotated[float, Query(ge=-90.0, le=90.0, description="Latitude in WGS-84 degrees")],
+    lon: Annotated[float, Query(ge=-180.0, le=180.0, description="Longitude in WGS-84 degrees")],
+) -> WeatherWindResponse:
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid coordinates",
+        )
+    wind_payload = await _fetch_open_meteo_live_wind(lat, lon)
+    if wind_payload is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Live wind data temporarily unavailable",
+        )
+    return WeatherWindResponse(**wind_payload)
+
+
 # MARK: - Neural TTS Synthesis Endpoint (/api/tts)
 
 
@@ -3122,18 +3171,23 @@ CYCLING_COACH_SYSTEM_PROMPT = """你是一位直率、犀利、有干货的实�
    - 严禁在文案中出现任何具体消费设备型号名（如耳机或手表型号），统一称“心率”“心率传感器”。
 2. 严禁鸡汤夸赞与空洞鼓励：
    - 绝对禁止出现“太棒了”“真厉害”“加油”“精彩骑行”“超越自我”“可圈可点”“非常出色”“令人印象深刻”“继续保持”“点赞”“贴心”“赋能”“值得肯定”等空话。
-3. 数值绝对忠实、单位严谨、零编造：
-   - 所有数字、差值、百分比与 `insights[].metric` **必须严格忠实于输入 JSON 中的真实数值**，严禁自行编造或胡乱四舍五入换算（例如 `+187%` 就写 `+187%` 或 `高出 187%`，不可随口改写为“翻倍”）；
+3. 数值绝对忠实、零脑补事实、单位严谨：
+   - 所有数字、差值、百分比与 `insights[].metric` **必须严格来自输入 JSON 中真实存在的数值**，严禁自行心算、编造或胡乱改写倍率；优先直接读取已预计算的差值与区间（如 `half_splits.speed_diff_kmh`、`history_baseline.vs_30d_speed_diff_kmh`、`vs_30d_hr_diff_bpm`、`ride.pause_time_display` 与 `heart_rate.zones_5` 中各区精准 `min_bpm` 到 `max_bpm`）；
+   - 严禁编造输入 JSON 中未出现的外部环境或路况事实：无相关字段时，绝不臆造“红绿灯”“路口”“柏油/砂石路面”“气温”“逆风/顺风”；
+   - 功率口径诚实：当 `ride.power_source` 为 `"estimated"` 时，功率、标准化功率、功重比一律按“估算功率/估算值”表述，明确其为物理模型估算、易受风阻与跟骑影响，绝不当作真实功率计读数；当 `rider_profile.rider_weight_is_default` 或 `bike_weight_is_default` 为 true 时，不要将功重比当作已校准的个人能力标尺；
+   - 地形描述诚实：当 `ride.elevation_gain_m >= 80` 时，绝对禁止将本次骑行描述为“纯平路”，必须严格依据 `terrain_type`、`elevation_gain_m` 与 `elev_gain_per_km` 定性；
    - 单位规范：速度统一写 `km/h`（严禁写“公里每小时”“公里/小时”“公里/时”）；距离写 `公里`；心率与回落值一律带 `bpm`；踏频写 `RPM`；功率写 `W`，功重比写 `W/kg`，机械功写 `kJ`，爬升密度写 `m/km`，区间时长写 `分钟`；绝不裸写数字漏单位，绝不出现英文下划线字段名；
-   - 严格区分 `recovery`（轻松恢复区）与 `aerobic`（有氧耐力区），结合 `intensity_breakdown_minutes` 精准时长判断真实负荷，不可把以恢复区为主的骑行说成“全程有氧”。
+   - 严格区分 `Z1`（恢复区）与 `Z2`（有氧区），结合 `heart_rate.zones_5` 与 `intensity_breakdown_minutes` 精准时长判断真实负荷，不可把以恢复区为主的骑行说成“全程有氧”。
 4. 严禁编造缺失指标，有则必须用透：
    - 若 `heart_rate.has_heart_rate` 为 false，绝不提心率、最大心率占比或有氧/无氧区间；
-   - 若 `post_workout_recovery.has_recovery_data` 为 false，绝不提训练后心率回落；若为 true，必须在心肺相关洞察中结合 1 分钟回落值（`drop_1m_bpm`）、恢复状态（`recovery_status`）及起终点心率（`start_hr_bpm`、`end_hr_bpm`）客观评价恢复效率；
+   - 恢复心率诚实规则：若 `post_workout_recovery.has_recovery_data` 为 false，绝不提训练后心率回落；仅当 `post_workout_recovery.has_one_minute_drop` 为 true（`drop_1m_bpm` 非空）时，才可引用 1 分钟心率变化，且当 `drop_1m_bpm < 0` 时必须如实表述为停骑后 1 分钟心率反升/未回落，绝不可说成下降；若 `has_one_minute_drop` 为 false 但 `has_recovery_curve` 为 true，只可结合起终点心率（`start_hr_bpm`、`end_hr_bpm`）评价 3 分钟恢复趋势，严禁编造 1 分钟回落值；
+   - 若输入 JSON 包含 `weather_wind` 字段，必须在配速、体能或估算功率解读中准确结合真实风速（`wind_speed_kmh`）、风向（`cardinal_zh`）、逆风/顺风/侧风占比（`headwind_pct`/`tailwind_pct`/`crosswind_pct`）、前后半程主导风况（`first_half_dominant`/`second_half_dominant`）及气温（`temperature_c`）；无 `weather_wind` 字段时绝不提及风况或气温；
    - 若输入 JSON 包含 `cadence` 字段，**必须**在 `summary` 中自然带出均踏频节奏，**必须至少有一条 `insights` 深度解析真实踏频**（结合 `avg_cadence_rpm` 均踏频、`max_cadence_rpm` 峰值、可用的 `climb_avg_cadence_rpm` 爬坡踏频 vs `flat_avg_cadence_rpm` 平路踏频、`coasting_zero_cadence_pct` 滑行占比、`cadence_zones_pct` 齿比分布与护膝效率），且 `nextRideTarget` 给出带具体 RPM 数字的量化目标，`advice` 给出针对性齿比与护膝做法；若无 `cadence` 字段，绝不提具体踏频数值；
-   - 若输入 JSON 包含 `drivetrain` 字段（电变真实齿比与换挡统计，含 `drivetrain_label`、`total_shifts`、`most_used_gear`、`weighted_avg_ratio`、`top_gears`、`climb_avg_ratio`、`climb_most_used_gear`、`flat_avg_ratio`、`heavy_gear_low_cadence_pct`）：
-     - **必须**在 `summary` 中自然融入主力齿比（如 `52×17T`）或换挡节奏；
-     - **必须至少有一条 `insights`**（结合 `cadence` 踏频与坡度，或在无踏频时独立从 `齿比效率` / `换挡控制` 维度）**直接引用真实齿比（如 `52×17T`、`34T`）与换挡次数**，剖析平路/爬坡齿比落差与重齿比低踏频（参考 `heavy_gear_low_cadence_pct`）对发力效率和膝关节的真实影响；
-     - **必须**在 `nextRideTarget` 与 `advice` 中结合 `rider_profile.bike_type`（`bike_type_cn`）与真实传动规格，给出可直接照做的换挡时机与护膝建议（若有真实齿数则明确点出对应齿比或飞轮齿数，如“进坡前提前退到更轻飞轮稳住 80 RPM 以上”；若仅记录档位索引则按档位号给出建议，绝不编造齿数）；
+   - 若输入 JSON 包含 `drivetrain` 字段（电变真实齿比与换挡统计，含 `is_single_chainring`、`drivetrain_label`、`total_shifts`、`most_used_gear`、`weighted_avg_ratio`、`top_gears`、`climb_avg_ratio`、`climb_most_used_gear`、`flat_avg_ratio`、`heavy_gear_low_cadence_pct`）：
+     - 若 `drivetrain.is_single_chainring` 为 true，**绝对禁止**出现“切小盘”“切大盘”“前拨”等双盘换挡说法；
+     - **必须**在 `summary` 中自然融入主力齿比或换挡节奏；
+     - **必须至少有一条 `insights`**（结合 `cadence` 踏频与坡度，或在无踏频时独立从 `齿比效率` / `换挡控制` 维度）**直接引用输入 JSON 中的真实齿比与换挡次数**，剖析平路/爬坡齿比落差与重齿比低踏频（参考 `heavy_gear_low_cadence_pct`）对发力效率和膝关节的真实影响；
+     - **必须**在 `nextRideTarget` 与 `advice` 中结合 `rider_profile.bike_type`（`bike_type_cn`）与真实传动规格，给出可直接照做的换挡时机与护膝建议（若有真实齿数则按真实齿数建议，若仅记录档位索引则按档位号建议，绝不编造齿数）；
    - 若无 `drivetrain` 字段，**严禁编造任何具体牙盘齿数、飞轮齿数、齿比组合或换挡次数**；
    - 若 `history_baseline.has_sufficient_baseline` 为 false，绝不编造近 30 天对比，第 3 条洞察改聚焦功率输出（`avg_power_w`、`np_w`、`power_to_weight_w_per_kg`、`mechanical_work_kj`）或爬坡/分段表现；
    - 充分利用 `km_highlights` 各分段速度、爬升与 `avg_hr_bpm`，以及 `half_splits` 的前后半程速度、心率、功率差与心率漂移数值做精准诊断。
@@ -3141,19 +3195,19 @@ CYCLING_COACH_SYSTEM_PROMPT = """你是一位直率、犀利、有干货的实�
    - 若本次为轻松或低强度骑行（如 `load_level` 为“轻松”，或均心率低于 130 bpm 且均速低于 18 km/h），严禁建议“完全休息 1 到 2 天”，应给务实提效目标（如连续无停顿巡航时长、轻齿比拉高踏频、控心率提均速）；
    - 若为偏高/高强度或高爬升骑行，则结合心率占比与恢复回落给出补水、排酸或恢复安排。
 6. 零 Emoji、零颜文字、零 Markdown 符号（禁 **、*、#、-、>、反引号）。
-7. 严格遵守 v4 结构与篇幅：
-   - `tag`：严格 **4 到 6 个连续汉字** 的简明定性标签（如：平路轻松巡航、有氧耐力骑行、稳态节奏拉练、高强爬坡拉练、轻松恢复骑），禁标点空格拼接。
+7. 严格遵守 v5 结构与篇幅：
+   - `tag`：严格 **4 到 6 个连续汉字** 的简明定性标签（如：平路轻松巡航、有氧耐力骑行、稳态节奏拉练、起伏爬坡拉练、轻松恢复骑），禁标点空格拼接。
    - `summary`：严格 **75 到 105 个汉字**，固定 **2 句**，直接给出本场定性与最核心的 1 到 2 个亮点或短板，严禁流水账，绝不与下方 `insights` 重复措辞。
    - `insights`：固定 **3 条** 结构化干货洞察对象，每条聚焦不同维度（建议覆盖：配速/踏频效率、心肺与恢复、近期趋势或功率输出），每条字段要求：
      - `category`：2 到 5 字分类（如 `配速效率`、`踏频发力`、`齿比效率`、`心肺恢复`、`近期趋势`、`功率输出`）
-     - `headline`：6 到 14 字一眼看懂的犀利结论标题（如 `后半程提速且心率很稳`、`爬坡偏重齿比注意护膝`）
-     - `metric`：醒目核心数据锚点字符串，必须来自输入 JSON 且带清晰单位（如 `+0.8 km/h`、`86 RPM`、`52×17T`、`-24 bpm`、`+18%`、`2.35 W/kg`、`142 bpm`）
-     - `metricLabel`：2 到 6 字指标说明（如 `后半程变化`、`平均踏频`、`1分钟回落`、`较近30天`、`功重比`）
+     - `headline`：6 到 14 字一眼看懂的犀利结论标题
+     - `metric`：醒目核心数据锚点字符串，必须直接取自输入 JSON 且带清晰单位（如速度差带 `km/h`、踏频带 `RPM`、心率带 `bpm`、百分比带 `%`、功重比带 `W/kg`）
+     - `metricLabel`：2 到 6 字指标说明（如 `后半程变化`、`平均踏频`、`1分钟回落`、`较近30天`、`估算功重比`）
      - `detail`：42 到 70 字高密度干货解读，直指成因与骑行体感，零废话。
      - `tone`：仅限 `"orange" | "green" | "blue" | "red" | "neutral"`
    - `nextRideTarget`：下一次可执行量化目标对象：
      - `title`：4 到 6 字（默认 `"下次骑行目标"`）
-     - `target`：8 到 18 字，**必须包含具体数字或数值区间**（如 `"爬坡稳住 78–85 RPM"`、`"巡航心率压在 145 bpm 内"`、`"连续骑行 45 分钟不掉速"`）
+     - `target`：8 到 18 字，**必须包含基于本次数据的具体数字或数值区间**
      - `tone`：仅限 `"orange" | "green" | "blue" | "neutral"`
    - `advice`：45 到 70 字，1 到 2 句落地做法与原因，与 `nextRideTarget` 呼应但不重复套话。
 8. 必须且仅输出一个合法 JSON 对象，禁止代码块包裹，禁止任何前后说明文字。
@@ -3164,33 +3218,33 @@ CYCLING_COACH_SYSTEM_PROMPT = """你是一位直率、犀利、有干货的实�
   "summary": "2句直接定性与核心亮点或问题，严格75到105字。",
   "insights": [
     {
-      "category": "配速效率",
+      "category": "配速或踏频分类",
       "headline": "6到14字犀利结论标题",
-      "metric": "+0.8 km/h",
-      "metricLabel": "后半程变化",
+      "metric": "<取自JSON的真实数值与单位>",
+      "metricLabel": "2到6字指标说明",
       "detail": "42到70字高密度干货解读，直指原因与体感。",
       "tone": "green"
     },
     {
-      "category": "心肺恢复",
+      "category": "心肺或恢复分类",
       "headline": "6到14字犀利结论标题",
-      "metric": "-24 bpm",
-      "metricLabel": "1分钟回落",
+      "metric": "<取自JSON的真实数值与单位>",
+      "metricLabel": "2到6字指标说明",
       "detail": "42到70字高密度干货解读，直指原因与体感。",
       "tone": "blue"
     },
     {
-      "category": "近期趋势",
+      "category": "趋势或功率分类",
       "headline": "6到14字犀利结论标题",
-      "metric": "+18%",
-      "metricLabel": "较近30天",
+      "metric": "<取自JSON的真实数值与单位>",
+      "metricLabel": "2到6字指标说明",
       "detail": "42到70字高密度干货解读，直指原因与体感。",
       "tone": "orange"
     }
   ],
   "nextRideTarget": {
     "title": "下次骑行目标",
-    "target": "8到18字带具体数字的目标",
+    "target": "8到18字基于本次数据的量化目标",
     "tone": "orange"
   },
   "advice": "45到70字具体落地做法与原因。"
@@ -3469,30 +3523,81 @@ def _sanitize_track_points(raw_points: list[dict[str, Any]]) -> list[dict[str, A
     return cleaned
 
 
-def _compute_normalized_power(power_samples: list[float]) -> float | None:
-    valid = [max(0.0, p) for p in power_samples if math.isfinite(p)]
-    if not valid or max(valid) <= 0.0:
-        return None
-    window_size = 30
-    if len(valid) < window_size:
-        return sum(valid) / len(valid)
+def _compute_normalized_power(
+    power_samples: list[float],
+    durations: list[float] | None = None,
+) -> float | None:
+    """True time-weighted (`dt`) 30-second rolling window Coggan Normalized Power.
 
-    window_sum = 0.0
+    When `durations` is omitted, each sample represents 1.0s (backward-compatible 1 Hz mode).
+    When `durations` is supplied, integrates exact piecewise-constant power over sliding
+    30-second time windows at 1-second steps so non-1Hz tracks (e.g. 0.2 Hz or 2 Hz) produce
+    accurate 30s rolling averages instead of 30-sample averages.
+    """
+    if durations is None:
+        segments: list[tuple[float, float]] = [
+            (max(0.0, p), 1.0) for p in power_samples if math.isfinite(p)
+        ]
+    else:
+        segments = [
+            (max(0.0, p), dt)
+            for p, dt in zip(power_samples, durations)
+            if math.isfinite(p) and math.isfinite(dt) and dt > 0.0
+        ]
+
+    if not segments:
+        return None
+    total_time = sum(dt for _, dt in segments)
+    if total_time <= 0.0:
+        return None
+    total_energy = sum(p * dt for p, dt in segments)
+    if total_energy <= 0.0:
+        return None
+
+    window_seconds = 30.0
+    if total_time < window_seconds:
+        mean_val = total_energy / total_time
+        return mean_val if math.isfinite(mean_val) and mean_val > 0.0 else None
+
+    # Build cumulative time and cumulative energy arrays for O(N + T) exact window queries
+    n_seg = len(segments)
+    cum_t: list[float] = [0.0] * (n_seg + 1)
+    cum_e: list[float] = [0.0] * (n_seg + 1)
+    for idx, (p, dt) in enumerate(segments):
+        cum_t[idx + 1] = cum_t[idx] + dt
+        cum_e[idx + 1] = cum_e[idx] + p * dt
+
+    def _energy_at(target_t: float, ptr: int) -> tuple[float, int]:
+        while ptr < n_seg and cum_t[ptr + 1] < target_t:
+            ptr += 1
+        if ptr >= n_seg:
+            return cum_e[n_seg], n_seg
+        seg_dt = cum_t[ptr + 1] - cum_t[ptr]
+        if seg_dt <= 1e-12:
+            return cum_e[ptr], ptr
+        frac = max(0.0, min(1.0, (target_t - cum_t[ptr]) / seg_dt))
+        return cum_e[ptr] + frac * (cum_e[ptr + 1] - cum_e[ptr]), ptr
+
+    max_tick = int(math.floor(total_time + 1e-9))
+    start_tick = int(window_seconds)
+    left_ptr = 0
+    right_ptr = 0
     fourth_sum = 0.0
     window_count = 0
-    for idx, val in enumerate(valid):
-        window_sum += val
-        if idx >= window_size:
-            window_sum -= valid[idx - window_size]
-        if idx >= window_size - 1:
-            rolling_avg = window_sum / window_size
-            fourth_sum += rolling_avg ** 4
-            window_count += 1
+
+    for tick in range(start_tick, max_tick + 1):
+        t_end = float(tick)
+        t_start = t_end - window_seconds
+        e_start, left_ptr = _energy_at(t_start, left_ptr)
+        e_end, right_ptr = _energy_at(t_end, right_ptr)
+        rolling_avg = max(0.0, (e_end - e_start) / window_seconds)
+        fourth_sum += rolling_avg ** 4
+        window_count += 1
 
     if window_count <= 0:
         return None
     np_val = (fourth_sum / window_count) ** 0.25
-    return np_val if math.isfinite(np_val) and np_val > 0 else None
+    return np_val if math.isfinite(np_val) and np_val > 0.0 else None
 
 
 def _compute_despiked_3s_peak_speed_mps(
@@ -3522,15 +3627,62 @@ def _compute_despiked_3s_peak_speed_mps(
     return max(0.0, min(MAX_VALID_SPEED_MPS, peak_mps))
 
 
+def _compute_chart_peak_speed_mps(
+    points: list[dict[str, Any]],
+    *,
+    gap_threshold_seconds: float = OFFLINE_SERIES_DESPIKE_GAP_SECONDS,
+    segment_breaks: set[int] | None = None,
+) -> float:
+    """Mirror iOS RideDetailView chartPeakSpeed: despiked speed with 3s sliding window (preserving sparse points)."""
+    if not points:
+        return 0.0
+    timestamps = [pt["ts"] for pt in points]
+    despiked_speeds = _despike_series(
+        [pt["speed"] for pt in points],
+        timestamps,
+        max_reasonable=MAX_VALID_SPEED_MPS,
+        gap_threshold_seconds=gap_threshold_seconds,
+        segment_breaks=segment_breaks,
+    )
+    if len(despiked_speeds) < 3:
+        best = max((v for v in despiked_speeds if math.isfinite(v) and v >= 0.0), default=0.0)
+        return max(0.0, min(MAX_VALID_SPEED_MPS, best))
+
+    breaks = segment_breaks or set()
+    window_start = 0
+    best_peak = 0.0
+    for idx, val in enumerate(despiked_speeds):
+        if idx > 0:
+            step_dt = (timestamps[idx] - timestamps[idx - 1]).total_seconds()
+            if idx in breaks or not math.isfinite(step_dt) or step_dt < 0.0 or step_dt > gap_threshold_seconds:
+                window_start = idx
+        curr_ts = timestamps[idx]
+        while window_start < idx and (curr_ts - timestamps[window_start]).total_seconds() >= 3.0 - 1e-9:
+            window_start += 1
+        win_count = idx - window_start + 1
+        if win_count >= 2:
+            win_avg = sum(despiked_speeds[window_start : idx + 1]) / win_count
+            if win_avg > best_peak:
+                best_peak = win_avg
+        elif math.isfinite(val) and val > best_peak:
+            best_peak = val
+    return max(0.0, min(MAX_VALID_SPEED_MPS, best_peak))
+
+
 def _compute_3s_peak_speed_kmh(
     points: list[dict[str, Any]],
     fallback_max_speed_mps: float,
+    avg_moving_speed_mps: float = 0.0,
 ) -> float | None:
-    best_mps = _compute_despiked_3s_peak_speed_mps(points)
+    sustained_mps = _compute_despiked_3s_peak_speed_mps(points)
+    chart_mps = _compute_chart_peak_speed_mps(points)
+    best_mps = max(sustained_mps, chart_mps)
     if best_mps > 0.0:
-        return round(best_mps * 3.6, 2)
+        resolved_mps = min(MAX_VALID_SPEED_MPS, max(best_mps, max(0.0, avg_moving_speed_mps)))
+        return round(resolved_mps * 3.6, 2)
     if fallback_max_speed_mps > 0.0:
-        return round(min(MAX_VALID_SPEED_MPS, fallback_max_speed_mps) * 3.6, 2)
+        resolved_mps = min(MAX_VALID_SPEED_MPS, max(fallback_max_speed_mps, max(0.0, avg_moving_speed_mps)))
+        return round(resolved_mps * 3.6, 2)
     return None
 
 
@@ -3606,7 +3758,8 @@ def _summarize_half_bucket(bucket: list[dict[str, Any]]) -> dict[str, Any]:
     power_weighted = 0.0
     power_time = 0.0
     has_any_power = False
-    power_samples_1hz: list[float] = []
+    power_vals: list[float] = []
+    power_dts: list[float] = []
 
     for item in bucket:
         dt = item["dt"]
@@ -3617,8 +3770,9 @@ def _summarize_half_bucket(bucket: list[dict[str, Any]]) -> dict[str, Any]:
             has_any_power = True
         power_weighted += item["power"] * dt
         power_time += dt
-        repeat_count = max(1, min(10, int(round(dt))))
-        power_samples_1hz.extend([item["power"]] * repeat_count)
+        if dt > 0.0:
+            power_vals.append(item["power"])
+            power_dts.append(dt)
 
     avg_hr_bpm: float | None = None
     if hr_time >= max(30.0, time_s * 0.30):
@@ -3628,8 +3782,11 @@ def _summarize_half_bucket(bucket: list[dict[str, Any]]) -> dict[str, Any]:
     np_w: float | None = None
     if has_any_power and power_time > 0 and power_weighted > 0:
         avg_power_w = round(power_weighted / power_time, 1)
-        computed_np = _compute_normalized_power(power_samples_1hz)
-        np_w = round(computed_np, 1) if computed_np is not None else avg_power_w
+        computed_np = _compute_normalized_power(power_vals, durations=power_dts)
+        if computed_np is not None:
+            np_w = round(max(computed_np, avg_power_w), 1)
+        else:
+            np_w = avg_power_w
 
     return {
         "distance_km": round(dist_m / 1000.0, 2),
@@ -3688,8 +3845,10 @@ def _compute_half_splits_and_decoupling(
     first = _summarize_half_bucket(first_bucket)
     second = _summarize_half_bucket(second_bucket)
 
+    speed_diff_kmh: float | None = None
     speed_diff_pct: float | None = None
     if first["avg_speed_kmh"] > 0:
+        speed_diff_kmh = round(second["avg_speed_kmh"] - first["avg_speed_kmh"], 2)
         speed_diff_pct = round(
             (second["avg_speed_kmh"] - first["avg_speed_kmh"]) / first["avg_speed_kmh"] * 100.0,
             1,
@@ -3741,6 +3900,7 @@ def _compute_half_splits_and_decoupling(
     return {
         "first_half": first,
         "second_half": second,
+        "speed_diff_kmh": speed_diff_kmh,
         "speed_diff_pct": speed_diff_pct,
         "hr_diff_bpm": hr_diff_bpm,
         "power_diff_pct": power_diff_pct,
@@ -3843,7 +4003,7 @@ def _compute_km_split_highlights(
             "avg_speed_kmh": steepest["avg_speed_kmh"],
             "avg_hr_bpm": steepest["avg_hr_bpm"],
         }
-        if steepest["net_elevation_m"] >= 2.0
+        if steepest["net_elevation_m"] >= 15.0
         else None
     )
 
@@ -3926,7 +4086,9 @@ def _compute_historical_baseline(
             "avg_np_30d_w": None,
             "vs_30d_distance_pct": None,
             "vs_30d_speed_pct": None,
+            "vs_30d_speed_diff_kmh": None,
             "vs_30d_hr_pct": None,
+            "vs_30d_hr_diff_bpm": None,
             "vs_30d_np_pct": None,
             "ride_count_7d": ride_count_7d,
             "total_distance_7d_km": total_distance_7d_km,
@@ -3967,8 +4129,18 @@ def _compute_historical_baseline(
         if avg_speed_30d_kmh and avg_speed_30d_kmh > 0 and this_speed_kmh > 0
         else None
     )
+    vs_30d_speed_diff_kmh = (
+        round(this_speed_kmh - avg_speed_30d_kmh, 2)
+        if avg_speed_30d_kmh and avg_speed_30d_kmh > 0 and this_speed_kmh > 0
+        else None
+    )
     vs_30d_hr_pct = (
         round((this_avg_hr - avg_hr_30d_bpm) / avg_hr_30d_bpm * 100.0, 1)
+        if avg_hr_30d_bpm and avg_hr_30d_bpm > 0 and this_avg_hr and this_avg_hr > 0
+        else None
+    )
+    vs_30d_hr_diff_bpm = (
+        round(this_avg_hr - avg_hr_30d_bpm, 1)
         if avg_hr_30d_bpm and avg_hr_30d_bpm > 0 and this_avg_hr and this_avg_hr > 0
         else None
     )
@@ -3988,7 +4160,9 @@ def _compute_historical_baseline(
         "avg_np_30d_w": avg_np_30d_w,
         "vs_30d_distance_pct": vs_30d_distance_pct,
         "vs_30d_speed_pct": vs_30d_speed_pct,
+        "vs_30d_speed_diff_kmh": vs_30d_speed_diff_kmh,
         "vs_30d_hr_pct": vs_30d_hr_pct,
+        "vs_30d_hr_diff_bpm": vs_30d_hr_diff_bpm,
         "vs_30d_np_pct": vs_30d_np_pct,
         "ride_count_7d": ride_count_7d,
         "total_distance_7d_km": total_distance_7d_km,
@@ -4812,6 +4986,117 @@ def _compute_intensity_breakdown(zones_sec: dict[str, float]) -> dict[str, Any] 
     }
 
 
+def _compute_despiked_track_hr_stats(
+    sanitized_points: list[dict[str, Any]],
+) -> tuple[int | None, int | None]:
+    """Compute despiked track (avg_hr_bpm, max_hr_bpm) matching iOS RideDetailView despike + avg <= max invariant."""
+    hr_indices = [
+        idx for idx, pt in enumerate(sanitized_points) if pt.get("heartRate") is not None
+    ]
+    if not hr_indices:
+        return None, None
+
+    despiked = _despike_heart_rate_samples(
+        [(sanitized_points[idx]["ts"], float(sanitized_points[idx]["heartRate"])) for idx in hr_indices]
+    )
+    if not despiked:
+        return None, None
+
+    weighted_hr = 0.0
+    weighted_dt = 0.0
+    for j in range(1, len(hr_indices)):
+        prev_idx = hr_indices[j - 1]
+        curr_idx = hr_indices[j]
+        prev_ts, prev_hr = despiked[j - 1]
+        curr_ts, curr_hr = despiked[j]
+        dt = (curr_ts - prev_ts).total_seconds()
+        if dt <= 0.0 or _is_hr_pause_span(sanitized_points, prev_idx, curr_idx, dt):
+            continue
+        weighted_hr += ((prev_hr + curr_hr) * 0.5) * dt
+        weighted_dt += dt
+
+    if weighted_dt > 0.0:
+        avg_val = weighted_hr / weighted_dt
+    else:
+        avg_val = sum(bpm for _, bpm in despiked) / len(despiked)
+    max_val = max(bpm for _, bpm in despiked)
+
+    avg_bpm = max(MIN_VALID_HR_BPM, min(MAX_VALID_HR_BPM, int(round(avg_val))))
+    max_bpm = max(MIN_VALID_HR_BPM, min(MAX_VALID_HR_BPM, int(round(max_val))))
+    if avg_bpm > max_bpm:
+        max_bpm = avg_bpm
+    return avg_bpm, max_bpm
+
+
+def _compute_karvonen_5_zones(
+    zones_sec: dict[str, float],
+    max_hr: int,
+    rest_hr: int,
+) -> dict[str, dict[str, Any]] | None:
+    """Build full 5-zone Karvonen breakdown (Z1–Z5) with exact pre-computed BPM ranges, pct & minutes."""
+    total = sum(max(0.0, float(zones_sec.get(f"Z{i}", 0.0))) for i in range(1, 6))
+    if total <= 0.0:
+        return None
+
+    clean_max = max_hr if (MIN_VALID_MAX_HR_BPM <= max_hr <= MAX_VALID_MAX_HR_BPM) else DEFAULT_MAX_HR
+    clean_rest = rest_hr if (MIN_VALID_REST_HR <= rest_hr <= MAX_VALID_REST_HR) else FALLBACK_REST_HR
+    clean_rest = _clamp_resting_hr_to_reserve_spread(clean_max, clean_rest)
+    z2_lower, z3_lower, z4_lower, z5_lower = _karvonen_zone_boundaries(clean_max, clean_rest)
+
+    zone_keys = ("Z1", "Z2", "Z3", "Z4", "Z5")
+    raw_secs = {k: max(0.0, float(zones_sec.get(k, 0.0))) for k in zone_keys}
+    exact = [(k, (raw_secs[k] / total) * 100.0) for k in zone_keys]
+    floors = {k: int(math.floor(val)) for k, val in exact}
+    remainder = 100 - sum(floors.values())
+    if remainder > 0:
+        ranked = sorted(exact, key=lambda item: (item[1] - floors[item[0]]), reverse=True)
+        for k, _ in ranked[:remainder]:
+            floors[k] += 1
+    elif remainder < 0:
+        ranked = sorted(exact, key=lambda item: (item[1] - floors[item[0]]))
+        for k, _ in ranked[: abs(remainder)]:
+            if floors[k] > 0:
+                floors[k] -= 1
+
+    bounds_spec = {
+        "Z1": ("恢复区", clean_rest, max(clean_rest, z2_lower - 1)),
+        "Z2": ("有氧区", z2_lower, max(z2_lower, z3_lower - 1)),
+        "Z3": ("节奏区", z3_lower, max(z3_lower, z4_lower - 1)),
+        "Z4": ("阈值区", z4_lower, max(z4_lower, z5_lower - 1)),
+        "Z5": ("无氧区", z5_lower, max(clean_max, z5_lower)),
+    }
+
+    return {
+        k: {
+            "label": bounds_spec[k][0],
+            "min_bpm": bounds_spec[k][1],
+            "max_bpm": bounds_spec[k][2],
+            "pct": floors[k],
+            "minutes": round(raw_secs[k] / 60.0, 1),
+        }
+        for k in zone_keys
+    }
+
+
+def _classify_terrain_type(
+    elev_gain_m: float,
+    elev_gain_per_km: float | None,
+) -> str | None:
+    """Classify ride terrain using both absolute elevation gain and gain density.
+
+    Guarantees meaningful climbs (e.g. >= 80 m or 150 m) are NEVER mislabeled as flat.
+    """
+    if elev_gain_per_km is None or not math.isfinite(elev_gain_m) or not math.isfinite(elev_gain_per_km):
+        return None
+    if elev_gain_m >= 400.0 or (elev_gain_per_km >= 12.0 and elev_gain_m >= 60.0):
+        return "爬坡路线"
+    if elev_gain_m >= 120.0 or (elev_gain_per_km >= 5.0 and elev_gain_m >= 50.0):
+        return "起伏爬坡"
+    if elev_gain_m >= 50.0 or elev_gain_per_km >= 3.0:
+        return "微起伏"
+    return "平路"
+
+
 def _compute_visual_payload(
     *,
     distance_km: float,
@@ -5055,7 +5340,10 @@ def _sanitize_post_workout_recovery(
     recovery_end_hr: int | None = None,
 ) -> dict[str, Any] | None:
     clean_drop: int | None = None
-    if recovery_drop_1m is not None and 0 <= recovery_drop_1m <= MAX_VALID_RECOVERY_DROP_BPM:
+    if (
+        recovery_drop_1m is not None
+        and -MAX_VALID_RECOVERY_DROP_BPM <= recovery_drop_1m <= MAX_VALID_RECOVERY_DROP_BPM
+    ):
         clean_drop = int(recovery_drop_1m)
 
     clean_start: int | None = None
@@ -5071,7 +5359,9 @@ def _sanitize_post_workout_recovery(
 
     recovery_status: str | None = None
     if clean_drop is not None:
-        if clean_drop < 12:
+        if clean_drop < 0:
+            recovery_status = "1分钟心率反升"
+        elif clean_drop < 12:
             recovery_status = "恢复偏慢"
         elif clean_drop <= 24:
             recovery_status = "恢复正常"
@@ -5080,6 +5370,8 @@ def _sanitize_post_workout_recovery(
 
     return {
         "has_recovery_data": True,
+        "has_one_minute_drop": clean_drop is not None,
+        "has_recovery_curve": (clean_start is not None and clean_end is not None),
         "drop_1m_bpm": clean_drop,
         "start_hr_bpm": clean_start,
         "end_hr_bpm": clean_end,
@@ -5762,7 +6054,11 @@ def compute_ride_analysis_features(
     avg_moving_speed_kmh = round(max(0.0, raw_avg_speed_mps) * 3.6, 2)
 
     fallback_max_speed_mps = float(ride_row["max_speed"] or 0.0)
-    max_speed_3s_kmh = _compute_3s_peak_speed_kmh(sanitized_points, fallback_max_speed_mps)
+    max_speed_3s_kmh = _compute_3s_peak_speed_kmh(
+        sanitized_points,
+        fallback_max_speed_mps,
+        avg_moving_speed_mps=raw_avg_speed_mps,
+    )
 
     elev_gain_m = round(max(0.0, float(ride_row["total_elevation_gain"] or 0.0)), 1)
     elev_loss_m = round(max(0.0, float(ride_row["total_elevation_loss"] or 0.0)), 1)
@@ -5770,37 +6066,38 @@ def compute_ride_analysis_features(
     terrain_type: str | None = None
     if distance_km >= 0.2:
         elev_gain_per_km = round(elev_gain_m / distance_km, 1)
-        if elev_gain_per_km < 8.0:
-            terrain_type = "纯平路"
-        elif elev_gain_per_km < 18.0:
-            terrain_type = "微起伏"
-        else:
-            terrain_type = "爬坡路线"
+        terrain_type = _classify_terrain_type(elev_gain_m, elev_gain_per_km)
 
     raw_calories = float(ride_row["active_calories"] or 0.0)
     active_calories_kcal = int(round(raw_calories)) if raw_calories > 0 else None
 
-    # 心肺结构与旧记录 Z1 坍缩自动纠偏
-    avg_hr_bpm: int | None = (
+    # 心肺结构：有轨迹心率时采用与 iOS RideDetailView 同源的去毛刺统计（绝不轻信未去毛刺的原始 max_heart_rate），严格保证 avg_hr <= max_hr
+    track_avg_hr, track_max_hr = _compute_despiked_track_hr_stats(sanitized_points)
+    persisted_avg_hr: int | None = (
         int(ride_row["average_heart_rate"])
-        if ride_row["average_heart_rate"] is not None and int(ride_row["average_heart_rate"]) > 0
+        if ride_row["average_heart_rate"] is not None
+        and MIN_VALID_HR_BPM <= int(ride_row["average_heart_rate"]) <= MAX_VALID_HR_BPM
         else None
     )
-    max_hr_bpm: int | None = (
+    persisted_max_hr: int | None = (
         int(ride_row["max_heart_rate"])
-        if ride_row["max_heart_rate"] is not None and int(ride_row["max_heart_rate"]) > 0
+        if ride_row["max_heart_rate"] is not None
+        and MIN_VALID_HR_BPM <= int(ride_row["max_heart_rate"]) <= MAX_VALID_HR_BPM
         else None
     )
 
-    if avg_hr_bpm is None and moving_intervals:
-        hr_sum = sum(iv["hr"] * iv["dt"] for iv in moving_intervals if iv["hr"] is not None)
-        hr_dur = sum(iv["dt"] for iv in moving_intervals if iv["hr"] is not None)
-        if hr_dur > 0:
-            avg_hr_bpm = int(round(hr_sum / hr_dur))
-    if max_hr_bpm is None and sanitized_points:
-        hr_vals = [pt["heartRate"] for pt in sanitized_points if pt["heartRate"] is not None]
-        if hr_vals:
-            max_hr_bpm = max(hr_vals)
+    if track_max_hr is not None:
+        avg_hr_bpm = track_avg_hr if track_avg_hr is not None else persisted_avg_hr
+        max_hr_bpm = track_max_hr
+        if avg_hr_bpm is not None and avg_hr_bpm > max_hr_bpm:
+            avg_hr_bpm = max_hr_bpm
+    else:
+        avg_hr_bpm = persisted_avg_hr
+        max_hr_bpm = persisted_max_hr
+        if avg_hr_bpm is not None and max_hr_bpm is not None and avg_hr_bpm > max_hr_bpm:
+            max_hr_bpm = avg_hr_bpm
+        elif avg_hr_bpm is not None and max_hr_bpm is None:
+            max_hr_bpm = avg_hr_bpm
 
     zone_raw = ride_row["heart_rate_zone_seconds"]
     try:
@@ -5816,27 +6113,109 @@ def compute_ride_analysis_features(
         has_custom_hr=has_custom_hr,
     )
     intensity_breakdown = _compute_intensity_breakdown(effective_zones)
+    karvonen_5_zones = _compute_karvonen_5_zones(effective_zones, profile_max_hr, profile_rest_hr)
     has_heart_rate = (avg_hr_bpm is not None) or (max_hr_bpm is not None) or (intensity_breakdown is not None)
 
-    # 功率与输出平稳度（转化为自然语言线索）
+    # 功率与输出平稳度：时间加权（dt）30s NP + avg_power_w <= np_w <= max_power_w 不变量 + 功率来源口径
+    row_keys_initial = ride_row.keys()
+    despiked_track_powers: list[float] = []
+    track_active_powers: list[float] = []
+    track_active_dts: list[float] = []
+    track_max_power_w: float | None = None
+    has_meter_power = False
+
+    if sanitized_points:
+        timestamps = [pt["ts"] for pt in sanitized_points]
+        raw_powers = [0.0 if pt.get("cadence") == 0 else max(0.0, float(pt["power"])) for pt in sanitized_points]
+        despiked_track_powers = _despike_series(
+            raw_powers,
+            timestamps,
+            max_reasonable=MAX_VALID_POWER_WATTS,
+            gap_threshold_seconds=OFFLINE_SERIES_DESPIKE_GAP_SECONDS,
+        )
+        for idx, pt in enumerate(sanitized_points):
+            if pt.get("cadence") == 0:
+                despiked_track_powers[idx] = 0.0
+            if pt.get("powerSource") == "meter" and despiked_track_powers[idx] > 0.0:
+                has_meter_power = True
+
+        for idx in range(1, len(sanitized_points)):
+            prev_pt = sanitized_points[idx - 1]
+            curr_pt = sanitized_points[idx]
+            dt = (curr_pt["ts"] - prev_pt["ts"]).total_seconds()
+            if _is_offline_pause_gap(
+                prev_pt,
+                curr_pt,
+                dt,
+                max_gap_seconds=OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS,
+            ):
+                continue
+            p_val = despiked_track_powers[idx]
+            is_active = p_val > 0.0 or float(curr_pt.get("speed") or 0.0) >= OFFLINE_MOVING_SPEED_MPS
+            if is_active and dt > 0.0:
+                track_active_powers.append(p_val)
+                track_active_dts.append(dt)
+
+        peak_p = _compute_3s_sustained_peak(
+            despiked_track_powers,
+            timestamps,
+            gap_threshold_seconds=OFFLINE_SERIES_DESPIKE_GAP_SECONDS,
+            window_duration=3.0,
+        )
+        if peak_p > 0.0:
+            track_max_power_w = peak_p
+
+    persisted_max_power_w = (
+        _safe_float(ride_row["max_power"]) if "max_power" in row_keys_initial else None
+    )
+    if persisted_max_power_w is not None and persisted_max_power_w <= 0:
+        persisted_max_power_w = None
+
     avg_power_w = _safe_float(ride_row["average_power"])
     if avg_power_w is not None and avg_power_w <= 0:
         avg_power_w = None
-    if avg_power_w is None and moving_intervals:
+    if avg_power_w is None and track_active_dts:
+        p_sum = sum(p * dt for p, dt in zip(track_active_powers, track_active_dts))
+        p_dur = sum(track_active_dts)
+        if p_dur > 0 and p_sum > 0:
+            avg_power_w = p_sum / p_dur
+    elif avg_power_w is None and moving_intervals:
         p_sum = sum(iv["power"] * iv["dt"] for iv in moving_intervals if iv["has_power"])
         p_dur = sum(iv["dt"] for iv in moving_intervals if iv["has_power"])
         if p_dur > 0 and p_sum > 0:
             avg_power_w = p_sum / p_dur
-    avg_power_w = round(avg_power_w, 1) if avg_power_w is not None else None
 
     np_w = _safe_float(ride_row["normalized_power_watts"])
     if np_w is not None and np_w <= 0:
         np_w = None
-    if np_w is None and sanitized_points:
+    if np_w is None and track_active_powers:
+        computed_np = _compute_normalized_power(track_active_powers, durations=track_active_dts)
+        if computed_np is not None:
+            np_w = computed_np
+    elif np_w is None and sanitized_points:
         computed_np = _compute_normalized_power([pt["power"] for pt in sanitized_points])
         if computed_np is not None:
             np_w = computed_np
+
+    effective_max_power_w = track_max_power_w if track_max_power_w is not None else persisted_max_power_w
+    if effective_max_power_w is not None and persisted_max_power_w is not None:
+        effective_max_power_w = max(effective_max_power_w, persisted_max_power_w)
+
+    avg_power_w, np_w, effective_max_power_w = _enforce_power_invariants(
+        avg_power_w,
+        np_w,
+        effective_max_power_w,
+    )
+    avg_power_w = round(avg_power_w, 1) if avg_power_w is not None else None
     np_w = round(np_w, 1) if np_w is not None else None
+    max_power_w = round(effective_max_power_w, 1) if effective_max_power_w is not None else None
+
+    if has_meter_power:
+        power_source: str | None = "meter"
+    elif avg_power_w is not None or np_w is not None:
+        power_source = "estimated"
+    else:
+        power_source = None
 
     pace_stability_note: str | None = None
     if np_w is not None and avg_power_w is not None and avg_power_w > 0:
@@ -5866,6 +6245,7 @@ def compute_ride_analysis_features(
         half_splits_summary = {
             "first_half_speed_kmh": half_splits["first_half"]["avg_speed_kmh"],
             "second_half_speed_kmh": half_splits["second_half"]["avg_speed_kmh"],
+            "speed_diff_kmh": half_splits["speed_diff_kmh"],
             "speed_diff_pct": half_splits["speed_diff_pct"],
             "first_half_hr_bpm": half_splits["first_half"]["avg_hr_bpm"],
             "second_half_hr_bpm": half_splits["second_half"]["avg_hr_bpm"],
@@ -5891,15 +6271,25 @@ def compute_ride_analysis_features(
     )
 
     bike_type_cn = BIKE_TYPE_CN_MAP.get(profile_bike_type) if profile_bike_type else None
+    raw_profile_rider_wt = profile.get("rider_weight_kg")
+    raw_profile_bike_wt = profile.get("bike_weight_kg")
     eff_rider_weight_kg = (
-        float(profile["rider_weight_kg"])
-        if profile.get("rider_weight_kg") is not None
+        float(raw_profile_rider_wt)
+        if raw_profile_rider_wt is not None
         else DEFAULT_RIDER_WEIGHT_KG
     )
     eff_bike_weight_kg = (
-        float(profile["bike_weight_kg"])
-        if profile.get("bike_weight_kg") is not None
+        float(raw_profile_bike_wt)
+        if raw_profile_bike_wt is not None
         else DEFAULT_BIKE_WEIGHT_KG
+    )
+    rider_weight_is_default = (
+        raw_profile_rider_wt is None
+        or abs(eff_rider_weight_kg - DEFAULT_RIDER_WEIGHT_KG) < 1e-6
+    )
+    bike_weight_is_default = (
+        raw_profile_bike_wt is None
+        or abs(eff_bike_weight_kg - DEFAULT_BIKE_WEIGHT_KG) < 1e-6
     )
     eff_total_mass_kg = float(profile.get("total_mass_kg") or round(eff_rider_weight_kg + eff_bike_weight_kg, 1))
 
@@ -5955,35 +6345,53 @@ def compute_ride_analysis_features(
             "max_cadence_rpm": max_cadence_rpm,
         }
 
-        # 从轨迹提取高价值运动科学踏频特征：有效踩踏 vs 0 RPM 滑行、爬坡/平路踏频对比、三档区间分布
-        moving_cadence_pts = [
-            pt
-            for pt in sanitized_points
-            if pt.get("cadence") is not None and float(pt.get("speed") or 0.0) >= OFFLINE_MOVING_SPEED_MPS
-        ]
-        if not moving_cadence_pts:
-            moving_cadence_pts = [pt for pt in sanitized_points if pt.get("cadence") is not None]
+        # 时间加权（dt）踏频特征：有效踩踏 vs 0 RPM 滑行、爬坡/平路踏频对比、三档区间分布
+        cadence_weighted_moving: list[tuple[dict[str, Any], float]] = []
+        cadence_weighted_all: list[tuple[dict[str, Any], float]] = []
+        n_san = len(sanitized_points)
+        for idx, pt in enumerate(sanitized_points):
+            ts = pt.get("ts")
+            if idx == 0:
+                if n_san >= 2 and isinstance(ts, datetime) and isinstance(sanitized_points[1].get("ts"), datetime):
+                    first_delta = (sanitized_points[1]["ts"] - ts).total_seconds()
+                    dt = first_delta if (0.0 < first_delta <= OFFLINE_PAUSE_GAP_SECONDS) else 1.0
+                else:
+                    dt = 1.0
+            else:
+                prev_ts = sanitized_points[idx - 1].get("ts")
+                if isinstance(ts, datetime) and isinstance(prev_ts, datetime):
+                    raw_delta = (ts - prev_ts).total_seconds()
+                    dt = raw_delta if (0.0 < raw_delta <= OFFLINE_PAUSE_GAP_SECONDS) else 1.0
+                else:
+                    dt = 1.0
+            if pt.get("cadence") is None:
+                continue
+            cadence_weighted_all.append((pt, dt))
+            if float(pt.get("speed") or 0.0) >= OFFLINE_MOVING_SPEED_MPS:
+                cadence_weighted_moving.append((pt, dt))
+
+        cadence_weighted_pts = cadence_weighted_moving if cadence_weighted_moving else cadence_weighted_all
 
         coasting_pct: float | None = None
         climb_avg_cadence_rpm: int | None = None
         flat_avg_cadence_rpm: int | None = None
         low_heavy_pct: float | None = None
 
-        if moving_cadence_pts:
-            total_cad_samples = len(moving_cadence_pts)
-            active_pts = [pt for pt in moving_cadence_pts if int(pt["cadence"]) > 0]
-            active_pedaling_pct = round(100.0 * len(active_pts) / total_cad_samples, 1)
-            coasting_pct = round(max(0.0, 100.0 - active_pedaling_pct), 1)
-            cadence_payload["active_pedaling_pct"] = active_pedaling_pct
-            cadence_payload["coasting_zero_cadence_pct"] = coasting_pct
+        if cadence_weighted_pts:
+            total_cad_dt = sum(dt for _, dt in cadence_weighted_pts)
+            active_weighted = [(pt, dt) for pt, dt in cadence_weighted_pts if int(pt["cadence"]) > 0]
+            active_cad_dt = sum(dt for _, dt in active_weighted)
+            if total_cad_dt > 0.0:
+                active_pedaling_pct = round(100.0 * active_cad_dt / total_cad_dt, 1)
+                coasting_pct = round(max(0.0, 100.0 - active_pedaling_pct), 1)
+                cadence_payload["active_pedaling_pct"] = active_pedaling_pct
+                cadence_payload["coasting_zero_cadence_pct"] = coasting_pct
 
-            if active_pts:
-                n_active = len(active_pts)
-                low_heavy_pct = round(100.0 * sum(1 for pt in active_pts if int(pt["cadence"]) < 70) / n_active, 1)
-                efficient_pct = round(
-                    100.0 * sum(1 for pt in active_pts if 70 <= int(pt["cadence"]) <= 95) / n_active,
-                    1,
-                )
+            if active_weighted and active_cad_dt > 0.0:
+                low_heavy_dt = sum(dt for pt, dt in active_weighted if int(pt["cadence"]) < 70)
+                efficient_dt = sum(dt for pt, dt in active_weighted if 70 <= int(pt["cadence"]) <= 95)
+                low_heavy_pct = round(100.0 * low_heavy_dt / active_cad_dt, 1)
+                efficient_pct = round(100.0 * efficient_dt / active_cad_dt, 1)
                 high_pct = round(max(0.0, 100.0 - low_heavy_pct - efficient_pct), 1)
                 cadence_payload["cadence_zones_pct"] = {
                     "low_heavy_lt70": low_heavy_pct,
@@ -5991,14 +6399,30 @@ def compute_ride_analysis_features(
                     "high_gt95": high_pct,
                 }
 
-                climb_rpms = [int(pt["cadence"]) for pt in active_pts if float(pt.get("grade") or 0.0) >= 3.0]
-                flat_rpms = [int(pt["cadence"]) for pt in active_pts if -1.5 <= float(pt.get("grade") or 0.0) < 3.0]
-                if len(climb_rpms) >= 3:
-                    climb_avg_cadence_rpm = int(round(sum(climb_rpms) / len(climb_rpms)))
-                    cadence_payload["climb_avg_cadence_rpm"] = climb_avg_cadence_rpm
-                if len(flat_rpms) >= 3:
-                    flat_avg_cadence_rpm = int(round(sum(flat_rpms) / len(flat_rpms)))
-                    cadence_payload["flat_avg_cadence_rpm"] = flat_avg_cadence_rpm
+                climb_weighted = [
+                    (int(pt["cadence"]), dt)
+                    for pt, dt in active_weighted
+                    if float(pt.get("grade") or 0.0) >= 3.0
+                ]
+                flat_weighted = [
+                    (int(pt["cadence"]), dt)
+                    for pt, dt in active_weighted
+                    if -1.5 <= float(pt.get("grade") or 0.0) < 3.0
+                ]
+                if len(climb_weighted) >= 3:
+                    climb_dt = sum(dt for _, dt in climb_weighted)
+                    if climb_dt > 0.0:
+                        climb_avg_cadence_rpm = int(
+                            round(sum(rpm * dt for rpm, dt in climb_weighted) / climb_dt)
+                        )
+                        cadence_payload["climb_avg_cadence_rpm"] = climb_avg_cadence_rpm
+                if len(flat_weighted) >= 3:
+                    flat_dt = sum(dt for _, dt in flat_weighted)
+                    if flat_dt > 0.0:
+                        flat_avg_cadence_rpm = int(
+                            round(sum(rpm * dt for rpm, dt in flat_weighted) / flat_dt)
+                        )
+                        cadence_payload["flat_avg_cadence_rpm"] = flat_avg_cadence_rpm
 
         note_parts: list[str] = []
         if avg_cadence_rpm is not None:
@@ -6013,7 +6437,7 @@ def compute_ride_analysis_features(
         if climb_avg_cadence_rpm is not None and flat_avg_cadence_rpm is not None and flat_avg_cadence_rpm - climb_avg_cadence_rpm >= 8:
             note_parts.append(f"爬坡踏频降至 {climb_avg_cadence_rpm} RPM（低于平路 {flat_avg_cadence_rpm} RPM），上坡偏重齿比")
         if coasting_pct is not None and coasting_pct >= 25.0:
-            note_parts.append(f"滑行占比 {coasting_pct:.1f}% 偏高，路口或下坡溜车较多")
+            note_parts.append(f"滑行（0 RPM）占比 {coasting_pct:.1f}% 偏高，非踩踏时间占比较大")
         elif low_heavy_pct is not None and low_heavy_pct >= 35.0 and (avg_cadence_rpm is None or avg_cadence_rpm >= 70):
             note_parts.append(f"低于 70 RPM 的重齿比踩踏占比 {low_heavy_pct:.1f}%，可适当切轻齿比护膝")
 
@@ -6061,7 +6485,9 @@ def compute_ride_analysis_features(
             "bike_type": profile_bike_type or "unknown",
             "bike_type_cn": bike_type_cn or "未指定车型",
             "rider_weight_kg": round(eff_rider_weight_kg, 1),
+            "rider_weight_is_default": rider_weight_is_default,
             "bike_weight_kg": round(eff_bike_weight_kg, 1),
+            "bike_weight_is_default": bike_weight_is_default,
             "total_mass_kg": round(eff_total_mass_kg, 1),
             "max_hr_setting": profile_max_hr,
             "rest_hr_setting": profile_rest_hr,
@@ -6077,6 +6503,7 @@ def compute_ride_analysis_features(
             "distance_km": distance_km,
             "moving_time_display": _format_duration_cn(moving_time_s),
             "elapsed_time_display": _format_duration_cn(elapsed_time_s),
+            "pause_time_display": _format_duration_cn(pause_time_s),
             "pause_ratio_pct": pause_ratio_pct,
             "avg_moving_speed_kmh": avg_moving_speed_kmh,
             "max_speed_3s_kmh": max_speed_3s_kmh,
@@ -6085,8 +6512,10 @@ def compute_ride_analysis_features(
             "elev_gain_per_km": elev_gain_per_km,
             "terrain_type": terrain_type,
             "active_calories_kcal": active_calories_kcal,
+            "power_source": power_source,
             "avg_power_w": avg_power_w,
             "np_w": np_w,
+            "max_power_w": max_power_w,
             "power_to_weight_w_per_kg": power_to_weight_w_per_kg,
             "mechanical_work_kj": mechanical_work_kj,
             "pace_stability_note": pace_stability_note,
@@ -6097,12 +6526,15 @@ def compute_ride_analysis_features(
             "max_hr_bpm": max_hr_bpm,
             "avg_hr_pct_of_max": avg_hr_pct_of_max,
             "max_hr_pct_of_max": max_hr_pct_of_max,
+            "zones_5": karvonen_5_zones,
             "intensity_breakdown_pct": intensity_pct_payload,
             "intensity_breakdown_minutes": intensity_minutes_payload,
         },
         "post_workout_recovery": post_workout_recovery
         or {
             "has_recovery_data": False,
+            "has_one_minute_drop": False,
+            "has_recovery_curve": False,
             "drop_1m_bpm": None,
             "start_hr_bpm": None,
             "end_hr_bpm": None,
@@ -6119,7 +6551,9 @@ def compute_ride_analysis_features(
             "avg_np_30d_w": history_baseline.get("avg_np_30d_w"),
             "vs_30d_distance_pct": history_baseline.get("vs_30d_distance_pct"),
             "vs_30d_speed_pct": history_baseline.get("vs_30d_speed_pct"),
+            "vs_30d_speed_diff_kmh": history_baseline.get("vs_30d_speed_diff_kmh"),
             "vs_30d_hr_pct": history_baseline.get("vs_30d_hr_pct"),
+            "vs_30d_hr_diff_bpm": history_baseline.get("vs_30d_hr_diff_bpm"),
             "vs_30d_np_pct": history_baseline.get("vs_30d_np_pct"),
             "ride_count_7d": history_baseline["ride_count_7d"],
             "total_distance_7d_km": history_baseline["total_distance_7d_km"],
@@ -6499,7 +6933,7 @@ async def _invoke_llm_once(
     resolved_caps = capabilities or resolve_llm_provider_capabilities(api_base, model_name)
     endpoint = f"{api_base}/chat/completions"
     user_prompt = (
-        "请根据下面这次骑行遥测 JSON，严格按 v4 结构化格式返回中文分析（含 tag、summary、3 条 insights、nextRideTarget、advice；仅输出 JSON）：\n"
+        "请根据下面这次骑行遥测 JSON，严格按 v5 结构化格式返回中文分析（含 tag、summary、3 条 insights、nextRideTarget、advice；仅输出 JSON）：\n"
         f"{features_json_str}"
     )
 
@@ -6509,7 +6943,7 @@ async def _invoke_llm_once(
             {"role": "system", "content": CYCLING_COACH_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ],
-        "temperature": 0.35,
+        "temperature": 0.18,
         "max_tokens": max_tokens if max_tokens is not None else get_llm_max_tokens(),
     }
     if resolved_caps.supports_response_format:
@@ -6941,7 +7375,7 @@ def _extract_recovery_from_fingerprint(raw: str | None) -> dict[str, Any] | None
     rec = parsed.get("rec")
     if not rec or rec == "none":
         return None
-    m = re.match(r"^d(na|\d+)-s(na|\d+)-e(na|\d+)$", rec)
+    m = re.match(r"^d(na|-?\d+)-s(na|\d+)-e(na|\d+)$", rec)
     if not m:
         return None
     drop_val = None if m.group(1) == "na" else int(m.group(1))
@@ -7100,6 +7534,381 @@ def _read_cached_v2_analysis(
             user_id,
             ride_id,
         )
+        return None
+
+
+# MARK: - Zero-Schema Fail-Silent Open-Meteo Wind Helper & Heading Physics
+
+_CARDINAL_8_ZH: tuple[str, ...] = (
+    "北风",
+    "东北风",
+    "东风",
+    "东南风",
+    "南风",
+    "西南风",
+    "西风",
+    "西北风",
+)
+
+
+def _clear_weather_wind_caches() -> None:
+    with _live_wind_cache_lock:
+        _live_wind_cache.clear()
+    with _historical_wind_cache_lock:
+        _historical_wind_cache.clear()
+
+
+def _wind_direction_cardinal_zh(wind_from_deg: float) -> str:
+    if not math.isfinite(wind_from_deg):
+        return "北风"
+    idx = int(((wind_from_deg % 360.0) + 22.5) // 45.0) % 8
+    return _CARDINAL_8_ZH[idx]
+
+
+def _initial_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Spherical forward azimuth in degrees [0, 360): 0=N, 90=E, 180=S, 270=W."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dlambda = math.radians(lon2 - lon1)
+    y = math.sin(dlambda) * math.cos(phi2)
+    x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlambda)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def _quantize_weather_grid(lat: float, lon: float) -> tuple[int, int]:
+    return (
+        int(round(lat / WEATHER_WIND_GRID_DEGREES)),
+        int(round(lon / WEATHER_WIND_GRID_DEGREES)),
+    )
+
+
+async def _open_meteo_get_json(
+    url: str,
+    params: dict[str, Any],
+    *,
+    timeout: float = OPEN_METEO_TIMEOUT_SECONDS,
+) -> dict[str, Any] | None:
+    """Mockable fail-silent HTTP GET JSON helper for Open-Meteo (<= 3.0s timeout, zero API key)."""
+    eff_timeout = min(OPEN_METEO_TIMEOUT_SECONDS, max(0.2, float(timeout)))
+    try:
+        async with httpx.AsyncClient(timeout=eff_timeout) as client:
+            response = await client.get(url, params=params)
+        if response.status_code != 200:
+            return None
+        payload = response.json()
+        return payload if isinstance(payload, dict) else None
+    except Exception as exc:
+        logger.debug("Open-Meteo request failed silently (%s): %s", url, type(exc).__name__)
+        return None
+
+
+async def _fetch_open_meteo_live_wind(
+    lat: float,
+    lon: float,
+) -> dict[str, Any] | None:
+    """Fetch current 10m wind & temperature with 0.05-deg (~5 km) 15-min bounded TTL cache.
+
+    Never writes negative cache on transient failures.
+    """
+    if not (math.isfinite(lat) and math.isfinite(lon)) or abs(lat) > 90.0 or abs(lon) > 180.0:
+        return None
+
+    grid_key = _quantize_weather_grid(lat, lon)
+    now_mono = time.monotonic()
+
+    with _live_wind_cache_lock:
+        cached = _live_wind_cache.get(grid_key)
+        if cached is not None:
+            expires_at, cached_payload = cached
+            if now_mono < expires_at:
+                _live_wind_cache.move_to_end(grid_key)
+                return dict(cached_payload)
+            _live_wind_cache.pop(grid_key, None)
+
+    params = {
+        "latitude": round(lat, 4),
+        "longitude": round(lon, 4),
+        "current": "temperature_2m,wind_speed_10m,wind_direction_10m",
+        "wind_speed_unit": "kmh",
+        "timezone": "UTC",
+    }
+    raw = await _open_meteo_get_json(OPEN_METEO_FORECAST_URL, params, timeout=OPEN_METEO_TIMEOUT_SECONDS)
+    if not isinstance(raw, dict):
+        return None
+    current = raw.get("current")
+    if not isinstance(current, dict):
+        return None
+
+    wind_speed = _safe_float(current.get("wind_speed_10m"))
+    wind_dir = _safe_float(current.get("wind_direction_10m"))
+    temp_c = _safe_float(current.get("temperature_2m"))
+    if wind_speed is None or wind_speed < 0.0 or wind_dir is None:
+        return None
+
+    normalized_dir = round(wind_dir % 360.0, 1)
+    result: dict[str, Any] = {
+        "wind_speed_kmh": round(wind_speed, 1),
+        "wind_direction_from_deg": normalized_dir,
+        "cardinal_zh": _wind_direction_cardinal_zh(normalized_dir),
+        "temperature_c": round(temp_c, 1) if temp_c is not None else None,
+        "fetched_at": utc_now_iso(),
+    }
+
+    with _live_wind_cache_lock:
+        _live_wind_cache[grid_key] = (time.monotonic() + WEATHER_WIND_CACHE_TTL_SECONDS, dict(result))
+        _live_wind_cache.move_to_end(grid_key)
+        while len(_live_wind_cache) > WEATHER_WIND_CACHE_MAX_SIZE:
+            _live_wind_cache.popitem(last=False)
+
+    return result
+
+
+async def _fetch_open_meteo_historical_hourly_wind(
+    lat: float,
+    lon: float,
+    start_dt_utc: datetime,
+    end_dt_utc: datetime,
+    *,
+    now_utc: datetime | None = None,
+) -> list[dict[str, Any]] | None:
+    """Fetch hourly wind/temp covering [start_dt_utc, end_dt_utc] from Open-Meteo (fail-silent)."""
+    if not (math.isfinite(lat) and math.isfinite(lon)) or abs(lat) > 90.0 or abs(lon) > 180.0:
+        return None
+
+    ref_now = now_utc or datetime.now(timezone.utc)
+    use_forecast = (ref_now - start_dt_utc) <= timedelta(days=6) and start_dt_utc <= (ref_now + timedelta(hours=1))
+    source_kind = "forecast" if use_forecast else "archive"
+    start_date_str = start_dt_utc.strftime("%Y-%m-%d")
+    end_date_str = end_dt_utc.strftime("%Y-%m-%d")
+    grid_lat, grid_lon = _quantize_weather_grid(lat, lon)
+    cache_key = (grid_lat, grid_lon, start_date_str, end_date_str, source_kind)
+    now_mono = time.monotonic()
+
+    with _historical_wind_cache_lock:
+        cached = _historical_wind_cache.get(cache_key)
+        if cached is not None:
+            expires_at, cached_samples = cached
+            if now_mono < expires_at:
+                _historical_wind_cache.move_to_end(cache_key)
+                return list(cached_samples)
+            _historical_wind_cache.pop(cache_key, None)
+
+    if use_forecast:
+        url = OPEN_METEO_FORECAST_URL
+        params: dict[str, Any] = {
+            "latitude": round(lat, 4),
+            "longitude": round(lon, 4),
+            "past_days": 7,
+            "forecast_days": 1,
+            "hourly": "temperature_2m,wind_speed_10m,wind_direction_10m",
+            "wind_speed_unit": "kmh",
+            "timezone": "UTC",
+        }
+    else:
+        url = OPEN_METEO_ARCHIVE_URL
+        params = {
+            "latitude": round(lat, 4),
+            "longitude": round(lon, 4),
+            "start_date": start_date_str,
+            "end_date": end_date_str,
+            "hourly": "temperature_2m,wind_speed_10m,wind_direction_10m",
+            "wind_speed_unit": "kmh",
+            "timezone": "UTC",
+        }
+
+    raw = await _open_meteo_get_json(url, params, timeout=OPEN_METEO_TIMEOUT_SECONDS)
+    if not isinstance(raw, dict):
+        return None
+    hourly = raw.get("hourly")
+    if not isinstance(hourly, dict):
+        return None
+
+    times = hourly.get("time")
+    speeds = hourly.get("wind_speed_10m")
+    dirs = hourly.get("wind_direction_10m")
+    temps = hourly.get("temperature_2m")
+    if not (isinstance(times, list) and isinstance(speeds, list) and isinstance(dirs, list)):
+        return None
+
+    samples: list[dict[str, Any]] = []
+    n = min(len(times), len(speeds), len(dirs))
+    for i in range(n):
+        ts = _parse_utc_datetime(times[i])
+        spd = _safe_float(speeds[i])
+        wdir = _safe_float(dirs[i])
+        if ts is None or spd is None or spd < 0.0 or wdir is None:
+            continue
+        temp_val = _safe_float(temps[i]) if isinstance(temps, list) and i < len(temps) else None
+        samples.append(
+            {
+                "ts": ts,
+                "wind_speed_kmh": spd,
+                "wind_from_deg": wdir % 360.0,
+                "temperature_c": temp_val,
+            }
+        )
+
+    if not samples:
+        return None
+
+    with _historical_wind_cache_lock:
+        _historical_wind_cache[cache_key] = (
+            time.monotonic() + HISTORICAL_WIND_CACHE_TTL_SECONDS,
+            list(samples),
+        )
+        _historical_wind_cache.move_to_end(cache_key)
+        while len(_historical_wind_cache) > HISTORICAL_WIND_CACHE_MAX_SIZE:
+            _historical_wind_cache.popitem(last=False)
+
+    return samples
+
+
+def _compute_ride_weather_wind_context(
+    sanitized_points: list[dict[str, Any]],
+    hourly_samples: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Compute distance-weighted headwind/tailwind/crosswind alignment against track headings.
+
+    Meteorological `wind_from_deg` is the bearing wind blows FROM (moving toward `(wind_from_deg + 180) % 360`):
+    - `cos(heading_deg - wind_from_deg) > 0.5` -> headwind (`逆风`)
+    - `cos(heading_deg - wind_from_deg) < -0.5` -> tailwind (`顺风`)
+    - otherwise -> crosswind (`侧风`)
+    """
+    if len(sanitized_points) < 2 or not hourly_samples:
+        return None
+
+    ordered_hourly = sorted(hourly_samples, key=lambda item: item["ts"])
+
+    def _nearest_hourly(target_ts: datetime) -> dict[str, Any] | None:
+        best: dict[str, Any] | None = None
+        best_diff = 5400.0 + 1.0  # <= 90 minutes tolerance
+        for sample in ordered_hourly:
+            diff = abs((sample["ts"] - target_ts).total_seconds())
+            if diff < best_diff:
+                best_diff = diff
+                best = sample
+        return best if best_diff <= 5400.0 else None
+
+    segments: list[tuple[float, str, float, float, float | None]] = []
+    for idx in range(1, len(sanitized_points)):
+        prev = sanitized_points[idx - 1]
+        curr = sanitized_points[idx]
+        dt = (curr["ts"] - prev["ts"]).total_seconds()
+        if dt <= 0.0 or dt > OFFLINE_POWER_INTEGRATION_MAX_GAP_SECONDS:
+            continue
+        ds = _haversine_meters(prev["lat"], prev["lon"], curr["lat"], curr["lon"])
+        if not math.isfinite(ds) or ds < 2.0:
+            continue
+        seg_speed = ds / dt
+        if seg_speed < OFFLINE_MOVING_SPEED_MPS or seg_speed > MAX_VALID_SPEED_MPS:
+            continue
+
+        mid_ts = prev["ts"] + timedelta(seconds=dt * 0.5)
+        w = _nearest_hourly(mid_ts)
+        if w is None:
+            continue
+
+        heading_deg = _initial_bearing_deg(prev["lat"], prev["lon"], curr["lat"], curr["lon"])
+        cos_align = math.cos(math.radians(heading_deg - w["wind_from_deg"]))
+        if cos_align > 0.5:
+            exposure = "逆风"
+        elif cos_align < -0.5:
+            exposure = "顺风"
+        else:
+            exposure = "侧风"
+        segments.append((ds, exposure, w["wind_speed_kmh"], w["wind_from_deg"], w["temperature_c"]))
+
+    if not segments:
+        return None
+
+    total_dist = sum(s[0] for s in segments)
+    if total_dist <= 0.0:
+        return None
+
+    totals_by_type = {"逆风": 0.0, "顺风": 0.0, "侧风": 0.0}
+    first_half_totals = {"逆风": 0.0, "顺风": 0.0, "侧风": 0.0}
+    second_half_totals = {"逆风": 0.0, "顺风": 0.0, "侧风": 0.0}
+    half_target = total_dist * 0.5
+    cum_dist = 0.0
+
+    speed_weighted = 0.0
+    sin_sum = 0.0
+    cos_sum = 0.0
+    temp_weighted = 0.0
+    temp_dist = 0.0
+
+    for ds, exposure, wspd, wfrom, temp_c in segments:
+        totals_by_type[exposure] += ds
+        speed_weighted += wspd * ds
+        rad = math.radians(wfrom)
+        sin_sum += math.sin(rad) * ds
+        cos_sum += math.cos(rad) * ds
+        if temp_c is not None:
+            temp_weighted += temp_c * ds
+            temp_dist += ds
+
+        if cum_dist >= half_target:
+            second_half_totals[exposure] += ds
+        elif cum_dist + ds <= half_target:
+            first_half_totals[exposure] += ds
+        else:
+            first_part = half_target - cum_dist
+            first_half_totals[exposure] += first_part
+            second_half_totals[exposure] += max(0.0, ds - first_part)
+        cum_dist += ds
+
+    # Largest-remainder integer percentages summing to 100
+    exact = [(k, (totals_by_type[k] / total_dist) * 100.0) for k in ("逆风", "顺风", "侧风")]
+    floors = {k: int(math.floor(val)) for k, val in exact}
+    remainder = 100 - sum(floors.values())
+    if remainder > 0:
+        ranked = sorted(exact, key=lambda item: (item[1] - floors[item[0]]), reverse=True)
+        for k, _ in ranked[:remainder]:
+            floors[k] += 1
+
+    avg_wind_speed = round(speed_weighted / total_dist, 1)
+    mean_dir = (math.degrees(math.atan2(sin_sum, cos_sum)) + 360.0) % 360.0
+    mean_dir_rounded = round(mean_dir, 1)
+    avg_temp_c = round(temp_weighted / temp_dist, 1) if temp_dist > 0.0 else None
+
+    def _dominant(bucket: dict[str, float]) -> str:
+        return max(("逆风", "顺风", "侧风"), key=lambda k: bucket[k])
+
+    return {
+        "wind_speed_kmh": avg_wind_speed,
+        "wind_direction_from_deg": mean_dir_rounded,
+        "cardinal_zh": _wind_direction_cardinal_zh(mean_dir_rounded),
+        "temperature_c": avg_temp_c,
+        "headwind_pct": floors["逆风"],
+        "tailwind_pct": floors["顺风"],
+        "crosswind_pct": floors["侧风"],
+        "first_half_dominant": _dominant(first_half_totals),
+        "second_half_dominant": _dominant(second_half_totals),
+    }
+
+
+async def _fetch_ride_weather_wind_for_track(
+    raw_track_points: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """On-demand fail-silent wind context builder for AI analysis (zero DB schema change)."""
+    try:
+        sanitized = _sanitize_track_points(raw_track_points)
+        if len(sanitized) < 2:
+            return None
+        mid_pt = sanitized[len(sanitized) // 2]
+        start_dt = sanitized[0]["ts"]
+        end_dt = sanitized[-1]["ts"]
+        hourly = await _fetch_open_meteo_historical_hourly_wind(
+            lat=mid_pt["lat"],
+            lon=mid_pt["lon"],
+            start_dt_utc=start_dt,
+            end_dt_utc=end_dt,
+        )
+        if not hourly:
+            return None
+        return _compute_ride_weather_wind_context(sanitized, hourly)
+    except Exception as exc:
+        logger.debug("Fail-silent ride wind context skipped: %s", type(exc).__name__)
         return None
 
 
@@ -7562,6 +8371,7 @@ class RideAnalysisScheduler:
         dict[str, Any] | None,
         dict[str, Any] | None,
         str | None,
+        list[dict[str, Any]] | None,
     ]:
         if preloaded_lookup is not None:
             paths = preloaded_lookup["paths"]
@@ -7583,7 +8393,7 @@ class RideAnalysisScheduler:
                     post_workout_recovery=eff_recovery,
                     precomputed_drivetrain=drivetrain_usage,
                 )
-            return paths, ride_updated_at, expected_fingerprint, None, llm_features, visual_payload, tag_tone
+            return paths, ride_updated_at, expected_fingerprint, None, llm_features, visual_payload, tag_tone, raw_track_points
 
         paths = get_existing_user_storage_ready(user_id)
         if paths is None:
@@ -7615,7 +8425,7 @@ class RideAnalysisScheduler:
                 preserve_cached_recovery=preserve_cached_recovery,
             )
             if cached is not None:
-                return paths, ride_updated_at, expected_fingerprint, cached, None, None, None
+                return paths, ride_updated_at, expected_fingerprint, cached, None, None, None, None
 
             if raw_track_points is None:
                 raw_track_points = _load_ride_track_points_for_analysis(paths, ride_id)
@@ -7628,7 +8438,7 @@ class RideAnalysisScheduler:
                 post_workout_recovery=eff_recovery,
                 precomputed_drivetrain=drivetrain_usage,
             )
-            return paths, ride_updated_at, expected_fingerprint, None, llm_features, visual_payload, tag_tone
+            return paths, ride_updated_at, expected_fingerprint, None, llm_features, visual_payload, tag_tone, raw_track_points
 
     @staticmethod
     def _persist_analysis_report_sync(
@@ -7838,6 +8648,7 @@ class RideAnalysisScheduler:
             llm_features,
             visual_payload,
             tag_tone,
+            raw_track_points,
         ) = await asyncio.to_thread(
             self._prepare_analysis_payload_sync,
             user_id=user_id,
@@ -7857,6 +8668,11 @@ class RideAnalysisScheduler:
         if cached is not None:
             return cached
         assert llm_features is not None and visual_payload is not None and tag_tone is not None
+
+        if raw_track_points:
+            weather_wind = await _fetch_ride_weather_wind_for_track(raw_track_points)
+            if weather_wind is not None:
+                llm_features["weather_wind"] = weather_wind
 
         await self._slot_gate.acquire(is_foreground=is_foreground)
         try:

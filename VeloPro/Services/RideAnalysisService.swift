@@ -4,7 +4,7 @@
 //
 //  多用户严格隔离的双端缓存骑行分析服务：
 //  - 本地文件按用户分目录缓存：Application Support/VeloPro/Reports/<user_id>/<ride_id>.json
-//  - 校验 userID 归属、schemaVersion == 4 与 rideUpdatedAt 新鲜度；自动淘汰并清理旧版缓存
+//  - 校验 userID 归属、schemaVersion == 5 与 rideUpdatedAt 新鲜度；自动淘汰并清理旧版缓存
 //  - 支持活动页后台低优先级静默预拉取最近 5 条有效骑行，打开详情页本地命中 0 延迟无感渲染
 //  - 自动携带当前用户最大心率、静息心率与车型上下文，使有氧/无氧分析因人而异
 //
@@ -56,7 +56,7 @@ actor RideAnalysisCacheStore {
             .appending(path: "\(rideID.uuidString).json", directoryHint: .notDirectory)
     }
 
-    /// 后台 actor 内安全读取本地已落盘的 `v4` 有效缓存（校验用户归属与 Schema 版本，不在 `@MainActor` 同步调用）。
+    /// 后台 actor 内安全读取本地已落盘的 `v5` 有效缓存（校验用户归属与 Schema 版本，不在 `@MainActor` 同步调用）。
     private func readFromDisk(for rideID: UUID, userID: String) -> RideAnalysisReport? {
         guard let url = try? fileURL(for: rideID, userID: userID),
               FileManager.default.fileExists(atPath: url.path(percentEncoded: false)),
@@ -372,7 +372,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
             gearSummary: gearUsageSummary
         )
 
-        // 1. 优先命中当前用户本地 v4 缓存（校验 userID 归属、rideUpdatedAt 与上下文指纹）
+        // 1. 优先命中当前用户本地 v5 缓存（校验 userID 归属、rideUpdatedAt 与上下文指纹）
         if !forceRefresh {
             if let inMemory = memoryCachedReport(for: ride.id, userID: requestUserID),
                inMemory.isValidCache(
@@ -420,7 +420,7 @@ nonisolated final class RideAnalysisService: RideAnalysisServiceProtocol, Sendab
             }
         }
 
-        // 3. 拉取云端 v4 分析报告（服务端返回 404 且本地记录有效时兜底补传一次后重试）
+        // 3. 拉取云端 v5 分析报告（服务端返回 404 且本地记录有效时兜底补传一次后重试）
         do {
             let report = try await requestRemoteAnalysis(
                 rideID: targetRideID,

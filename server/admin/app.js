@@ -2790,7 +2790,7 @@ function updateBatchRegenUi(statusData) {
       parts.push(`结束于 ${formatDateTimeCompact(statusData.finishedAt)}`);
     }
   } else {
-    parts.push("支持仅升级旧版或缺失报告，或全量重新生成 v4 报告。");
+    parts.push("支持仅升级旧版或缺失报告，或全量重新生成 v5 报告。");
   }
   summaryEl.textContent = parts.join(" · ");
 
@@ -2819,7 +2819,7 @@ function scheduleBatchRegenPoll() {
         rideDetailCache.clear();
         const msg = st.failed > 0
           ? `批量升级结束：成功 ${st.succeeded} 条，失败 ${st.failed} 条`
-          : `批量升级完成：共更新 ${st.succeeded} 条 v4 报告`;
+          : `批量升级完成：共更新 ${st.succeeded} 条 v5 报告`;
         showToast(msg, st.failed > 0 ? "error" : "success");
       }
     } catch (_) {
@@ -2888,7 +2888,7 @@ function buildBatchRegenCard(backupsList, initialStatus, llmConfigured) {
         showToast(`已启动批量升级，共 ${st.total} 条有效骑行`, "success");
         scheduleBatchRegenPoll();
       } else {
-        showToast("所有目标骑行均已是最新 v4 报告，无需重刷", "success");
+        showToast("所有目标骑行均已是最新 v5 报告，无需重刷", "success");
       }
     } catch (err) {
       showToast(`启动批量升级失败：${err.message}`, "error");

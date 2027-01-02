@@ -186,6 +186,7 @@ struct RideScreenView: View {
                 isScreenLocked: isScreenLocked,
                 isVisible: displayMode == .map,
                 bottomInset: bottomPanelHeight,
+                windServerSettings: activeSettings,
                 onLockScreen: lockScreenAction,
                 onLockedTap: pulseUnlockControlAction,
                 onOpenSettings: openSettingsAction

@@ -223,6 +223,20 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         server_main._tts_cache_tracked_dir = None
         server_main._admin_audit_line_count = None
         server_main._admin_audit_tracked_path = None
+        server_main._clear_weather_wind_caches()
+
+        # Keep entire backend test suite 100% offline: never reach live Open-Meteo during unittest
+        self._orig_open_meteo_get_json = server_main._open_meteo_get_json
+
+        async def _offline_open_meteo_stub(
+            url: str,
+            params: dict[str, Any],
+            *,
+            timeout: float = server_main.OPEN_METEO_TIMEOUT_SECONDS,
+        ) -> dict[str, Any] | None:
+            return None
+
+        server_main._open_meteo_get_json = _offline_open_meteo_stub
 
         self._client_cm = TestClient(
             server_main.app,
@@ -234,6 +248,8 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         try:
             self._client_cm.__exit__(None, None, None)
         finally:
+            server_main._open_meteo_get_json = self._orig_open_meteo_get_json
+            server_main._clear_weather_wind_caches()
             for k, v in self._env_backup.items():
                 if v is None:
                     os.environ.pop(k, None)
@@ -2838,7 +2854,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
 
     # 14. AI Analysis v4: Full Sports-Science Feature Injection & Deterministic Visual Contract
     def test_ai_v4_sports_science_features_and_visual_contract(self) -> None:
-        self.assertEqual(server_main.REPORT_SCHEMA_VERSION, 4)
+        self.assertEqual(server_main.REPORT_SCHEMA_VERSION, 5)
 
         # Configure rider profile with custom weight & HR bounds for exact W/kg and HR% verification
         put_prof = self.client.put(
@@ -2880,7 +2896,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             spd = 8.6 if is_second else 7.4
             hr = 154 if is_second else 142
             pwr = 210.0 if is_second else 170.0
-            alt = 10.0 + (i * 0.55 if i < 40 else 22.0 + (i - 40) * 0.1)
+            alt = 10.0 + (i * 0.65 if i < 40 else 26.0 + (i - 40) * 0.1)
             cad = 0 if (i % 12 == 0) else (66 if i < 40 else 86)
             if i > 0:
                 cum_dist += spd * 5.0
@@ -2984,8 +3000,8 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertIsNotNone(base_f["total_moving_time_7d_hours"])
         self.assertGreater(base_f["total_moving_time_7d_hours"], 0.0)
 
-        # Verify Task 2 v4 top-level contract & deterministic visual payload
-        self.assertEqual(body["schemaVersion"], 4)
+        # Verify Task 2 v5 top-level contract & deterministic visual payload
+        self.assertEqual(body["schemaVersion"], 5)
         self.assertEqual(len(body["insights"]), 3)
         self.assertEqual(len(body["highlights"]), 3)
         for ins in body["insights"]:
@@ -3177,7 +3193,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                     ride_id, ride_updated_at, model, report_json, generated_at, schema_version, context_fingerprint
                 ) VALUES (?, ?, ?, ?, ?, ?, ?);
                 """,
-                (ride_v4, str(row_v4["updated_at"]), "glm-4.7-flash", v4_cached_json, str(row_v4["updated_at"]), 4, ""),
+                (ride_v4, str(row_v4["updated_at"]), "glm-4.7-flash", v4_cached_json, str(row_v4["updated_at"]), server_main.REPORT_SCHEMA_VERSION, ""),
             )
             conn.commit()
 
@@ -3222,13 +3238,13 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             self.assertIsNotNone(status_body["finishedAt"])
             self.assertEqual(set(regenerated_titles), {"旧版v3待升级", "用户B缺失缓存"})
 
-            # Verify DB schema_version upgraded to 4 for ride_v3 and ride_b_missing, while ride_v4 kept original
+            # Verify DB schema_version upgraded to current (5) for ride_v3 and ride_b_missing, while ride_v4 kept original
             with server_main.get_user_db(paths_a) as conn:
                 v3_now = conn.execute(
                     "SELECT schema_version, report_json FROM ride_ai_reports WHERE ride_id = ?;",
                     (ride_v3,),
                 ).fetchone()
-                self.assertEqual(int(v3_now["schema_version"]), 4)
+                self.assertEqual(int(v3_now["schema_version"]), server_main.REPORT_SCHEMA_VERSION)
                 self.assertIn("批量升级成功", str(v3_now["report_json"]))
                 v4_now = conn.execute(
                     "SELECT report_json FROM ride_ai_reports WHERE ride_id = ?;",
@@ -3243,7 +3259,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                     (ride_b_missing,),
                 ).fetchone()
                 self.assertIsNotNone(b_now)
-                self.assertEqual(int(b_now["schema_version"]), 4)
+                self.assertEqual(int(b_now["schema_version"]), server_main.REPORT_SCHEMA_VERSION)
 
             # 4. Trigger onlyOutdated=false scoped to USER_A -> regenerates both valid USER_A rides (total=2), ignores tiny & USER_B
             regenerated_titles.clear()
@@ -3528,7 +3544,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                     (shared_ride_id,),
                 ).fetchone()
                 self.assertIsNotNone(row_a)
-                self.assertEqual(int(row_a["schema_version"]), 4)
+                self.assertEqual(int(row_a["schema_version"]), server_main.REPORT_SCHEMA_VERSION)
                 self.assertIn("山地90kg", str(row_a["report_json"]))
                 self.assertNotIn("公路55kg", str(row_a["report_json"]))
 
@@ -3538,7 +3554,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                     (shared_ride_id,),
                 ).fetchone()
                 self.assertIsNotNone(row_b)
-                self.assertEqual(int(row_b["schema_version"]), 4)
+                self.assertEqual(int(row_b["schema_version"]), server_main.REPORT_SCHEMA_VERSION)
                 self.assertIn("公路55kg", str(row_b["report_json"]))
                 self.assertNotIn("山地90kg", str(row_b["report_json"]))
 
@@ -3596,7 +3612,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
                     (old_ride_a_id,),
                 ).fetchone()
                 self.assertIsNotNone(old_row)
-                self.assertEqual(int(old_row["schema_version"]), 4)
+                self.assertEqual(int(old_row["schema_version"]), server_main.REPORT_SCHEMA_VERSION)
                 self.assertIn("用户A60天前老骑行", str(old_row["report_json"]))
 
                 cur_row_a = conn_a.execute(
@@ -3807,7 +3823,7 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
         self.assertEqual(cogs[0]["usagePct"], 0.0)
 
     def test_47_ai_v4_drivetrain_features_prompt_fallback_and_fingerprint_compat(self) -> None:
-        self.assertEqual(server_main.REPORT_SCHEMA_VERSION, 4)
+        self.assertEqual(server_main.REPORT_SCHEMA_VERSION, 5)
         # Verify prompt guidelines for drivetrain + anti-fabrication guard
         self.assertIn("drivetrain", server_main.CYCLING_COACH_SYSTEM_PROMPT)
         self.assertIn("heavy_gear_low_cadence_pct", server_main.CYCLING_COACH_SYSTEM_PROMPT)
@@ -6479,6 +6495,407 @@ class VeloProAdminBackendIsolationTests(unittest.TestCase):
             if writer_conn.in_transaction:
                 writer_conn.execute("ROLLBACK;")
             writer_conn.close()
+
+    # 80. Batch 3 Part A: AI v5 Factual Parity, Terrain Tiers, 5-Zone Karvonen, Signed Recovery & Prompt Guardrails
+    def test_80_ai_v5_factual_parity_terrain_karvonen_signed_recovery_and_prompt_guardrails(self) -> None:
+        self.assertEqual(server_main.REPORT_SCHEMA_VERSION, 5)
+
+        # 1. Terrain tiers: 150m climb MUST NEVER be classified as "平路" / "纯平路"
+        self.assertEqual(server_main._classify_terrain_type(20.0, 1.0), "平路")
+        self.assertEqual(server_main._classify_terrain_type(80.0, 2.0), "微起伏")
+        self.assertNotIn(server_main._classify_terrain_type(150.0, 5.0), ("平路", "纯平路"))
+        self.assertNotIn(server_main._classify_terrain_type(150.0, 3.0), ("平路", "纯平路"))
+        self.assertEqual(server_main._classify_terrain_type(150.0, 5.0), "起伏爬坡")
+        self.assertEqual(server_main._classify_terrain_type(450.0, 7.5), "爬坡路线")
+
+        # 2. Time-weighted (dt) Normalized Power: 0.2 Hz (dt=5s) 60s ride with 30s at 300W & 30s at 100W
+        #    True 30s rolling window sees pure 300W and pure 100W blocks -> NP significantly above avg (200W),
+        #    unlike naive 30-sample count which would average only 12 samples (< 30) and return flat mean 200W.
+        np_dt = server_main._compute_normalized_power([300.0] * 6 + [100.0] * 6, durations=[5.0] * 12)
+        self.assertIsNotNone(np_dt)
+        self.assertGreater(np_dt, 220.0)
+        self.assertLessEqual(np_dt, 300.0)
+
+        # 3. Signed post-workout recovery HR & fingerprint roundtrip
+        neg_rec = server_main._sanitize_post_workout_recovery(
+            recovery_drop_1m=-6,
+            recovery_start_hr=142,
+            recovery_end_hr=146,
+        )
+        self.assertIsNotNone(neg_rec)
+        self.assertTrue(neg_rec["has_recovery_data"])
+        self.assertTrue(neg_rec["has_one_minute_drop"])
+        self.assertTrue(neg_rec["has_recovery_curve"])
+        self.assertEqual(neg_rec["drop_1m_bpm"], -6)
+        self.assertIn("反升", str(neg_rec["recovery_status"]))
+
+        fp_neg = server_main._build_analysis_context_fingerprint({"max_hr": 190, "rest_hr": 60}, neg_rec)
+        self.assertIn("rec=d-6-s142-e146", fp_neg)
+        restored_neg = server_main._extract_recovery_from_fingerprint(fp_neg)
+        self.assertIsNotNone(restored_neg)
+        self.assertEqual(restored_neg["drop_1m_bpm"], -6)
+
+        curve_only = server_main._sanitize_post_workout_recovery(
+            recovery_drop_1m=None,
+            recovery_start_hr=150,
+            recovery_end_hr=120,
+        )
+        self.assertIsNotNone(curve_only)
+        self.assertTrue(curve_only["has_recovery_data"])
+        self.assertFalse(curve_only["has_one_minute_drop"])
+        self.assertTrue(curve_only["has_recovery_curve"])
+        self.assertIsNone(curve_only["drop_1m_bpm"])
+        self.assertIsNone(curve_only["recovery_status"])
+
+        # 4. End-to-end feature extraction: despiked HR, avg<=max HR, 5-zone Karvonen BPM ranges,
+        #    dt-weighted cadence (varied dt), 2m barometer noise excluded from max_climb_km,
+        #    power_source="estimated", default weight flags, pre-computed diffs, no hallucination note.
+        base_dt = datetime(2026, 12, 10, 7, 0, 0, tzinfo=timezone.utc)
+        # Seed 2 baseline rides for 30d diff checks
+        for days_back, spd, hr in ((5, 7.0, 140), (2, 7.5, 145)):
+            st = base_dt - timedelta(days=days_back)
+            h_pts = _make_track_points(start_dt=st, count=60, step_seconds=5, speed_mps=spd, hr_base=hr, power_watts=170.0)
+            self._upload_ride(self.USER_A, _make_ride_payload(title=f"v5基线-{days_back}", start_dt=st, track_points=h_pts))
+
+        pts: list[dict[str, Any]] = []
+        cum_dist = 0.0
+        cur_ts = base_dt
+        for i in range(120):
+            # Vary dt: first 35 points coasting at dt=4s (140s total), next 85 points pedaling at dt=1s (85s total)
+            # Total distance ~ 225s * 10 m/s = 2250m (>= 2 full km splits for km_highlights).
+            # Sample count would say 29.2% coasting; true dt-weighted says ~62% coasting!
+            step = 4 if i < 35 else 1
+            if i > 0:
+                cur_ts = cur_ts + timedelta(seconds=step)
+                cum_dist += 10.0 * step
+            # Isolated optical HR spike at i=50 (220 bpm between 148 bpm neighbors)
+            hr = 220 if i == 50 else 148
+            cad = 0 if i < 35 else (66 if i < 70 else 88)
+            # Only ~2.0m barometer drift per km -> MUST NOT trigger max_climb_km
+            alt = 10.0 + (cum_dist / 1000.0) * 2.0
+            pts.append(
+                {
+                    "timestamp": _iso(cur_ts),
+                    "latitude": round(31.2304 + cum_dist / 111_320.0, 6),
+                    "longitude": 121.4737,
+                    "altitude": round(alt, 2),
+                    "horizontalAccuracy": 4.0,
+                    "speed": 10.0,
+                    "heartRate": hr,
+                    "estimatedPower": 0.0 if cad == 0 else 190.0,
+                    "cadence": cad,
+                    "grade": 3.5 if 35 <= i < 70 else 0.2,
+                    "distanceFromStart": round(cum_dist, 1),
+                }
+            )
+        payload = _make_ride_payload(title="v5事实对齐校验", start_dt=base_dt, track_points=pts)
+        # Deliberately pass raw un-despiked maxHeartRate=220 and elevationGain=150m over 30km
+        payload["totalDistance"] = 30_000.0
+        payload["totalElevationGain"] = 150.0
+        payload["averageHeartRate"] = 155
+        payload["maxHeartRate"] = 220
+        payload["averagePower"] = 185.0
+        payload["maxPower"] = 170.0  # deliberately broken < avg to prove invariant enforcement
+        payload["normalizedPowerWatts"] = 260.0  # deliberately > maxPower
+        payload["averageCadence"] = 80
+        payload["maxCadence"] = 92
+        ride_id = self._upload_ride(self.USER_A, payload)
+
+        paths = server_main.get_user_storage_paths(self.USER_A)
+        with server_main.get_user_db(paths) as conn:
+            ride_row = conn.execute("SELECT * FROM rides WHERE id = ?;", (ride_id,)).fetchone()
+            profile = server_main._load_user_profile(conn)
+            raw_pts = server_main._load_ride_track_points_for_analysis(paths, ride_id)
+            feat, _, _ = server_main.compute_ride_analysis_features(
+                conn=conn,
+                ride_row=ride_row,
+                raw_track_points=raw_pts,
+                user_profile=profile,
+                post_workout_recovery=curve_only,
+            )
+
+        # Despiked HR removes isolated 220 bpm spike & guarantees avg <= max
+        self.assertEqual(feat["heart_rate"]["max_hr_bpm"], 148)
+        self.assertLessEqual(feat["heart_rate"]["avg_hr_bpm"], feat["heart_rate"]["max_hr_bpm"])
+
+        # Full 5-zone Karvonen BPM ranges
+        z5 = feat["heart_rate"]["zones_5"]
+        self.assertIsNotNone(z5)
+        self.assertEqual(set(z5.keys()), {"Z1", "Z2", "Z3", "Z4", "Z5"})
+        self.assertEqual(sum(z5[k]["pct"] for k in z5), 100)
+        for k in ("Z1", "Z2", "Z3", "Z4", "Z5"):
+            self.assertLessEqual(z5[k]["min_bpm"], z5[k]["max_bpm"])
+        self.assertEqual(z5["Z2"]["min_bpm"], 138)  # 60 + 0.60 * (190 - 60) = 138
+
+        # Power source & invariants: avg_power_w <= np_w <= max_power_w
+        self.assertEqual(feat["ride"]["power_source"], "estimated")
+        self.assertLessEqual(feat["ride"]["avg_power_w"], feat["ride"]["np_w"])
+        self.assertLessEqual(feat["ride"]["np_w"], feat["ride"]["max_power_w"])
+
+        # Default weight booleans
+        self.assertTrue(feat["rider_profile"]["rider_weight_is_default"])
+        self.assertTrue(feat["rider_profile"]["bike_weight_is_default"])
+
+        # 150m climb over 30km -> NOT flat; 2m drift km -> max_climb_km is None
+        self.assertEqual(feat["ride"]["terrain_type"], "起伏爬坡")
+        self.assertIsNotNone(feat["km_highlights"])
+        self.assertIsNone(feat["km_highlights"]["max_climb_km"])
+
+        # Time-weighted coasting > 45% (naive count would be 25%) and no hallucination phrase
+        self.assertGreater(feat["cadence"]["coasting_zero_cadence_pct"], 45.0)
+        self.assertNotIn("路口或下坡溜车较多", str(feat["cadence"].get("cadence_efficiency_note") or ""))
+
+        # Pre-computed arithmetic fields & curve-only recovery flags
+        self.assertIsNotNone(feat["ride"]["pause_time_display"])
+        self.assertIsNotNone(feat["half_splits"]["speed_diff_kmh"])
+        self.assertIsNotNone(feat["history_baseline"]["vs_30d_speed_diff_kmh"])
+        self.assertIsNotNone(feat["history_baseline"]["vs_30d_hr_diff_bpm"])
+        self.assertFalse(feat["post_workout_recovery"]["has_one_minute_drop"])
+        self.assertTrue(feat["post_workout_recovery"]["has_recovery_curve"])
+
+        # Prompt guardrails & lowered temperature=0.18
+        prompt = server_main.CYCLING_COACH_SYSTEM_PROMPT
+        for anchor in ("+0.8 km/h", "-24 bpm", "+18%"):
+            self.assertNotIn(anchor, prompt)
+        self.assertIn("power_source", prompt)
+        self.assertIn("is_single_chainring", prompt)
+        self.assertIn("weather_wind", prompt)
+        self.assertIn("has_one_minute_drop", prompt)
+
+        captured_llm_body: dict[str, Any] = {}
+
+        class _DummyResp:
+            status_code = 200
+            text = ""
+
+            def json(self) -> dict[str, Any]:
+                return {
+                    "choices": [
+                        {"message": {"content": json.dumps(_make_v4_llm_report(), ensure_ascii=False)}}
+                    ]
+                }
+
+        class _DummyClient:
+            async def post(self, url: str, headers: Any = None, json: Any = None, timeout: Any = None) -> _DummyResp:
+                captured_llm_body.update(json)
+                return _DummyResp()
+
+        asyncio.run(
+            server_main._invoke_llm_once(
+                client=_DummyClient(),  # type: ignore[arg-type]
+                api_base="https://api.example.com/v1",
+                api_key="test-key",
+                model_name="glm-4.7-flash",
+                features_json_str="{}",
+            )
+        )
+        self.assertAlmostEqual(float(captured_llm_body["temperature"]), 0.18, places=4)
+
+    # 81. Batch 3 Part B: Open-Meteo Wind Alignment Physics, Fail-Silent AI & /api/weather/wind Auth/Grid Cache
+    def test_81_open_meteo_wind_heading_physics_fail_silent_and_live_proxy_auth_cache(self) -> None:
+        base_dt = datetime(2026, 12, 15, 8, 0, 0, tzinfo=timezone.utc)
+        hourly_north_wind = [
+            {
+                "ts": base_dt,
+                "wind_speed_kmh": 18.0,
+                "wind_from_deg": 0.0,  # Blowing FROM North toward South
+                "temperature_c": 16.5,
+            }
+        ]
+
+        def _make_directional_points(dlat_step: float, dlon_step: float, count: int = 20) -> list[dict[str, Any]]:
+            raw: list[dict[str, Any]] = []
+            lat, lon = 31.2300, 121.4700
+            dist = 0.0
+            for i in range(count):
+                if i > 0:
+                    prev_lat, prev_lon = lat, lon
+                    lat += dlat_step
+                    lon += dlon_step
+                    dist += server_main._haversine_meters(prev_lat, prev_lon, lat, lon)
+                raw.append(
+                    {
+                        "timestamp": _iso(base_dt + timedelta(seconds=i * 5)),
+                        "latitude": lat,
+                        "longitude": lon,
+                        "altitude": 10.0,
+                        "speed": 8.0,
+                        "distanceFromStart": dist,
+                    }
+                )
+            return server_main._sanitize_track_points(raw)
+
+        # Riding straight North (0°) into 0° North wind -> 100% headwind
+        w_north = server_main._compute_ride_weather_wind_context(_make_directional_points(0.0004, 0.0), hourly_north_wind)
+        self.assertIsNotNone(w_north)
+        self.assertEqual(w_north["headwind_pct"], 100)
+        self.assertEqual(w_north["tailwind_pct"], 0)
+        self.assertEqual(w_north["crosswind_pct"], 0)
+        self.assertEqual(w_north["cardinal_zh"], "北风")
+        self.assertAlmostEqual(w_north["temperature_c"], 16.5, places=1)
+
+        # Riding straight South (180°) with 0° North wind -> 100% tailwind
+        w_south = server_main._compute_ride_weather_wind_context(_make_directional_points(-0.0004, 0.0), hourly_north_wind)
+        self.assertIsNotNone(w_south)
+        self.assertEqual(w_south["tailwind_pct"], 100)
+        self.assertEqual(w_south["headwind_pct"], 0)
+
+        # Riding straight East (90°) with 0° North wind -> 100% crosswind
+        w_east = server_main._compute_ride_weather_wind_context(_make_directional_points(0.0, 0.0004), hourly_north_wind)
+        self.assertIsNotNone(w_east)
+        self.assertEqual(w_east["crosswind_pct"], 100)
+        self.assertEqual(w_east["headwind_pct"], 0)
+        self.assertEqual(w_east["tailwind_pct"], 0)
+
+        # Out-and-back (North first half, South second half) -> first_half=逆风, second_half=顺风
+        ob_raw: list[dict[str, Any]] = []
+        lat, lon, dist = 31.2300, 121.4700, 0.0
+        for i in range(41):
+            if i > 0:
+                prev_lat = lat
+                lat += 0.0004 if i <= 20 else -0.0004
+                dist += server_main._haversine_meters(prev_lat, lon, lat, lon)
+            ob_raw.append(
+                {
+                    "timestamp": _iso(base_dt + timedelta(seconds=i * 5)),
+                    "latitude": lat,
+                    "longitude": lon,
+                    "altitude": 10.0,
+                    "horizontalAccuracy": 4.0,
+                    "speed": 8.0,
+                    "distanceFromStart": dist,
+                }
+            )
+        w_ob = server_main._compute_ride_weather_wind_context(server_main._sanitize_track_points(ob_raw), hourly_north_wind)
+        self.assertIsNotNone(w_ob)
+        self.assertEqual(w_ob["first_half_dominant"], "逆风")
+        self.assertEqual(w_ob["second_half_dominant"], "顺风")
+
+        # Fail-silent AI generation when Open-Meteo raises TimeoutError -> weather_wind omitted & 200 OK
+        ride_id = self._upload_ride(self.USER_A, _make_ride_payload(title="风况超时降级测试", start_dt=base_dt, track_points=ob_raw))
+        os.environ["LLM_API_KEY"] = "test-dummy-llm-key"
+        captured_feats: list[dict[str, Any]] = []
+
+        async def _capture_llm(features: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            captured_feats.append(features)
+            return _make_v4_llm_report(), "glm-4.7-flash"
+
+        async def _timeout_meteo(url: str, params: dict[str, Any], *, timeout: float = 3.0) -> dict[str, Any] | None:
+            raise TimeoutError("simulated open-meteo timeout")
+
+        with (
+            mock.patch.object(server_main, "generate_ride_analysis_with_llm", side_effect=_capture_llm),
+            mock.patch.object(server_main, "_open_meteo_get_json", side_effect=_timeout_meteo),
+        ):
+            r_ai = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={"force": "true"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_ai.status_code, 200, r_ai.text)
+            self.assertEqual(len(captured_feats), 1)
+            self.assertNotIn("weather_wind", captured_feats[0])
+
+        # With working Open-Meteo mock -> weather_wind attached to LLM features
+        async def _ok_hist_meteo(url: str, params: dict[str, Any], *, timeout: float = 3.0) -> dict[str, Any] | None:
+            return {
+                "hourly": {
+                    "time": [_iso(base_dt)],
+                    "wind_speed_10m": [18.0],
+                    "wind_direction_10m": [0.0],
+                    "temperature_2m": [16.5],
+                }
+            }
+
+        captured_feats.clear()
+        server_main._clear_weather_wind_caches()
+        with (
+            mock.patch.object(server_main, "generate_ride_analysis_with_llm", side_effect=_capture_llm),
+            mock.patch.object(server_main, "_open_meteo_get_json", side_effect=_ok_hist_meteo),
+        ):
+            r_ai_ok = self.client.get(
+                f"/api/rides/{ride_id}/analysis",
+                params={"force": "true"},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_ai_ok.status_code, 200, r_ai_ok.text)
+            self.assertIn("weather_wind", captured_feats[0])
+            self.assertEqual(captured_feats[0]["weather_wind"]["first_half_dominant"], "逆风")
+            self.assertEqual(captured_feats[0]["weather_wind"]["second_half_dominant"], "顺风")
+
+        # GET /api/weather/wind auth (401 without key), validation (422), 200 + 0.05° grid cache + no negative cache
+        r_unauth = self.client.get("/api/weather/wind", params={"lat": 31.23, "lon": 121.47})
+        self.assertEqual(r_unauth.status_code, 401)
+
+        r_bad_lat = self.client.get(
+            "/api/weather/wind",
+            params={"lat": 95.0, "lon": 121.47},
+            headers=self._sync_headers(self.USER_A),
+        )
+        self.assertEqual(r_bad_lat.status_code, 422)
+
+        live_calls = 0
+
+        async def _mock_live_meteo(url: str, params: dict[str, Any], *, timeout: float = 3.0) -> dict[str, Any] | None:
+            nonlocal live_calls
+            live_calls += 1
+            return {
+                "current": {
+                    "wind_speed_10m": 14.4,
+                    "wind_direction_10m": 45.0,
+                    "temperature_2m": 21.2,
+                }
+            }
+
+        server_main._clear_weather_wind_caches()
+        with mock.patch.object(server_main, "_open_meteo_get_json", side_effect=_mock_live_meteo):
+            r1 = self.client.get(
+                "/api/weather/wind",
+                params={"lat": 31.2301, "lon": 121.4701},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+            b1 = r1.json()
+            self.assertAlmostEqual(b1["wind_speed_kmh"], 14.4, places=1)
+            self.assertAlmostEqual(b1["wind_direction_from_deg"], 45.0, places=1)
+            self.assertEqual(b1["cardinal_zh"], "东北风")
+            self.assertAlmostEqual(b1["temperature_c"], 21.2, places=1)
+            self.assertTrue(b1["fetched_at"])
+
+            # Nearby point in same 0.05° grid hits cache (still 1 upstream call)
+            r2 = self.client.get(
+                "/api/weather/wind",
+                params={"lat": 31.2310, "lon": 121.4710},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(live_calls, 1)
+
+            # Far point (> 0.05° away) misses cache -> 2nd upstream call
+            r3 = self.client.get(
+                "/api/weather/wind",
+                params={"lat": 31.5000, "lon": 121.8000},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r3.status_code, 200)
+            self.assertEqual(live_calls, 2)
+
+        # Transient upstream failure -> 503 and NO negative cache
+        server_main._clear_weather_wind_caches()
+        with mock.patch.object(server_main, "_open_meteo_get_json", return_value=None):
+            r_503 = self.client.get(
+                "/api/weather/wind",
+                params={"lat": 31.2301, "lon": 121.4701},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_503.status_code, 503)
+        with mock.patch.object(server_main, "_open_meteo_get_json", side_effect=_mock_live_meteo):
+            r_recovered = self.client.get(
+                "/api/weather/wind",
+                params={"lat": 31.2301, "lon": 121.4701},
+                headers=self._sync_headers(self.USER_A),
+            )
+            self.assertEqual(r_recovered.status_code, 200)
 
 
 if __name__ == "__main__":

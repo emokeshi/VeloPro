@@ -469,6 +469,20 @@ struct MapRouteAndDetailUITests {
         #expect(abs(ChartScrubCalloutLayout.clampedCenterX(anchorX: 318, calloutWidth: 140, containerWidth: 320, edgeInset: 2) - 248) < 1e-6)
         #expect(abs(ChartScrubCalloutLayout.clampedCenterX(anchorX: 165, calloutWidth: 140, containerWidth: 320, edgeInset: 2) - 165) < 1e-6)
         #expect(abs(ChartScrubCalloutLayout.clampedCenterX(anchorX: 10, calloutWidth: 200, containerWidth: 160, edgeInset: 4) - 80) < 1e-6)
+
+        // StandbyWindPolicy: 气象来向角 -> 地图去向箭头角 (from + 180) % 360 + 冷却与位移重拉门控
+        #expect(abs(StandbyWindPolicy.blowingTowardDegrees(fromMeteorologicalDegrees: 0) - 180) < 1e-6)
+        #expect(abs(StandbyWindPolicy.blowingTowardDegrees(fromMeteorologicalDegrees: 90) - 270) < 1e-6)
+        #expect(abs(StandbyWindPolicy.blowingTowardDegrees(fromMeteorologicalDegrees: 180) - 0) < 1e-6)
+        #expect(abs(StandbyWindPolicy.blowingTowardDegrees(fromMeteorologicalDegrees: 270) - 90) < 1e-6)
+        #expect(abs(StandbyWindPolicy.blowingTowardDegrees(fromMeteorologicalDegrees: 45) - 225) < 1e-6)
+        #expect(StandbyWindPolicy.blowingTowardDegrees(fromMeteorologicalDegrees: .nan) == 0)
+        #expect(StandbyWindPolicy.compactPillText(speedKmh: 14.4, cardinalZh: "东北风") == "14 km/h · 东北风")
+
+        let windCoord = (latitude: 31.2300, longitude: 121.4700)
+        #expect(!StandbyWindPolicy.shouldRefresh(lastFetchedAt: now.addingTimeInterval(-300), lastCoordinate: windCoord, currentCoordinate: (31.2350, 121.4700), now: now))
+        #expect(StandbyWindPolicy.shouldRefresh(lastFetchedAt: now.addingTimeInterval(-900), lastCoordinate: windCoord, currentCoordinate: windCoord, now: now))
+        #expect(StandbyWindPolicy.shouldRefresh(lastFetchedAt: now.addingTimeInterval(-60), lastCoordinate: windCoord, currentCoordinate: (31.2700, 121.4700), now: now))
     }
 
     // MARK: - 4. 地名隐私清洗与详情页地图几何

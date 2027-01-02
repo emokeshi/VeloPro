@@ -113,8 +113,11 @@ nonisolated enum PhysiologyBounds: Sendable {
         z5: 0.90
     )
 
-    /// 1 分钟恢复心率回落有效范围（`0...180 bpm`）。
+    /// Apple 健康官方 1 分钟恢复心率回落有效范围（非负 `0...180 bpm`）。
     static let validRecoveryDropRange: ClosedRange<Int> = 0...180
+
+    /// 有符号 1 分钟恢复心率变化有效范围（`-180...180 bpm`，诚实容纳停骑后心率反升的负值并对齐后端 AI 指纹）。
+    static let validSignedRecoveryDropRange: ClosedRange<Int> = -180...180
 
     // MARK: - 速度、功率与踏频物理边界
 

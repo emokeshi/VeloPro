@@ -31,7 +31,7 @@ struct AIAnalysisServiceTests {
         rideID: UUID,
         userID: String = "u_analysis0001",
         rideUpdatedAt: Date,
-        schemaVersion: Int = 4,
+        schemaVersion: Int = RideAnalysisReport.currentSchemaVersion,
         tag: String = "有氧耐力",
         contextFingerprint: String? = nil,
         includeCadenceVisual: Bool = false
@@ -91,7 +91,7 @@ struct AIAnalysisServiceTests {
         let updatedAt = Date(timeIntervalSince1970: 1_796_100_000)
         let fullData = try makeReportV4JSON(rideID: rideID, userID: "u_v4decode0001", rideUpdatedAt: updatedAt, includeCadenceVisual: true)
         let decoded = try RideAnalysisDateCoding.makeDecoder().decode(RideAnalysisReport.self, from: fullData)
-        #expect(decoded.schemaVersion == 4 && decoded.insights.count == 2 && decoded.nextRideTarget != nil)
+        #expect(decoded.schemaVersion == 5 && RideAnalysisReport.currentSchemaVersion == 5 && decoded.insights.count == 2 && decoded.nextRideTarget != nil)
         #expect(decoded.visual.intensityBreakdown?.aerobicMinutes == 29.1)
         #expect(decoded.visual.paceComparison?.speedDiffPct == 2.9)
         #expect(decoded.visual.cadenceVisual?.avgRpm == 84)
@@ -151,12 +151,24 @@ struct AIAnalysisServiceTests {
         #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: noGearFP.rawValue, expected: gearFP) == false)
         #expect(RideAnalysisContextFingerprint.matches(cachedFingerprint: gearFP.rawValue, expected: noGearFP) == true)
 
-        // 极端心率生理边界回退默认值，合法边界原样保留
+        // 极端心率生理边界回退默认值，合法边界原样保留；有符号恢复心率（含负值反升）如实编码指纹
         let extreme = RideAnalysisContextFingerprint(maxHeartRate: 280, restingHeartRate: 20, recoveryToken: "none")
         #expect(extreme.maxHeartRate == RideAnalysisContextFingerprint.defaultMaxHeartRate)
         #expect(extreme.restingHeartRate == RideAnalysisContextFingerprint.fallbackRestingHeartRate)
         let boundary = RideAnalysisContextFingerprint(maxHeartRate: 230, restingHeartRate: 38, recoveryToken: "none")
         #expect(boundary.maxHeartRate == 230 && boundary.restingHeartRate == 38)
+
+        let risingEnd = updatedAt
+        let risingRecovery = PostWorkoutHeartRateRecovery.build(
+            endDate: risingEnd,
+            rawSamples: [
+                (risingEnd.addingTimeInterval(5), 140),
+                (risingEnd.addingTimeInterval(60), 146),
+                (risingEnd.addingTimeInterval(160), 135),
+            ]
+        )
+        let risingFP = RideAnalysisContextFingerprint(settings: roadSettings, postWorkoutRecovery: risingRecovery)
+        #expect(risingFP.recoveryToken == "d-6-s140-e135")
     }
 
     // MARK: - 2. 多用户零串读、v3 升级、缓存水合与失效策略
@@ -186,7 +198,7 @@ struct AIAnalysisServiceTests {
         try Data("{}".utf8).write(to: legacyFlat)
         await service.cleanupLegacyFlatCache()
         #expect(!FileManager.default.fileExists(atPath: legacyFlat.path(percentEncoded: false)))
-        try await cacheStore.save(RideAnalysisReport(rideID: rideID, userID: userA, schemaVersion: 3, tag: "旧v3", summary: "old", highlights: ["a"], advice: "b", visual: RideAnalysisVisual(), rideUpdatedAt: t0, generatedAt: t0, model: "glm"), for: userA)
+        try await cacheStore.save(RideAnalysisReport(rideID: rideID, userID: userA, schemaVersion: 4, tag: "旧v4", summary: "old", highlights: ["a"], advice: "b", visual: RideAnalysisVisual(), rideUpdatedAt: t0, generatedAt: t0, model: "glm"), for: userA)
 
         let dataA = try makeReportV4JSON(rideID: rideID, userID: userA, rideUpdatedAt: t0, tag: "用户A报告")
         let dataB = try makeReportV4JSON(rideID: rideID, userID: userB, rideUpdatedAt: t0, tag: "用户B报告")
@@ -198,9 +210,9 @@ struct AIAnalysisServiceTests {
             return MockURLProtocol.jsonResponse(url: req.url!, statusCode: 200, body: body)
         }
 
-        // 1. 旧版 v3 自动淘汰请求网络升级 v4
+        // 1. 旧版 v4 自动淘汰请求网络升级 v5
         let rA1 = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
-        #expect(rA1.schemaVersion == 4 && rA1.tag == "用户A报告" && mock.recordedRequests().count == 1)
+        #expect(rA1.schemaVersion == 5 && rA1.tag == "用户A报告" && mock.recordedRequests().count == 1)
 
         // 2. 二次拉取命中内存缓存 0 网络请求；切换用户 B 绝不串读用户 A
         let rA2 = try await service.fetchAnalysis(for: ride, settings: baseSettings, forceRefresh: false)
